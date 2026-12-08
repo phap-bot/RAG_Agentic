@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import binascii
 import ipaddress
+import json
+import os
 import socket
 import threading
 from typing import Any, Optional
@@ -152,6 +154,10 @@ class HTTPDocumentReader:
     PATH_LIST_ENGINES = "/list-engines"
     DEFAULT_TIMEOUT = 5 * 60
     MAX_REDIRECTS = 10
+    MAX_CONTROL_RESPONSE_BYTES = 16 << 20
+    MAX_RESULT_RESPONSE_BYTES = 1 << 30
+    MAX_ERROR_PREVIEW_BYTES = 4 << 10
+    RESPONSE_CHUNK_BYTES = 64 << 10
 
     def __init__(
         self,
@@ -161,7 +167,9 @@ class HTTPDocumentReader:
         session: Optional[requests.Session] = None,
     ) -> None:
         self._lock = threading.RLock()
-        self._base_url = self._normalize_base_url(base_url)
+        self._base_url = self._normalize_base_url(
+            base_url, self._default_scheme("")
+        )
         self._timeout = timeout
         self._session = session or requests.Session()
         self._owns_session = session is None
@@ -174,8 +182,24 @@ class HTTPDocumentReader:
             self._validate_url(self._base_url)
 
     @staticmethod
-    def _normalize_base_url(base_url: str) -> str:
-        return base_url.strip().rstrip("/")
+    def _default_scheme(current_base_url: str) -> str:
+        if current_base_url.strip().lower().startswith("https://"):
+            return "https"
+        if os.getenv("DOCREADER_TRANSPORT", "").strip().lower() == "https":
+            return "https"
+        return "http"
+
+    @staticmethod
+    def _normalize_base_url(base_url: str, default_scheme: str = "http") -> str:
+        base_url = base_url.strip()
+        if not base_url:
+            return ""
+        if not default_scheme:
+            default_scheme = "http"
+        if "://" not in base_url:
+            base_url = f"{default_scheme}://{base_url}"
+        scheme_end = base_url.find("://")
+        return base_url[: scheme_end + 3] + base_url[scheme_end + 3 :].rstrip("/")
 
     @staticmethod
     def _validate_url(url: str) -> None:
@@ -192,9 +216,14 @@ class HTTPDocumentReader:
             return self._base_url
 
     def reconnect(self, addr: str) -> None:
-        normalized = self._normalize_base_url(addr)
-        if normalized:
-            self._validate_url(normalized)
+        normalized = self._normalize_base_url(addr, self._default_scheme(self._base()))
+        if not normalized:
+            raise DocReaderHTTPError("docreader address cannot be empty")
+        self._validate_url(normalized)
+        try:
+            self._list_engines_at(normalized, None, timeout=5.0)
+        except DocReaderHTTPError as exc:
+            raise DocReaderHTTPError(f"docreader probe failed: {exc}") from exc
         with self._lock:
             self._base_url = normalized
 
@@ -229,8 +258,9 @@ class HTTPDocumentReader:
         operation: str,
         *,
         timeout: Optional[float] = None,
+        base_url: Optional[str] = None,
     ) -> dict[str, Any]:
-        base = self._base()
+        base = self._base() if base_url is None else base_url
         if not base:
             raise DocReaderHTTPError("docreader service not connected")
         self._validate_url(base)
@@ -245,55 +275,105 @@ class HTTPDocumentReader:
                 headers={"Content-Type": "application/json"},
                 timeout=request_timeout,
                 allow_redirects=False,
+                stream=True,
             )
         except requests.RequestException as exc:
             raise DocReaderHTTPError(f"http {operation} failed: {exc}") from exc
 
-        redirects = 0
-        origin = urlsplit(url)
-        while response.is_redirect or response.is_permanent_redirect:
-            redirects += 1
-            if redirects > self.MAX_REDIRECTS:
-                raise DocReaderHTTPError(
-                    f"http {operation} failed: stopped after {self.MAX_REDIRECTS} redirects"
-                )
-            location = response.headers.get("Location")
-            if not location:
-                raise DocReaderHTTPError(
-                    f"http {operation} failed: redirect has no Location header"
-                )
-            url = urljoin(url, location)
-            redirect = urlsplit(url)
-            if (redirect.scheme.lower(), redirect.netloc.lower()) != (
-                origin.scheme.lower(),
-                origin.netloc.lower(),
-            ):
-                raise DocReaderHTTPError(
-                    f"http {operation} failed: cross-origin redirect is forbidden"
-                )
-            self._validate_url(url)
-            try:
-                response = self._session.post(
-                    url,
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
-                    timeout=request_timeout,
-                    allow_redirects=False,
-                )
-            except requests.RequestException as exc:
-                raise DocReaderHTTPError(f"http {operation} failed: {exc}") from exc
-
-        if response.status_code != 200:
-            raise DocReaderHTTPError(
-                f"http {operation} status {response.status_code}: {response.text}"
-            )
         try:
-            decoded = response.json()
+            redirects = 0
+            origin = urlsplit(url)
+            while response.is_redirect or response.is_permanent_redirect:
+                redirects += 1
+                if redirects > self.MAX_REDIRECTS:
+                    raise DocReaderHTTPError(
+                        f"http {operation} failed: stopped after {self.MAX_REDIRECTS} redirects"
+                    )
+                location = response.headers.get("Location")
+                if not location:
+                    raise DocReaderHTTPError(
+                        f"http {operation} failed: redirect has no Location header"
+                    )
+                url = urljoin(url, location)
+                redirect = urlsplit(url)
+                if (redirect.scheme.lower(), redirect.netloc.lower()) != (
+                    origin.scheme.lower(),
+                    origin.netloc.lower(),
+                ):
+                    raise DocReaderHTTPError(
+                        f"http {operation} failed: cross-origin redirect is forbidden"
+                    )
+                self._validate_url(url)
+                response.close()
+                try:
+                    response = self._session.post(
+                        url,
+                        json=payload,
+                        headers={"Content-Type": "application/json"},
+                        timeout=request_timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                except requests.RequestException as exc:
+                    raise DocReaderHTTPError(f"http {operation} failed: {exc}") from exc
+
+            if response.status_code != 200:
+                preview = self._read_error_preview(response)
+                raise DocReaderHTTPError(
+                    f"http {operation} status {response.status_code}: {preview}"
+                )
+
+            limit = (
+                self.MAX_RESULT_RESPONSE_BYTES
+                if operation == "read"
+                else self.MAX_CONTROL_RESPONSE_BYTES
+            )
+            body = self._read_capped_response(response, limit, operation)
+        except requests.RequestException as exc:
+            raise DocReaderHTTPError(f"http {operation} failed: {exc}") from exc
+        finally:
+            response.close()
+
+        try:
+            decoded = json.loads(body)
         except (ValueError, requests.RequestException) as exc:
             raise DocReaderHTTPError(f"http decode {operation} response: {exc}") from exc
         if not isinstance(decoded, dict):
             raise DocReaderHTTPError(f"http decode {operation} response: expected object")
         return decoded
+
+    @classmethod
+    def _read_capped_response(cls, response, limit: int, operation: str) -> bytes:
+        body = bytearray()
+        try:
+            for chunk in response.iter_content(chunk_size=cls.RESPONSE_CHUNK_BYTES):
+                if not chunk:
+                    continue
+                remaining = limit - len(body)
+                if len(chunk) > remaining:
+                    body.extend(chunk[: remaining + 1])
+                    raise DocReaderHTTPError(
+                        f"http {operation} response: response exceeds maximum size ({limit} bytes)"
+                    )
+                body.extend(chunk)
+        except requests.RequestException as exc:
+            raise DocReaderHTTPError(f"http {operation} response: {exc}") from exc
+        return bytes(body)
+
+    @classmethod
+    def _read_error_preview(cls, response) -> str:
+        preview = bytearray()
+        try:
+            for chunk in response.iter_content(chunk_size=cls.MAX_ERROR_PREVIEW_BYTES):
+                if not chunk:
+                    continue
+                remaining = cls.MAX_ERROR_PREVIEW_BYTES - len(preview)
+                preview.extend(chunk[:remaining])
+                if len(chunk) > remaining or len(preview) >= cls.MAX_ERROR_PREVIEW_BYTES:
+                    break
+        except requests.RequestException:
+            pass
+        return bytes(preview).decode("utf-8", errors="replace")
 
     @staticmethod
     def _decode_image_data(value: Any) -> bytes:
@@ -360,11 +440,23 @@ class HTTPDocumentReader:
         *,
         timeout: Optional[float] = None,
     ) -> list[ParserEngineInfo]:
+        return self._list_engines_at(self._base(), overrides, timeout=timeout)
+
+    def _list_engines_at(
+        self,
+        base: str,
+        overrides: Optional[dict[str, str]],
+        *,
+        timeout: Optional[float],
+    ) -> list[ParserEngineInfo]:
+        if not base:
+            raise DocReaderHTTPError("docreader service not connected")
         response = self._post_json(
             self.PATH_LIST_ENGINES,
             {"config_overrides": dict(overrides)} if overrides else {},
             "list-engines",
             timeout=timeout,
+            base_url=base,
         )
         engines = response.get("engines") or []
         if not isinstance(engines, list):

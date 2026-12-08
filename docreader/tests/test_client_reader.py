@@ -257,6 +257,33 @@ class _HTTPDocReaderHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _FakeStreamingHTTPResponse:
+    def __init__(self, body, *, status_code=200, headers=None):
+        self.body = body
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.is_redirect = status_code in {301, 302, 303, 307, 308}
+        self.is_permanent_redirect = status_code in {308, 301}
+        self.closed = False
+
+    def iter_content(self, chunk_size):
+        for offset in range(0, len(self.body), chunk_size):
+            yield self.body[offset : offset + chunk_size]
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeStreamingHTTPSession:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+
 class DocReaderClientTest(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -673,6 +700,76 @@ class HTTPDocumentReaderTest(TestCase):
         self.assertEqual("markitdown", payload["config"]["parser_engine"])
         self.assertEqual("http-1", payload["request_id"])
 
+    def test_reconnect_normalizes_probes_and_preserves_current_url_on_failure(self):
+        reader = HTTPDocumentReader(self.url)
+        _HTTPDocReaderHandler.requests = []
+
+        reader.reconnect(f"127.0.0.1:{self.port}///")
+        self.assertEqual(self.url, reader._base())
+        self.assertEqual("/list-engines", _HTTPDocReaderHandler.requests[-1][0])
+
+        with self.assertRaisesRegex(DocReaderHTTPError, "docreader probe failed"):
+            reader.reconnect(self.url + "/bad")
+        self.assertEqual(self.url, reader._base())
+
+    def test_reconnect_rejects_empty_address(self):
+        reader = HTTPDocumentReader(self.url)
+        with self.assertRaisesRegex(DocReaderHTTPError, "address cannot be empty"):
+            reader.reconnect("  ")
+
+    def test_bare_address_uses_https_transport_and_keeps_active_scheme(self):
+        bare_addr = f"127.0.0.1:{self.port}"
+        with patch.dict(os.environ, {"DOCREADER_TRANSPORT": "HTTPS"}):
+            reader = HTTPDocumentReader(bare_addr)
+        self.assertEqual(f"https://{bare_addr}", reader._base())
+
+        with patch.dict(os.environ, {"DOCREADER_TRANSPORT": "http"}):
+            with patch.object(reader, "_list_engines_at", return_value=[]):
+                reader.reconnect(f"{bare_addr}///")
+        self.assertEqual(f"https://{bare_addr}", reader._base())
+
+    def test_read_result_has_separate_cap_from_control_plane_json(self):
+        body = json.dumps({"markdown_content": "x" * 1024}).encode()
+        response = _FakeStreamingHTTPResponse(body)
+        session = _FakeStreamingHTTPSession(response)
+        reader = HTTPDocumentReader(self.url, session=session)
+        reader.MAX_CONTROL_RESPONSE_BYTES = 16
+        reader.MAX_RESULT_RESPONSE_BYTES = len(body)
+
+        result = reader.read(ReadRequest(file_name="large.md"))
+
+        self.assertEqual(1024, len(result.markdown_content))
+        self.assertTrue(response.closed)
+        self.assertTrue(session.calls[-1][1]["stream"])
+
+    def test_http_json_responses_are_capped_and_error_preview_is_bounded(self):
+        control_response = _FakeStreamingHTTPResponse(b"{" * 32)
+        control = HTTPDocumentReader(
+            self.url, session=_FakeStreamingHTTPSession(control_response)
+        )
+        control.MAX_CONTROL_RESPONSE_BYTES = 16
+        with self.assertRaisesRegex(DocReaderHTTPError, "response exceeds maximum size"):
+            control.list_engines()
+        self.assertTrue(control_response.closed)
+
+        result_response = _FakeStreamingHTTPResponse(b"{" * 32)
+        result = HTTPDocumentReader(
+            self.url, session=_FakeStreamingHTTPSession(result_response)
+        )
+        result.MAX_RESULT_RESPONSE_BYTES = 16
+        with self.assertRaisesRegex(DocReaderHTTPError, "response exceeds maximum size"):
+            result.read(ReadRequest(file_name="large.md"))
+        self.assertTrue(result_response.closed)
+
+        error_response = _FakeStreamingHTTPResponse(b"x" * 10000, status_code=502)
+        failed = HTTPDocumentReader(
+            self.url, session=_FakeStreamingHTTPSession(error_response)
+        )
+        with self.assertRaises(DocReaderHTTPError) as raised:
+            failed.read(ReadRequest())
+        self.assertLess(len(str(raised.exception)), 4200)
+        self.assertTrue(error_response.closed)
+
     def test_list_engines_maps_json_result(self):
         reader = HTTPDocumentReader(self.url)
         engines = reader.list_engines({"tenant": "acme"})
@@ -881,6 +978,11 @@ class DocumentReaderFactoryTest(TestCase):
         ) as constructor:
             create_document_reader("reader.internal:8080", "http")
         constructor.assert_called_once_with("http://reader.internal:8080")
+
+    def test_bare_https_address_preserves_transport_scheme(self):
+        with patch("docreader.client.factory.HTTPDocumentReader") as constructor:
+            create_document_reader("reader.internal:8080", "https")
+        constructor.assert_called_once_with("https://reader.internal:8080")
 
     def test_unknown_transport_preserves_go_grpc_fallback(self):
         reader = create_document_reader(addr="", transport="custom")

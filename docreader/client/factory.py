@@ -32,10 +32,8 @@ def create_document_reader(
         resolved_transport = "grpc"
 
     if resolved_transport in {"http", "https"}:
-        # Preserve the Go initializer's compatibility behavior: bare HTTP
-        # addresses receive an http:// prefix even when transport is "https".
         if resolved_addr and not resolved_addr.startswith(("http://", "https://")):
-            resolved_addr = f"http://{resolved_addr}"
+            resolved_addr = f"{resolved_transport}://{resolved_addr}"
         return HTTPDocumentReader(resolved_addr)
 
     return GRPCDocumentReader(resolved_addr)
