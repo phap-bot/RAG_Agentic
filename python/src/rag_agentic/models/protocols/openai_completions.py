@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from io import BytesIO
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence
 
 from rag_agentic.models.api import (
     REASONING_OFF,
@@ -31,7 +32,15 @@ from rag_agentic.models.api import (
     reasoning_effort_enabled,
     reasoning_effort_graded,
 )
-from rag_agentic.models.protocols.openai_completions_dsml import extract_dsml_tool_calls
+from rag_agentic.models.protocols.openai_completions_dsml import DSMLFilter, extract_dsml_tool_calls
+from rag_agentic.models.sse import SSEReader
+from rag_agentic.models.stream import (
+    Delta,
+    FinishReasonIncomplete,
+    StreamAssembler,
+    StreamResponse,
+    ToolCallDelta,
+)
 
 THINKING_FORMAT_NONE = "none"
 THINKING_FORMAT_OPENAI = "openai"
@@ -480,6 +489,215 @@ def parse_response(
                 result.finish_reason = "tool_calls"
     result.usage = _normalize_openai_usage(envelope.get("usage"), settings.prompt_cache_accounting)
     return result
+
+
+class _StreamToolIndex:
+    """Assign stable indices when a compatible endpoint omits tool indices."""
+
+    def __init__(self) -> None:
+        self.started = False
+        self.last_id = ""
+        self.last = 0
+        self.next = 0
+
+    def resolve(self, explicit: int | None, call_id: str) -> int:
+        if explicit is not None:
+            self.started = True
+            self.last = explicit
+            if call_id:
+                self.last_id = call_id
+            self.next = max(self.next, explicit + 1)
+            return explicit
+        if not self.started or (call_id and call_id != self.last_id):
+            self.started = True
+            self.last = self.next
+            self.next += 1
+        if call_id:
+            self.last_id = call_id
+        return self.last
+
+
+def _decode_stream_tool_calls(
+    raw_calls: Any,
+    indexes: _StreamToolIndex,
+    extra_fields: Sequence[str],
+) -> tuple[list[ToolCallDelta], list[tuple[int, dict[str, Any]]]]:
+    if raw_calls is None:
+        return [], []
+    if not isinstance(raw_calls, list):
+        raise ValueError("decode stream chunk: delta.tool_calls must be an array")
+    deltas: list[ToolCallDelta] = []
+    metadata: list[tuple[int, dict[str, Any]]] = []
+    for position, raw in enumerate(raw_calls):
+        try:
+            call = _decode_response_tool_call(raw, position, extra_fields)
+            wire_call = raw if isinstance(raw, dict) else {}
+            explicit = None
+            if "index" in wire_call:
+                explicit = _optional_int(wire_call, "index", f"tool_calls[{position}].index")
+        except Exception as exc:
+            raise ValueError(f"decode tool call {position}: {exc}") from exc
+        index = indexes.resolve(explicit, call.id)
+        deltas.append(
+            ToolCallDelta(
+                index=index,
+                id=call.id,
+                type=_wire_string(wire_call.get("type"), f"tool_calls[{position}].type"),
+                name=call.function.name,
+                arguments=call.function.arguments,
+            )
+        )
+        if call.provider_metadata:
+            metadata.append((index, call.provider_metadata))
+    return deltas, metadata
+
+
+def process_stream(
+    body: BinaryIO | bytes | bytearray | str,
+    *,
+    model: str = "",
+    options: Options | None = None,
+    settings: ResponseSettings | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> Iterator[StreamResponse]:
+    """Decode an OpenAI-compatible SSE response into neutral stream events.
+
+    This ports the Go client's streaming pipeline while keeping HTTP request
+    lifecycle outside the protocol decoder.
+    """
+    settings = settings or ResponseSettings()
+    if isinstance(body, str):
+        reader = BytesIO(body.encode("utf-8"))
+    elif isinstance(body, (bytes, bytearray)):
+        reader = BytesIO(bytes(body))
+    else:
+        reader = body
+
+    assembler = StreamAssembler(model, is_cancelled=is_cancelled)
+    sse = SSEReader(reader)
+    dsml = DSMLFilter(options)
+    indexes = _StreamToolIndex()
+    reasoning_details: list[Any] = []
+
+    def flush_dsml(delta: Delta) -> None:
+        reason = delta.finish_reason or assembler.last_finish_reason
+        rest, calls = dsml.flush(recover_calls=reason in ("stop", "tool_calls"))
+        delta.content += rest
+        if not calls or delta.tool_calls or assembler.tool_call_count():
+            return
+        base = (1 << 20) + assembler.tool_call_count()
+        delta.tool_calls.extend(
+            ToolCallDelta(
+                index=base + offset,
+                id=call.id,
+                type=call.type,
+                name=call.function.name,
+                arguments=call.function.arguments,
+            )
+            for offset, call in enumerate(calls)
+        )
+        if delta.finish_reason == "stop":
+            delta.finish_reason = "tool_calls"
+
+    def finish(*, at_eof: bool) -> Iterator[StreamResponse]:
+        tail = Delta()
+        flush_dsml(tail)
+        if tail.content or tail.tool_calls:
+            yield from assembler.process(tail)
+            if tail.tool_calls and assembler.last_finish_reason == "stop":
+                assembler.last_finish_reason = "tool_calls"
+        if reasoning_details:
+            assembler.reasoning_metadata = {"reasoning_details": reasoning_details}
+        yield from (assembler.end_at_eof() if at_eof else assembler.end())
+
+    while not assembler.aborted:
+        try:
+            event = sse.read_event()
+        except EOFError:
+            yield from finish(at_eof=True)
+            return
+        except Exception as exc:
+            yield from assembler.fail(exc)
+            return
+        if event.done:
+            yield from finish(at_eof=False)
+            return
+        if not event.data:
+            continue
+
+        try:
+            envelope = json.loads(event.data)
+            if envelope is None:
+                envelope = {}
+            if not isinstance(envelope, dict):
+                raise ValueError("expected an object")
+            raw_error = envelope.get("error")
+            if raw_error is not None:
+                if not isinstance(raw_error, dict):
+                    raise ValueError("error must be an object or null")
+                error_message = _wire_string(raw_error.get("message"), "error.message")
+                _wire_string(raw_error.get("type"), "error.type")
+                if error_message:
+                    yield from assembler.fail(ValueError(f"API stream error: {error_message}"))
+                    return
+
+            if "usage" in envelope and envelope["usage"] is not None:
+                assembler.set_usage(
+                    _normalize_openai_usage(envelope["usage"], settings.prompt_cache_accounting)
+                )
+            choices = envelope.get("choices")
+            if choices is None:
+                choices = []
+            if not isinstance(choices, list):
+                raise ValueError("choices must be an array")
+            if not choices:
+                continue
+            choice = choices[0]
+            if choice is None:
+                choice = {}
+            if not isinstance(choice, dict):
+                raise ValueError("choice must be an object")
+            _wire_int(choice.get("index"), "choice.index")
+            finish_reason = _wire_string(choice.get("finish_reason"), "choice.finish_reason")
+            raw_delta = choice.get("delta")
+            if raw_delta is None:
+                raw_delta = {}
+            if not isinstance(raw_delta, dict):
+                raise ValueError("choice.delta must be an object")
+
+            content_raw = json.dumps(raw_delta.get("content"), separators=(",", ":"), ensure_ascii=False)
+            content, typed_reasoning = decode_message_content(content_raw)
+            reasoning = _reasoning_text(raw_delta, settings.reasoning_fields, typed_reasoning)
+            content += _wire_string(raw_delta.get("refusal"), "delta.refusal")
+            delta = Delta(
+                reasoning=reasoning,
+                content=dsml.feed(content),
+                finish_reason=finish_reason,
+            )
+
+            raw_details = raw_delta.get("reasoning_details")
+            if isinstance(raw_details, list):
+                reasoning_details.extend(raw_details)
+
+            calls, metadata = _decode_stream_tool_calls(
+                raw_delta.get("tool_calls"), indexes, settings.tool_call_extra_fields
+            )
+            delta.tool_calls = calls
+            for index, fields in metadata:
+                assembler.set_tool_call_metadata(index, fields)
+            if delta.finish_reason:
+                flush_dsml(delta)
+            yield from assembler.process(delta)
+        except Exception as exc:
+            message = str(exc)
+            if message.startswith("decode stream chunk:") or message.startswith("decode tool call"):
+                error = ValueError(message)
+            elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                error = ValueError(f"decode stream chunk: {exc}")
+            else:
+                error = ValueError(f"decode stream chunk: {exc}")
+            yield from assembler.fail(error)
+            return
 
 
 def _wire_part(part_type: str, *, text: str = "", image_url: dict[str, Any] | None = None) -> dict[str, Any]:
