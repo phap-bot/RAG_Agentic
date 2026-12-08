@@ -483,9 +483,62 @@ def _detect_image_content_type(data: bytes) -> str:
     if data.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
         return "image/x-icon"
 
+    if len(sample) >= 12 and sample[:4] == b"FORM" and sample[8:12] == b"AIFF":
+        return "audio/aiff"
+    if sample.startswith(b"ID3"):
+        return "audio/mpeg"
+    if sample.startswith(b"OggS\x00"):
+        return "application/ogg"
+    if sample.startswith(b"MThd\x00\x00\x00\x06"):
+        return "audio/midi"
+    if len(sample) >= 12 and sample[:4] == b"RIFF" and sample[8:12] == b"AVI ":
+        return "video/avi"
+    if len(sample) >= 12 and sample[:4] == b"RIFF" and sample[8:12] == b"WAVE":
+        return "audio/wave"
+    if _is_mp4(sample):
+        return "video/mp4"
+    if sample.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+
+    if len(sample) >= 36 and sample[:34] == b"\x00" * 34 and sample[34:36] == b"LP":
+        return "application/vnd.ms-fontobject"
+    if sample.startswith(b"\x00\x01\x00\x00"):
+        return "font/ttf"
+    if sample.startswith(b"OTTO"):
+        return "font/otf"
+    if sample.startswith(b"ttcf"):
+        return "font/collection"
+    if sample.startswith(b"wOFF"):
+        return "font/woff"
+    if sample.startswith(b"wOF2"):
+        return "font/woff2"
+
+    if sample.startswith(b"\x1f\x8b\x08"):
+        return "application/x-gzip"
+    if sample.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    if sample.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+        return "application/x-rar-compressed"
+    if sample.startswith(b"\x00asm"):
+        return "application/wasm"
+
     if any(byte <= 0x08 or byte == 0x0B or 0x0E <= byte <= 0x1A or 0x1C <= byte <= 0x1F for byte in text_sample):
         return "application/octet-stream"
     return "text/plain; charset=utf-8"
+
+
+def _is_mp4(data: bytes) -> bool:
+    if len(data) < 12:
+        return False
+    box_size = int.from_bytes(data[:4], "big")
+    if len(data) < box_size or box_size % 4 != 0 or data[4:8] != b"ftyp":
+        return False
+    for offset in range(8, box_size, 4):
+        if offset == 12:
+            continue
+        if data[offset : offset + 3] == b"mp4":
+            return True
+    return False
 
 
 def resolve_image_url_for_llm(

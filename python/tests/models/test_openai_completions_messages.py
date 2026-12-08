@@ -75,6 +75,44 @@ def test_stored_image_mime_matches_go_http_sniffer(content, mime_type):
     assert resolve_image_url_for_llm("minio://bucket/image", lambda _url: content) == f"data:{mime_type};base64,{encoded}"
 
 
+@pytest.mark.parametrize(
+    ("content", "mime_type"),
+    [
+        (b"<!DOCTYPE HTML>", "text/html; charset=utf-8"),
+        (b" \t<?xml version='1.0'?>", "text/xml; charset=utf-8"),
+        (b"%PDF-1.7", "application/pdf"),
+        (b"%!PS-Adobe-3.0", "application/postscript"),
+        (b"\xfe\xff\x00a", "text/plain; charset=utf-16be"),
+        (b"\xff\xfea\x00", "text/plain; charset=utf-16le"),
+        (b"\xef\xbb\xbfA\x00", "text/plain; charset=utf-8"),
+        (b"FORM\x00\x00\x00\x00AIFFCOMM", "audio/aiff"),
+        (b"ID3\x03\x00\x00", "audio/mpeg"),
+        (b"OggS\x00\x02", "application/ogg"),
+        (b"MThd\x00\x00\x00\x06", "audio/midi"),
+        (b"RIFF\x00\x00\x00\x00AVI ", "video/avi"),
+        (b"RIFF\x00\x00\x00\x00WAVE", "audio/wave"),
+        (b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00mp41", "video/mp4"),
+        (b"\x1a\x45\xdf\xa3", "video/webm"),
+        (b"\x00" * 34 + b"LP", "application/vnd.ms-fontobject"),
+        (b"\x00\x01\x00\x00", "font/ttf"),
+        (b"OTTO", "font/otf"),
+        (b"ttcf", "font/collection"),
+        (b"wOFF", "font/woff"),
+        (b"wOF2", "font/woff2"),
+        (b"\x1f\x8b\x08", "application/x-gzip"),
+        (b"PK\x03\x04", "application/zip"),
+        (b"Rar!\x1a\x07\x00", "application/x-rar-compressed"),
+        (b"Rar!\x1a\x07\x01\x00", "application/x-rar-compressed"),
+        (b"\x00asm", "application/wasm"),
+        (b"plain text", "text/plain; charset=utf-8"),
+        (b"\x00binary", "application/octet-stream"),
+    ],
+)
+def test_stored_reference_mime_matches_full_go_http_sniffer(content, mime_type):
+    encoded = base64.b64encode(content).decode("ascii")
+    assert resolve_image_url_for_llm("minio://bucket/image", lambda _url: content) == f"data:{mime_type};base64,{encoded}"
+
+
 def test_local_image_fallback_reads_from_configured_base_directory(tmp_path, monkeypatch):
     png = b"\x89PNG\r\n\x1a\nlocal image"
     (tmp_path / "10000" / "1").mkdir(parents=True)
