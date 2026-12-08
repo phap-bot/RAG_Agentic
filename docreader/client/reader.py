@@ -8,7 +8,7 @@ level application adapter.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
 from pathlib import Path
@@ -22,6 +22,7 @@ from docreader.proto import docreader_pb2, docreader_pb2_grpc
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_MESSAGE_SIZE = 50 * 1024 * 1024
+GRPC_MESSAGE_ENVELOPE_SLACK = 1 << 20
 
 
 def max_message_size_from_env() -> int:
@@ -37,6 +38,22 @@ def max_message_size_from_env() -> int:
     if size_mb <= 0:
         return DEFAULT_MAX_MESSAGE_SIZE
     return size_mb * 1024 * 1024
+
+
+class _ResourceExhaustedError(grpc.RpcError):
+    """Local gRPC status matching the Go client's raw-file size guard."""
+
+    def __init__(self, details: str) -> None:
+        self._details = details
+
+    def code(self) -> grpc.StatusCode:
+        return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    def details(self) -> str:
+        return self._details
+
+    def __str__(self) -> str:
+        return self._details
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,23 @@ class AuthConfig:
             server_name=os.getenv("GRPC_TLS_SERVER_NAME", ""),
             auth_token=os.getenv("GRPC_AUTH_TOKEN", ""),
         )
+
+    @classmethod
+    def for_address(cls, addr: str) -> "AuthConfig":
+        """Load the bundled credential only for the built-in DocReader host."""
+
+        config = cls.from_env()
+        path = os.getenv("DOCREADER_BUNDLED_TOKEN_FILE", "")
+        if not path or config.auth_token or addr != "docreader:50051":
+            return config
+
+        try:
+            token = Path(path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"read bundled DocReader credential: {exc}") from exc
+        if not token:
+            raise ValueError("empty bundled DocReader credential")
+        return replace(config, auth_token=token)
 
     def channel_credentials(self) -> Optional[grpc.ChannelCredentials]:
         """Build TLS credentials, or ``None`` for the insecure transport."""
@@ -131,7 +165,7 @@ class DocReaderClient:
         channel: Optional[grpc.Channel] = None,
     ) -> None:
         self.addr = addr
-        self.auth_config = auth_config or AuthConfig.from_env()
+        self.auth_config = auth_config or AuthConfig.for_address(addr)
         self.max_message_size = max_message_size or max_message_size_from_env()
         self.debug = False
 
@@ -140,7 +174,9 @@ class DocReaderClient:
 
     def _create_channel(self) -> grpc.Channel:
         target = self.addr if self.addr.startswith("dns:///") else f"dns:///{self.addr}"
-        options = self.auth_config.channel_options(self.max_message_size)
+        options = self.auth_config.channel_options(
+            self.max_message_size + GRPC_MESSAGE_ENVELOPE_SLACK
+        )
         credentials = self.auth_config.channel_credentials()
         logger.info("Creating DocReader client connecting to %s", self.addr)
         if credentials is None:
@@ -156,6 +192,13 @@ class DocReaderClient:
     ) -> tuple[tuple[str, str], ...]:
         return self.auth_config.metadata() + tuple(metadata or ())
 
+    def _validate_file_content_size(self, request: docreader_pb2.ReadRequest) -> None:
+        size = len(request.file_content)
+        if size > self.max_message_size:
+            raise _ResourceExhaustedError(
+                f"docreader file content size {size} exceeds maximum {self.max_message_size}"
+            )
+
     def read(
         self,
         request: docreader_pb2.ReadRequest,
@@ -163,6 +206,7 @@ class DocReaderClient:
         timeout: Optional[float] = None,
         metadata: Optional[Iterable[tuple[str, str]]] = None,
     ) -> docreader_pb2.ReadResponse:
+        self._validate_file_content_size(request)
         return self._stub.Read(
             request,
             timeout=timeout,
@@ -176,6 +220,7 @@ class DocReaderClient:
         timeout: Optional[float] = None,
         metadata: Optional[Iterable[tuple[str, str]]] = None,
     ):
+        self._validate_file_content_size(request)
         return self._stub.ReadStream(
             request,
             timeout=timeout,

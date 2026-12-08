@@ -2,6 +2,8 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
+import tempfile
 import threading
 from concurrent import futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -290,6 +292,85 @@ class DocReaderClientTest(TestCase):
         engines = self.client.list_engines().engines
         self.assertEqual("builtin", engines[0].name)
         self.assertEqual(["md"], list(engines[0].file_types))
+
+    def test_read_and_read_stream_reject_raw_file_over_limit_before_rpc(self):
+        from unittest.mock import Mock
+
+        request = docreader_pb2.ReadRequest(file_content=b"four", file_name="x")
+
+        self.client.max_message_size = 4
+        self.assertEqual("read:x", self.client.read(request).markdown_content)
+
+        self.client.max_message_size = 3
+        self.client._stub = Mock()
+
+        for call in (self.client.read, self.client.read_stream):
+            with self.subTest(rpc=call.__name__):
+                with self.assertRaises(grpc.RpcError) as raised:
+                    call(request)
+                self.assertEqual(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED, raised.exception.code()
+                )
+
+        self.client._stub.Read.assert_not_called()
+        self.client._stub.ReadStream.assert_not_called()
+
+    def test_channel_allows_grpc_envelope_slack_over_raw_file_cap(self):
+        from unittest.mock import patch
+
+        with patch("docreader.client.reader.grpc.insecure_channel") as create_channel:
+            create_channel.return_value = object()
+            with patch("docreader.client.reader.docreader_pb2_grpc.DocReaderStub"):
+                DocReaderClient(
+                    "localhost:50051",
+                    max_message_size=1234,
+                )
+
+        options = create_channel.call_args.kwargs["options"]
+        self.assertIn(
+            ("grpc.max_send_message_length", 1234 + (1 << 20)), options
+        )
+        self.assertIn(
+            ("grpc.max_receive_message_length", 1234 + (1 << 20)), options
+        )
+
+    def test_bundled_auth_token_is_scoped_to_exact_docreader_address(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token_path = Path(directory) / "token"
+            token_path.write_text(" private-token \n", encoding="utf-8")
+            env = {
+                "DOCREADER_BUNDLED_TOKEN_FILE": str(token_path),
+                "GRPC_AUTH_TOKEN": "",
+            }
+            with patch.dict(os.environ, env):
+                self.assertEqual(
+                    "private-token", AuthConfig.for_address("docreader:50051").auth_token
+                )
+                self.assertEqual(
+                    "", AuthConfig.for_address("another.example:50051").auth_token
+                )
+                self.assertEqual("", AuthConfig.for_address("docreader:50052").auth_token)
+
+                token_path.write_text("\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "empty bundled"):
+                    AuthConfig.for_address("docreader:50051")
+
+                env["GRPC_AUTH_TOKEN"] = "explicit"
+                with patch.dict(os.environ, env):
+                    self.assertEqual(
+                        "explicit", AuthConfig.for_address("docreader:50051").auth_token
+                    )
+
+    def test_bundled_auth_token_missing_file_fails_closed(self):
+        with patch.dict(
+            os.environ,
+            {
+                "DOCREADER_BUNDLED_TOKEN_FILE": "missing-docreader-token",
+                "GRPC_AUTH_TOKEN": "",
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "read bundled DocReader credential"):
+                AuthConfig.for_address("docreader:50051")
 
     def test_preprocess_image_and_get_info_rpc_methods(self):
         response = self.client.preprocess_image(
