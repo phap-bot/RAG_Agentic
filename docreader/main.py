@@ -7,6 +7,7 @@ import traceback
 import uuid
 from concurrent import futures
 from typing import Optional
+from urllib.parse import unquote
 
 import grpc
 from grpc_health.v1 import health_pb2_grpc
@@ -16,6 +17,7 @@ from docreader.auth import AuthInterceptor, TLSConfigError, load_tls_credentials
 from docreader import config
 from docreader.config import CONFIG
 from docreader.parser import Parser
+from docreader.parser.image_parser import detect_image_mime
 from docreader.parser.stream import ParsedDocumentStream
 from docreader.preprocess import PreprocessLimits, PreprocessRunner
 from docreader.proto import docreader_pb2_grpc
@@ -86,7 +88,7 @@ def _resolve_images(
         except Exception:
             img_bytes = b64data.encode("utf-8") if isinstance(b64data, str) else b64data
 
-        fname, mime = _mime_for_ref(ref_path)
+        fname, mime = _mime_for_ref(ref_path, img_bytes)
 
         refs.append(
             ImageRef(
@@ -101,8 +103,8 @@ def _resolve_images(
     return "", refs
 
 
-def _mime_for_ref(ref_path: str) -> tuple[str, str]:
-    """Return (filename, mime_type) for an image reference path."""
+def _mime_for_ref(ref_path: str, image_data: bytes = b"") -> tuple[str, str]:
+    """Return a filename and content-sniffed MIME type for a reference."""
     mime_map = {
         ".png": "image/png",
         ".jpg": "image/jpeg",
@@ -114,9 +116,14 @@ def _mime_for_ref(ref_path: str) -> tuple[str, str]:
         ".tiff": "image/tiff",
         ".svg": "image/svg+xml",
     }
-    fname = os.path.basename(ref_path) or f"{uuid.uuid4().hex}.png"
+    fname = unquote(os.path.basename(ref_path)) or f"{uuid.uuid4().hex}.png"
     ext = os.path.splitext(fname)[1].lower()
-    return fname, mime_map.get(ext, "application/octet-stream")
+    mime = (
+        detect_image_mime(image_data)
+        if image_data
+        else mime_map.get(ext, "application/octet-stream")
+    )
+    return fname, mime
 
 
 def _iter_image_refs(images: dict):
@@ -135,7 +142,7 @@ def _iter_image_refs(images: dict):
         except Exception:
             img_bytes = b64data.encode("utf-8") if isinstance(b64data, str) else b64data
         del b64data
-        fname, mime = _mime_for_ref(ref_path)
+        fname, mime = _mime_for_ref(ref_path, img_bytes)
         yield ImageRef(
             filename=fname,
             original_ref=ref_path,
@@ -146,7 +153,7 @@ def _iter_image_refs(images: dict):
 
 def _image_ref_from_streamed_data(ref_path: str, image_data: bytes) -> ImageRef:
     """Build one image reference from raw bytes yielded by a parser."""
-    fname, mime = _mime_for_ref(ref_path)
+    fname, mime = _mime_for_ref(ref_path, image_data)
     return ImageRef(
         filename=fname,
         original_ref=ref_path,

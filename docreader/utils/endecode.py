@@ -20,6 +20,27 @@ from PIL import Image
 logger = logging.getLogger(__name__)
 
 
+def decode_simple_text(content: bytes) -> str:
+    """Decode simple uploaded text using the Go reader's ordered fallbacks."""
+    if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return content.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    for encoding in ("gb18030", "cp1252"):
+        try:
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return content.decode("latin-1")
+
+
 def decode_image(image: Union[str, bytes, Image.Image, np.ndarray]) -> str:
     """Convert image to base64 encoded string.
 

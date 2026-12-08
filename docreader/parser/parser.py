@@ -60,8 +60,9 @@ class Parser:
         content: bytes,
         parser_engine: Optional[str] = None,
         engine_overrides: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> Document:
-        """Parse file content to markdown."""
+        """Parse file content to markdown, forwarding timeout-aware readers."""
         engine = parser_engine or ""
         overrides = engine_overrides or {}
         logger.info(
@@ -86,7 +87,11 @@ class Parser:
         )
 
         logger.info("Starting to parse file content, size: %d bytes", len(content))
-        result = parser.parse(content)
+        parse_with_timeout = getattr(parser, "parse_with_timeout", None)
+        if callable(parse_with_timeout):
+            result = parse_with_timeout(content, timeout)
+        else:
+            result = parser.parse(content)
 
         if not result.content:
             logger.warning("Parser returned empty content for file: %s", file_name)

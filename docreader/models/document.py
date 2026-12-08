@@ -65,6 +65,14 @@ class Document(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
     content: str = Field(default="", description="document text content")
+    is_audio: bool = Field(
+        default=False,
+        description="whether this document is an audio payload awaiting ASR",
+    )
+    audio_data: bytes = Field(
+        default=b"",
+        description="raw audio bytes preserved for a downstream ASR caller",
+    )
     images: Dict[str, str] = Field(
         default_factory=dict, description="Images in the document"
     )
