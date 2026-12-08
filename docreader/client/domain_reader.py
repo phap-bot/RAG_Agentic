@@ -20,6 +20,8 @@ from docreader.proto import docreader_pb2
 
 from .reader import AuthConfig, DocReaderClient
 
+RECONNECT_PROBE_TIMEOUT_SECONDS = 5.0
+
 
 class DocReaderError(RuntimeError):
     """Base error for the domain adapter."""
@@ -206,9 +208,11 @@ class GRPCDocumentReader:
         client: Optional[DocReaderClient] = None,
     ) -> None:
         self._lock = threading.RLock()
+        addr = addr.strip()
         self.addr = addr
         self._auth_config = auth_config
         self._client = client
+        self._closed = False
         if self._client is None and addr:
             self._client = DocReaderClient(addr, auth_config)
 
@@ -217,25 +221,57 @@ class GRPCDocumentReader:
             return self._client
 
     def reconnect(self, addr: str) -> None:
+        addr = addr.strip()
+        if not addr:
+            raise ValueError("docreader address cannot be empty")
+
         with self._lock:
-            if self._client is not None:
-                self._client.close()
-            self._client = None
-            self.addr = ""
-            self._client = DocReaderClient(addr, self._auth_config)
-            self.addr = addr
+            if self._closed:
+                raise RuntimeError("docreader client is closed")
+
+        candidate = DocReaderClient(addr, self._auth_config)
+        try:
+            try:
+                candidate.list_engines(
+                    docreader_pb2.ListEnginesRequest(),
+                    timeout=RECONNECT_PROBE_TIMEOUT_SECONDS,
+                )
+            except grpc.RpcError as exc:
+                # Older DocReader servers lack ListEngines, but that response
+                # still proves the endpoint accepted the authenticated RPC.
+                if exc.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise DocReaderRPCError("docreader probe failed", exc) from exc
+
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("docreader client is closed")
+                old_client = self._client
+                self._client = candidate
+                self.addr = addr
+        except Exception:
+            candidate.close()
+            raise
+
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                # The new connection is already active; closing the retired
+                # connection is best effort, matching the Go adapter.
+                pass
 
     def is_connected(self) -> bool:
         with self._lock:
             return self._client is not None
 
     def close(self) -> None:
-        # The Go implementation closes the connection but retains the pointer,
-        # so IsConnected remains true after Close. Preserve that lifecycle
-        # behavior until the future Python caller defines a different contract.
         with self._lock:
-            if self._client is not None:
-                self._client.close()
+            self._closed = True
+            client = self._client
+            self._client = None
+            self.addr = ""
+        if client is not None:
+            client.close()
 
     @staticmethod
     def _proto_request(request: ReadRequest) -> docreader_pb2.ReadRequest:

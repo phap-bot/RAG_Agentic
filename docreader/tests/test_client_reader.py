@@ -111,6 +111,25 @@ class _DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
         return docreader_pb2.GetInfoResponse(version="1.2.3", commit_id="abc123")
 
 
+class _ReconnectDocReaderServicer(_DocReaderServicer):
+    def __init__(self, markdown, *, list_engines_unimplemented=False):
+        super().__init__()
+        self.markdown = markdown
+        self.list_engines_unimplemented = list_engines_unimplemented
+        self.list_engines_calls = 0
+
+    def ListEngines(self, request, context):
+        self.list_engines_calls += 1
+        if self.list_engines_unimplemented:
+            context.abort(grpc.StatusCode.UNIMPLEMENTED, "older docreader")
+        return docreader_pb2.ListEnginesResponse()
+
+    def ReadStream(self, request, context):
+        yield docreader_pb2.ReadStreamResponse(
+            meta=docreader_pb2.ReadStreamMeta(markdown_content=self.markdown)
+        )
+
+
 class _UnimplementedError(grpc.RpcError):
     def code(self):
         return grpc.StatusCode.UNIMPLEMENTED
@@ -441,7 +460,80 @@ class GRPCDocumentReaderTest(TestCase):
             result.source_blocks,
         )
         reader.close()
+        self.assertFalse(reader.is_connected())
+
+    def test_reconnect_probes_before_swap_and_close_clears_lifecycle(self):
+        servers = []
+
+        def start_server(markdown, *, list_engines_unimplemented=False):
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+            service = _ReconnectDocReaderServicer(
+                markdown,
+                list_engines_unimplemented=list_engines_unimplemented,
+            )
+            docreader_pb2_grpc.add_DocReaderServicer_to_server(service, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            servers.append(server)
+            self.addCleanup(lambda: server.stop(None).wait())
+            return f"127.0.0.1:{port}", service
+
+        addr1, _ = start_server("server-one")
+        addr2, service2 = start_server("server-two")
+        legacy_addr, legacy = start_server(
+            "legacy-server", list_engines_unimplemented=True
+        )
+
+        reader = GRPCDocumentReader(f" {addr1} ")
+        self.addCleanup(reader.close)
+        self.assertEqual("server-one", reader.read(ReadRequest()).markdown_content)
+
+        with self.assertRaisesRegex(ValueError, "address cannot be empty"):
+            reader.reconnect("   ")
+
+        dead_server = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+        dead_port = dead_server.add_insecure_port("127.0.0.1:0")
+        dead_server.stop(None).wait()
+        with self.assertRaises(DocReaderRPCError):
+            reader.reconnect(f"127.0.0.1:{dead_port}")
         self.assertTrue(reader.is_connected())
+        self.assertEqual(addr1, reader.addr)
+        self.assertEqual("server-one", reader.read(ReadRequest()).markdown_content)
+
+        with patch.dict(
+            os.environ,
+            {
+                "GRPC_TLS_ENABLED": "true",
+                "GRPC_TLS_CA": "missing-docreader-ca.pem",
+                "GRPC_TLS_CERT": "",
+                "GRPC_TLS_KEY": "",
+                "GRPC_AUTH_TOKEN": "",
+            },
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "failed to read TLS certificate"
+            ):
+                reader.reconnect(addr2)
+        self.assertTrue(reader.is_connected())
+        self.assertEqual(addr1, reader.addr)
+
+        reader.reconnect(addr2)
+        self.assertGreater(service2.list_engines_calls, 0)
+        self.assertEqual("server-two", reader.read(ReadRequest()).markdown_content)
+
+        reader.reconnect(legacy_addr)
+        self.assertGreater(legacy.list_engines_calls, 0)
+        self.assertEqual("legacy-server", reader.read(ReadRequest()).markdown_content)
+
+        reader.close()
+        self.assertFalse(reader.is_connected())
+        self.assertEqual("", reader.addr)
+        with self.assertRaises(DocReaderUnavailableError):
+            reader.read(ReadRequest())
+        with self.assertRaisesRegex(RuntimeError, "client is closed"):
+            reader.reconnect(addr1)
+        self.assertFalse(reader.is_connected())
+        self.assertEqual("", reader.addr)
 
     def test_unimplemented_stream_falls_back_to_unary(self):
         client = _FallbackClient()
