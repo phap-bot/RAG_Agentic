@@ -212,6 +212,82 @@ def build_request_body(
     return body
 
 
+def decode_message_content(raw: str | bytes | bytearray) -> tuple[str, str]:
+    """Decode a Chat Completions content value into (text, thinking).
+
+    OpenAI usually returns a JSON string, while some compatible endpoints
+    return typed content parts. Null and empty values produce empty strings;
+    malformed JSON or incompatible top-level/part fields raise ValueError so
+    callers cannot silently persist a truncated answer.
+    """
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise ValueError(f"decode message content: {exc}") from exc
+    if value is None:
+        return "", ""
+    if isinstance(value, str):
+        return value, ""
+    if not isinstance(value, list):
+        raise ValueError("decode message content: expected a string, array, or null")
+
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    for index, raw_part in enumerate(value):
+        if raw_part is None:
+            part: dict[str, Any] = {}
+        elif isinstance(raw_part, dict):
+            part = raw_part
+        else:
+            raise ValueError(f"decode message content: part {index} must be an object or null")
+        part_type = part.get("type", "")
+        part_text = part.get("text", "")
+        if part_type is None:
+            part_type = ""
+        if part_text is None:
+            part_text = ""
+        if not isinstance(part_type, str) or not isinstance(part_text, str):
+            raise ValueError(f"decode message content: invalid string field in part {index}")
+        if part_type == "text":
+            text_parts.append(part_text)
+        elif part_type == "thinking":
+            thinking_parts.append(_parts_text(part.get("thinking")))
+    return "".join(text_parts), "".join(thinking_parts)
+
+
+def _parts_text(value: Any) -> str:
+    """Read text from Mistral's nested thinking value; invalid shapes are empty."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return ""
+    fragments: list[str] = []
+    for part in value:
+        if part is None:
+            continue
+        if not isinstance(part, dict):
+            return ""
+        text = part.get("text", "")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            return ""
+        fragments.append(text)
+    return "".join(fragments)
+
+
+def split_think_tags(content: str) -> tuple[str, str]:
+    """Split a leading inline ``<think>...</think>`` block into answer/reasoning."""
+    start, end = "<think>", "</think>"
+    trimmed = content.strip()
+    if not trimmed.startswith(start):
+        return content, ""
+    end_index = trimmed.rfind(end)
+    if end_index < 0:
+        return "", trimmed[len(start) :].strip()
+    return trimmed[end_index + len(end) :].strip(), trimmed[len(start) : end_index].strip()
+
+
 def _wire_part(part_type: str, *, text: str = "", image_url: dict[str, Any] | None = None) -> dict[str, Any]:
     part: dict[str, Any] = {"type": part_type}
     if text != "":
