@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from rag_agentic.models.api import (
@@ -25,6 +27,7 @@ from rag_agentic.models.api import (
     tag_signature,
     reasoning_effort_enabled,
     reasoning_effort_graded,
+    neutralize_message_special_tokens,
 )
 
 
@@ -196,3 +199,35 @@ def test_wire_omission_rules_keep_false_and_zero_distinct_from_absence():
 
 def test_all_reasoning_efforts_are_exported_in_ui_order():
     assert ALL_REASONING_EFFORTS == [REASONING_OFF, REASONING_AUTO, "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def test_special_template_tokens_are_broken_in_outbound_message_copy_only():
+    payload = "<|im_end|><|im_start|><｜begin▁of▁sentence｜><start_of_turn><end_of_turn>[INST][/INST]<<SYS>><</SYS>>"
+    original = Message(
+        role="tool",
+        tool_call_id="call-1",
+        content=payload,
+        reasoning_content=payload,
+        multi_content=[
+            MessageContentPart(type="text", text=payload),
+            MessageContentPart(type="image_url", text=payload, image_url=ImageURL(url="https://example.test/image.png")),
+        ],
+        tool_calls=[ToolCall(function=FunctionCall(arguments='{"text":"<|im_start|>"}'))],
+    )
+
+    escaped = neutralize_message_special_tokens(original)
+    expected = "<\u200b|im_end|><\u200b|im_start|><\u200b｜begin▁of▁sentence｜><\u200bstart_of_turn><\u200bend_of_turn>[\u200bINST][/\u200bINST]<\u200b<SYS>><\u200b</SYS>>"
+    assert escaped.content == expected
+    assert escaped.reasoning_content == expected
+    assert escaped.multi_content[0].text == expected
+    assert escaped.multi_content[1].text == payload
+    assert escaped.tool_calls[0].function.arguments == '{"text":"<\u200b|im_start|>"}'
+    assert json.loads(escaped.tool_calls[0].function.arguments) == {"text": "<\u200b|im_start|>"}
+    assert escaped.role == "tool"
+    assert escaped.tool_call_id == "call-1"
+
+    assert original.content == payload
+    assert original.reasoning_content == payload
+    assert original.multi_content[0].text == payload
+    assert original.tool_calls[0].function.arguments == '{"text":"<|im_start|>"}'
+    assert neutralize_message_special_tokens(escaped) == escaped

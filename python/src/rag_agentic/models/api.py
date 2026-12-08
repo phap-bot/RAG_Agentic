@@ -9,7 +9,7 @@ serialize the neutral request directly.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 from typing import Any, ClassVar, Mapping, NewType, TypeAlias
 
@@ -337,3 +337,58 @@ class Options:
         # runtime_notice, prompt_cache_key, cache_retention, and isolated have
         # json:"-" tags in Go and must never leak into this representation.
         return wire
+
+
+_SPECIAL_TOKEN_REPLACEMENTS = (
+    ("<|", "<\u200b|"),
+    ("<｜", "<\u200b｜"),
+    ("<start_of_turn>", "<\u200bstart_of_turn>"),
+    ("<end_of_turn>", "<\u200bend_of_turn>"),
+    ("[INST]", "[\u200bINST]"),
+    ("[/INST]", "[/\u200bINST]"),
+    ("<<SYS>>", "<\u200b<SYS>>"),
+    ("<</SYS>>", "<\u200b</SYS>>"),
+)
+
+
+def _neutralize_special_token_literals(text: str) -> str:
+    for literal, replacement in _SPECIAL_TOKEN_REPLACEMENTS:
+        text = text.replace(literal, replacement)
+    return text
+
+
+def neutralize_message_special_tokens(message: Message) -> Message:
+    """Copy a message and break chat-template delimiters in text payloads.
+
+    The caller's history stays untouched; structured roles and non-text
+    multimodal parts are retained as-is.
+    """
+    multi_content = message.multi_content
+    if multi_content:
+        multi_content = [
+            replace(part, text=_neutralize_special_token_literals(part.text))
+            if part.type == "text"
+            else replace(part)
+            for part in multi_content
+        ]
+
+    tool_calls = message.tool_calls
+    if tool_calls:
+        tool_calls = [
+            replace(
+                call,
+                function=replace(
+                    call.function,
+                    arguments=_neutralize_special_token_literals(call.function.arguments),
+                ),
+            )
+            for call in tool_calls
+        ]
+
+    return replace(
+        message,
+        content=_neutralize_special_token_literals(message.content),
+        reasoning_content=_neutralize_special_token_literals(message.reasoning_content),
+        multi_content=multi_content,
+        tool_calls=tool_calls,
+    )
