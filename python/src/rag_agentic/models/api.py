@@ -240,6 +240,57 @@ class ToolCall:
 
 
 @dataclass
+class LLMToolCall:
+    """Tool invocation emitted by a model, distinct from a tool definition."""
+
+    id: str = ""
+    type: str = ""
+    function: FunctionCall = field(default_factory=FunctionCall)
+    provider_metadata: ProviderMetadata = field(default_factory=dict)
+
+
+@dataclass
+class TokenUsage:
+    """Provider token counts with explicit prompt-cache accounting state."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_miss_tokens: int = 0
+    cache_reported: bool = False
+    cache_status: str = ""
+    context_token_scale: float = 0.0
+
+    def set_prompt_cache_usage(self, read: int, write: int, miss: int, reported: bool) -> None:
+        read, write, miss = max(0, read), max(0, write), max(0, miss)
+        self.cached_tokens = self.cache_read_tokens = read
+        self.cache_write_tokens = write
+        self.cache_miss_tokens = miss
+        self.cache_reported = reported
+        self.cache_status = "unreported" if not reported else "hit" if read > 0 else "miss"
+
+    def mark_prompt_cache_unsupported(self) -> None:
+        self.set_prompt_cache_usage(0, 0, 0, False)
+        self.cache_status = "unsupported"
+
+
+@dataclass
+class ChatResponse:
+    """Neutral model response returned by protocol adapters."""
+
+    content: str = ""
+    reasoning_content: str = ""
+    reasoning_signature: str = ""
+    reasoning_metadata: ProviderMetadata = field(default_factory=dict)
+    tool_calls: list[LLMToolCall] = field(default_factory=list)
+    finish_reason: str = ""
+    usage: TokenUsage = field(default_factory=TokenUsage)
+
+
+@dataclass
 class Message:
     role: str = ""
     content: str = ""

@@ -13,9 +13,13 @@ from typing import Any, Mapping, Sequence
 
 from rag_agentic.models.api import (
     REASONING_OFF,
+    ChatResponse,
+    FunctionCall,
+    LLMToolCall,
     Message,
     Options,
     StorageImageReader,
+    TokenUsage,
     ThinkingLevelMap,
     apply_cache_control_breakpoints,
     cache_control_for,
@@ -286,6 +290,183 @@ def split_think_tags(content: str) -> tuple[str, str]:
     if end_index < 0:
         return "", trimmed[len(start) :].strip()
     return trimmed[end_index + len(end) :].strip(), trimmed[len(start) : end_index].strip()
+
+
+@dataclass
+class ResponseSettings:
+    """Resolved settings that affect OpenAI-compatible response decoding."""
+
+    reasoning_fields: Sequence[str] = ("reasoning_content", "reasoning", "reasoning_text")
+    tool_call_extra_fields: Sequence[str] = ()
+    prompt_cache_accounting: bool = False
+
+
+def _wire_string(value: Any, field: str) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    raise ValueError(f"decode response: {field} must be a string")
+
+
+def _wire_int(value: Any, field: str) -> int:
+    if value is None:
+        return 0
+    if type(value) is int:
+        return value
+    raise ValueError(f"decode response: {field} must be an integer")
+
+
+def _optional_int(obj: Mapping[str, Any], key: str, field: str) -> int | None:
+    if key not in obj or obj[key] is None:
+        return None
+    return _wire_int(obj[key], field)
+
+
+def _normalize_openai_usage(raw_usage: Any, cache_accounting: bool) -> TokenUsage:
+    usage_raw = {} if raw_usage is None else raw_usage
+    if not isinstance(usage_raw, dict):
+        raise ValueError("decode response: usage must be an object or null")
+    prompt = _wire_int(usage_raw.get("prompt_tokens"), "usage.prompt_tokens")
+    completion = _wire_int(usage_raw.get("completion_tokens"), "usage.completion_tokens")
+    total = _wire_int(usage_raw.get("total_tokens"), "usage.total_tokens")
+    if total == 0:
+        total = prompt + completion
+    result = TokenUsage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+
+    hit = _optional_int(usage_raw, "prompt_cache_hit_tokens", "usage.prompt_cache_hit_tokens")
+    miss = _optional_int(usage_raw, "prompt_cache_miss_tokens", "usage.prompt_cache_miss_tokens")
+    cached = _optional_int(usage_raw, "cached_tokens", "usage.cached_tokens")
+    cache_read = _optional_int(usage_raw, "cache_read_input_tokens", "usage.cache_read_input_tokens")
+    cache_write = _optional_int(usage_raw, "cache_creation_input_tokens", "usage.cache_creation_input_tokens")
+    prompt_details = usage_raw.get("prompt_tokens_details")
+    if prompt_details is not None and not isinstance(prompt_details, dict):
+        raise ValueError("decode response: usage.prompt_tokens_details must be an object or null")
+    prompt_details = prompt_details or {}
+    detail_read = _optional_int(prompt_details, "cached_tokens", "usage.prompt_tokens_details.cached_tokens")
+    detail_write = _optional_int(prompt_details, "cache_write_tokens", "usage.prompt_tokens_details.cache_write_tokens")
+    completion_details = usage_raw.get("completion_tokens_details")
+    if completion_details is not None and not isinstance(completion_details, dict):
+        raise ValueError("decode response: usage.completion_tokens_details must be an object or null")
+    if completion_details is not None:
+        _wire_int(completion_details.get("reasoning_tokens"), "usage.completion_tokens_details.reasoning_tokens")
+
+    if hit is not None or miss is not None:
+        result.set_prompt_cache_usage(hit or 0, 0, miss or 0, True)
+    elif cache_read is not None or cache_write is not None:
+        result.set_prompt_cache_usage(cache_read or 0, cache_write or 0, max(0, prompt - (cache_read or 0)), True)
+    else:
+        if detail_read is not None or detail_write is not None:
+            result.set_prompt_cache_usage(detail_read or 0, detail_write or 0, max(0, prompt - (detail_read or 0)), True)
+        elif cached is not None:
+            result.set_prompt_cache_usage(cached, 0, max(0, prompt - cached), True)
+        elif cache_accounting:
+            result.set_prompt_cache_usage(0, 0, 0, False)
+        else:
+            result.mark_prompt_cache_unsupported()
+    return result
+
+
+def _decode_response_tool_call(raw: Any, index: int, extra_fields: Sequence[str]) -> LLMToolCall:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"decode tool call {index}: expected an object")
+    call_id = _wire_string(raw.get("id"), f"tool_calls[{index}].id")
+    call_type = _wire_string(raw.get("type"), f"tool_calls[{index}].type")
+    function_raw = raw.get("function")
+    if function_raw is None:
+        function_raw = {}
+    if not isinstance(function_raw, dict):
+        raise ValueError(f"decode tool call {index}: function must be an object")
+    name = _wire_string(function_raw.get("name"), f"tool_calls[{index}].function.name")
+    arguments = _wire_string(function_raw.get("arguments"), f"tool_calls[{index}].function.arguments")
+    metadata = {
+        key: raw[key]
+        for key in extra_fields
+        if key in raw and raw[key] is not None
+    }
+    return LLMToolCall(
+        id=call_id,
+        type=call_type or "function",
+        function=FunctionCall(name=name, arguments=arguments),
+        provider_metadata=metadata,
+    )
+
+
+def _reasoning_text(message: Mapping[str, Any], fields: Sequence[str], fallback: str) -> str:
+    decoded = {
+        field: _wire_string(message.get(field), f"message.{field}")
+        for field in ("reasoning_content", "reasoning", "reasoning_text")
+    }
+    for field in fields:
+        if field in ("reasoning_content", "reasoning", "reasoning_text"):
+            value = decoded[field]
+            if value:
+                return value
+    return fallback
+
+
+def parse_response(raw: str | bytes | bytearray, *, settings: ResponseSettings | None = None) -> ChatResponse:
+    """Decode a non-streaming Chat Completions envelope into neutral models."""
+    settings = settings or ResponseSettings()
+    try:
+        envelope = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise ValueError(f"decode response: {exc}") from exc
+    if envelope is None:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        raise ValueError("decode response: expected an object")
+    api_error = envelope.get("error")
+    if api_error is not None:
+        if not isinstance(api_error, dict):
+            raise ValueError("decode response: error must be an object or null")
+        error_message = _wire_string(api_error.get("message"), "error.message")
+        _wire_string(api_error.get("type"), "error.type")
+        if error_message:
+            raise ValueError(f"API error: {error_message}")
+    choices = envelope.get("choices") or []
+    if not isinstance(choices, list):
+        raise ValueError("decode response: choices must be an array")
+    if not choices:
+        raise ValueError("no response from API")
+    choice = choices[0] or {}
+    if not isinstance(choice, dict):
+        raise ValueError("decode response: choice must be an object")
+    _wire_int(choice.get("index"), "choice.index")
+    message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        raise ValueError("decode response: message must be an object")
+    _wire_string(message.get("role"), "message.role")
+
+    content_raw = json.dumps(message.get("content"), separators=(",", ":"), ensure_ascii=False)
+    content_text, content_thinking = decode_message_content(content_raw)
+    content, inline_reasoning = split_think_tags(content_text)
+    content += _wire_string(message.get("refusal"), "message.refusal")
+    reasoning_content = _reasoning_text(message, settings.reasoning_fields, content_thinking)
+    if reasoning_content == "":
+        reasoning_content = inline_reasoning
+    result = ChatResponse(
+        content=content,
+        reasoning_content=reasoning_content,
+        finish_reason=_wire_string(choice.get("finish_reason"), "choice.finish_reason"),
+    )
+    if "reasoning_details" in message:
+        result.reasoning_metadata = {"reasoning_details": message["reasoning_details"]}
+
+    raw_calls = message.get("tool_calls") or []
+    if not isinstance(raw_calls, list):
+        raise ValueError("decode response: message.tool_calls must be an array")
+    for index, call in enumerate(raw_calls):
+        if isinstance(call, dict) and "index" in call:
+            _wire_int(call.get("index"), f"tool_calls[{index}].index")
+    result.tool_calls = [
+        _decode_response_tool_call(call, index, settings.tool_call_extra_fields)
+        for index, call in enumerate(raw_calls)
+    ]
+    result.usage = _normalize_openai_usage(envelope.get("usage"), settings.prompt_cache_accounting)
+    return result
 
 
 def _wire_part(part_type: str, *, text: str = "", image_url: dict[str, Any] | None = None) -> dict[str, Any]:
