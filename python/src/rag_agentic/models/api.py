@@ -1,0 +1,339 @@
+"""Protocol-neutral model request contracts and reasoning helpers.
+
+These types port the protocol-neutral contracts from Tencent/WeKnora's
+``internal/models/api/types.go`` and ``options.go`` (see the repository
+LICENSE). Provider adapters own wire-specific mapping; ``to_wire`` preserves
+the JSON names and omission rules of those Go contracts for callers that
+serialize the neutral request directly.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import logging
+from typing import Any, ClassVar, Mapping, NewType, TypeAlias
+
+
+class API(str):
+    """Protocol identifier; unknown values remain representable for validation."""
+
+    OPENAI_COMPLETIONS: ClassVar[API]
+    OPENAI_RESPONSES: ClassVar[API]
+    ANTHROPIC_MESSAGES: ClassVar[API]
+    GOOGLE_GENERATIVE_AI: ClassVar[API]
+    OLLAMA: ClassVar[API]
+
+    def known(self) -> bool:
+        return self in KNOWN_APIS
+
+
+API.OPENAI_COMPLETIONS = API("openai-completions")
+API.OPENAI_RESPONSES = API("openai-responses")
+API.ANTHROPIC_MESSAGES = API("anthropic-messages")
+API.GOOGLE_GENERATIVE_AI = API("google-generative-ai")
+API.OLLAMA = API("ollama")
+KNOWN_APIS = frozenset(
+    {
+        API.OPENAI_COMPLETIONS,
+        API.OPENAI_RESPONSES,
+        API.ANTHROPIC_MESSAGES,
+        API.GOOGLE_GENERATIVE_AI,
+        API.OLLAMA,
+    }
+)
+
+ReasoningEffort = NewType("ReasoningEffort", str)
+MessageKind = NewType("MessageKind", str)
+CacheRetention = NewType("CacheRetention", str)
+MESSAGE_KIND_COMPACTION_SUMMARY = MessageKind("compaction_summary")
+CACHE_RETENTION_NONE = CacheRetention("none")
+CACHE_RETENTION_SHORT = CacheRetention("short")
+CACHE_RETENTION_LONG = CacheRetention("long")
+
+ProviderMetadata: TypeAlias = Mapping[str, Any]
+ToolCallMetadata: TypeAlias = Mapping[str, Any]
+
+
+REASONING_OFF = "off"
+REASONING_AUTO = "auto"
+REASONING_MINIMAL = "minimal"
+REASONING_LOW = "low"
+REASONING_MEDIUM = "medium"
+REASONING_HIGH = "high"
+REASONING_XHIGH = "xhigh"
+REASONING_MAX = "max"
+
+REASONING_LADDER = [
+    REASONING_MINIMAL,
+    REASONING_LOW,
+    REASONING_MEDIUM,
+    REASONING_HIGH,
+    REASONING_XHIGH,
+    REASONING_MAX,
+]
+ALL_REASONING_EFFORTS = [REASONING_OFF, REASONING_AUTO, *REASONING_LADDER]
+
+_REASONING_ALIASES = {
+    "none": REASONING_OFF,
+    "false": REASONING_OFF,
+    "disabled": REASONING_OFF,
+    "true": REASONING_AUTO,
+    "enabled": REASONING_AUTO,
+    "default": REASONING_AUTO,
+    "on": REASONING_AUTO,
+}
+
+
+def parse_reasoning_effort(raw: str) -> tuple[str, bool]:
+    """Return (canonical effort, accepted); empty means no preference."""
+    if raw == "":
+        return "", True
+    if raw in ALL_REASONING_EFFORTS:
+        return raw, True
+    if raw in _REASONING_ALIASES:
+        return _REASONING_ALIASES[raw], True
+    return "", False
+
+
+def sanitize_reasoning_effort(raw: str, source: str) -> str:
+    """Validate a persisted/configured level, dropping unknown values."""
+    level, accepted = parse_reasoning_effort(raw)
+    if not accepted:
+        logging.getLogger(__name__).warning(
+            "[Reasoning] ignoring invalid reasoning_effort %r from %s (expected one of %s)",
+            raw,
+            source,
+            ALL_REASONING_EFFORTS,
+        )
+        return ""
+    return level
+
+
+def _is_enabled(level: str) -> bool:
+    return level != "" and level != REASONING_OFF
+
+
+def reasoning_effort_enabled(level: str) -> bool:
+    return _is_enabled(level)
+
+
+def reasoning_effort_graded(level: str) -> bool:
+    return level in REASONING_LADDER
+
+
+@dataclass
+class ThinkingLevelMap:
+    """Map neutral levels to provider values, preserving missing/null semantics."""
+
+    values: Mapping[str, str | None] = field(default_factory=dict)
+
+    def supports(self, level: str) -> bool:
+        if level in self.values:
+            return self.values[level] is not None
+        if level in (REASONING_XHIGH, REASONING_MAX):
+            return False
+        return True
+
+    def value(self, level: str) -> str:
+        if level in self.values and self.values[level] is not None:
+            return self.values[level]  # type: ignore[return-value]
+        return level
+
+    def clamp(self, level: str) -> str:
+        if level not in REASONING_LADDER or self.supports(level):
+            return level
+        index = REASONING_LADDER.index(level)
+        for candidate in REASONING_LADDER[index + 1 :]:
+            if self.supports(candidate):
+                return candidate
+        for candidate in reversed(REASONING_LADDER[:index]):
+            if self.supports(candidate):
+                return candidate
+        return REASONING_AUTO
+
+    def supported_levels(self) -> list[str]:
+        return [level for level in ALL_REASONING_EFFORTS if self.supports(level)]
+
+
+def tag_signature(protocol: API | str, signature: str) -> str:
+    if signature == "":
+        return ""
+    return f"{protocol}:{signature}"
+
+
+def signature_for(protocol: API | str, tagged: str) -> str:
+    prefix = f"{protocol}:"
+    return tagged[len(prefix) :] if tagged.startswith(prefix) else ""
+
+
+@dataclass
+class FunctionDef:
+    name: str = ""
+    description: str = ""
+    parameters: Any = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"name": self.name, "description": self.description, "parameters": self.parameters}
+
+
+@dataclass
+class Tool:
+    type: str = ""
+    function: FunctionDef = field(default_factory=FunctionDef)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"type": self.type, "function": self.function.to_wire()}
+
+
+@dataclass
+class ImageURL:
+    url: str = ""
+    detail: str = ""
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {"url": self.url}
+        if self.detail != "":
+            wire["detail"] = self.detail
+        return wire
+
+
+@dataclass
+class MessageContentPart:
+    type: str = ""
+    text: str = ""
+    image_url: ImageURL | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {"type": self.type}
+        if self.text != "":
+            wire["text"] = self.text
+        if self.image_url is not None:
+            wire["image_url"] = self.image_url.to_wire()
+        return wire
+
+
+@dataclass
+class FunctionCall:
+    name: str = ""
+    arguments: str = ""
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"name": self.name, "arguments": self.arguments}
+
+
+@dataclass
+class ToolCall:
+    id: str = ""
+    type: str = ""
+    function: FunctionCall = field(default_factory=FunctionCall)
+    provider_metadata: ToolCallMetadata = field(default_factory=dict)
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {"id": self.id, "type": self.type, "function": self.function.to_wire()}
+        if self.provider_metadata:
+            wire["provider_metadata"] = dict(self.provider_metadata)
+        return wire
+
+
+@dataclass
+class Message:
+    role: str = ""
+    content: str = ""
+    multi_content: list[MessageContentPart] = field(default_factory=list)
+    name: str = ""
+    tool_call_id: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    reasoning_content: str = ""
+    reasoning_signature: str = ""
+    reasoning_metadata: ProviderMetadata = field(default_factory=dict)
+    kind: MessageKind = MessageKind("")
+    turn_id: str = ""
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.multi_content:
+            wire["multi_content"] = [part.to_wire() for part in self.multi_content]
+        if self.name != "":
+            wire["name"] = self.name
+        if self.tool_call_id != "":
+            wire["tool_call_id"] = self.tool_call_id
+        if self.tool_calls:
+            wire["tool_calls"] = [call.to_wire() for call in self.tool_calls]
+        if self.images:
+            wire["images"] = list(self.images)
+        if self.reasoning_content != "":
+            wire["reasoning_content"] = self.reasoning_content
+        if self.reasoning_signature != "":
+            wire["reasoning_signature"] = self.reasoning_signature
+        if self.reasoning_metadata:
+            wire["reasoning_metadata"] = dict(self.reasoning_metadata)
+        # kind and turn_id are internal engine bookkeeping, as in Go's json:"-".
+        return wire
+
+
+@dataclass
+class Options:
+    runtime_notice: str = ""
+    temperature: float = 0.0
+    top_p: float = 0.0
+    seed: int = 0
+    max_tokens: int = 0
+    max_completion_tokens: int = 0
+    frequency_penalty: float = 0.0
+    presence_penalty: float = 0.0
+    thinking: bool | None = None
+    reasoning_effort: str = ""
+    thinking_budget_tokens: int = 0
+    tools: list[Tool] = field(default_factory=list)
+    tool_choice: str = ""
+    parallel_tool_calls: bool | None = None
+    format: Any = None
+    prompt_cache_key: str = ""
+    cache_retention: CacheRetention = CacheRetention("")
+    isolated: bool = False
+
+    def completion_budget(self) -> int:
+        if self.max_completion_tokens > 0:
+            return self.max_completion_tokens
+        return self.max_tokens
+
+    def reasoning(self) -> tuple[str, bool]:
+        level, accepted = parse_reasoning_effort(self.reasoning_effort)
+        if accepted and level != "":
+            return level, True
+        if self.thinking is not None:
+            return (REASONING_AUTO if self.thinking else REASONING_OFF), True
+        return "", False
+
+    def thinking_requested(self) -> bool:
+        level, requested = self.reasoning()
+        return requested and _is_enabled(level)
+
+    def to_wire(self) -> dict[str, Any]:
+        # These fields have no omitempty tag in Go, so their zero values remain.
+        wire: dict[str, Any] = {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "seed": self.seed,
+            "max_tokens": self.max_tokens,
+            "max_completion_tokens": self.max_completion_tokens,
+            "frequency_penalty": self.frequency_penalty,
+            "presence_penalty": self.presence_penalty,
+            "thinking": self.thinking,
+        }
+        if self.reasoning_effort != "":
+            wire["reasoning_effort"] = self.reasoning_effort
+        if self.thinking_budget_tokens != 0:
+            wire["thinking_budget_tokens"] = self.thinking_budget_tokens
+        if self.tools:
+            wire["tools"] = [tool.to_wire() for tool in self.tools]
+        if self.tool_choice != "":
+            wire["tool_choice"] = self.tool_choice
+        if self.parallel_tool_calls is not None:
+            wire["parallel_tool_calls"] = self.parallel_tool_calls
+        if self.format is not None:
+            wire["format"] = self.format
+        # runtime_notice, prompt_cache_key, cache_retention, and isolated have
+        # json:"-" tags in Go and must never leak into this representation.
+        return wire
