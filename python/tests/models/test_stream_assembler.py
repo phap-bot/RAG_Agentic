@@ -127,3 +127,22 @@ def test_replace_tool_calls_resets_argument_prefix_without_mutating_input():
 
 def test_truncate_for_debug_counts_unicode_code_points():
     assert StreamAssembler.truncate_for_debug("🙂漢字", 2) == "🙂漢...(3 chars)"
+
+
+def test_thinking_tool_exposes_only_complete_thought_text_and_handles_surrogate_fragments():
+    assembler = StreamAssembler()
+    apply(assembler, Delta(tool_calls=[ToolCallDelta(index=0, id="think-1", name="thinking")]))
+    first = apply(
+        assembler,
+        Delta(tool_calls=[ToolCallDelta(index=0, arguments='{"thought":"Think \\ud83d')]),
+    )
+    assert [event.content for event in first if event.response_type == ResponseType.THINKING] == ["Think "]
+
+    second = apply(
+        assembler,
+        Delta(tool_calls=[ToolCallDelta(index=0, arguments='\\ude80 carefully"}')]),
+    )
+    thought = [event for event in second if event.response_type == ResponseType.THINKING]
+    assert len(thought) == 1
+    assert thought[0].content == "🚀 carefully"
+    assert thought[0].data == {"source": "thinking_tool", "tool_call_id": "think-1"}

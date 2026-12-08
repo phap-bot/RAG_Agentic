@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, Callable, Iterator, Mapping
 
 from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
+from rag_agentic.models.json_field_extractor import JSONFieldExtractor
 
 
 class ResponseType(str, Enum):
@@ -71,6 +72,7 @@ class StreamAssembler:
         self._tool_arguments: dict[int, list[str]] = {}
         self._last_function_name: dict[int, str] = {}
         self._name_notified: dict[int, bool] = {}
+        self._field_extractors: dict[int, JSONFieldExtractor] = {}
         self._usage: TokenUsage | None = None
         self.last_finish_reason = ""
         self.reasoning_signature = ""
@@ -236,6 +238,20 @@ class StreamAssembler:
                 )
                 self._name_notified[delta.index] = True
             self._last_function_name[delta.index] = current_name
+            if entry.function.name == "thinking" and args_updated:
+                extractor = self._field_extractors.get(delta.index)
+                if extractor is None:
+                    extractor = JSONFieldExtractor("thought")
+                    self._field_extractors[delta.index] = extractor
+                thought = extractor.feed(delta.arguments)
+                if thought:
+                    yield from self._emit(
+                        StreamResponse(
+                            response_type=ResponseType.THINKING,
+                            content=thought,
+                            data={"source": "thinking_tool", "tool_call_id": entry.id},
+                        )
+                    )
 
     def finish(self) -> Iterator[StreamResponse]:
         yield from self._thinking_finish()
