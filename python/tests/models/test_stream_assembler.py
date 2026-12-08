@@ -146,3 +146,62 @@ def test_thinking_tool_exposes_only_complete_thought_text_and_handles_surrogate_
     assert len(thought) == 1
     assert thought[0].content == "🚀 carefully"
     assert thought[0].data == {"source": "thinking_tool", "tool_call_id": "think-1"}
+
+
+def test_sandbox_write_tool_streams_only_progress_summaries():
+    assembler = StreamAssembler()
+    apply(assembler, Delta(tool_calls=[ToolCallDelta(index=0, id="write-1", name="write_sandbox_file")]))
+    initial = apply(
+        assembler,
+        Delta(tool_calls=[ToolCallDelta(index=0, arguments='{"path":"/workspace/a.py","content":"')]),
+    )
+    assert len(initial) == 1
+    assert initial[0].data == {
+        "tool_name": "write_sandbox_file",
+        "tool_call_id": "write-1",
+        "arguments": {
+            "path": "/workspace/a.py",
+            "added_lines": 0,
+            "removed_lines": 0,
+            "bytes": 0,
+        },
+    }
+
+    update = apply(assembler, Delta(tool_calls=[ToolCallDelta(index=0, arguments="hello\\nworld")]))
+    assert len(update) == 1
+    assert update[0].data == {
+        "tool_name": "write_sandbox_file",
+        "tool_call_id": "write-1",
+        "arguments": {
+            "path": "/workspace/a.py",
+            "added_lines": 2,
+            "removed_lines": 0,
+            "bytes": len("hello\nworld".encode()),
+            "preview": "hello\nworld",
+        },
+    }
+    assert "content" not in update[0].data["arguments"]
+
+
+def test_sandbox_edit_tool_emits_line_stats_from_argument_json():
+    assembler = StreamAssembler()
+    events = apply(
+        assembler,
+        Delta(
+            tool_calls=[
+                ToolCallDelta(
+                    index=3,
+                    id="edit-3",
+                    name="edit_sandbox_file",
+                    arguments=(
+                        '{"path":"/workspace/a.py","edits":[{"old_string":"a\\nb\\n",'
+                        '"new_string":"a\\nb\\nc\\nd\\n"}]}'
+                    ),
+                )
+            ]
+        ),
+    )
+    assert events[0].data["tool_name"] == "edit_sandbox_file"
+    assert events[0].data["arguments"]["path"] == "/workspace/a.py"
+    assert events[0].data["arguments"]["removed_lines"] == 2
+    assert events[0].data["arguments"]["added_lines"] == 4

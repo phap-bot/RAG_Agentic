@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
 from rag_agentic.models.json_field_extractor import JSONFieldExtractor
+from rag_agentic.models.sandbox_file_progress import SandboxFileProgress, is_sandbox_mutation_tool
 
 
 class ResponseType(str, Enum):
@@ -73,6 +74,7 @@ class StreamAssembler:
         self._last_function_name: dict[int, str] = {}
         self._name_notified: dict[int, bool] = {}
         self._field_extractors: dict[int, JSONFieldExtractor] = {}
+        self._file_progress: dict[int, SandboxFileProgress] = {}
         self._usage: TokenUsage | None = None
         self.last_finish_reason = ""
         self.reasoning_signature = ""
@@ -223,6 +225,14 @@ class StreamAssembler:
                 entry.function.arguments = "".join(fragments)
 
             current_name = entry.function.name
+            progress_arguments = None
+            if is_sandbox_mutation_tool(current_name) and args_updated:
+                progress = self._file_progress.get(delta.index)
+                if progress is None:
+                    progress = SandboxFileProgress(current_name)
+                    self._file_progress[delta.index] = progress
+                progress_arguments = progress.feed(delta.arguments)
+
             if (
                 current_name
                 and current_name == self._last_function_name.get(delta.index, "")
@@ -230,13 +240,23 @@ class StreamAssembler:
                 and not self._name_notified.get(delta.index, False)
                 and entry.id
             ):
+                data = {"tool_name": current_name, "tool_call_id": entry.id}
+                if progress_arguments is not None:
+                    data["arguments"] = progress_arguments
+                    progress_arguments = None
+                yield from self._emit(StreamResponse(response_type=ResponseType.TOOL_CALL, data=data))
+                self._name_notified[delta.index] = True
+            elif progress_arguments is not None and entry.id and current_name:
                 yield from self._emit(
                     StreamResponse(
                         response_type=ResponseType.TOOL_CALL,
-                        data={"tool_name": current_name, "tool_call_id": entry.id},
+                        data={
+                            "tool_name": current_name,
+                            "tool_call_id": entry.id,
+                            "arguments": progress_arguments,
+                        },
                     )
                 )
-                self._name_notified[delta.index] = True
             self._last_function_name[delta.index] = current_name
             if entry.function.name == "thinking" and args_updated:
                 extractor = self._field_extractors.get(delta.index)
