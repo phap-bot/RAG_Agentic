@@ -7,8 +7,9 @@ Thinking request mapping is ported from Tencent/WeKnora's
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from rag_agentic.models.api import (
     REASONING_OFF,
@@ -16,8 +17,13 @@ from rag_agentic.models.api import (
     Options,
     StorageImageReader,
     ThinkingLevelMap,
+    apply_cache_control_breakpoints,
+    cache_control_for,
+    clamp_prompt_cache_key,
+    merge_extra_body,
     neutralize_message_special_tokens,
     resolve_image_url_for_llm,
+    resolve_cache_retention,
     reasoning_effort_enabled,
     reasoning_effort_graded,
 )
@@ -53,6 +59,157 @@ class MessageSettings:
     replay_reasoning_content: bool = True
     thinking_format: str = THINKING_FORMAT_NONE
     tool_call_extra_fields: Sequence[str] = ()
+
+
+@dataclass
+class RequestSettings:
+    """Resolved vendor capabilities used to assemble a request body."""
+
+    max_tokens_field: str = "max_completion_tokens"
+    supports_usage_in_streaming: bool = True
+    supports_store: bool = False
+    supports_temperature: bool = True
+    fixed_temperature: float | None = None
+    supports_seed: bool = True
+    supports_parallel_tool_calls: bool = True
+    tool_choice_modes: Sequence[str] = ("none", "auto", "required", "function")
+    supports_response_format: bool = True
+    prompt_cache_key: bool = False
+    cache_control_format: str = ""
+    extra_body: Mapping[str, Any] | None = None
+
+    def allows_tool_choice(self, mode: str) -> bool:
+        return mode in self.tool_choice_modes
+
+
+def _format_json(format_value: Any) -> str:
+    if isinstance(format_value, bytes):
+        return format_value.decode("utf-8")
+    if isinstance(format_value, str):
+        return format_value
+    return json.dumps(format_value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _has_format(format_value: Any) -> bool:
+    return format_value is not None and format_value != "" and format_value != b""
+
+
+def _apply_sampling(body: dict[str, Any], options: Options, settings: RequestSettings) -> None:
+    if not settings.supports_temperature:
+        return
+    if options.isolated:
+        body["temperature"] = 0.0
+    elif settings.fixed_temperature is not None:
+        body["temperature"] = settings.fixed_temperature
+        return
+    elif options.temperature > 0:
+        body["temperature"] = options.temperature
+    if options.top_p > 0:
+        body["top_p"] = options.top_p
+    if options.frequency_penalty > 0:
+        body["frequency_penalty"] = options.frequency_penalty
+    if options.presence_penalty > 0:
+        body["presence_penalty"] = options.presence_penalty
+    if options.seed > 0 and settings.supports_seed:
+        body["seed"] = options.seed
+
+
+def _apply_tools(body: dict[str, Any], options: Options, settings: RequestSettings) -> None:
+    if not options.tools:
+        return
+    tools: list[dict[str, Any]] = []
+    for tool in options.tools:
+        function: dict[str, Any] = {
+            "name": tool.function.name,
+            "description": tool.function.description,
+        }
+        if tool.function.parameters is not None:
+            # Go's json.RawMessage considers a non-nil `{}` present.
+            function["parameters"] = tool.function.parameters
+        tools.append({"type": tool.type or "function", "function": function})
+    body["tools"] = tools
+    if options.parallel_tool_calls is not None and settings.supports_parallel_tool_calls:
+        body["parallel_tool_calls"] = options.parallel_tool_calls
+    if options.tool_choice in ("none", "required", "auto"):
+        if settings.allows_tool_choice(options.tool_choice):
+            body["tool_choice"] = options.tool_choice
+    elif options.tool_choice and settings.allows_tool_choice("function"):
+        body["tool_choice"] = {"type": "function", "function": {"name": options.tool_choice}}
+
+
+def build_request_body(
+    messages: Sequence[Message],
+    options: Options | None,
+    *,
+    model: str,
+    settings: RequestSettings | None = None,
+    stream: bool = False,
+    message_settings: MessageSettings | None = None,
+    thinking_settings: ThinkingSettings | None = None,
+    thinking_levels: ThinkingLevelMap | None = None,
+    reasoning: bool = False,
+    image_resolver: StorageImageReader | None = None,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Assemble the Chat Completions JSON body without performing HTTP I/O."""
+    settings = settings or RequestSettings()
+    message_settings = message_settings or MessageSettings()
+    thinking_settings = thinking_settings or ThinkingSettings()
+    thinking_levels = thinking_levels or ThinkingLevelMap()
+
+    wire_messages = convert_messages(
+        messages,
+        message_settings,
+        reasoning=reasoning,
+        image_resolver=image_resolver,
+    )
+    if options is not None and options.runtime_notice:
+        wire_messages.extend(
+            convert_messages(
+                [Message(role="system", content=options.runtime_notice)],
+                message_settings,
+                reasoning=reasoning,
+                image_resolver=image_resolver,
+            )
+        )
+    body: dict[str, Any] = {"model": model, "messages": wire_messages}
+    if stream:
+        body["stream"] = True
+        if settings.supports_usage_in_streaming:
+            body["stream_options"] = {"include_usage": True}
+    if settings.supports_store:
+        body["store"] = False
+
+    if options is not None:
+        _apply_sampling(body, options, settings)
+        budget = options.completion_budget()
+        if budget > 0:
+            body[settings.max_tokens_field or "max_completion_tokens"] = budget
+        _apply_tools(body, options, settings)
+        if _has_format(options.format) and settings.supports_response_format:
+            body["response_format"] = {"type": "json_object"}
+            if wire_messages and isinstance(wire_messages[-1].get("content"), str):
+                wire_messages[-1]["content"] += f"\nUse this JSON schema: {_format_json(options.format)}"
+        retention = resolve_cache_retention(options)
+        if settings.prompt_cache_key and retention != "none":
+            key = clamp_prompt_cache_key(options.prompt_cache_key or session_id)
+            if key:
+                body["prompt_cache_key"] = key
+                if retention == "long":
+                    body["prompt_cache_retention"] = "24h"
+
+    apply_thinking(body, options, thinking_settings, thinking_levels, stream)
+    merge_extra_body(body, settings.extra_body or {}, options is not None and options.isolated)
+    if "max_tokens" in body and "max_completion_tokens" in body:
+        if settings.max_tokens_field == "max_tokens":
+            del body["max_completion_tokens"]
+        else:
+            del body["max_tokens"]
+
+    if settings.cache_control_format == "anthropic":
+        marker = cache_control_for(resolve_cache_retention(options), "1h")
+        apply_cache_control_breakpoints(body, marker)
+    return body
 
 
 def _wire_part(part_type: str, *, text: str = "", image_url: dict[str, Any] | None = None) -> dict[str, Any]:

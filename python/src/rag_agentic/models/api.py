@@ -343,6 +343,82 @@ class Options:
         return wire
 
 
+ISOLATED_EXTRA_BODY_KEYS = frozenset(
+    {
+        "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call",
+        "previous_response_id", "conversation", "store", "include", "plugins",
+        "web_search_options", "temperature",
+    }
+)
+
+
+def merge_extra_body(body: dict[str, Any], extra: Mapping[str, Any], isolated: bool) -> None:
+    """Copy provider extras without replacing explicit request fields."""
+    for key, value in extra.items():
+        if key in body or (isolated and key in ISOLATED_EXTRA_BODY_KEYS):
+            continue
+        body[key] = value
+
+
+def clamp_prompt_cache_key(key: str) -> str:
+    """Limit a cache routing key to the provider's 64 Unicode characters."""
+    return "" if key == "" else key[:64]
+
+
+def resolve_cache_retention(options: Options | None) -> str:
+    """Return the requested cache retention, defaulting to short."""
+    if options is not None and options.cache_retention != "":
+        return options.cache_retention
+    return str(CACHE_RETENTION_SHORT)
+
+
+def cache_control_for(retention: str, long_ttl: str = "") -> dict[str, str] | None:
+    """Build a cache-control marker or return None when caching is disabled."""
+    if retention == CACHE_RETENTION_NONE:
+        return None
+    marker = {"type": "ephemeral"}
+    if retention == CACHE_RETENTION_LONG and long_ttl != "":
+        marker["ttl"] = long_ttl
+    return marker
+
+
+def apply_cache_control_breakpoints(payload: dict[str, Any], marker: Mapping[str, str] | None) -> None:
+    """Mark the first instruction, last tool and last eligible conversation content."""
+    if marker is None:
+        return
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") in ("system", "developer"):
+                _add_cache_control_to_message_content(message, marker)
+                break
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
+        tools[-1]["cache_control"] = dict(marker)
+    if isinstance(messages, list):
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") in ("user", "assistant", "tool"):
+                if _add_cache_control_to_message_content(message, marker):
+                    break
+
+
+def _add_cache_control_to_message_content(message: dict[str, Any], marker: Mapping[str, str]) -> bool:
+    if "content" not in message or message["content"] is None:
+        return False
+    content = message["content"]
+    if isinstance(content, str):
+        if content == "":
+            return False
+        message["content"] = [{"type": "text", "text": content, "cache_control": dict(marker)}]
+        return True
+    if isinstance(content, list):
+        for part in reversed(content):
+            if isinstance(part, dict) and part.get("type") in ("text", "tool_result"):
+                part["cache_control"] = dict(marker)
+                return True
+    return False
+
+
 _SPECIAL_TOKEN_REPLACEMENTS = (
     ("<|", "<\u200b|"),
     ("<｜", "<\u200b｜"),
