@@ -74,4 +74,3 @@ def test_returns_empty_before_field_and_ignores_all_input_after_completion():
     assert extractor.feed(',"thought":"found"}') == "found"
     assert extractor.feed(',"thought":"ignored"') == ""
     assert extractor.is_done is True
-
