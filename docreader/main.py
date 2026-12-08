@@ -39,6 +39,23 @@ from docreader.utils.request_memory import RequestThreadPoolExecutor, track_requ
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
+def _rpc_timeout(context) -> Optional[float]:
+    """Return the remaining gRPC deadline for timeout-aware parser calls."""
+
+    if context is None:
+        return None
+    is_active = getattr(context, "is_active", None)
+    if callable(is_active) and not is_active():
+        raise TimeoutError("gRPC request is no longer active")
+    remaining = getattr(context, "time_remaining", lambda: None)()
+    if remaining is None:
+        return None
+    remaining = float(remaining)
+    if remaining <= 0:
+        raise TimeoutError("gRPC request deadline exceeded")
+    return remaining
+
+
 def to_valid_utf8_text(s: Optional[str]) -> str:
     if not s:
         return ""
@@ -199,7 +216,9 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
             commit_id=os.getenv("DOCREADER_COMMIT_ID", "unknown"),
         )
 
-    def _parse_request(self, request: ReadRequest):
+    def _parse_request(
+        self, request: ReadRequest, *, timeout: Optional[float] = None
+    ):
         """Run the parser for a ReadRequest, returning (result, source_desc).
 
         Shared by the unary Read and streaming ReadStream RPCs.
@@ -215,6 +234,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                 request.title,
                 parser_engine=parser_engine,
                 engine_overrides=engine_overrides,
+                timeout=timeout,
             )
             return result, request.url
 
@@ -234,6 +254,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
             file_content,
             parser_engine=parser_engine,
             engine_overrides=engine_overrides,
+            timeout=timeout,
         )
         return result, request.file_name
 
@@ -243,7 +264,9 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
 
         with request_id_context(request_id):
             try:
-                result, source_desc = self._parse_request(request)
+                result, source_desc = self._parse_request(
+                    request, timeout=_rpc_timeout(context)
+                )
 
                 if not result or not result.content:
                     error_msg = f"Failed to parse: {source_desc}"
@@ -283,10 +306,13 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
             _c = to_valid_utf8_text
             parsed_stream = None
             try:
+                timeout = _rpc_timeout(context)
                 if request.url or not callable(
                     getattr(self.parser, "parse_file_stream", None)
                 ):
-                    result, source_desc = self._parse_request(request)
+                    result, source_desc = self._parse_request(
+                        request, timeout=timeout
+                    )
                     parsed_stream = ParsedDocumentStream(
                         document=result,
                         image_count=len(result.images or {}),
@@ -316,6 +342,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                             file_content,
                             parser_engine=parser_engine,
                             engine_overrides=engine_overrides,
+                            timeout=timeout,
                         )
                     finally:
                         del file_content

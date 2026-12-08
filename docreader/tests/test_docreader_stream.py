@@ -7,8 +7,10 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from docreader.models.document import Document
 import docreader.parser.pdf_parser as pdf_parser
 from docreader.main import DocReaderServicer
+from docreader.parser.stream import ParsedDocumentStream
 from docreader.proto.docreader_pb2 import ReadConfig, ReadRequest
 
 
@@ -36,7 +38,120 @@ class _NoopPreprocessRunner:
         pass
 
 
+class _RequestContext:
+    def __init__(self, remaining=10.0, active=True):
+        self.remaining = remaining
+        self.active = active
+
+    def is_active(self):
+        return self.active
+
+    def time_remaining(self):
+        return self.remaining
+
+
+class _TimeoutCapturingParser:
+    def __init__(self):
+        self.timeouts = []
+
+    def parse_file(
+        self,
+        file_name,
+        file_type,
+        content,
+        parser_engine=None,
+        engine_overrides=None,
+        timeout=None,
+    ):
+        self.timeouts.append(timeout)
+        return Document(content="# parsed")
+
+    def parse_file_stream(
+        self,
+        file_name,
+        file_type,
+        content,
+        parser_engine=None,
+        engine_overrides=None,
+        timeout=None,
+    ):
+        self.timeouts.append(timeout)
+        return ParsedDocumentStream(
+            document=Document(content="# streamed"), image_count=0
+        )
+
+    def parse_url(
+        self, url, title, parser_engine=None, engine_overrides=None, timeout=None
+    ):
+        self.timeouts.append(timeout)
+        return Document(content="# url parsed")
+
+
 class ReadStreamPDFTest(unittest.TestCase):
+    def test_unary_read_passes_grpc_deadline_to_parser(self):
+        service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
+        parser = _TimeoutCapturingParser()
+        service.parser = parser
+        try:
+            response = service.Read(
+                ReadRequest(file_name="note.md", file_type="md", file_content=b"# note"),
+                _RequestContext(remaining=4.5),
+            )
+
+            self.assertEqual("# parsed", response.markdown_content)
+            self.assertEqual([4.5], parser.timeouts)
+        finally:
+            service.close()
+
+    def test_url_read_passes_grpc_deadline_to_parser(self):
+        service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
+        parser = _TimeoutCapturingParser()
+        service.parser = parser
+        try:
+            response = service.Read(
+                ReadRequest(url="https://example.test/article", title="Article"),
+                _RequestContext(remaining=1.75),
+            )
+
+            self.assertEqual("# url parsed", response.markdown_content)
+            self.assertEqual([1.75], parser.timeouts)
+        finally:
+            service.close()
+
+    def test_stream_read_passes_grpc_deadline_to_parser(self):
+        service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
+        parser = _TimeoutCapturingParser()
+        service.parser = parser
+        try:
+            frames = list(
+                service.ReadStream(
+                    ReadRequest(
+                        file_name="note.md", file_type="md", file_content=b"# note"
+                    ),
+                    _RequestContext(remaining=2.25),
+                )
+            )
+
+            self.assertEqual("# streamed", frames[0].meta.markdown_content)
+            self.assertEqual([2.25], parser.timeouts)
+        finally:
+            service.close()
+
+    def test_inactive_grpc_context_does_not_start_parser(self):
+        service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
+        parser = _TimeoutCapturingParser()
+        service.parser = parser
+        try:
+            response = service.Read(
+                ReadRequest(file_name="note.md", file_type="md", file_content=b"# note"),
+                _RequestContext(remaining=None, active=False),
+            )
+
+            self.assertIn("no longer active", response.error)
+            self.assertEqual([], parser.timeouts)
+        finally:
+            service.close()
+
     def test_metadata_precedes_lazy_scanned_page_rendering(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"

@@ -1,4 +1,5 @@
 """Web import failures must not become indexable knowledge."""
+import asyncio
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import grpc
 
-from docreader.parser.web_parser import WebParseError, WebParser
+from docreader.parser.web_parser import StdWebParser, WebParseError, WebParser
 from docreader.utils.ssrf import reset_ssrf_whitelist_cache_for_test
 
 ERROR_TEXT = "This page could not be found. " * 8
@@ -27,6 +28,15 @@ class AsyncContext:
 
 
 class NavigationStatusTest(unittest.TestCase):
+    def test_std_web_parser_enforces_overall_timeout(self):
+        async def slow_scrape(_self, _url):
+            await asyncio.sleep(0.1)
+
+        parser = StdWebParser("article", timeout=0.01)
+        with patch.object(StdWebParser, "scrape", slow_scrape):
+            with self.assertRaisesRegex(WebParseError, "timed out"):
+                parser.parse_into_text(b"https://example.test/article")
+
     def run_parser(self, status, *, none=False, empty=False, navigation_error=None):
         title = "Documentation"
         text = ERROR_TEXT if status and status >= 400 else OK_TEXT

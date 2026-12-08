@@ -56,6 +56,14 @@ class _StreamingParser(_RecordingParser):
         )
 
 
+class _TimeoutParser(_RecordingParser):
+    timeouts = []
+
+    def parse_with_timeout(self, content: bytes, timeout):
+        type(self).timeouts.append(timeout)
+        return self.parse(content)
+
+
 class _ImageRecordingParser(_RecordingParser):
     def parse_into_text(self, content: bytes) -> Document:
         return Document(content="parsed", images={"images/page.jpg": "anBlZw=="})
@@ -273,6 +281,18 @@ class ParserRoutingTest(unittest.TestCase):
         parser_class = registry.get_parser_class(BUILTIN_ENGINE, "xmind")
 
         self.assertIs(parser_class, XMindParser)
+
+    def test_parse_file_stream_forwards_timeout_to_non_stream_parser(self):
+        _TimeoutParser.timeouts = []
+        parser = Parser()
+        parser.registry = _RecordingRegistry(_TimeoutParser)
+
+        result = parser.parse_file_stream(
+            "note.md", "md", b"# note", timeout=3.75
+        )
+
+        self.assertEqual("parsed", result.document.content)
+        self.assertEqual([3.75], _TimeoutParser.timeouts)
 
     def test_legacy_doc_payload_renamed_to_docx_uses_doc_parser(self):
         registry = _RecordingRegistry()

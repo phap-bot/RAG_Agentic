@@ -209,7 +209,7 @@ class StdWebParser(BaseParser):
     converts HTML content to markdown format.
     """
 
-    def __init__(self, title: str, **kwargs):
+    def __init__(self, title: str, timeout: Optional[float] = None, **kwargs):
         """Initialize the web parser.
 
         Args:
@@ -217,6 +217,7 @@ class StdWebParser(BaseParser):
             **kwargs: Additional arguments passed to BaseParser
         """
         self.title = title
+        self.timeout = timeout if timeout is not None and timeout > 0 else None
         # Get proxy configuration from config if available
         self.proxy = CONFIG.external_https_proxy
         super().__init__(file_name=title, **kwargs)
@@ -325,7 +326,15 @@ class StdWebParser(BaseParser):
         url = endecode.decode_bytes(content)
 
         logger.info(f"Scraping web page: {url}")
-        scrape_result = asyncio.run(self.scrape(url))
+        try:
+            if self.timeout is None:
+                scrape_result = asyncio.run(self.scrape(url))
+            else:
+                scrape_result = asyncio.run(
+                    asyncio.wait_for(self.scrape(url), timeout=self.timeout)
+                )
+        except asyncio.TimeoutError as exc:
+            raise WebParseError("Web page scraping timed out") from exc
         if scrape_result.http_status is not None:
             # Only disclose the status, never the response body or URL.
             raise WebParseError(f"Web page returned HTTP {scrape_result.http_status}")

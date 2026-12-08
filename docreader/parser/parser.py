@@ -105,6 +105,7 @@ class Parser:
         content: bytes,
         parser_engine: Optional[str] = None,
         engine_overrides: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> ParsedDocumentStream:
         """Parse a file for ReadStream, using a parser's lazy image path when available."""
         engine = parser_engine or ""
@@ -125,7 +126,11 @@ class Parser:
         # Non-streaming parsers retain their established behavior. Their images
         # are still sent one at a time by ReadStream, but parsing itself may
         # materialize them before the first frame.
-        result = parser.parse(content)
+        parse_with_timeout = getattr(parser, "parse_with_timeout", None)
+        if callable(parse_with_timeout):
+            result = parse_with_timeout(content, timeout)
+        else:
+            result = parser.parse(content)
         return ParsedDocumentStream(
             document=result,
             image_count=len(result.images or {}),
@@ -137,11 +142,12 @@ class Parser:
         title: str,
         parser_engine: Optional[str] = None,
         engine_overrides: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> Document:
         """Parse content from a URL to markdown."""
         logger.info("Parsing URL: %s, title: %s", url, title)
 
-        parser = WebParser(title=title)
+        parser = WebParser(title=title, timeout=timeout)
         logger.info("Starting to parse URL content")
         result = parser.parse(url.encode())
 
