@@ -109,4 +109,3 @@ def test_event_and_fragmentation_limits():
 def test_final_incomplete_payload_is_returned_at_eof():
     event = SSEReader(io.BytesIO(b"data: {\n")).read_event()
     assert event.data == b"{"
-
