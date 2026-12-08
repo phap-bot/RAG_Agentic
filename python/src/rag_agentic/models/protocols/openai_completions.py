@@ -1,7 +1,7 @@
 """OpenAI Chat Completions protocol behavior shared by compatible vendors.
 
-Thinking request mapping is ported from Tencent/WeKnora's
-``internal/models/api/openaicompletions/request.go`` and
+Request, response, and DSML recovery behavior is ported from Tencent/WeKnora's
+``internal/models/api/openaicompletions/{request.go,client.go,dsml.go}`` and
 ``internal/models/api/compat_settings.go`` (see the repository LICENSE).
 """
 
@@ -31,6 +31,7 @@ from rag_agentic.models.api import (
     reasoning_effort_enabled,
     reasoning_effort_graded,
 )
+from rag_agentic.models.protocols.openai_completions_dsml import extract_dsml_tool_calls
 
 THINKING_FORMAT_NONE = "none"
 THINKING_FORMAT_OPENAI = "openai"
@@ -407,7 +408,12 @@ def _reasoning_text(message: Mapping[str, Any], fields: Sequence[str], fallback:
     return fallback
 
 
-def parse_response(raw: str | bytes | bytearray, *, settings: ResponseSettings | None = None) -> ChatResponse:
+def parse_response(
+    raw: str | bytes | bytearray,
+    *,
+    settings: ResponseSettings | None = None,
+    options: Options | None = None,
+) -> ChatResponse:
     """Decode a non-streaming Chat Completions envelope into neutral models."""
     settings = settings or ResponseSettings()
     try:
@@ -465,6 +471,13 @@ def parse_response(raw: str | bytes | bytearray, *, settings: ResponseSettings |
         _decode_response_tool_call(call, index, settings.tool_call_extra_fields)
         for index, call in enumerate(raw_calls)
     ]
+    if result.finish_reason in ("stop", "tool_calls"):
+        remaining_content, recovered_calls = extract_dsml_tool_calls(result.content, options)
+        if recovered_calls:
+            result.content = remaining_content
+            if not result.tool_calls:
+                result.tool_calls = recovered_calls
+                result.finish_reason = "tool_calls"
     result.usage = _normalize_openai_usage(envelope.get("usage"), settings.prompt_cache_accounting)
     return result
 
