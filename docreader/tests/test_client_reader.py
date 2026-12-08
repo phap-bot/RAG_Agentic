@@ -92,6 +92,22 @@ class _DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
             ]
         )
 
+    def PreprocessImage(self, request, context):
+        self._record_metadata(context)
+        if request.image == b"not-a-page":
+            return docreader_pb2.PreprocessImageResponse(
+                fallback_needed=True, status="no_text"
+            )
+        if request.image == b"empty-success":
+            return docreader_pb2.PreprocessImageResponse(status="ok")
+        return docreader_pb2.PreprocessImageResponse(
+            image=b"rectified:" + request.image, status="ok"
+        )
+
+    def GetInfo(self, request, context):
+        self._record_metadata(context)
+        return docreader_pb2.GetInfoResponse(version="1.2.3", commit_id="abc123")
+
 
 class _UnimplementedError(grpc.RpcError):
     def code(self):
@@ -275,6 +291,18 @@ class DocReaderClientTest(TestCase):
         self.assertEqual("builtin", engines[0].name)
         self.assertEqual(["md"], list(engines[0].file_types))
 
+    def test_preprocess_image_and_get_info_rpc_methods(self):
+        response = self.client.preprocess_image(
+            b"photo", timeout=3, metadata=(("x-request", "client-test"),)
+        )
+        self.assertIn(("x-request", "client-test"), self.servicer.metadata)
+        info = self.client.get_info(timeout=2)
+
+        self.assertEqual(b"rectified:photo", response.image)
+        self.assertEqual("ok", response.status)
+        self.assertEqual(("1.2.3", "abc123"), (info.version, info.commit_id))
+        self.assertIn(("authorization", "Bearer test-token"), self.servicer.metadata)
+
     def test_max_message_size_matches_go_defaults(self):
         with patch.dict(os.environ, {"MAX_FILE_SIZE_MB": "12"}):
             self.assertEqual(12 * 1024 * 1024, max_message_size_from_env())
@@ -371,6 +399,42 @@ class GRPCDocumentReaderTest(TestCase):
         self.assertFalse(engines[0].available)
         self.assertEqual("disabled", engines[0].unavailable_reason)
 
+    def test_preprocess_image_and_get_version_info(self):
+        reader = GRPCDocumentReader(f"127.0.0.1:{self.port}")
+
+        self.assertEqual(("1.2.3", "abc123"), reader.get_version_info(timeout=2))
+        self.assertEqual((b"rectified:photo", False), reader.preprocess_image(b"photo"))
+        self.assertEqual((b"", True), reader.preprocess_image(b"not-a-page"))
+        self.assertEqual((b"", True), reader.preprocess_image(b"empty-success"))
+        reader.close()
+
+    def test_disconnected_preprocess_and_version_calls_raise_domain_error(self):
+        reader = GRPCDocumentReader()
+        with self.assertRaises(DocReaderUnavailableError):
+            reader.preprocess_image(b"photo")
+        with self.assertRaises(DocReaderUnavailableError):
+            reader.get_version_info()
+
+    def test_capability_rpc_failures_preserve_grpc_status(self):
+        class _FailedClient:
+            def preprocess_image(self, image, *, timeout=None):
+                error = grpc.RpcError()
+                error.code = lambda: grpc.StatusCode.UNAVAILABLE
+                raise error
+
+            def get_info(self, *, timeout=None):
+                error = grpc.RpcError()
+                error.code = lambda: grpc.StatusCode.UNAVAILABLE
+                raise error
+
+        reader = GRPCDocumentReader("fake", client=_FailedClient())
+        with self.assertRaises(DocReaderRPCError) as preprocess_error:
+            reader.preprocess_image(b"photo")
+        with self.assertRaises(DocReaderRPCError) as info_error:
+            reader.get_version_info()
+        self.assertEqual(grpc.StatusCode.UNAVAILABLE, preprocess_error.exception.code())
+        self.assertEqual(grpc.StatusCode.UNAVAILABLE, info_error.exception.code())
+
     def test_rpc_error_preserves_status_for_non_fallback_failures(self):
         class _FailedClient(_FallbackClient):
             def read_stream(self, request, *, timeout=None):
@@ -447,6 +511,11 @@ class HTTPDocumentReaderTest(TestCase):
         self.assertEqual("/list-engines", path)
         self.assertEqual({"tenant": "acme"}, payload["config_overrides"])
 
+    def test_preprocess_image_is_a_normal_fallback_for_http_transport(self):
+        reader = HTTPDocumentReader(self.url)
+
+        self.assertEqual((b"", True), reader.preprocess_image(b"photo"))
+
     def test_disconnected_and_http_status_errors_are_domain_errors(self):
         with self.assertRaisesRegex(DocReaderHTTPError, "not connected"):
             HTTPDocumentReader().read(ReadRequest(file_name="note.md"))
@@ -495,6 +564,11 @@ class _CloudSession:
 
 
 class WeKnoraCloudReaderTest(TestCase):
+    def test_preprocess_image_is_a_normal_fallback_for_cloud_transport(self):
+        reader = WeKnoraCloudSignedDocumentReader("app", "key")
+        self.assertEqual((b"", True), reader.preprocess_image(b"photo"))
+        reader.close()
+
     @patch("docreader.client.weknoracloud.time.time", return_value=1700000000)
     @patch("docreader.client.weknoracloud.secrets.choice", return_value="n")
     def test_signer_matches_canonical_header_formula(self, _choice, _time):

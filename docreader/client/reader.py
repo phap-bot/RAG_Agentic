@@ -195,6 +195,31 @@ class DocReaderClient:
             metadata=self._metadata(metadata),
         )
 
+    def preprocess_image(
+        self,
+        image: bytes,
+        *,
+        timeout: Optional[float] = None,
+        metadata: Optional[Iterable[tuple[str, str]]] = None,
+    ) -> docreader_pb2.PreprocessImageResponse:
+        return self._stub.PreprocessImage(
+            docreader_pb2.PreprocessImageRequest(image=image),
+            timeout=timeout,
+            metadata=self._metadata(metadata),
+        )
+
+    def get_info(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        metadata: Optional[Iterable[tuple[str, str]]] = None,
+    ) -> docreader_pb2.GetInfoResponse:
+        return self._stub.GetInfo(
+            docreader_pb2.GetInfoRequest(),
+            timeout=timeout,
+            metadata=self._metadata(metadata),
+        )
+
     def close(self) -> None:
         logger.info("Closing DocReader client connection")
         self._channel.close()

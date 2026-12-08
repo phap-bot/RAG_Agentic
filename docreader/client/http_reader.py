@@ -394,3 +394,10 @@ class HTTPDocumentReader:
                 )
             )
         return result
+
+    def preprocess_image(
+        self, image: bytes, *, timeout: Optional[float] = None
+    ) -> tuple[bytes, bool]:
+        # The Go HTTP reader does not expose this capability. Its contract is
+        # a normal fallback verdict so the caller OCRs the original bytes.
+        return b"", True

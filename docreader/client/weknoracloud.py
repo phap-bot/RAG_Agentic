@@ -139,6 +139,12 @@ class WeKnoraCloudSignedDocumentReader:
             )
         ]
 
+    def preprocess_image(
+        self, image: bytes, *, timeout: Optional[float] = None
+    ) -> tuple[bytes, bool]:
+        # Image straightening is available only from the local DocReader RPC.
+        return b"", True
+
     @staticmethod
     def _request_payload(request: ReadRequest) -> dict[str, Any]:
         config: dict[str, Any] = {}

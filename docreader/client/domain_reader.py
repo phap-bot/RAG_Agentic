@@ -116,6 +116,12 @@ class DocumentReader(DocReader, Protocol):
     ) -> list[ParserEngineInfo]:
         ...
 
+    def preprocess_image(
+        self, image: bytes, *, timeout: Optional[float] = None
+    ) -> tuple[bytes, bool]:
+        """Return corrected bytes, or an ordinary fallback verdict."""
+        ...
+
 
 def _source_blocks_from_proto(
     blocks: list[docreader_pb2.SourceBlock],
@@ -357,3 +363,27 @@ class GRPCDocumentReader:
             )
             for engine in response.engines
         ]
+
+    def preprocess_image(
+        self, image: bytes, *, timeout: Optional[float] = None
+    ) -> tuple[bytes, bool]:
+        client = self._require_client(self._current_client())
+        try:
+            response = client.preprocess_image(image, timeout=timeout)
+        except grpc.RpcError as exc:
+            raise DocReaderRPCError("gRPC PreprocessImage failed", exc) from exc
+        if response.fallback_needed or not response.image:
+            return b"", True
+        return bytes(response.image), False
+
+    def get_version_info(
+        self, *, timeout: Optional[float] = None
+    ) -> tuple[str, str]:
+        """Query the connected gRPC reader's build identity."""
+
+        client = self._require_client(self._current_client())
+        try:
+            response = client.get_info(timeout=timeout)
+        except grpc.RpcError as exc:
+            raise DocReaderRPCError("gRPC GetInfo failed", exc) from exc
+        return response.version, response.commit_id
