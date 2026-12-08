@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Tencent/WeKnora/client v0.0.0-00010101000000-000000000000
-	github.com/charmbracelet/huh v1.0.0
+	github.com/charmbracelet/huh v1.0.1
 	github.com/itchyny/gojq v0.12.20
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-runewidth v0.0.31
