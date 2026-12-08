@@ -10,8 +10,11 @@ serialize the neutral request directly.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import base64
 import logging
-from typing import Any, ClassVar, Mapping, NewType, TypeAlias
+import os
+from pathlib import Path
+from typing import Any, Callable, ClassVar, Mapping, NewType, TypeAlias
 
 
 class API(str):
@@ -52,6 +55,7 @@ CACHE_RETENTION_LONG = CacheRetention("long")
 
 ProviderMetadata: TypeAlias = Mapping[str, Any]
 ToolCallMetadata: TypeAlias = Mapping[str, Any]
+StorageImageReader: TypeAlias = Callable[[str], bytes | None]
 
 
 REASONING_OFF = "off"
@@ -392,3 +396,119 @@ def neutralize_message_special_tokens(message: Message) -> Message:
         multi_content=multi_content,
         tool_calls=tool_calls,
     )
+
+
+_IMAGE_PROVIDER_SCHEMES = ("local", "minio", "cos", "tos", "s3", "oss", "ks3", "obs", "dummy")
+
+
+def _provider_scheme(storage_url: str) -> str:
+    candidate = storage_url
+    if candidate.startswith("storage://"):
+        wrapped = candidate[len("storage://") :]
+        backend_id, separator, provider_url = wrapped.partition("/")
+        if not separator or not backend_id.strip() or not provider_url:
+            return ""
+        candidate = provider_url
+    for provider in _IMAGE_PROVIDER_SCHEMES:
+        if candidate.startswith(f"{provider}://"):
+            return provider
+    return ""
+
+
+def _read_local_image_bytes(storage_url: str) -> bytes | None:
+    relative_path = storage_url.removeprefix("local://")
+    base_dir = os.environ.get("LOCAL_STORAGE_BASE_DIR", "")
+    if base_dir == "":
+        base_dir = "/data/files"
+    parts = relative_path.replace("/", os.sep).split(os.sep)
+    path = Path(base_dir).joinpath(*parts)
+    try:
+        return path.read_bytes()
+    except OSError:
+        logging.getLogger(__name__).warning("[image-resolve] failed to read local file %s", path)
+        return None
+
+
+def _detect_image_content_type(data: bytes) -> str:
+    """Detect common image formats from bytes, matching Go's HTTP sniffing."""
+    sample = data[:512]
+    first_non_whitespace = len(sample) - len(sample.lstrip(b"\t\n\x0c\r "))
+    text_sample = sample[first_non_whitespace:]
+
+    for signature in (
+        b"<!DOCTYPE HTML",
+        b"<HTML",
+        b"<HEAD",
+        b"<SCRIPT",
+        b"<IFRAME",
+        b"<H1",
+        b"<DIV",
+        b"<FONT",
+        b"<TABLE",
+        b"<A",
+        b"<STYLE",
+        b"<TITLE",
+        b"<B",
+        b"<BODY",
+        b"<BR",
+        b"<P",
+        b"<!--",
+    ):
+        candidate = text_sample[: len(signature)].upper()
+        if candidate == signature and len(text_sample) > len(signature) and text_sample[len(signature)] in (0x20, 0x3E):
+            return "text/html; charset=utf-8"
+    if text_sample[:5] == b"<?xml":
+        return "text/xml; charset=utf-8"
+    if sample.startswith(b"%PDF-"):
+        return "application/pdf"
+    if sample.startswith(b"%!PS-Adobe-"):
+        return "application/postscript"
+    if len(sample) >= 4 and sample.startswith(b"\xfe\xff"):
+        return "text/plain; charset=utf-16be"
+    if len(sample) >= 4 and sample.startswith(b"\xff\xfe"):
+        return "text/plain; charset=utf-16le"
+    if len(sample) >= 4 and sample.startswith(b"\xef\xbb\xbf"):
+        return "text/plain; charset=utf-8"
+
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 14 and data[:4] == b"RIFF" and data[8:14] == b"WEBPVP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if data.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
+        return "image/x-icon"
+
+    if any(byte <= 0x08 or byte == 0x0B or 0x0E <= byte <= 0x1A or 0x1C <= byte <= 0x1F for byte in text_sample):
+        return "application/octet-stream"
+    return "text/plain; charset=utf-8"
+
+
+def resolve_image_url_for_llm(
+    image_url: str,
+    storage_reader: StorageImageReader | None = None,
+) -> str:
+    """Convert stored image references to data URIs; pass direct URLs through.
+
+    ``storage_reader`` is the application-owned tenant/storage boundary. It
+    receives the original storage URL and returns bytes, or ``None`` to use
+    the local-storage fallback.
+    """
+    if image_url.startswith(("data:", "http://", "https://")):
+        return image_url
+    if not (image_url.startswith("resource://") or _provider_scheme(image_url)):
+        return image_url
+
+    data = storage_reader(image_url) if storage_reader is not None else None
+    if data is None:
+        data = _read_local_image_bytes(image_url)
+    if data is None:
+        return image_url
+
+    mime_type = _detect_image_content_type(data)
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
