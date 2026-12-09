@@ -1,0 +1,110 @@
+"""Cohere-shaped rerank protocol client.
+
+Ports ``internal/models/api/cohererank/client.go``. The same response shape
+is used by Cohere and a number of self-hosted rerank services.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Sequence
+
+from rag_agentic.models.endpoint import Endpoint, RetryPolicy
+from rag_agentic.models.rerank_contracts import ProtocolRerankResult, RerankSettings
+
+
+class CohereRerankClient:
+    """Encode and validate Cohere v2 /rerank requests and responses."""
+
+    DEFAULT_PATH = "/rerank"
+
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        settings: RerankSettings,
+        *,
+        retry: RetryPolicy | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.settings = settings
+        self.retry = retry or RetryPolicy()
+
+    def url(self) -> str:
+        if self.endpoint.url:
+            return self.endpoint.resolve("")
+        path = self.settings.path or self.DEFAULT_PATH
+        if self.endpoint.base_url.rstrip("/").endswith(path):
+            path = ""
+        return self.endpoint.resolve(path)
+
+    def build_request_body(
+        self, query: str, documents: Sequence[str]
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self.endpoint.model,
+            "query": query,
+            "documents": list(documents),
+        }
+        if self.settings.accepts_truncate_prompt_tokens:
+            if self.settings.truncate_prompt_tokens > 0:
+                body["truncate_prompt_tokens"] = self.settings.truncate_prompt_tokens
+        if self.settings.send_top_n:
+            body["top_n"] = len(documents)
+        if self.settings.send_return_documents:
+            body["return_documents"] = True
+        for key, value in self.settings.extra_body.items():
+            body.setdefault(key, value)
+        return body
+
+    def rerank(
+        self, query: str, documents: Sequence[str]
+    ) -> list[ProtocolRerankResult]:
+        body = self.build_request_body(query, documents)
+        decoded = self.endpoint.post_json_with_retry(
+            self.url(),
+            body,
+            retry=self.retry,
+            label="rerank",
+            allow_array_response=True,
+        )
+        if isinstance(decoded, list):
+            raw_results = decoded
+        else:
+            if "results" not in decoded or not isinstance(decoded["results"], list):
+                raise ValueError("decode response: expected a results array")
+            raw_results = decoded["results"]
+
+        results = []
+        seen: set[int] = set()
+        for item in raw_results:
+            if not isinstance(item, dict):
+                raise ValueError("decode response: rerank result must be an object")
+            index = item.get("index")
+            if type(index) is not int:
+                raise ValueError("rerank result is missing index")
+            if index < 0 or index >= len(documents):
+                raise ValueError(
+                    f"rerank index {index} out of range for {len(documents)} documents"
+                )
+            if index in seen:
+                raise ValueError(f"rerank returned duplicate index {index}")
+            seen.add(index)
+            score = item.get("relevance_score")
+            if score is None:
+                score = item.get("score")
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
+                raise ValueError("rerank result is missing relevance_score or score")
+            score = float(score)
+            if not math.isfinite(score):
+                raise ValueError("rerank score must be finite")
+            document = item.get("document", "")
+            if isinstance(document, dict):
+                text = document.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("decode response: document text must be a string")
+            elif isinstance(document, str):
+                text = document
+            else:
+                raise ValueError("decode response: document must be a string or object")
+            results.append(ProtocolRerankResult(index, score, text))
+        return results

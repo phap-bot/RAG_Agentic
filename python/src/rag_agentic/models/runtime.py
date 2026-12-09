@@ -19,6 +19,7 @@ from rag_agentic.models.embedding_contracts import (
     EmbeddingAPI,
     EmbeddingsSettings,
 )
+from rag_agentic.models.rerank_contracts import RerankSettings
 from rag_agentic.models.endpoint import Endpoint, bearer_auth, header_auth
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
 from rag_agentic.models.chat_factory import create_chat_client
@@ -41,6 +42,7 @@ VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
 )
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+COHERE_BASE_URL = "https://api.cohere.com/v2"
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -116,6 +118,26 @@ _EMBEDDING_PROVIDER_URL_PATTERNS = {
     "cohere": ("api.cohere.com",),
     "pinecone": ("api.pinecone.io",),
     "weknoracloud": ("weknora.weixin.qq.com",),
+}
+_RERANK_COMPAT_FIELDS = {
+    "path": ("path", str),
+    "send_top_n": ("send_top_n", bool),
+    "send_return_documents": ("send_return_documents", bool),
+    "score_scale": ("score_scale", str),
+    "truncate": ("truncate", str),
+    "max_documents": ("max_documents", int),
+    "max_query_chars": ("max_query_chars", int),
+    "max_document_chars": ("max_document_chars", int),
+    "max_request_chars": ("max_request_chars", int),
+    "max_concurrency": ("max_concurrency", int),
+    "request_timeout_seconds": ("request_timeout_seconds", int),
+    "accepts_truncate_prompt_tokens": ("accepts_truncate_prompt_tokens", bool),
+    "unsupported_reason": ("unsupported_reason", str),
+    "extra_body": ("extra_body", dict),
+    "image_field": ("image_field", str),
+    "max_image_batch_size": ("max_image_batch_size", int),
+    "max_image_bytes": ("max_image_bytes", int),
+    "image_mime_types": ("image_mime_types", list),
 }
 _ANTHROPIC_VENDOR_LEVELS = {"minimal": "low"}
 _ANTHROPIC_COMPAT_FIELDS = {
@@ -258,6 +280,20 @@ class ResolvedEmbeddingModel:
     accepts_images: bool
     endpoint: Endpoint
     settings: EmbeddingsSettings
+
+
+@dataclass
+class ResolvedRerankModel:
+    """Resolved rerank protocol facts and authenticated endpoint."""
+
+    provider: str
+    protocol: str
+    base_url: str
+    remote_model: str
+    cataloged: bool
+    accepts_images: bool
+    endpoint: Endpoint
+    settings: RerankSettings
 
 
 class ModelRuntime:
@@ -587,6 +623,141 @@ class ModelRuntime:
             settings=settings,
         )
 
+    def resolve_rerank(self, ref: ModelRef) -> ResolvedRerankModel:
+        """Resolve Cohere-shaped rerank models from the shared catalog."""
+        requested_provider = ref.provider.strip().lower()
+        base_url = ref.base_url.strip().rstrip("/")
+        if not requested_provider:
+            requested_provider = (
+                "cohere" if "api.cohere.com" in base_url.lower() else "generic"
+            )
+        if (
+            requested_provider not in ("cohere", "generic")
+            and requested_provider in self._providers
+        ):
+            raise UnsupportedPythonProvider(requested_provider)
+        provider = (
+            requested_provider
+            if requested_provider in ("cohere", "generic")
+            else "generic"
+        )
+        if not base_url:
+            if provider == "cohere":
+                base_url = COHERE_BASE_URL
+            else:
+                raise ValueError("base URL is required for generic provider")
+
+        spec = self._find_rerank_model(provider, ref.model)
+        cataloged = spec is not None
+        if spec is None:
+            spec = {"id": ref.model, "type": "Rerank"}
+
+        settings = RerankSettings(
+            max_documents=1000 if provider == "cohere" else 0,
+            accepts_truncate_prompt_tokens=provider == "generic",
+        )
+        self._apply_rerank_compat(settings, spec.get("compat") or {})
+        override = ref.override or {}
+        if not isinstance(override, Mapping):
+            raise ValueError("model override must be an object")
+        self._apply_rerank_compat(settings, override.get("compat") or {})
+        if settings.score_scale not in ("probability", "logit"):
+            raise ValueError(
+                f"rerank compat: invalid score_scale {settings.score_scale!r}"
+            )
+        if settings.path and (
+            not settings.path.startswith("/")
+            or settings.path.startswith("//")
+            or any(character in settings.path for character in " \t\r\n")
+        ):
+            raise ValueError(
+                f"rerank compat: invalid path override {settings.path!r}: "
+                "must start with a single '/'"
+            )
+        score_scale = ref.extra.get("score_scale", "").strip().lower()
+        if score_scale:
+            if score_scale not in ("probability", "logit"):
+                raise ValueError(
+                    f"catalog: invalid score_scale in extra_config: {score_scale!r}"
+                )
+            settings.score_scale = score_scale
+        truncate_tokens = ref.extra.get("truncate_prompt_tokens", "").strip()
+        if truncate_tokens:
+            if not settings.accepts_truncate_prompt_tokens:
+                raise ValueError(
+                    "catalog: truncate_prompt_tokens is a vLLM extension and "
+                    f"{provider} does not implement it"
+                )
+            try:
+                parsed_tokens = int(truncate_tokens)
+            except ValueError as exc:
+                raise ValueError(
+                    f"catalog: invalid truncate_prompt_tokens: {truncate_tokens!r}"
+                ) from exc
+            if parsed_tokens <= 0:
+                raise ValueError("catalog: truncate_prompt_tokens must be positive")
+            settings.truncate_prompt_tokens = parsed_tokens
+        if settings.unsupported_reason:
+            raise ValueError(
+                f"unsupported rerank model {provider}/{spec.get('id', ref.model)}: "
+                f"{settings.unsupported_reason}"
+            )
+
+        model_input = spec.get("input") or []
+        if not isinstance(model_input, list) or any(
+            not isinstance(item, str) for item in model_input
+        ):
+            raise ValueError("rerank model input must be an array of strings")
+        remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        endpoint = Endpoint(
+            base_url=base_url,
+            model=remote_model,
+            model_id=ref.model_id,
+            auth=bearer_auth(ref.api_key) if ref.api_key else None,
+            headers=dict(ref.custom_headers),
+        )
+        return ResolvedRerankModel(
+            provider=provider,
+            protocol="cohere-rerank",
+            base_url=base_url,
+            remote_model=remote_model,
+            cataloged=cataloged,
+            accepts_images="image" in model_input,
+            endpoint=endpoint,
+            settings=settings,
+        )
+
+    @staticmethod
+    def _apply_rerank_compat(
+        settings: RerankSettings, compat: Mapping[str, Any]
+    ) -> None:
+        if not isinstance(compat, Mapping):
+            raise ValueError("rerank compat: expected an object")
+        for key, value in compat.items():
+            definition = _RERANK_COMPAT_FIELDS.get(key)
+            if definition is None:
+                raise ValueError(f"rerank compat: unknown field {key!r}")
+            attribute, expected = definition
+            if expected is bool:
+                valid = type(value) is bool
+            elif expected is int:
+                valid = type(value) is int and 0 <= value <= (1 << 31) - 1
+            elif expected is dict:
+                valid = isinstance(value, dict)
+            elif expected is list:
+                valid = isinstance(value, list) and all(
+                    isinstance(item, str) for item in value
+                )
+            else:
+                valid = isinstance(value, expected)
+            if not valid:
+                raise ValueError(f"rerank compat: invalid {key}")
+            if expected is dict:
+                value = dict(value)
+            elif expected is list:
+                value = list(value)
+            setattr(settings, attribute, value)
+
     def _detect_provider(self, base_url: str) -> str:
         lowered = base_url.lower()
         if "api.anthropic.com" in lowered:
@@ -641,6 +812,34 @@ class ModelRuntime:
             entry
             for entry in self._providers.get(provider, [])
             if str(entry.get("type", "")).casefold() == "embedding"
+        ]
+        for entry in entries:
+            if str(entry.get("id", "")).casefold() == needle:
+                return entry
+        for entry in entries:
+            if any(
+                str(alias).casefold() == needle
+                for alias in (entry.get("aliases") or [])
+            ):
+                return entry
+        matches = [
+            entry
+            for entry in entries
+            if entry.get("match")
+            and _glob_match(str(entry["match"]).casefold(), needle)
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+
+    def _find_rerank_model(self, provider: str, model: str) -> dict[str, Any] | None:
+        needle = model.strip().casefold()
+        if not needle:
+            return None
+        entries = [
+            entry
+            for entry in self._providers.get(provider, [])
+            if str(entry.get("type", "")).casefold() == "rerank"
         ]
         for entry in entries:
             if str(entry.get("id", "")).casefold() == needle:

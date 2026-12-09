@@ -135,7 +135,8 @@ class Endpoint:
         label: str = "request",
         timeout: float | None = None,
         cancellation_event: Event | None = None,
-    ) -> dict[str, Any]:
+        allow_array_response: bool = False,
+    ) -> dict[str, Any] | list[Any]:
         """Post JSON, retrying transport failures and decoding a complete reply.
 
         Vendor rejections and malformed JSON are terminal: repeating those
@@ -170,8 +171,15 @@ class Endpoint:
                     decoded = json.loads(raw)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ValueError(f"decode response: {exc}") from exc
-                if not isinstance(decoded, dict):
-                    raise ValueError("decode response: JSON response must be an object")
+                if not isinstance(decoded, dict) and not (
+                    allow_array_response and isinstance(decoded, list)
+                ):
+                    expected = (
+                        "an object or array" if allow_array_response else "an object"
+                    )
+                    raise ValueError(
+                        f"decode response: JSON response must be {expected}"
+                    )
                 return decoded
             except TransportError as exc:
                 last_error = exc
