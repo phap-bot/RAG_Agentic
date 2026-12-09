@@ -58,6 +58,26 @@ class EmbeddingImage:
 
 
 @dataclass(frozen=True)
+class ImageInputLimits:
+    """Documented image limits for an endpoint; zero means unspecified."""
+
+    max_bytes: int = 0
+    mime_types: tuple[str, ...] = ()
+
+    def check(self, image: EmbeddingImage) -> None:
+        if not image.data:
+            raise ValueError("image is empty")
+        if self.max_bytes > 0 and len(image.data) > self.max_bytes:
+            raise ValueError(
+                f"image is {len(image.data)} bytes; the limit is {self.max_bytes}"
+            )
+        if self.mime_types and image.mime_type not in self.mime_types:
+            raise ValueError(
+                f"image type {image.mime_type!r} is not one of {list(self.mime_types)!r}"
+            )
+
+
+@dataclass(frozen=True)
 class BatchLimits:
     """Documented per-request limits; zero or negative means unspecified."""
 

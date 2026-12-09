@@ -7,8 +7,186 @@ from rag_agentic.models.embedding_runtime import (
     UnsupportedPythonEmbeddingSource,
     config_from_model,
     create_local_ollama_embedder,
+    create_remote_openai_embedder,
 )
 from rag_agentic.models.embedding_concurrency import ConcurrencyEmbedder
+from rag_agentic.models.embedding_context import (
+    current_embed_input_type,
+    using_embed_input_type,
+)
+from rag_agentic.models.embedding_contracts import EmbeddingImage, EmbedInputType
+from rag_agentic.models.runtime import ModelRuntime
+import rag_agentic.models.embedding_runtime as embedding_runtime
+
+
+def _allow_test_base_url(monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        embedding_runtime,
+        "validate_url_for_ssrf",
+        lambda url: checked.append(url),
+    )
+    return checked
+
+
+def _openai_embedding_runtime(tmp_path, compat=None, inputs=None):
+    catalog = tmp_path / "models.json"
+    import json
+
+    catalog.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "openai": [
+                        {
+                            "id": "embed-custom",
+                            "type": "Embedding",
+                            "input": inputs or ["text"],
+                            "compat": compat or {},
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return ModelRuntime(catalog)
+
+
+def test_embed_input_context_restores_nested_document_and_query_modes():
+    assert current_embed_input_type() == EmbedInputType.DOCUMENT
+    with using_embed_input_type(EmbedInputType.QUERY):
+        assert current_embed_input_type() == EmbedInputType.QUERY
+        with using_embed_input_type(EmbedInputType.DOCUMENT):
+            assert current_embed_input_type() == EmbedInputType.DOCUMENT
+        assert current_embed_input_type() == EmbedInputType.QUERY
+    assert current_embed_input_type() == EmbedInputType.DOCUMENT
+
+
+def test_remote_openai_factory_connects_runtime_protocol_and_concurrency(
+    tmp_path, monkeypatch
+):
+    checked_urls = _allow_test_base_url(monkeypatch)
+    runtime = _openai_embedding_runtime(
+        tmp_path,
+        compat={
+            "max_batch_size": 2,
+            "input_type_field": "task",
+            "input_type_values": {"document": "doc", "query": "query"},
+        },
+    )
+    config = EmbeddingConfig(
+        source="remote",
+        base_url="http://127.0.0.1:8000/v1",
+        model_name="embed-custom",
+        api_key="secret",
+        model_id="row-embed",
+        provider="openai",
+        max_concurrency=3,
+        dimensions=384,
+        supports_dimension_override=True,
+        extra_config={"remote_model_name": "wire-embed"},
+        custom_headers={"X-Tenant": "tenant-1"},
+    )
+
+    embedder = create_remote_openai_embedder(config, runtime=runtime)
+
+    assert isinstance(embedder, ConcurrencyEmbedder)
+    assert embedder.max_concurrency == 3
+    assert embedder.get_model_name() == "embed-custom"
+    assert embedder.get_model_id() == "row-embed"
+    assert embedder.get_dimensions() == 384
+    assert embedder.accepts_images() is False
+    assert embedder.inner.client.endpoint.model == "wire-embed"
+    assert embedder.inner.client.endpoint.headers["X-Tenant"] == "tenant-1"
+    assert embedder.inner.client.endpoint.auth is not None
+    assert embedder.inner.client.dimensions == 384
+    assert checked_urls == ["http://127.0.0.1:8000/v1"]
+
+
+def test_remote_embedder_splits_vendor_batches_and_obeys_query_context(
+    tmp_path, monkeypatch
+):
+    _allow_test_base_url(monkeypatch)
+    runtime = _openai_embedding_runtime(
+        tmp_path,
+        compat={
+            "max_batch_size": 2,
+            "input_type_field": "task",
+            "input_type_values": {"document": "doc", "query": "query"},
+        },
+    )
+    config = EmbeddingConfig(
+        source="remote",
+        base_url="https://api.example.com/v1",
+        model_name="embed-custom",
+        provider="openai",
+        model_id="row-embed",
+    )
+    embedder = create_remote_openai_embedder(config, runtime=runtime)
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": i, "embedding": [float(len(text))]}
+                for i, text in enumerate(body["input"])
+            ]
+        }
+
+    monkeypatch.setattr(
+        embedder.inner.client.endpoint, "post_json_with_retry", send, raising=False
+    )
+
+    with using_embed_input_type(EmbedInputType.QUERY):
+        vectors = embedder.batch_embed(["a", "bb", "ccc", "dddd", "eeeee"])
+
+    assert vectors == [[1.0], [2.0], [3.0], [4.0], [5.0]]
+    assert len(requests) == 3
+    assert [len(body["input"]) for _, body in requests] == [2, 2, 1]
+    assert all(body["task"] == "query" for _, body in requests)
+
+
+def test_remote_embedder_validates_all_images_before_sending_any(tmp_path, monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    runtime = _openai_embedding_runtime(
+        tmp_path,
+        compat={
+            "image_format": "messages",
+            "max_image_batch_size": 1,
+            "max_image_bytes": 3,
+            "image_mime_types": ["image/png"],
+        },
+        inputs=["text", "image"],
+    )
+    config = EmbeddingConfig(
+        source="remote",
+        base_url="https://api.example.com/v1",
+        model_name="embed-custom",
+        provider="openai",
+        model_id="row-embed",
+    )
+    embedder = create_remote_openai_embedder(config, runtime=runtime)
+    requests = []
+    monkeypatch.setattr(
+        embedder.inner.client.endpoint,
+        "post_json_with_retry",
+        lambda *args, **kwargs: requests.append(args) or {"data": [{"embedding": [1]}]},
+        raising=False,
+    )
+
+    assert embedder.accepts_images()
+    assert embedder.image_limits().max_bytes == 3
+    with pytest.raises(ValueError, match="image is 7 bytes; the limit is 3"):
+        embedder.batch_embed_images(
+            [
+                EmbeddingImage(b"png", "image/png"),
+                EmbeddingImage(b"toolong", "image/png"),
+            ]
+        )
+    assert requests == []
 
 
 def test_config_from_model_maps_go_model_fields_and_cloud_credentials():

@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import math
 import struct
+from threading import Event
 from typing import Any, Callable, Sequence
 
 from rag_agentic.models.embedding_contracts import (
     EmbeddingImage,
     EmbeddingsSettings,
     EmbedInputType,
+    ImageInputLimits,
     place_embeddings,
 )
+from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
 from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
 
@@ -48,10 +51,16 @@ class OpenAIEmbeddingsClient:
         *,
         dimensions: int = 0,
         retry: RetryPolicy | None = None,
+        model_name: str = "",
+        reported_dimensions: int | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.settings = settings
         self.dimensions = dimensions
+        self.model_name = model_name or endpoint.model
+        self.reported_dimensions = (
+            dimensions if reported_dimensions is None else reported_dimensions
+        )
         self.retry = retry or RetryPolicy()
         if self.endpoint.client is None:
             timeout = (
@@ -138,21 +147,64 @@ class OpenAIEmbeddingsClient:
         return body
 
     def embed(
-        self, texts: Sequence[str], kind: EmbedInputType | str
+        self,
+        text: str,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[float]:
+        try:
+            vectors = self.embed_batch([text], cancellation_event=cancellation_event)
+        except Exception as exc:
+            raise RuntimeError(f"failed to embed text: {exc}") from exc
+        if not vectors:
+            raise RuntimeError(
+                "failed to embed text: OpenAI endpoint returned no vectors"
+            )
+        return vectors[0]
+
+    def batch_embed(
+        self,
+        texts: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[list[float]]:
+        return self.embed_batch(
+            texts,
+            current_embed_input_type(),
+            cancellation_event=cancellation_event,
+        )
+
+    def embed_batch(
+        self,
+        texts: Sequence[str],
+        kind: EmbedInputType | str | None = None,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[list[float]]:
+        if kind is None:
+            kind = current_embed_input_type()
         if self.settings.text_as_messages:
             return self._post_messages(
                 len(texts),
                 kind,
                 lambda index: self.build_text_message_body(texts[index], kind),
+                cancellation_event=cancellation_event,
             )
-        return self._post(self.build_request_body(texts, kind), len(texts))
+        return self._post(
+            self.build_request_body(texts, kind),
+            len(texts),
+            cancellation_event=cancellation_event,
+        )
 
     def accepts_images(self) -> bool:
         return bool(self.settings.openai_image_format())
 
     def embed_images(
-        self, images: Sequence[EmbeddingImage], kind: EmbedInputType | str
+        self,
+        images: Sequence[EmbeddingImage],
+        kind: EmbedInputType | str,
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[list[float]]:
         if not self.accepts_images():
             raise ValueError("this embedding endpoint declares no image input")
@@ -160,38 +212,70 @@ class OpenAIEmbeddingsClient:
             return []
         image_format = self.settings.openai_image_format()
         if image_format == "object":
-            return self._post(self.build_image_request_body(images, kind), len(images))
+            return self._post(
+                self.build_image_request_body(images, kind),
+                len(images),
+                cancellation_event=cancellation_event,
+            )
         if image_format == "messages":
             return self._post_messages(
                 len(images),
                 kind,
                 lambda index: self.build_image_message_body(images[index], kind),
+                cancellation_event=cancellation_event,
             )
         raise ValueError("this embedding endpoint declares no image input")
+
+    def batch_embed_images(
+        self,
+        images: Sequence[EmbeddingImage],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[list[float]]:
+        return self.embed_images(
+            images,
+            current_embed_input_type(),
+            cancellation_event=cancellation_event,
+        )
 
     def _post_messages(
         self,
         count: int,
         kind: EmbedInputType | str,
         make_body: Callable[[int], dict[str, Any]],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[list[float]]:
         if count == 0:
             return []
         if self.settings.batch_messages and count > 1:
             conversations = [make_body(i)["messages"] for i in range(count)]
-            return self._post(self._body("messages", conversations, kind), count)
+            return self._post(
+                self._body("messages", conversations, kind),
+                count,
+                cancellation_event=cancellation_event,
+            )
         output = []
         for index in range(count):
-            vectors = self._post(make_body(index), 1)
+            vectors = self._post(
+                make_body(index), 1, cancellation_event=cancellation_event
+            )
             output.append(vectors[0])
         return output
 
-    def _post(self, body: dict[str, Any], want: int) -> list[list[float]]:
+    def _post(
+        self,
+        body: dict[str, Any],
+        want: int,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[list[float]]:
         decoded = self.endpoint.post_json_with_retry(
             self.url(),
             body,
             retry=self.retry,
             label="embedding",
+            cancellation_event=cancellation_event,
         )
         if not isinstance(decoded, dict):
             raise ValueError("decode response: embedding response must be an object")
@@ -230,3 +314,18 @@ class OpenAIEmbeddingsClient:
                 raise ValueError("decode response: embedding vector must be an array")
             indexed_vectors.append((index, [_float32(value) for value in embedding]))
         return place_embeddings(want, indexed_vectors)
+
+    def get_model_name(self) -> str:
+        return self.model_name
+
+    def get_model_id(self) -> str:
+        return self.endpoint.model_id
+
+    def get_dimensions(self) -> int:
+        return self.reported_dimensions
+
+    def image_limits(self) -> ImageInputLimits:
+        return ImageInputLimits(
+            max_bytes=self.settings.max_image_bytes,
+            mime_types=tuple(self.settings.image_mime_types),
+        )

@@ -73,7 +73,7 @@ def test_embed_places_indexed_vectors_back_in_input_order(monkeypatch):
         client.endpoint, "post_json_with_retry", post_json_with_retry, raising=False
     )
 
-    vectors = client.embed(["first", "second"], EmbedInputType.DOCUMENT)
+    vectors = client.embed_batch(["first", "second"], EmbedInputType.DOCUMENT)
 
     assert vectors[0] == pytest.approx([1.0, 1.1])
     assert vectors[1] == pytest.approx([2.0, 2.1])
@@ -118,7 +118,7 @@ def test_openai_embedding_client_runs_over_the_shared_authenticated_transport():
             retry=None,
         )
 
-        assert client.embed(["first", "second"], EmbedInputType.DOCUMENT) == [
+        assert client.embed_batch(["first", "second"], EmbedInputType.DOCUMENT) == [
             [1.0],
             [2.0],
         ]
@@ -164,7 +164,7 @@ def test_embed_rejects_incomplete_or_invalid_indexed_responses(
     )
 
     with pytest.raises(ValueError, match=message):
-        client.embed(
+        client.embed_batch(
             ["one", "two"]
             if len(data) != 1 or message.startswith("no embedding returned for input 1")
             else ["one"],
@@ -181,7 +181,7 @@ def test_embed_preserves_positional_responses_without_indices(monkeypatch):
         raising=False,
     )
 
-    assert client.embed(["one", "two"], EmbedInputType.QUERY) == [[1.0], [2.0]]
+    assert client.embed_batch(["one", "two"], EmbedInputType.QUERY) == [[1.0], [2.0]]
 
 
 def test_embed_surfaces_provider_error_and_rejects_non_object_responses(monkeypatch):
@@ -193,7 +193,7 @@ def test_embed_surfaces_provider_error_and_rejects_non_object_responses(monkeypa
         raising=False,
     )
     with pytest.raises(ValueError, match="embedding API error: bad model"):
-        client.embed(["one"], EmbedInputType.DOCUMENT)
+        client.embed_batch(["one"], EmbedInputType.DOCUMENT)
 
     monkeypatch.setattr(
         client.endpoint,
@@ -202,7 +202,7 @@ def test_embed_surfaces_provider_error_and_rejects_non_object_responses(monkeypa
         raising=False,
     )
     with pytest.raises(ValueError, match="response must be an object"):
-        client.embed(["one"], EmbedInputType.DOCUMENT)
+        client.embed_batch(["one"], EmbedInputType.DOCUMENT)
 
 
 def test_message_mode_batches_conversations_when_supported(monkeypatch):
@@ -222,7 +222,7 @@ def test_message_mode_batches_conversations_when_supported(monkeypatch):
         raising=False,
     )
 
-    client.embed(["one", "two"], EmbedInputType.DOCUMENT)
+    client.embed_batch(["one", "two"], EmbedInputType.DOCUMENT)
 
     assert requests[0][1]["messages"] == [
         [{"role": "user", "content": [{"type": "text", "text": "one"}]}],
@@ -240,7 +240,7 @@ def test_message_mode_without_batching_sends_one_conversation_per_call(monkeypat
 
     monkeypatch.setattr(client.endpoint, "post_json_with_retry", send, raising=False)
 
-    assert client.embed(["one", "two"], EmbedInputType.DOCUMENT) == [[1.0], [2.0]]
+    assert client.embed_batch(["one", "two"], EmbedInputType.DOCUMENT) == [[1.0], [2.0]]
     assert [request["messages"][0]["content"][0]["text"] for request in requests] == [
         "one",
         "two",

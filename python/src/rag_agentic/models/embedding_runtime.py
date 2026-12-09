@@ -8,11 +8,27 @@ separate migration responsibilities.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Any, Mapping
 
+from rag_agentic.models.batch_embedding import EmbeddingCancelledError
+from rag_agentic.models.embedding_context import current_embed_input_type
+from rag_agentic.models.embedding_contracts import (
+    EmbeddingAPI,
+    EmbeddingImage,
+    EmbeddingsSettings,
+    ImageInputLimits,
+    split_batches,
+)
 from rag_agentic.models.embedding_concurrency import ConcurrencyEmbedder
+from rag_agentic.models.endpoint import RetryPolicy
+from rag_agentic.models.protocols.openai_embeddings_client import (
+    OpenAIEmbeddingsClient,
+)
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
+from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.security import validate_url_for_ssrf
 
 
 @dataclass
@@ -43,6 +59,139 @@ class UnsupportedPythonEmbeddingSource(NotImplementedError):
             f"Python embedder source {source!r} has not been ported yet; "
             "keep this source on the Go compatibility path"
         )
+
+
+class UnsupportedPythonEmbeddingProtocol(NotImplementedError):
+    """Raised when a resolved remote protocol has not migrated to Python."""
+
+    def __init__(self, protocol: str):
+        self.protocol = protocol
+        super().__init__(
+            f"Python embedding protocol {protocol!r} has not been ported yet; "
+            "keep this model on the Go compatibility path"
+        )
+
+
+class _RemoteOpenAIEmbeddingAdapter:
+    """Apply the shared Go embedder batching and model/image contracts."""
+
+    def __init__(
+        self,
+        client: OpenAIEmbeddingsClient,
+        settings: EmbeddingsSettings,
+        *,
+        model_name: str,
+        model_id: str,
+        dimensions: int,
+        model_accepts_images: bool,
+    ):
+        self.client = client
+        self.settings = settings
+        self._model_name = model_name
+        self._model_id = model_id
+        self._dimensions = dimensions
+        self._accepts_images = model_accepts_images and client.accepts_images()
+
+    def embed(
+        self, text: str, *, cancellation_event: Event | None = None
+    ) -> list[float]:
+        try:
+            vectors = self.batch_embed([text], cancellation_event=cancellation_event)
+        except Exception as exc:
+            raise RuntimeError(f"failed to embed text: {exc}") from exc
+        if not vectors:
+            raise RuntimeError(
+                "failed to embed text: remote endpoint returned no vectors"
+            )
+        return vectors[0]
+
+    def batch_embed(
+        self,
+        texts,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        batches = split_batches(texts, limits=self.settings.batch_limits())
+        output: list[list[float] | None] = [None] * len(texts)
+        kind = current_embed_input_type()
+        for batch in batches:
+            self._raise_if_cancelled(cancellation_event)
+            vectors = self.client.embed_batch(
+                batch.items,
+                kind,
+                cancellation_event=cancellation_event,
+            )
+            if len(vectors) != len(batch.items):
+                raise ValueError(
+                    f"{self._model_name} embedding: {len(vectors)} vectors for "
+                    f"{len(batch.items)} inputs"
+                )
+            output[batch.start : batch.start + len(batch.items)] = vectors
+        self._raise_if_cancelled(cancellation_event)
+        return [vector for vector in output if vector is not None]
+
+    def accepts_images(self) -> bool:
+        return self._accepts_images
+
+    def image_limits(self) -> ImageInputLimits:
+        return self.client.image_limits()
+
+    def batch_embed_images(
+        self,
+        images: list[EmbeddingImage],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[list[float]]:
+        if not self.accepts_images():
+            raise ValueError("embedding model does not accept images")
+        if not images:
+            return []
+        limits = self.image_limits()
+        for index, image in enumerate(images):
+            try:
+                limits.check(image)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{self._model_name} embedding: image {index}: {exc}"
+                ) from exc
+
+        batch_size = self.settings.max_image_batch_size
+        if batch_size <= 0:
+            batch_size = 1
+        output: list[list[float] | None] = [None] * len(images)
+        kind = current_embed_input_type()
+        for start in range(0, len(images), batch_size):
+            self._raise_if_cancelled(cancellation_event)
+            batch = images[start : start + batch_size]
+            vectors = self.client.embed_images(
+                batch,
+                kind,
+                cancellation_event=cancellation_event,
+            )
+            if len(vectors) != len(batch):
+                raise ValueError(
+                    f"{self._model_name} embedding: {len(vectors)} vectors for "
+                    f"{len(batch)} images"
+                )
+            output[start : start + len(batch)] = vectors
+        self._raise_if_cancelled(cancellation_event)
+        return [vector for vector in output if vector is not None]
+
+    @staticmethod
+    def _raise_if_cancelled(cancellation_event: Event | None) -> None:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise EmbeddingCancelledError("embedding batch canceled")
+
+    def get_model_name(self) -> str:
+        return self._model_name
+
+    def get_model_id(self) -> str:
+        return self._model_id
+
+    def get_dimensions(self) -> int:
+        return self._dimensions
 
 
 def _object(value: Any, field_name: str) -> Mapping[str, Any]:
@@ -150,6 +299,61 @@ def create_local_ollama_embedder(
             supports_dimension_override=config.supports_dimension_override,
             extra_config=config.extra_config,
         ),
+        max_concurrency=config.max_concurrency,
+        pooler=pooler,
+    )
+
+
+def create_remote_openai_embedder(
+    config: EmbeddingConfig,
+    *,
+    runtime: ModelRuntime | None = None,
+    retry: RetryPolicy | None = None,
+    pooler=None,
+) -> ConcurrencyEmbedder:
+    """Build a remote OpenAI-compatible embedding stack from a model row."""
+    if config.source.lower() != "remote":
+        raise ValueError(f"unsupported embedder source: {config.source}")
+    runtime = runtime or ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider=config.provider,
+            model=config.model_name,
+            base_url=config.base_url,
+            api_key=config.api_key,
+            model_id=config.model_id,
+            extra=config.extra_config,
+            custom_headers=config.custom_headers,
+            override=config.spec,
+            truncate_prompt_tokens=config.truncate_prompt_tokens,
+        )
+    )
+    if resolved.protocol != EmbeddingAPI.OPENAI:
+        raise UnsupportedPythonEmbeddingProtocol(str(resolved.protocol))
+    try:
+        validate_url_for_ssrf(resolved.base_url)
+    except ValueError as exc:
+        raise ValueError(f"base URL SSRF check failed: {exc}") from exc
+
+    request_dimensions = config.dimensions if config.supports_dimension_override else 0
+    client = OpenAIEmbeddingsClient(
+        resolved.endpoint,
+        resolved.settings,
+        dimensions=request_dimensions,
+        retry=retry,
+        model_name=config.model_name,
+        reported_dimensions=config.dimensions,
+    )
+    adapter = _RemoteOpenAIEmbeddingAdapter(
+        client,
+        resolved.settings,
+        model_name=config.model_name,
+        model_id=config.model_id,
+        dimensions=config.dimensions,
+        model_accepts_images=resolved.accepts_images,
+    )
+    return ConcurrencyEmbedder(
+        adapter,
         max_concurrency=config.max_concurrency,
         pooler=pooler,
     )
