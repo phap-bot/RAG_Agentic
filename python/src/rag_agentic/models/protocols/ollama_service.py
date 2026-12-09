@@ -313,10 +313,23 @@ class OllamaService:
         *,
         stream: bool,
         timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield chat response objects and reject successful-looking EOF."""
-        self.start_service(timeout=timeout)
-        connection, response = self._open("POST", "/api/chat", request, timeout=timeout)
+        self.start_service(timeout=timeout, cancellation_event=cancellation_event)
+        connection, response = self._open(
+            "POST", "/api/chat", request, timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_close_on_cancellation,
+                args=(connection, cancellation_event, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
         completed = False
         try:
             if stream:
@@ -339,8 +352,11 @@ class OllamaService:
             if not completed:
                 raise EOFError("Ollama chat ended before done (unexpected EOF)")
         finally:
+            stop_watcher.set()
             response.close()
             connection.close()
+            if watcher is not None:
+                watcher.join()
 
     def embeddings(
         self,

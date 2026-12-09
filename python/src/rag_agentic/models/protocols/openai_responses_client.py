@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 import os
+from threading import Event
 from typing import Iterator
 
 from rag_agentic.models.api import (
@@ -94,11 +95,13 @@ class OpenAIResponsesClient:
         )
 
     def chat(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
         try:
             response, _, _ = self._send_with_fallback(
-                messages, options, stream=False, timeout=self.chat_timeout
+                messages, options, stream=False, timeout=self.chat_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create response: {exc}") from exc
@@ -118,11 +121,13 @@ class OpenAIResponsesClient:
             response.close()
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
         try:
             response, request_body, _ = self._send_with_fallback(
-                messages, options, stream=True, timeout=self.stream_timeout
+                messages, options, stream=True, timeout=self.stream_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create response stream: {exc}") from exc
@@ -151,10 +156,12 @@ class OpenAIResponsesClient:
         *,
         stream: bool,
         timeout: float,
+        cancellation_event: Event | None = None,
     ):
         try:
             response, body = self._send(
-                messages, options, stream=stream, timeout=timeout
+                messages, options, stream=stream, timeout=timeout,
+                cancellation_event=cancellation_event,
             )
             return response, body, messages
         except Exception as exc:
@@ -162,7 +169,8 @@ class OpenAIResponsesClient:
                 raise
             effective_messages = _strip_images(messages)
             response, body = self._send(
-                effective_messages, options, stream=stream, timeout=timeout
+                effective_messages, options, stream=stream, timeout=timeout,
+                cancellation_event=cancellation_event,
             )
             return response, body, effective_messages
 
@@ -173,6 +181,7 @@ class OpenAIResponsesClient:
         *,
         stream: bool,
         timeout: float,
+        cancellation_event: Event | None = None,
     ):
         body = self.build_request_body(messages, options, stream=stream)
         request = self.endpoint.new_request(
@@ -186,7 +195,13 @@ class OpenAIResponsesClient:
                 request.headers["session_id"] = affinity_id
                 request.headers["x-client-request-id"] = affinity_id
                 request.headers["x-session-affinity"] = affinity_id
-        return self.endpoint.do(request, timeout=timeout), body
+        if cancellation_event is None:
+            response = self.endpoint.do(request, timeout=timeout)
+        else:
+            response = self.endpoint.do(
+                request, timeout=timeout, cancellation_event=cancellation_event
+            )
+        return response, body
 
     def _options_with_session_key(self, options: Options | None) -> Options | None:
         if options is not None and options.prompt_cache_key:

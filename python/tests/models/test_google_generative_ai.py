@@ -241,7 +241,7 @@ def test_runtime_resolved_google_chat_factory_creates_google_client():
 
     client = resolved.create_client()
 
-    assert isinstance(client, GoogleGenerativeAIClient)
+    assert isinstance(client.inner, GoogleGenerativeAIClient)
     assert client.endpoint is resolved.endpoint
     assert client.reasoning
 

@@ -62,6 +62,23 @@ def test_runtime_resolves_gemini_chat_api_and_google_api_key_header():
     assert headers["x-goog-api-key"] == "secret"
 
 
+def test_chat_runtime_carries_model_concurrency_to_created_client():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="generic",
+            model="chat-model",
+            base_url="http://localhost/v1",
+            model_id="chat-42",
+            max_concurrency=3,
+        )
+    )
+
+    client = resolved.create_client()
+    assert resolved.max_concurrency == 3
+    assert client.get_model_id() == "chat-42"
+    assert client.max_concurrency == 3
+
+
 def test_gemini_chat_runtime_applies_catalog_and_row_compat_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(
@@ -329,7 +346,7 @@ def test_runtime_resolves_anthropic_model_alias_and_builds_authenticated_client(
     assert resolved.settings.default_max_tokens == 4096
     assert resolved.settings.thinking_mode == "budget"
     client = resolved.create_client()
-    assert isinstance(client, AnthropicMessagesClient)
+    assert isinstance(client.inner, AnthropicMessagesClient)
     assert client.endpoint is resolved.endpoint
 
 
@@ -481,7 +498,7 @@ def test_runtime_selects_openai_responses_for_first_party_host():
 
     assert resolved.protocol == API.OPENAI_RESPONSES
     client = resolved.create_client()
-    assert isinstance(client, OpenAIResponsesClient)
+    assert isinstance(client.inner, OpenAIResponsesClient)
     assert client.settings.supports_encrypted_reasoning
     assert client.settings.supports_reasoning_summary
 

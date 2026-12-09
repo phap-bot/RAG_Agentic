@@ -244,6 +244,7 @@ class ModelRef:
     custom_headers: Mapping[str, str] = field(default_factory=dict)
     override: Mapping[str, Any] | None = None
     truncate_prompt_tokens: int = 0
+    max_concurrency: int = 0
 
 
 @dataclass
@@ -256,6 +257,7 @@ class ResolvedChatModel:
     reasoning: bool
     thinking_levels: ThinkingLevelMap
     endpoint: Endpoint
+    max_concurrency: int = 0
     settings: AnthropicMessagesSettings | None = None
     request_settings: RequestSettings | None = None
     message_settings: MessageSettings | None = None
@@ -265,12 +267,13 @@ class ResolvedChatModel:
     google_settings: GoogleGenerativeAISettings | None = None
 
     def create_client(self):
+        client = None
         if self.protocol == API.ANTHROPIC_MESSAGES:
-            return create_chat_client(
+            client = create_chat_client(
                 self.protocol, self.endpoint, settings=self.settings
             )
-        if self.protocol == API.OPENAI_COMPLETIONS:
-            return create_chat_client(
+        elif self.protocol == API.OPENAI_COMPLETIONS:
+            client = create_chat_client(
                 self.protocol,
                 self.endpoint,
                 request_settings=self.request_settings,
@@ -280,23 +283,28 @@ class ResolvedChatModel:
                 thinking_levels=self.thinking_levels,
                 reasoning=self.reasoning,
             )
-        if self.protocol == API.OPENAI_RESPONSES:
-            return create_chat_client(
+        elif self.protocol == API.OPENAI_RESPONSES:
+            client = create_chat_client(
                 self.protocol,
                 self.endpoint,
                 settings=self.responses_settings,
                 thinking_levels=self.thinking_levels,
                 reasoning=self.reasoning,
             )
-        if self.protocol == API.GOOGLE_GENERATIVE_AI:
-            return create_chat_client(
+        elif self.protocol == API.GOOGLE_GENERATIVE_AI:
+            client = create_chat_client(
                 self.protocol,
                 self.endpoint,
                 settings=self.google_settings,
                 thinking_levels=self.thinking_levels,
                 reasoning=self.reasoning,
             )
-        return create_chat_client(self.protocol, self.endpoint)
+        else:
+            client = create_chat_client(self.protocol, self.endpoint)
+
+        from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
+
+        return ConcurrencyChatClient(client, self.max_concurrency)
 
 
 @dataclass
@@ -493,6 +501,7 @@ class ModelRuntime:
             reasoning=reasoning,
             thinking_levels=ThinkingLevelMap(levels),
             endpoint=endpoint,
+            max_concurrency=ref.max_concurrency,
             settings=settings,
             request_settings=request_settings,
             message_settings=message_settings,

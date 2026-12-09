@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from threading import Event
 from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -112,10 +113,14 @@ class GoogleGenerativeAIClient:
             image_resolver=self.image_resolver,
         )
 
-    def chat(self, messages: list[Message], options: Options | None = None) -> ChatResponse:
+    def chat(
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
+    ) -> ChatResponse:
         try:
             response, _ = self._send_with_fallback(
-                messages, options, stream=False, timeout=self.chat_timeout
+                messages, options, stream=False, timeout=self.chat_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create chat completion: {exc}") from exc
@@ -133,11 +138,13 @@ class GoogleGenerativeAIClient:
             response.close()
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
         try:
             response, request_body = self._send_with_fallback(
-                messages, options, stream=True, timeout=self.stream_timeout
+                messages, options, stream=True, timeout=self.stream_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create chat completion stream: {exc}") from exc
@@ -161,9 +168,13 @@ class GoogleGenerativeAIClient:
             response.close()
             dumper.close()
 
-    def _send_with_fallback(self, messages, options, *, stream: bool, timeout: float):
+    def _send_with_fallback(
+        self, messages, options, *, stream: bool, timeout: float,
+        cancellation_event: Event | None = None,
+    ):
         try:
-            response, body = self._send(messages, options, stream=stream, timeout=timeout)
+            response, body = self._send(messages, options, stream=stream, timeout=timeout,
+                                        cancellation_event=cancellation_event)
             return response, body
         except Exception as exc:
             if not _multimodal_not_supported(exc):
@@ -172,9 +183,17 @@ class GoogleGenerativeAIClient:
                 "[LLM Request] Model %s does not support multimodal, retrying without images",
                 self.endpoint.model,
             )
-            return self._send(_strip_images(messages), options, stream=stream, timeout=timeout)
+            return self._send(_strip_images(messages), options, stream=stream, timeout=timeout,
+                              cancellation_event=cancellation_event)
 
-    def _send(self, messages, options, *, stream: bool, timeout: float):
+    def _send(self, messages, options, *, stream: bool, timeout: float,
+              cancellation_event: Event | None = None):
         body = self.build_request_body(messages, options)
         request = self.endpoint.new_request(self.request_url(stream=stream), body, stream=stream)
-        return self.endpoint.do(request, timeout=timeout), body
+        if cancellation_event is None:
+            response = self.endpoint.do(request, timeout=timeout)
+        else:
+            response = self.endpoint.do(
+                request, timeout=timeout, cancellation_event=cancellation_event
+            )
+        return response, body

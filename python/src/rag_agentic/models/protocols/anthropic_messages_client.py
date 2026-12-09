@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 import os
+from threading import Event
 from typing import Iterator
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -99,11 +100,13 @@ class AnthropicMessagesClient:
         )
 
     def chat(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
         try:
             response, _, _ = self._send_with_fallback(
-                messages, options, stream=False, timeout=self.chat_timeout
+                messages, options, stream=False, timeout=self.chat_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create Anthropic Messages request: {exc}") from exc
@@ -131,11 +134,13 @@ class AnthropicMessagesClient:
             response.close()
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
         try:
             response, request_body, _ = self._send_with_fallback(
-                messages, options, stream=True, timeout=self.stream_timeout
+                messages, options, stream=True, timeout=self.stream_timeout,
+                cancellation_event=cancellation_event,
             )
         except Exception as exc:
             raise RuntimeError(f"create Anthropic Messages stream: {exc}") from exc
@@ -164,10 +169,12 @@ class AnthropicMessagesClient:
         *,
         stream: bool,
         timeout: float,
+        cancellation_event: Event | None = None,
     ):
         try:
             response, body = self._send(
-                messages, options, stream=stream, timeout=timeout
+                messages, options, stream=stream, timeout=timeout,
+                cancellation_event=cancellation_event,
             )
             return response, body, messages
         except Exception as exc:
@@ -179,7 +186,8 @@ class AnthropicMessagesClient:
             )
             effective_messages = _strip_images(messages)
             response, body = self._send(
-                effective_messages, options, stream=stream, timeout=timeout
+                effective_messages, options, stream=stream, timeout=timeout,
+                cancellation_event=cancellation_event,
             )
             return response, body, effective_messages
 
@@ -190,6 +198,7 @@ class AnthropicMessagesClient:
         *,
         stream: bool,
         timeout: float,
+        cancellation_event: Event | None = None,
     ):
         body = self.build_request_body(messages, options, stream=stream)
         request = self.endpoint.new_request(self.resolve_url(), body, stream=stream)
@@ -203,7 +212,13 @@ class AnthropicMessagesClient:
         )
         if beta:
             _set_header(request.headers, "anthropic-beta", beta)
-        return self.endpoint.do(request, timeout=timeout), body
+        if cancellation_event is None:
+            response = self.endpoint.do(request, timeout=timeout)
+        else:
+            response = self.endpoint.do(
+                request, timeout=timeout, cancellation_event=cancellation_event
+            )
+        return response, body
 
 
 def _header_value(headers: dict[str, str], name: str) -> str:

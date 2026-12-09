@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
-import json
+from threading import Event
 from typing import Iterator
 
 from rag_agentic.models.api import (
@@ -77,15 +78,29 @@ class OllamaChatClient:
         )
 
     def chat(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
         try:
-            self.service.ensure_model_available(self.endpoint.model)
+            if cancellation_event is None:
+                self.service.ensure_model_available(self.endpoint.model)
+            else:
+                self.service.ensure_model_available(
+                    self.endpoint.model, cancellation_event=cancellation_event
+                )
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc
         request = self.build_chat_request(messages, options)
         try:
-            chunks = self.service.chat(request, stream=False, timeout=self.chat_timeout)
+            if cancellation_event is None:
+                chunks = self.service.chat(
+                    request, stream=False, timeout=self.chat_timeout
+                )
+            else:
+                chunks = self.service.chat(
+                    request, stream=False, timeout=self.chat_timeout,
+                    cancellation_event=cancellation_event,
+                )
             response: ChatResponse | None = None
             for chunk in chunks:
                 response = parse_chat_response(chunk)
@@ -97,22 +112,37 @@ class OllamaChatClient:
         return response
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
         try:
-            self.service.ensure_model_available(self.endpoint.model)
+            if cancellation_event is None:
+                self.service.ensure_model_available(self.endpoint.model)
+            else:
+                self.service.ensure_model_available(
+                    self.endpoint.model, cancellation_event=cancellation_event
+                )
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc
         request = self.build_chat_request(messages, options, stream=True)
-        return self._stream(request)
+        return self._stream(request, cancellation_event=cancellation_event)
 
-    def _stream(self, request: dict) -> Iterator[StreamResponse]:
+    def _stream(
+        self, request: dict, *, cancellation_event: Event | None = None
+    ) -> Iterator[StreamResponse]:
         thinking_active = False
         tool_calls = []
         try:
-            for raw in self.service.chat(
-                request, stream=True, timeout=self.stream_timeout
-            ):
+            if cancellation_event is None:
+                chunks = self.service.chat(
+                    request, stream=True, timeout=self.stream_timeout
+                )
+            else:
+                chunks = self.service.chat(
+                    request, stream=True, timeout=self.stream_timeout,
+                    cancellation_event=cancellation_event,
+                )
+            for raw in chunks:
                 raw = validate_chat_chunk(raw)
                 message = raw.get("message") or {}
                 if not isinstance(message, dict):

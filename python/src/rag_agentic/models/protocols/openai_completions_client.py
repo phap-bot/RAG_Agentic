@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 import os
+from threading import Event
 from typing import Iterable, Iterator
 
 from rag_agentic.models.api import (
@@ -98,15 +99,20 @@ class OpenAICompletionsClient:
             session_id=self.session_id,
         )
 
-    def chat(self, messages: list[Message], options: Options | None = None) -> ChatResponse:
+    def chat(
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
+    ) -> ChatResponse:
         try:
-            response = self._send(messages, options, stream=False, timeout=self.chat_timeout)
+            response = self._send(messages, options, stream=False, timeout=self.chat_timeout,
+                                  cancellation_event=cancellation_event)
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion: {exc}") from exc
             try:
                 response = self._send(
-                    _strip_images(messages), options, stream=False, timeout=self.chat_timeout
+                    _strip_images(messages), options, stream=False, timeout=self.chat_timeout,
+                    cancellation_event=cancellation_event,
                 )
             except Exception as retry_error:
                 raise RuntimeError(f"create chat completion: {retry_error}") from retry_error
@@ -124,9 +130,12 @@ class OpenAICompletionsClient:
             response.close()
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None
+        self, messages: list[Message], options: Options | None = None,
+        *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
-        response, effective_messages = self._send_stream_with_fallback(messages, options)
+        response, effective_messages = self._send_stream_with_fallback(
+            messages, options, cancellation_event=cancellation_event
+        )
         request_body = self.build_request_body(effective_messages, options, stream=True)
         dumper = StreamPacketDumper(self.endpoint.model, request_body)
         if dumper.path is not None:
@@ -147,22 +156,28 @@ class OpenAICompletionsClient:
             response.close()
             dumper.close()
 
-    def _send_stream_with_fallback(self, messages: list[Message], options: Options | None):
+    def _send_stream_with_fallback(
+        self, messages: list[Message], options: Options | None,
+        *, cancellation_event: Event | None = None,
+    ):
         try:
-            return self._send(messages, options, stream=True, timeout=self.stream_timeout), messages
+            return self._send(messages, options, stream=True, timeout=self.stream_timeout,
+                              cancellation_event=cancellation_event), messages
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion stream: {exc}") from exc
             try:
                 effective_messages = _strip_images(messages)
                 return (
-                    self._send(effective_messages, options, stream=True, timeout=self.stream_timeout),
+                    self._send(effective_messages, options, stream=True, timeout=self.stream_timeout,
+                               cancellation_event=cancellation_event),
                     effective_messages,
                 )
             except Exception as retry_error:
                 raise RuntimeError(f"create chat completion stream: {retry_error}") from retry_error
 
-    def _send(self, messages: list[Message], options: Options | None, *, stream: bool, timeout: float):
+    def _send(self, messages: list[Message], options: Options | None, *, stream: bool,
+              timeout: float, cancellation_event: Event | None = None):
         effective_options = self._options_with_session_key(options)
         body = build_request_body(
             messages,
@@ -185,7 +200,11 @@ class OpenAICompletionsClient:
                 request.headers["session_id"] = affinity_id
                 request.headers["x-client-request-id"] = affinity_id
                 request.headers["x-session-affinity"] = affinity_id
-        return self.endpoint.do(request, timeout=timeout)
+        if cancellation_event is None:
+            return self.endpoint.do(request, timeout=timeout)
+        return self.endpoint.do(
+            request, timeout=timeout, cancellation_event=cancellation_event
+        )
 
     def _options_with_session_key(self, options: Options | None) -> Options | None:
         if options is not None and options.prompt_cache_key:

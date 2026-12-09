@@ -3,9 +3,9 @@ import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
-from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
+from rag_agentic.models.api import ImageURL, Message, MessageContentPart
 from rag_agentic.models.endpoint import Endpoint, bearer_auth
 from rag_agentic.models.protocols.openai_completions import RequestSettings
 from rag_agentic.models.protocols.openai_completions_client import OpenAICompletionsClient
@@ -67,6 +67,24 @@ def test_chat_sends_body_auth_and_session_cache_affinity(caplog):
         assert "[LLM Usage] model=wire-model" in caplog.text
     finally:
         api.close()
+
+
+def test_chat_passes_cancellation_event_to_http_transport():
+    client = OpenAICompletionsClient(Endpoint(base_url="http://localhost/v1", model="m"))
+    cancellation = Event()
+    seen = {}
+    client.endpoint.new_request = lambda *_args, **_kwargs: object()
+
+    def do(_request, *, timeout=None, cancellation_event=None):
+        seen["timeout"] = timeout
+        seen["cancellation_event"] = cancellation_event
+        return BytesIO(
+            b'{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+        )
+
+    client.endpoint.do = do
+    assert client.chat([], cancellation_event=cancellation).content == "ok"
+    assert seen["cancellation_event"] is cancellation
 
 
 def test_chat_retries_once_without_images_when_provider_rejects_multimodal():
