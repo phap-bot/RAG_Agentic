@@ -92,18 +92,20 @@ class Endpoint:
             headers["X-Conversation-ID"] = session_id
         return PreparedRequest("POST", url, headers, data)
 
-    def do(self, request: PreparedRequest) -> HTTPResponse:
+    def do(self, request: PreparedRequest, *, timeout: float | None = None) -> HTTPResponse:
         client = self.client or SSRFHTTPClient(HTTPClientConfig(timeout=30))
         try:
-            return client.request(request.method, request.url, headers=request.headers, body=request.body)
+            return client.request(
+                request.method, request.url, headers=request.headers, body=request.body, timeout=timeout
+            )
         except HTTPError:
             raise
         except OSError as exc:
             raise TransportError("send request", exc) from exc
 
-    def post_json(self, url_or_path: str, body: Any) -> HTTPResponse:
+    def post_json(self, url_or_path: str, body: Any, *, timeout: float | None = None) -> HTTPResponse:
         url = url_or_path if "://" in url_or_path else self.resolve(url_or_path)
-        return self.do(self.new_request(url, body, stream=False))
+        return self.do(self.new_request(url, body, stream=False), timeout=timeout)
 
 
 def bearer_auth(api_key: str) -> AuthFunc:

@@ -56,15 +56,24 @@ class SSRFHTTPClient:
         self.config = config or HTTPClientConfig()
         self.ssl_context = ssl_context or ssl.create_default_context()
 
-    def request(self, method: str, url: str, *, headers=None, body: bytes | None = None) -> HTTPResponse:
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers=None,
+        body: bytes | None = None,
+        timeout: float | None = None,
+    ) -> HTTPResponse:
         method = method.upper()
+        timeout = self.config.timeout if timeout is None else timeout
         current_url = url
         current_headers = dict(headers or {})
         initial_url, initial_method, initial_body = url, method, body
 
         for redirect_count in range(self.config.max_redirects + 1):
             security.validate_url_for_ssrf(current_url)
-            response = self._request_once(method, current_url, current_headers, body)
+            response = self._request_once(method, current_url, current_headers, body, timeout)
             location = response.getheader("Location")
             if response.status not in (301, 302, 303, 307, 308) or not location:
                 if response.status < 200 or response.status >= 300:
@@ -97,7 +106,9 @@ class SSRFHTTPClient:
 
         raise AssertionError("redirect loop exited without returning or raising")
 
-    def _request_once(self, method: str, url: str, headers: dict[str, str], body: bytes | None):
+    def _request_once(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+    ):
         parsed = urlsplit(url)
         host = parsed.hostname
         if not host:
@@ -119,9 +130,9 @@ class SSRFHTTPClient:
             if parsed.query and not secure:
                 path += "?" + parsed.query
 
-        connection = http.client.HTTPConnection(connection_host, connection_port, timeout=self.config.timeout)
+        connection = http.client.HTTPConnection(connection_host, connection_port, timeout=timeout)
         try:
-            connection.sock = security.dial_safe_socket(connection_host, connection_port, timeout=self.config.timeout)
+            connection.sock = security.dial_safe_socket(connection_host, connection_port, timeout=timeout)
             if proxy is not None and secure:
                 connection.set_tunnel(host, port)
                 connection._tunnel()
