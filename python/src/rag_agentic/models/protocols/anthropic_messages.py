@@ -1,22 +1,28 @@
 """Anthropic Messages request mapping ported from WeKnora's Go adapter.
 
-This module owns only provider wire conversion. HTTP lifecycle and response
-decoding are migrated separately so the request contract can be parity tested.
+This module owns Anthropic wire conversion, response decoding, and SSE assembly.
+The HTTP request lifecycle stays in a focused client adapter.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import base64
+import binascii
 import json
-from typing import Any, Mapping
+from io import BytesIO
+from typing import Any, BinaryIO, Callable, Iterator, Mapping
 from urllib.parse import urlparse
 
 from rag_agentic.models.api import (
     API,
+    ChatResponse,
+    FunctionCall,
+    LLMToolCall,
     Message,
     Options,
     StorageImageReader,
+    TokenUsage,
     ThinkingLevelMap,
     cache_control_for,
     merge_extra_body,
@@ -25,6 +31,16 @@ from rag_agentic.models.api import (
     resolve_image_url_for_llm,
     reasoning_effort_graded,
     signature_for,
+    tag_signature,
+)
+from rag_agentic.models.sse import SSEReader
+from rag_agentic.models.stream import (
+    Delta,
+    FinishReasonIncomplete,
+    ResponseType,
+    StreamAssembler,
+    StreamResponse,
+    ToolCallDelta,
 )
 
 
@@ -426,7 +442,7 @@ def _image_source(
         data = reference[separator + len(";base64,") :]
         try:
             base64.b64decode(data, validate=True)
-        except (ValueError, base64.binascii.Error):
+        except (ValueError, binascii.Error):
             return None
         return {"type": "base64", "media_type": media_type, "data": data}
     parsed = urlparse(reference)
@@ -446,3 +462,453 @@ def _parse_json(value: str | bytes | bytearray) -> Any:
         raise ValueError(f"invalid JSON constant: {constant}")
 
     return json.loads(value, parse_constant=reject_constant)
+
+
+def _usage_from(raw: Any, settings: AnthropicMessagesSettings) -> TokenUsage:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("usage must be an object")
+    read = _nonnegative_int(raw.get("cache_read_input_tokens"))
+    written = _nonnegative_int(raw.get("cache_creation_input_tokens"))
+    input_tokens = _nonnegative_int(raw.get("input_tokens", 0))
+    output_tokens = _nonnegative_int(raw.get("output_tokens", 0))
+    prompt = input_tokens + read + written
+    usage = TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=output_tokens,
+        total_tokens=prompt + output_tokens,
+    )
+    reported = (
+        raw.get("cache_read_input_tokens") is not None
+        or raw.get("cache_creation_input_tokens") is not None
+    )
+    if not reported and not settings.prompt_cache_accounting:
+        usage.mark_prompt_cache_unsupported()
+    else:
+        usage.set_prompt_cache_usage(read, written, max(0, prompt - read), reported)
+    return usage
+
+
+def _nonnegative_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("usage token counts must be integers")
+    return max(0, value)
+
+
+def parse_response(
+    raw: bytes | bytearray | str | Mapping[str, Any],
+    *,
+    settings: AnthropicMessagesSettings | None = None,
+) -> ChatResponse:
+    """Decode a non-stream Messages API response into neutral chat data."""
+    settings = settings or AnthropicMessagesSettings()
+    try:
+        response = raw if isinstance(raw, Mapping) else _parse_json(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"decode response: {exc}") from exc
+    if not isinstance(response, Mapping):
+        raise ValueError("decode response: expected an object")
+    error = response.get("error")
+    if error is not None:
+        if not isinstance(error, Mapping):
+            raise ValueError("decode response: error must be an object")
+        if error.get("message"):
+            raise ValueError(f"API error: {error['message']}")
+
+    try:
+        usage = _usage_from(response.get("usage", {}), settings)
+    except ValueError as exc:
+        raise ValueError(f"decode response: {exc}") from exc
+    result = ChatResponse(usage=usage)
+    texts: list[str] = []
+    thoughts: list[str] = []
+    thinking_blocks: list[dict[str, str]] = []
+    content = response.get("content", [])
+    if content is None:
+        content = []
+    if not isinstance(content, list):
+        raise ValueError("decode response: content must be an array")
+    for block in content:
+        if not isinstance(block, Mapping):
+            raise ValueError("decode response: content block must be an object")
+        kind = block.get("type", "")
+        if kind == "text":
+            text = block.get("text", "")
+            if not isinstance(text, str):
+                raise ValueError("decode response: text block text must be a string")
+            if text:
+                texts.append(text)
+        elif kind == "thinking":
+            thinking = block.get("thinking", "")
+            signature = block.get("signature", "")
+            if not isinstance(thinking, str) or not isinstance(signature, str):
+                raise ValueError("decode response: thinking fields must be strings")
+            thoughts.append(thinking)
+            stored_block = {"type": "thinking"}
+            if thinking:
+                stored_block["thinking"] = thinking
+            if signature:
+                stored_block["signature"] = signature
+            thinking_blocks.append(stored_block)
+            if signature:
+                result.reasoning_signature = tag_signature(
+                    API.ANTHROPIC_MESSAGES, signature
+                )
+        elif kind == "redacted_thinking":
+            data = block.get("data", "")
+            if not isinstance(data, str):
+                raise ValueError(
+                    "decode response: redacted thinking data must be a string"
+                )
+            stored_block = {"type": "redacted_thinking"}
+            if data:
+                stored_block["data"] = data
+            thinking_blocks.append(stored_block)
+        elif kind == "tool_use":
+            if "input" not in block:
+                arguments_json = "{}"
+            else:
+                arguments = block["input"]
+                arguments_json = json.dumps(
+                    arguments, ensure_ascii=False, separators=(",", ":")
+                )
+            result.tool_calls.append(
+                LLMToolCall(
+                    id=_string_field(block, "id"),
+                    type="function",
+                    function=FunctionCall(
+                        name=_string_field(block, "name"), arguments=arguments_json
+                    ),
+                )
+            )
+    result.content = "".join(texts)
+    result.reasoning_content = "".join(thoughts)
+    if thinking_blocks:
+        result.reasoning_metadata = {METADATA_THINKING_BLOCKS: thinking_blocks}
+    result.finish_reason = map_stop_reason(
+        _string_field(response, "stop_reason"), len(result.tool_calls), incomplete=False
+    )
+    return result
+
+
+def _string_field(data: Mapping[str, Any], name: str) -> str:
+    value = data.get(name, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"decode response: {name} must be a string")
+    return value
+
+
+def map_stop_reason(reason: str, tool_count: int, incomplete: bool) -> str:
+    if incomplete or not reason:
+        return FinishReasonIncomplete
+    if reason in ("max_tokens", "model_context_window_exceeded"):
+        return "length"
+    if reason == "tool_use" or (tool_count > 0 and reason == "end_turn"):
+        return "tool_calls"
+    if reason == "refusal":
+        return "content_filter"
+    return reason
+
+
+@dataclass
+class _StreamTool:
+    call: LLMToolCall
+    initial: str = "{}"
+    partial_json: list[str] = field(default_factory=list)
+    closed: bool = False
+
+
+@dataclass
+class _AnthropicStreamState:
+    tools: dict[int, _StreamTool] = field(default_factory=dict)
+    tool_order: list[int] = field(default_factory=list)
+    thinking: dict[int, dict[str, str]] = field(default_factory=dict)
+    thinking_order: list[int] = field(default_factory=list)
+    signature: str = ""
+    stop: str = ""
+    usage: TokenUsage | None = None
+
+    def tool_index(self, content_index: int) -> int:
+        if content_index not in self.tool_order:
+            self.tool_order.append(content_index)
+        return self.tool_order.index(content_index)
+
+    def thinking_block(
+        self, content_index: int, kind: str = "thinking"
+    ) -> dict[str, str]:
+        if content_index not in self.thinking:
+            self.thinking[content_index] = {
+                "type": kind,
+                "thinking": "",
+                "signature": "",
+                "data": "",
+            }
+            self.thinking_order.append(content_index)
+        return self.thinking[content_index]
+
+    def calls(self) -> list[LLMToolCall]:
+        calls = []
+        for content_index in sorted(self.tools):
+            tool = self.tools[content_index]
+            if not tool.closed:
+                continue
+            arguments = "".join(tool.partial_json) or tool.initial
+            calls.append(
+                LLMToolCall(
+                    id=tool.call.id,
+                    type=tool.call.type,
+                    function=FunctionCall(
+                        name=tool.call.function.name, arguments=arguments
+                    ),
+                    provider_metadata=tool.call.provider_metadata,
+                )
+            )
+        return calls
+
+    def incomplete(self) -> bool:
+        return any(not tool.closed for tool in self.tools.values())
+
+    def thinking_metadata(self) -> list[dict[str, str]]:
+        blocks = []
+        for content_index in self.thinking_order:
+            block = self.thinking[content_index]
+            if block["type"] == "thinking":
+                stored_block = {"type": "thinking"}
+                stored_block.update(
+                    {key: block[key] for key in ("thinking", "signature") if block[key]}
+                )
+                blocks.append(stored_block)
+            elif block["type"] == "redacted_thinking":
+                stored_block = {"type": "redacted_thinking"}
+                if block["data"]:
+                    stored_block["data"] = block["data"]
+                blocks.append(stored_block)
+        return blocks
+
+
+def process_stream(
+    body: BinaryIO | bytes | bytearray | str,
+    *,
+    model: str = "",
+    settings: AnthropicMessagesSettings | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    on_packet: Callable[[bytes], None] | None = None,
+    on_usage: Callable[[TokenUsage | None], None] | None = None,
+) -> Iterator[StreamResponse]:
+    """Consume Anthropic SSE events and yield neutral assembled responses."""
+    settings = settings or AnthropicMessagesSettings()
+    if isinstance(body, str):
+        reader_body = BytesIO(body.encode("utf-8"))
+    elif isinstance(body, (bytes, bytearray)):
+        reader_body = BytesIO(bytes(body))
+    else:
+        reader_body = body
+    assembler = StreamAssembler(model, is_cancelled=is_cancelled)
+    reader = SSEReader(reader_body)
+    state = _AnthropicStreamState()
+
+    def finish() -> Iterator[StreamResponse]:
+        calls = state.calls()
+        assembler.replace_tool_calls(calls)
+        assembler.reasoning_signature = tag_signature(
+            API.ANTHROPIC_MESSAGES, state.signature
+        )
+        metadata = state.thinking_metadata()
+        if metadata:
+            assembler.reasoning_metadata = {METADATA_THINKING_BLOCKS: metadata}
+        if state.usage is not None:
+            assembler.set_usage(state.usage)
+        reason = map_stop_reason(state.stop, len(calls), state.incomplete())
+        yield from assembler.process(Delta(finish_reason=reason))
+        if not assembler.aborted and on_usage is not None:
+            on_usage(state.usage)
+        yield from assembler.end()
+
+    while not assembler.aborted:
+        try:
+            event = reader.read_event()
+        except EOFError:
+            yield from finish()
+            return
+        except Exception as exc:
+            yield from assembler.fail(exc)
+            return
+        if event.done:
+            yield from finish()
+            return
+        if not event.data:
+            continue
+        if on_packet is not None:
+            on_packet(event.data)
+        try:
+            decoded = json.loads(event.data)
+            if not isinstance(decoded, dict):
+                raise ValueError("expected an object")
+            raw_error = decoded.get("error")
+            if raw_error is not None:
+                if not isinstance(raw_error, dict):
+                    raise ValueError("error must be an object or null")
+                if raw_error.get("message"):
+                    yield from assembler.fail(
+                        ValueError(f"API stream error: {raw_error['message']}")
+                    )
+                    return
+            delta = _consume_stream_event(state, decoded, settings)
+            if delta.content or delta.reasoning or delta.tool_calls:
+                yield from assembler.process(delta)
+            if decoded.get("type") == "message_stop":
+                yield from finish()
+                return
+        except Exception as exc:
+            message = str(exc)
+            if not message.startswith("decode SSE response:"):
+                message = f"decode SSE response: {message}"
+            yield from assembler.fail(ValueError(message))
+            return
+
+
+def collect_stream(
+    body: BinaryIO | bytes | bytearray | str,
+    *,
+    model: str = "",
+    settings: AnthropicMessagesSettings | None = None,
+) -> ChatResponse:
+    """Fold a stream into one response when a proxy ignores stream=false."""
+    result = ChatResponse()
+    content: list[str] = []
+    reasoning: list[str] = []
+    for event in process_stream(body, model=model, settings=settings):
+        if event.response_type == ResponseType.ERROR:
+            raise ValueError(event.content)
+        if event.response_type == ResponseType.THINKING:
+            reasoning.append(event.content)
+        elif event.response_type == ResponseType.ANSWER:
+            content.append(event.content)
+            if event.tool_calls is not None:
+                result.tool_calls = event.tool_calls
+            if event.usage is not None:
+                result.usage = event.usage
+            if event.finish_reason:
+                result.finish_reason = event.finish_reason
+            if event.data:
+                signature = event.data.get("reasoning_signature")
+                metadata = event.data.get("reasoning_metadata")
+                if isinstance(signature, str):
+                    result.reasoning_signature = signature
+                if isinstance(metadata, Mapping):
+                    result.reasoning_metadata = metadata
+    result.content = "".join(content)
+    result.reasoning_content = "".join(reasoning)
+    return result
+
+
+def _consume_stream_event(
+    state: _AnthropicStreamState,
+    event: Mapping[str, Any],
+    settings: AnthropicMessagesSettings,
+) -> Delta:
+    delta = Delta()
+    event_type = event.get("type", "")
+    index = event.get("index", 0)
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError("event index must be an integer")
+
+    if event_type == "message_start":
+        message = event.get("message")
+        if isinstance(message, dict):
+            state.usage = _usage_from(message.get("usage", {}), settings)
+    elif event_type == "content_block_start":
+        block = event.get("content_block")
+        if isinstance(block, dict):
+            kind = block.get("type", "")
+            if kind == "tool_use":
+                initial_value = block.get("input")
+                initial = (
+                    "{}"
+                    if initial_value is None
+                    else json.dumps(
+                        initial_value, ensure_ascii=False, separators=(",", ":")
+                    )
+                )
+                state.tools[index] = _StreamTool(
+                    call=LLMToolCall(
+                        id=_string_field(block, "id"),
+                        type="function",
+                        function=FunctionCall(name=_string_field(block, "name")),
+                    ),
+                    initial=initial,
+                )
+                delta.tool_calls.append(
+                    ToolCallDelta(
+                        index=state.tool_index(index),
+                        id=state.tools[index].call.id,
+                        type="function",
+                        name=state.tools[index].call.function.name,
+                    )
+                )
+            elif kind == "redacted_thinking":
+                state.thinking_block(index, kind)["data"] = _string_field(block, "data")
+            elif kind == "thinking":
+                thinking = _string_field(block, "thinking")
+                state.thinking_block(index)["thinking"] += thinking
+                delta.reasoning = thinking
+            elif kind == "text":
+                delta.content = _string_field(block, "text")
+    elif event_type == "content_block_delta":
+        raw_delta = event.get("delta")
+        if not isinstance(raw_delta, dict):
+            return delta
+        kind = raw_delta.get("type", "")
+        if kind == "text_delta":
+            delta.content = _string_field(raw_delta, "text")
+        elif kind == "thinking_delta":
+            delta.reasoning = _string_field(raw_delta, "thinking")
+            state.thinking_block(index)["thinking"] += delta.reasoning
+        elif kind == "signature_delta":
+            block = state.thinking_block(index)
+            block["signature"] += _string_field(raw_delta, "signature")
+            state.signature = block["signature"]
+        elif kind == "input_json_delta":
+            tool = state.tools.get(index)
+            if tool is not None:
+                partial = _string_field(raw_delta, "partial_json")
+                tool.partial_json.append(partial)
+                delta.tool_calls.append(
+                    ToolCallDelta(index=state.tool_index(index), arguments=partial)
+                )
+    elif event_type == "content_block_stop":
+        tool = state.tools.get(index)
+        if tool is not None:
+            tool.closed = True
+            if not tool.partial_json:
+                delta.tool_calls.append(
+                    ToolCallDelta(index=state.tool_index(index), arguments=tool.initial)
+                )
+    elif event_type == "message_delta":
+        raw_delta = event.get("delta")
+        if isinstance(raw_delta, dict) and raw_delta.get("stop_reason"):
+            state.stop = _string_field(raw_delta, "stop_reason")
+        if isinstance(event.get("usage"), dict):
+            usage = _usage_from(event["usage"], settings)
+            if state.usage is not None:
+                usage.prompt_tokens = max(
+                    usage.prompt_tokens, state.usage.prompt_tokens
+                )
+                usage.set_prompt_cache_usage(
+                    max(usage.cache_read_tokens, state.usage.cache_read_tokens),
+                    max(usage.cache_write_tokens, state.usage.cache_write_tokens),
+                    max(
+                        0,
+                        usage.prompt_tokens
+                        - max(usage.cache_read_tokens, state.usage.cache_read_tokens),
+                    ),
+                    usage.cache_reported or state.usage.cache_reported,
+                )
+                usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+            state.usage = usage
+    return delta
