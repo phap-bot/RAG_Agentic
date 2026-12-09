@@ -321,3 +321,75 @@ def test_volcengine_factory_requires_access_key_and_secret(monkeypatch):
                 api_key="AKLT-test",
             )
         )
+
+
+def test_lkeap_catalog_and_factory_use_tc3_rerank_protocol(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(ModelRef(provider="lkeap", model="lke-reranker-base"))
+
+    assert resolved.protocol == "tencent-lkeap-rerank"
+    assert resolved.base_url == "https://lkeap.tencentcloudapi.com"
+    assert resolved.endpoint.url == resolved.base_url
+    assert resolved.endpoint.auth is None
+    assert resolved.settings.max_documents == 60
+    assert resolved.settings.max_request_chars == 2000
+    assert resolved.settings.max_concurrency == 1
+    assert resolved.settings.request_timeout_seconds == 60
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="lkeap",
+            model_name="lke-reranker-base",
+            api_key="AKID-test",
+            app_secret="secret-test",
+            extra_config={"region": "ap-beijing"},
+        ),
+        runtime=runtime,
+    )
+    assert reranker.inner.endpoint.auth is not None
+    assert reranker.inner.endpoint.auth.region == "ap-beijing"
+    assert reranker.inner.endpoint.model == "lke-reranker-base"
+
+
+def test_lkeap_factory_reads_legacy_secret_and_requires_credentials(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="lkeap",
+            model_name="lke-reranker-base",
+            api_key="AKID-test",
+            extra_config={"secret_key": "legacy-secret"},
+        )
+    )
+    assert reranker.inner.endpoint.auth is not None
+
+    with pytest.raises(ValueError, match="secret_id and secret_key are required"):
+        create_remote_reranker(
+            RerankConfig(
+                source="remote",
+                provider="lkeap",
+                model_name="lke-reranker-base",
+                api_key="AKID-test",
+            )
+        )
+
+
+def test_lkeap_url_detection_uses_tc3_endpoint_without_generic_headers():
+    resolved = ModelRuntime().resolve_rerank(
+        ModelRef(
+            model="lke-reranker-base",
+            base_url="https://lkeap.tencentcloudapi.com",
+            custom_headers={"X-TC-Action": "WrongAction"},
+        )
+    )
+
+    assert resolved.provider == "lkeap"
+    assert resolved.protocol == "tencent-lkeap-rerank"
+    assert resolved.endpoint.headers == {}

@@ -50,6 +50,7 @@ NVIDIA_RERANK_BASE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/rerankin
 VOLCENGINE_RERANK_BASE_URL = (
     "https://api-knowledgebase.mlp.cn-beijing.volces.com"
 )
+LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -644,6 +645,15 @@ class ModelRuntime:
                 requested_provider = "nvidia"
             elif "volces.com" in host or "volcengine" in host:
                 requested_provider = "volcengine"
+            elif any(
+                pattern in host
+                for pattern in (
+                    "lkeap.cloud.tencent.com",
+                    "api.lkeap",
+                    "lkeap.tencentcloudapi.com",
+                )
+            ):
+                requested_provider = "lkeap"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -653,6 +663,7 @@ class ModelRuntime:
             "nvidia",
             "huggingface_tei",
             "volcengine",
+            "lkeap",
         )
         if (
             requested_provider not in supported_providers
@@ -675,6 +686,8 @@ class ModelRuntime:
                 raise ValueError("base URL is required for huggingface_tei provider")
             elif provider == "volcengine":
                 base_url = VOLCENGINE_RERANK_BASE_URL
+            elif provider == "lkeap":
+                base_url = LKEAP_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -698,9 +711,14 @@ class ModelRuntime:
                 if provider == "huggingface_tei"
                 else 200
                 if provider == "volcengine"
+                else 60
+                if provider == "lkeap"
                 else 0
             ),
-            max_concurrency=4 if provider == "volcengine" else 0,
+            max_request_chars=2000 if provider == "lkeap" else 0,
+            max_concurrency=(
+                1 if provider == "lkeap" else 4 if provider == "volcengine" else 0
+            ),
             request_timeout_seconds=30 if provider == "volcengine" else 60,
             score_scale="logit" if provider == "nvidia" else "probability",
             truncate="END" if provider == "nvidia" else "",
@@ -773,16 +791,18 @@ class ModelRuntime:
             raise ValueError("rerank model input must be an array of strings")
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         endpoint = Endpoint(
-            base_url="" if provider in ("aliyun", "nvidia") else base_url,
-            url=base_url if provider in ("aliyun", "nvidia") else "",
+            base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
+            url=base_url if provider in ("aliyun", "nvidia", "lkeap") else "",
             model=remote_model,
             model_id=ref.model_id,
             auth=(
                 bearer_auth(ref.api_key)
-                if ref.api_key and provider != "volcengine"
+                if ref.api_key and provider not in ("volcengine", "lkeap")
                 else None
             ),
-            headers=dict(ref.custom_headers),
+            headers=(
+                {} if provider == "lkeap" else dict(ref.custom_headers)
+            ),
         )
         return ResolvedRerankModel(
             provider=provider,
@@ -795,6 +815,8 @@ class ModelRuntime:
                 if provider == "huggingface_tei"
                 else "volcengine-knowledge-rerank"
                 if provider == "volcengine"
+                else "tencent-lkeap-rerank"
+                if provider == "lkeap"
                 else "cohere-rerank"
             ),
             base_url=base_url,

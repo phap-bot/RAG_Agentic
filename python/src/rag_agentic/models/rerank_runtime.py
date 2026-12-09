@@ -18,6 +18,12 @@ from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
 from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
 from rag_agentic.models.protocols.nim_rerank_client import NimRerankClient
 from rag_agentic.models.protocols.tei_rerank_client import TeiRerankClient
+from rag_agentic.models.protocols.tencent_lkeap_rerank_client import (
+    DEFAULT_MODEL as LKEAP_DEFAULT_MODEL,
+    DEFAULT_REGION as LKEAP_DEFAULT_REGION,
+    LkeapRerankClient,
+    TencentCloudTC3Auth,
+)
 from rag_agentic.models.protocols.volcengine_rerank_client import (
     DEFAULT_INSTRUCTION as VOLCENGINE_DEFAULT_INSTRUCTION,
     DEFAULT_REGION as VOLCENGINE_DEFAULT_REGION,
@@ -63,6 +69,7 @@ class ProtocolReranker:
             | NimRerankClient
             | TeiRerankClient
             | VolcengineKnowledgeRerankClient
+            | LkeapRerankClient
         ),
         settings: RerankSettings,
         *,
@@ -257,6 +264,7 @@ def create_remote_reranker(
         "nim-rerank",
         "tei-rerank",
         "volcengine-knowledge-rerank",
+        "tencent-lkeap-rerank",
     ):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
@@ -289,6 +297,31 @@ def create_remote_reranker(
                 or VOLCENGINE_DEFAULT_INSTRUCTION
             ),
             retry=retry,
+        )
+    elif resolved.protocol == "tencent-lkeap-rerank":
+        secret_key = config.app_secret.strip() or config.extra_config.get(
+            "secret_key", ""
+        ).strip()
+        if not config.api_key.strip() or not secret_key:
+            raise ValueError(
+                "secret_id and secret_key are required for LKEAP rerank "
+                "(set API Key and Secret Key)"
+            )
+        host = urlsplit(resolved.base_url).netloc.rsplit("@", 1)[-1]
+        resolved.endpoint.auth = TencentCloudTC3Auth(
+            secret_id=config.api_key,
+            secret_key=secret_key,
+            host=host,
+            region=(
+                config.extra_config.get("region", "").strip()
+                or LKEAP_DEFAULT_REGION
+            ),
+        )
+        resolved.endpoint.model = (
+            resolved.endpoint.model.strip() or LKEAP_DEFAULT_MODEL
+        )
+        client = LkeapRerankClient(
+            resolved.endpoint, resolved.settings, retry=retry
         )
     elif resolved.protocol == "dashscope-rerank":
         client = DashScopeRerankClient(
