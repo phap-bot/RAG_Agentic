@@ -12,6 +12,7 @@ from rag_agentic.models.protocols.openai_completions_client import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
+from rag_agentic.models.protocols.ollama_client import OllamaChatClient
 from rag_agentic.models.chat_factory import create_chat_client
 
 
@@ -52,6 +53,15 @@ def test_factory_routes_openai_responses_and_settings():
     assert isinstance(client, OpenAIResponsesClient)
     assert client.endpoint is endpoint
     assert client.settings is settings
+
+
+def test_factory_routes_ollama_protocol():
+    endpoint = Endpoint(base_url="http://localhost:11434", model="qwen3")
+
+    client = create_chat_client(API.OLLAMA, endpoint)
+
+    assert isinstance(client, OllamaChatClient)
+    assert client.endpoint is endpoint
 
 
 def test_factory_rejects_unknown_protocol_ids():

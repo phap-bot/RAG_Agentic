@@ -15,6 +15,7 @@ from rag_agentic.models.protocols.openai_completions_client import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
+from rag_agentic.models.protocols.ollama_client import OllamaChatClient
 
 
 class UnsupportedPythonChatProtocol(NotImplementedError):
@@ -58,5 +59,8 @@ def create_chat_client(protocol: API | str, endpoint: Endpoint, **client_options
         if settings is not None and not isinstance(settings, OpenAIResponsesSettings):
             raise TypeError("settings must be an OpenAIResponsesSettings instance")
         return OpenAIResponsesClient(endpoint, settings=settings, **client_options)
+
+    if api == API.OLLAMA:
+        return OllamaChatClient(endpoint, **client_options)
 
     raise UnsupportedPythonChatProtocol(api)
