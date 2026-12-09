@@ -9,6 +9,7 @@ Limited. All rights reserved.); see the repository LICENSE.
 from __future__ import annotations
 
 from concurrent.futures import Executor, Future, as_completed, wait
+from contextvars import copy_context
 import os
 import re
 import sys
@@ -94,7 +95,10 @@ class BatchEmbedder:
         first_error: BaseException | None = None
         try:
             for start, chunk in batches:
-                futures.append(self._pool.submit(embed_chunk, start, chunk))
+                task_context = copy_context()
+                futures.append(
+                    self._pool.submit(task_context.run, embed_chunk, start, chunk)
+                )
 
             for future in as_completed(futures):
                 try:

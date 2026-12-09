@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from rag_agentic.models.embedding_concurrency import ConcurrencyEmbedder
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
 
@@ -131,20 +132,24 @@ def config_from_model(
 
 
 def create_local_ollama_embedder(
-    config: EmbeddingConfig, *, service: OllamaService
-) -> OllamaEmbedder:
+    config: EmbeddingConfig, *, service: OllamaService, pooler=None
+) -> ConcurrencyEmbedder:
     """Build the local Ollama embedder from the shared model-row config."""
     source = config.source.lower()
     if source == "remote":
         raise UnsupportedPythonEmbeddingSource(config.source)
     if source != "local":
         raise ValueError(f"unsupported embedder source: {config.source}")
-    return OllamaEmbedder(
-        service=service,
-        model_name=config.model_name,
-        truncate_prompt_tokens=config.truncate_prompt_tokens,
-        dimensions=config.dimensions,
-        model_id=config.model_id,
-        supports_dimension_override=config.supports_dimension_override,
-        extra_config=config.extra_config,
+    return ConcurrencyEmbedder(
+        OllamaEmbedder(
+            service=service,
+            model_name=config.model_name,
+            truncate_prompt_tokens=config.truncate_prompt_tokens,
+            dimensions=config.dimensions,
+            model_id=config.model_id,
+            supports_dimension_override=config.supports_dimension_override,
+            extra_config=config.extra_config,
+        ),
+        max_concurrency=config.max_concurrency,
+        pooler=pooler,
     )

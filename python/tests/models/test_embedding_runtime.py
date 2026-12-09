@@ -8,6 +8,7 @@ from rag_agentic.models.embedding_runtime import (
     config_from_model,
     create_local_ollama_embedder,
 )
+from rag_agentic.models.embedding_concurrency import ConcurrencyEmbedder
 
 
 def test_config_from_model_maps_go_model_fields_and_cloud_credentials():
@@ -88,17 +89,20 @@ def test_local_factory_builds_ollama_embedder_from_model_config():
         dimensions=1024,
         supports_dimension_override=True,
         model_id="embed-2",
+        max_concurrency=3,
         extra_config={"keep_alive": "1h"},
     )
     service = OllamaService(base_url="http://localhost:11434", optional=True)
 
     embedder = create_local_ollama_embedder(config, service=service)
 
-    assert isinstance(embedder, OllamaEmbedder)
+    assert isinstance(embedder, ConcurrencyEmbedder)
+    assert isinstance(embedder.inner, OllamaEmbedder)
     assert embedder.service is service
     assert embedder.get_model_name() == "bge-m3"
     assert embedder.get_model_id() == "embed-2"
     assert embedder.get_dimensions() == 1024
+    assert embedder.max_concurrency == 3
     request = embedder.build_embedding_request(["text"])
     assert request["dimensions"] == 1024
     assert request["options"] == {"num_ctx": 512}
