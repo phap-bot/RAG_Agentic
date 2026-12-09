@@ -7,7 +7,7 @@ from rag_agentic.models.embedding_runtime import (
     UnsupportedPythonEmbeddingSource,
     config_from_model,
     create_local_ollama_embedder,
-    create_remote_openai_embedder,
+    create_remote_embedder,
 )
 from rag_agentic.models.embedding_concurrency import ConcurrencyEmbedder
 from rag_agentic.models.embedding_context import (
@@ -16,6 +16,7 @@ from rag_agentic.models.embedding_context import (
 )
 from rag_agentic.models.embedding_contracts import EmbeddingImage, EmbedInputType
 from rag_agentic.models.runtime import ModelRuntime
+from rag_agentic.models.runtime import ModelRef
 import rag_agentic.models.embedding_runtime as embedding_runtime
 
 
@@ -29,7 +30,7 @@ def _allow_test_base_url(monkeypatch):
     return checked
 
 
-def _openai_embedding_runtime(tmp_path, compat=None, inputs=None):
+def _openai_embedding_runtime(tmp_path, compat=None, inputs=None, provider="openai"):
     catalog = tmp_path / "models.json"
     import json
 
@@ -38,7 +39,7 @@ def _openai_embedding_runtime(tmp_path, compat=None, inputs=None):
             {
                 "version": 1,
                 "providers": {
-                    "openai": [
+                    provider: [
                         {
                             "id": "embed-custom",
                             "type": "Embedding",
@@ -90,7 +91,7 @@ def test_remote_openai_factory_connects_runtime_protocol_and_concurrency(
         custom_headers={"X-Tenant": "tenant-1"},
     )
 
-    embedder = create_remote_openai_embedder(config, runtime=runtime)
+    embedder = create_remote_embedder(config, runtime=runtime)
 
     assert isinstance(embedder, ConcurrencyEmbedder)
     assert embedder.max_concurrency == 3
@@ -103,6 +104,88 @@ def test_remote_openai_factory_connects_runtime_protocol_and_concurrency(
     assert embedder.inner.client.endpoint.auth is not None
     assert embedder.inner.client.dimensions == 384
     assert checked_urls == ["http://127.0.0.1:8000/v1"]
+
+
+def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
+    tmp_path, monkeypatch
+):
+    _allow_test_base_url(monkeypatch)
+    runtime = _openai_embedding_runtime(
+        tmp_path,
+        compat={"api": "dashscope-embeddings", "dimensions_field": "dimension"},
+        inputs=["text", "image"],
+        provider="aliyun",
+    )
+    config = EmbeddingConfig(
+        source="remote",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model_name="embed-custom",
+        api_key="secret",
+        model_id="row-aliyun",
+        provider="aliyun",
+        dimensions=1152,
+        supports_dimension_override=True,
+        max_concurrency=4,
+    )
+
+    embedder = create_remote_embedder(config, runtime=runtime)
+
+    assert isinstance(embedder, ConcurrencyEmbedder)
+    assert embedder.get_model_id() == "row-aliyun"
+    assert embedder.get_dimensions() == 1152
+    assert embedder.accepts_images()
+    assert embedder.inner.client.endpoint.url == (
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/"
+        "multimodal-embedding/multimodal-embedding"
+    )
+
+
+def test_remote_embedder_requires_a_model_name():
+    with pytest.raises(ValueError, match="model name is required"):
+        create_remote_embedder(EmbeddingConfig(source="remote"))
+
+
+def test_real_aliyun_catalog_image_batching_runs_through_remote_factory(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(provider="aliyun", model="tongyi-embedding-vision-plus")
+    )
+    assert str(resolved.protocol) == "dashscope-embeddings"
+    assert resolved.endpoint.url.endswith(
+        "/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding"
+    )
+
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="aliyun",
+            model_name="tongyi-embedding-vision-plus",
+            api_key="secret",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        contents = body["input"]["contents"]
+        return {
+            "output": {
+                "embeddings": [
+                    {"index": i, "embedding": [float(i)]} for i in range(len(contents))
+                ]
+            }
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    images = [EmbeddingImage(bytes([i]), "image/png") for i in range(9)]
+
+    vectors = embedder.batch_embed_images(images)
+
+    assert vectors == [[float(i)] for i in range(8)] + [[0.0]]
+    assert [len(body["input"]["contents"]) for _, body in requests] == [8, 1]
+    assert all(url == resolved.endpoint.url for url, _ in requests)
 
 
 def test_remote_embedder_splits_vendor_batches_and_obeys_query_context(
@@ -124,7 +207,7 @@ def test_remote_embedder_splits_vendor_batches_and_obeys_query_context(
         provider="openai",
         model_id="row-embed",
     )
-    embedder = create_remote_openai_embedder(config, runtime=runtime)
+    embedder = create_remote_embedder(config, runtime=runtime)
     requests = []
 
     def send(url, body, **_kwargs):
@@ -168,7 +251,7 @@ def test_remote_embedder_validates_all_images_before_sending_any(tmp_path, monke
         provider="openai",
         model_id="row-embed",
     )
-    embedder = create_remote_openai_embedder(config, runtime=runtime)
+    embedder = create_remote_embedder(config, runtime=runtime)
     requests = []
     monkeypatch.setattr(
         embedder.inner.client.endpoint,

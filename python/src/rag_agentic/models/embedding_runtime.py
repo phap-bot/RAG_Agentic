@@ -25,6 +25,9 @@ from rag_agentic.models.endpoint import RetryPolicy
 from rag_agentic.models.protocols.openai_embeddings_client import (
     OpenAIEmbeddingsClient,
 )
+from rag_agentic.models.protocols.dashscope_embeddings_client import (
+    DashScopeEmbeddingsClient,
+)
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
@@ -72,7 +75,7 @@ class UnsupportedPythonEmbeddingProtocol(NotImplementedError):
         )
 
 
-class _RemoteOpenAIEmbeddingAdapter:
+class _RemoteEmbeddingAdapter:
     """Apply the shared Go embedder batching and model/image contracts."""
 
     def __init__(
@@ -304,16 +307,18 @@ def create_local_ollama_embedder(
     )
 
 
-def create_remote_openai_embedder(
+def create_remote_embedder(
     config: EmbeddingConfig,
     *,
     runtime: ModelRuntime | None = None,
     retry: RetryPolicy | None = None,
     pooler=None,
 ) -> ConcurrencyEmbedder:
-    """Build a remote OpenAI-compatible embedding stack from a model row."""
+    """Build a supported remote embedding stack from a model row."""
     if config.source.lower() != "remote":
         raise ValueError(f"unsupported embedder source: {config.source}")
+    if not config.model_name.strip():
+        raise ValueError("model name is required")
     runtime = runtime or ModelRuntime()
     resolved = runtime.resolve_embedding(
         ModelRef(
@@ -328,23 +333,37 @@ def create_remote_openai_embedder(
             truncate_prompt_tokens=config.truncate_prompt_tokens,
         )
     )
-    if resolved.protocol != EmbeddingAPI.OPENAI:
+    if resolved.protocol not in (EmbeddingAPI.OPENAI, EmbeddingAPI.DASHSCOPE):
         raise UnsupportedPythonEmbeddingProtocol(str(resolved.protocol))
     try:
         validate_url_for_ssrf(resolved.base_url)
     except ValueError as exc:
         raise ValueError(f"base URL SSRF check failed: {exc}") from exc
 
+    if resolved.endpoint.url:
+        try:
+            validate_url_for_ssrf(resolved.endpoint.url)
+        except ValueError as exc:
+            raise ValueError(f"embedding endpoint SSRF check failed: {exc}") from exc
+
     request_dimensions = config.dimensions if config.supports_dimension_override else 0
-    client = OpenAIEmbeddingsClient(
-        resolved.endpoint,
-        resolved.settings,
-        dimensions=request_dimensions,
-        retry=retry,
-        model_name=config.model_name,
-        reported_dimensions=config.dimensions,
-    )
-    adapter = _RemoteOpenAIEmbeddingAdapter(
+    if resolved.protocol == EmbeddingAPI.DASHSCOPE:
+        client = DashScopeEmbeddingsClient(
+            resolved.endpoint,
+            resolved.settings,
+            dimensions=request_dimensions,
+            retry=retry,
+        )
+    else:
+        client = OpenAIEmbeddingsClient(
+            resolved.endpoint,
+            resolved.settings,
+            dimensions=request_dimensions,
+            retry=retry,
+            model_name=config.model_name,
+            reported_dimensions=config.dimensions,
+        )
+    adapter = _RemoteEmbeddingAdapter(
         client,
         resolved.settings,
         model_name=config.model_name,

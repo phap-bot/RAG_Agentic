@@ -36,6 +36,7 @@ from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSetting
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -415,28 +416,30 @@ class ModelRuntime:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.
 
         The catalog supplies model compat; vendor defaults mirror the Go
-        provider definitions for OpenAI and generic endpoints. Other known
-        providers remain on the Go compatibility path until their provider
-        contracts are migrated.
+        provider definitions for OpenAI, Alibaba Cloud, and generic endpoints.
+        Other known providers remain on the Go compatibility path until their
+        provider contracts are migrated.
         """
         requested_provider = ref.provider.strip().lower()
         base_url = ref.base_url.strip().rstrip("/")
         if not requested_provider:
             requested_provider = self._detect_embedding_provider(base_url)
         if (
-            requested_provider not in ("openai", "generic")
+            requested_provider not in ("openai", "generic", "aliyun")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("openai", "generic")
+            if requested_provider in ("openai", "generic", "aliyun")
             else "generic"
         )
 
         if not base_url:
             if provider == "openai":
                 base_url = OPENAI_BASE_URL
+            elif provider == "aliyun":
+                base_url = ALIYUN_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -456,10 +459,11 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider == "openai":
+        if provider in ("openai", "aliyun"):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
-            settings.max_batch_size = 2048
+            if provider == "openai":
+                settings.max_batch_size = 2048
         else:
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
@@ -517,8 +521,22 @@ class ModelRuntime:
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         auth = bearer_auth(ref.api_key) if ref.api_key else None
+        endpoint_url = ""
+        if provider == "aliyun":
+            root = base_url
+            for marker in ("/compatible-mode", "/api/v1"):
+                if marker in root:
+                    root = root.split(marker, 1)[0]
+            if protocol == EmbeddingAPI.DASHSCOPE:
+                endpoint_url = (
+                    root + "/api/v1/services/embeddings/multimodal-embedding/"
+                    "multimodal-embedding"
+                )
+            else:
+                endpoint_url = root + "/compatible-mode/v1/embeddings"
         endpoint = Endpoint(
-            base_url=base_url,
+            base_url="" if endpoint_url else base_url,
+            url=endpoint_url,
             model=remote_model,
             model_id=ref.model_id,
             auth=auth,

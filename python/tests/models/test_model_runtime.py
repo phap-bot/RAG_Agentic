@@ -171,14 +171,16 @@ def test_embedding_lookup_does_not_match_a_chat_only_catalog_rule(tmp_path):
     assert resolved.settings.max_batch_size == 0
 
 
-def test_embedding_runtime_keeps_known_provider_urls_on_go_path():
-    with pytest.raises(UnsupportedPythonProvider, match="aliyun"):
-        ModelRuntime().resolve_embedding(
-            ModelRef(
-                model="text-embedding-v4",
-                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-            )
-        )
+def test_embedding_runtime_resolves_aliyun_openai_compatible_models():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(provider="aliyun", model="text-embedding-v4")
+    )
+
+    assert resolved.provider == "aliyun"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.cataloged
+    assert resolved.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert resolved.endpoint.url.endswith("/compatible-mode/v1/embeddings")
 
 
 def test_runtime_resolves_anthropic_model_alias_and_builds_authenticated_client():
