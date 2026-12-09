@@ -1,0 +1,54 @@
+"""Route resolved chat protocols to their Python provider adapters."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rag_agentic.models.api import API
+from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
+from rag_agentic.models.protocols.anthropic_messages_client import (
+    AnthropicMessagesClient,
+)
+from rag_agentic.models.protocols.openai_completions_client import (
+    OpenAICompletionsClient,
+)
+
+
+class UnsupportedPythonChatProtocol(NotImplementedError):
+    """Raised when a Go-supported chat API has not yet been migrated to Python."""
+
+    def __init__(self, protocol: API):
+        self.protocol = protocol
+        super().__init__(
+            f"Python chat adapter for {protocol!s} has not been ported yet; "
+            "keep this protocol on the Go compatibility path"
+        )
+
+
+def create_chat_client(protocol: API | str, endpoint: Endpoint, **client_options: Any):
+    """Create a protocol client after catalog resolution has chosen its API.
+
+    Vendor selection and credentials belong to the runtime resolver; this
+    factory deliberately dispatches only on the resolved wire protocol, just
+    like Go's ``models/chat.NewRemoteChat``.
+    """
+    api = API(protocol)
+    if not api.known():
+        raise ValueError(f"unknown chat API {api!s}")
+
+    if api == API.ANTHROPIC_MESSAGES:
+        settings = client_options.pop("settings", None)
+        if settings is not None and not isinstance(settings, AnthropicMessagesSettings):
+            raise TypeError("settings must be an AnthropicMessagesSettings instance")
+        return AnthropicMessagesClient(endpoint, settings=settings, **client_options)
+
+    if api == API.OPENAI_COMPLETIONS:
+        if "settings" in client_options:
+            raise TypeError(
+                "OpenAI Completions client uses request_settings, message_settings, "
+                "response_settings, and thinking_settings"
+            )
+        return OpenAICompletionsClient(endpoint, **client_options)
+
+    raise UnsupportedPythonChatProtocol(api)
