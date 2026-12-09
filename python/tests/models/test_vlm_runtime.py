@@ -1,0 +1,275 @@
+import base64
+import hashlib
+import json
+from urllib.parse import quote
+
+import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from PIL import Image
+
+from rag_agentic.models.api import ChatResponse
+from rag_agentic.models.runtime import ModelRuntime
+from rag_agentic.models.vlm_runtime import (
+    ConcurrencyVLM,
+    LangfuseVLM,
+    OllamaVLM,
+    PredictOptions,
+    RemoteAPIVLM,
+    VLMConfig,
+    WeKnoraCloudVLM,
+    create_vlm,
+    prepare_vlm_image,
+    sign_weknora_cloud_request,
+)
+from rag_agentic.tracing.langfuse import LangfuseConfig, init
+
+
+class FakeChat:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+        self.call = None
+
+    def chat(self, messages, options=None, *, cancellation_event=None):
+        self.call = (messages, options, cancellation_event)
+        if self.error:
+            raise self.error
+        return self.response
+
+
+class FakeVLM:
+    def __init__(self, result="caption text", error=None):
+        self.result, self.error, self.call = result, error, None
+
+    def get_model_name(self):
+        return "vision-model"
+
+    def get_model_id(self):
+        return "vision-9"
+
+    def predict(self, image_bytes, prompt, options=None):
+        self.call = (image_bytes, prompt, options)
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def manager_and_exporter():
+    exporter = InMemorySpanExporter()
+    manager, error = init(
+        LangfuseConfig(
+            enabled=True,
+            host="http://localhost",
+            public_key="pk",
+            secret_key="sk",
+            _test_exporter=exporter,
+        )
+    )
+    assert error is None
+    return manager, exporter
+
+
+def png_bytes(mode="RGB"):
+    from io import BytesIO
+
+    image = Image.new(mode, (8, 8), color=0 if mode == "L" else (1, 2, 3))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_langfuse_vlm_records_prompt_image_sizes_usage_and_options():
+    manager, exporter = manager_and_exporter()
+    image = b"private-image-bytes"
+    options = PredictOptions(thinking=False, reject_truncated=True)
+    inner = FakeVLM()
+    vlm = LangfuseVLM(inner, manager)
+    result = vlm.predict_with_options([image, b"x"], "describe 🖼", options)
+    span = next(s for s in exporter.get_finished_spans() if s.name == "vlm.predict")
+    assert inner.call == ([image, b"x"], "describe 🖼", options)
+    assert json.loads(span.attributes["langfuse.observation.input"]) == {
+        "prompt": "describe 🖼", "image_count": 2,
+    }
+    assert json.loads(span.attributes["langfuse.observation.metadata"]) == {
+        "model_id": "vision-9", "image_count": 2, "image_bytes_total": len(image) + 1,
+    }
+    assert "private-image-bytes" not in span.attributes["langfuse.observation.input"]
+    assert span.attributes["langfuse.observation.output"] == json.dumps(result)
+    usage = json.loads(span.attributes["langfuse.observation.usage_details"])
+    assert usage == {
+        "input": len("describe 🖼") // 4 + 1,
+        "output": len(result) // 4,
+        "total": len("describe 🖼") // 4 + 1 + len(result) // 4,
+        "unit": "TOKENS",
+    }
+    manager.shutdown()
+
+
+def test_langfuse_vlm_records_errors_and_ends_generation():
+    manager, exporter = manager_and_exporter()
+    inner = FakeVLM(error=RuntimeError("vision endpoint failed"))
+    vlm = LangfuseVLM(inner, manager)
+    with pytest.raises(RuntimeError, match="vision endpoint failed"):
+        vlm.predict([], "prompt")
+    span = next(s for s in exporter.get_finished_spans() if s.name == "vlm.predict")
+    assert span.status.status_code.name == "ERROR"
+    assert span.status.description == "vision endpoint failed"
+    assert span.attributes["langfuse.observation.output"] == json.dumps("")
+    manager.shutdown()
+
+
+def test_remote_vlm_builds_multimodal_chat_request_and_honors_options(monkeypatch):
+    image = png_bytes()
+    chat = FakeChat(ChatResponse(content="recognized", finish_reason="stop"))
+    vlm = RemoteAPIVLM(
+        chat,
+        model_name="vision-model",
+        model_id="vision-1",
+        temperature=0.1,
+        max_tokens=321,
+        timeout_seconds=180,
+    )
+    monkeypatch.setenv("VLM_MAX_TOKENS", "1234")
+    result = vlm.predict_with_options([image, b"", b"raw"], "read this", PredictOptions(thinking=False))
+    messages, options, _ = chat.call
+    assert result == "recognized"
+    assert messages[0].role == "user"
+    assert messages[0].multi_content[0].text == "read this"
+    assert len(messages[0].multi_content) == 3
+    assert messages[0].multi_content[1].image_url.url.startswith("data:image/png;base64,")
+    assert base64.b64decode(messages[0].multi_content[1].image_url.url.split(",", 1)[1]) == image
+    assert messages[0].multi_content[2].image_url.url.startswith("data:image/png;base64,")
+    assert options.temperature == 0.1
+    assert options.max_tokens == 1234
+    assert options.thinking is False
+
+
+def test_remote_vlm_rejects_truncated_results(monkeypatch):
+    chat = FakeChat(ChatResponse(content="partial", finish_reason="length"))
+    vlm = RemoteAPIVLM(chat, model_name="vision", model_id="v", temperature=0.1, max_tokens=5000, timeout_seconds=20)
+    with pytest.raises(RuntimeError, match="VLM completion truncated"):
+        vlm.predict([], "prompt")
+    chat.response.finish_reason = "incomplete"
+    with pytest.raises(RuntimeError, match="VLM completion truncated"):
+        vlm.predict_with_options([], "prompt", PredictOptions(reject_truncated=True))
+
+
+def test_prepare_vlm_image_converts_grayscale_to_rgb_channels():
+    image = png_bytes("L")
+    prepared = prepare_vlm_image(image)
+    assert prepared != image
+    with Image.open(__import__("io").BytesIO(prepared)) as decoded:
+        assert decoded.mode in ("RGBA", "RGB")
+
+
+def test_weknora_cloud_request_signature_matches_canonical_parameters():
+    body = '{"model":"vision","stream":false}'
+    headers = sign_weknora_cloud_request(
+        "app", "secret", "request-1", body,
+        timestamp=1700000000, nonce="abcdefghijklmnop",
+    )
+    parameters = {
+        "x-appid": "app", "x-api-key": "secret", "x-request-id": "request-1",
+        "x-timestamp": "1700000000", "x-nonce": "abcdefghijklmnop",
+        "body": hashlib.md5(body.encode()).hexdigest(),
+    }
+    canonical = "&".join(
+        f"{quote(key, safe='-_.~')}={quote(value, safe='-_.~')}"
+        for key, value in sorted(parameters.items())
+    )
+    assert headers["X-Signature"] == hashlib.md5(canonical.encode()).hexdigest()
+    assert headers["X-APPID"] == "app"
+    assert headers["X-API-Key"] == "secret"
+
+
+def test_remote_vlm_factory_uses_catalog_resolved_chat_protocol(monkeypatch):
+    import rag_agentic.models.vlm_runtime as vlm_runtime
+
+    monkeypatch.setattr(vlm_runtime, "validate_url_for_ssrf", lambda _url: None)
+    config = VLMConfig(
+        source="remote",
+        base_url="http://127.0.0.1:8000/v1",
+        model_name="vision-model",
+        model_id="vision-1",
+        provider="generic",
+        api_key="secret",
+    )
+    vlm = create_vlm(config, runtime=ModelRuntime())
+    assert vlm.get_model_name() == "vision-model"
+    assert vlm.get_model_id() == "vision-1"
+
+
+def test_ollama_vlm_uses_native_images_and_explicit_thinking():
+    service = type("Service", (), {"base_url": "http://localhost:11434"})()
+    vlm = OllamaVLM(
+        VLMConfig(source="local", model_name="llava", model_id="local-1"),
+        service,
+    )
+    captured = {}
+
+    def chat(messages, options=None, *, cancellation_event=None):
+        captured.update(messages=messages, options=options)
+        return ChatResponse(content="caption", finish_reason="stop")
+
+    vlm.client.chat = chat
+    assert vlm.predict_with_options(
+        [b"image", b""], "describe", PredictOptions(thinking=False)
+    ) == "caption"
+    assert captured["messages"][0].content == "describe"
+    assert len(captured["messages"][0].images) == 1
+    assert captured["options"].temperature == 0.1
+    assert captured["options"].thinking is False
+
+
+def test_weknora_cloud_vlm_signs_exact_json_and_parses_result(monkeypatch):
+    vlm = WeKnoraCloudVLM(
+        VLMConfig(
+            provider="weknoracloud",
+            base_url="https://weknora.weixin.qq.com",
+            model_name="vision",
+            model_id="cloud-1",
+            app_id="app",
+            app_secret="secret",
+            extra={"remote_model_name": "remote-vision"},
+        )
+    )
+    captured = {}
+
+    class Response:
+        status = 200
+
+        def read(self, size=-1):
+            return b'{"choices":[{"message":{"content":"cloud caption"},"finish_reason":"stop"}]}'
+
+        def close(self):
+            pass
+
+    def do(request, **kwargs):
+        captured["request"] = request
+        captured["kwargs"] = kwargs
+        return Response()
+
+    monkeypatch.setattr(vlm.endpoint, "do", do)
+    assert vlm.predict([b"img"], "describe") == "cloud caption"
+    request = captured["request"]
+    body = json.loads(request.body)
+    assert body["model"] == "remote-vision"
+    assert body["max_tokens"] == 5000
+    assert body["temperature"] == 0.1
+    assert body["stream"] is False
+    expected = sign_weknora_cloud_request(
+        "app", "secret", request.headers["X-Request-ID"],
+        request.body.decode("utf-8"),
+        timestamp=int(request.headers["X-Timestamp"]),
+        nonce=request.headers["X-Nonce"],
+    )
+    assert request.headers["X-Signature"] == expected["X-Signature"]
+    assert captured["kwargs"]["timeout"] == 180
+
+
+def test_vlm_concurrency_wrapper_passes_options_once():
+    inner = FakeVLM()
+    wrapped = ConcurrencyVLM(inner)
+    options = PredictOptions(thinking=True)
+    assert wrapped.predict_with_options([b"x"], "p", options) == "caption text"
+    assert inner.call == ([b"x"], "p", options)

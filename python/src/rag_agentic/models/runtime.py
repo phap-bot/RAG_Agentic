@@ -266,7 +266,12 @@ class ResolvedChatModel:
     responses_settings: OpenAIResponsesSettings | None = None
     google_settings: GoogleGenerativeAISettings | None = None
 
-    def create_client(self):
+    def create_protocol_client(self):
+        """Create the catalog-selected wire client without model decorators.
+
+        Composition roots such as VLM wrap a chat protocol at a higher layer
+        and must avoid installing the chat observability decorators twice.
+        """
         client = None
         if self.protocol == API.ANTHROPIC_MESSAGES:
             client = create_chat_client(
@@ -301,6 +306,10 @@ class ResolvedChatModel:
             )
         else:
             client = create_chat_client(self.protocol, self.endpoint)
+        return client
+
+    def create_client(self):
+        client = self.create_protocol_client()
 
         from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
         from rag_agentic.models.chat_debug import (
