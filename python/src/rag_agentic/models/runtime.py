@@ -47,6 +47,9 @@ ALIYUN_RERANK_BASE_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 )
 NVIDIA_RERANK_BASE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"
+VOLCENGINE_RERANK_BASE_URL = (
+    "https://api-knowledgebase.mlp.cn-beijing.volces.com"
+)
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -628,7 +631,7 @@ class ModelRuntime:
         )
 
     def resolve_rerank(self, ref: ModelRef) -> ResolvedRerankModel:
-        """Resolve Cohere-shaped rerank models from the shared catalog."""
+        """Resolve rerank model protocols and endpoints from the shared catalog."""
         requested_provider = ref.provider.strip().lower()
         base_url = ref.base_url.strip().rstrip("/")
         if not requested_provider:
@@ -639,6 +642,8 @@ class ModelRuntime:
                 requested_provider = "aliyun"
             elif "nvidia.com" in host:
                 requested_provider = "nvidia"
+            elif "volces.com" in host or "volcengine" in host:
+                requested_provider = "volcengine"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -647,6 +652,7 @@ class ModelRuntime:
             "aliyun",
             "nvidia",
             "huggingface_tei",
+            "volcengine",
         )
         if (
             requested_provider not in supported_providers
@@ -667,8 +673,13 @@ class ModelRuntime:
                 base_url = NVIDIA_RERANK_BASE_URL
             elif provider == "huggingface_tei":
                 raise ValueError("base URL is required for huggingface_tei provider")
+            elif provider == "volcengine":
+                base_url = VOLCENGINE_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
+
+        if provider == "volcengine" and "://" not in base_url:
+            base_url = "https://" + base_url
 
         spec = self._find_rerank_model(provider, ref.model)
         cataloged = spec is not None
@@ -685,8 +696,12 @@ class ModelRuntime:
                 if provider == "nvidia"
                 else 32
                 if provider == "huggingface_tei"
+                else 200
+                if provider == "volcengine"
                 else 0
             ),
+            max_concurrency=4 if provider == "volcengine" else 0,
+            request_timeout_seconds=30 if provider == "volcengine" else 60,
             score_scale="logit" if provider == "nvidia" else "probability",
             truncate="END" if provider == "nvidia" else "",
             max_image_batch_size=512 if provider == "nvidia" else 0,
@@ -762,7 +777,11 @@ class ModelRuntime:
             url=base_url if provider in ("aliyun", "nvidia") else "",
             model=remote_model,
             model_id=ref.model_id,
-            auth=bearer_auth(ref.api_key) if ref.api_key else None,
+            auth=(
+                bearer_auth(ref.api_key)
+                if ref.api_key and provider != "volcengine"
+                else None
+            ),
             headers=dict(ref.custom_headers),
         )
         return ResolvedRerankModel(
@@ -774,6 +793,8 @@ class ModelRuntime:
                 if provider == "nvidia"
                 else "tei-rerank"
                 if provider == "huggingface_tei"
+                else "volcengine-knowledge-rerank"
+                if provider == "volcengine"
                 else "cohere-rerank"
             ),
             base_url=base_url,

@@ -55,6 +55,14 @@ def test_new_request_signs_exact_body_and_reserves_protocol_headers():
     assert "X-Conversation-ID" not in request_without_session.headers
 
 
+def test_new_request_uses_configured_user_agent():
+    request = Endpoint(user_agent="vikingdb-go-sdk-knowledge/0.0.11").new_request(
+        "https://api.example/rerank", {}
+    )
+
+    assert request.headers["User-Agent"] == "vikingdb-go-sdk-knowledge/0.0.11"
+
+
 def test_deployment_auth_and_secret_headers_are_not_sent_off_origin():
     endpoint = Endpoint(
         base_url="https://api.example",

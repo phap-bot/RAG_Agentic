@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from rag_agentic.models.embedding_contracts import (
     EmbeddingImage,
@@ -17,6 +18,12 @@ from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
 from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
 from rag_agentic.models.protocols.nim_rerank_client import NimRerankClient
 from rag_agentic.models.protocols.tei_rerank_client import TeiRerankClient
+from rag_agentic.models.protocols.volcengine_rerank_client import (
+    DEFAULT_INSTRUCTION as VOLCENGINE_DEFAULT_INSTRUCTION,
+    DEFAULT_REGION as VOLCENGINE_DEFAULT_REGION,
+    VolcengineKnowledgeIAMAuth,
+    VolcengineKnowledgeRerankClient,
+)
 from rag_agentic.models.rerank_contracts import (
     DocumentInfo,
     ProtocolRerankResult,
@@ -38,6 +45,7 @@ class RerankConfig:
     spec: Mapping[str, Any] | None = None
     extra_config: Mapping[str, str] = field(default_factory=dict)
     custom_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    app_secret: str = field(default="", repr=False)
 
 
 class UnsupportedPythonRerankProtocol(NotImplementedError):
@@ -54,6 +62,7 @@ class ProtocolReranker:
             | DashScopeRerankClient
             | NimRerankClient
             | TeiRerankClient
+            | VolcengineKnowledgeRerankClient
         ),
         settings: RerankSettings,
         *,
@@ -247,13 +256,41 @@ def create_remote_reranker(
         "dashscope-rerank",
         "nim-rerank",
         "tei-rerank",
+        "volcengine-knowledge-rerank",
     ):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
         validate_url_for_ssrf(resolved.base_url)
     except ValueError as exc:
         raise ValueError(f"base URL SSRF check failed: {exc}") from exc
-    if resolved.protocol == "dashscope-rerank":
+    if resolved.protocol == "volcengine-knowledge-rerank":
+        secret_key = config.app_secret.strip() or config.extra_config.get(
+            "secret_key", ""
+        ).strip()
+        if not config.api_key.strip() or not secret_key:
+            raise ValueError(
+                "access key and secret key are required for Volcengine rerank"
+            )
+        host = urlsplit(resolved.base_url).netloc.rsplit("@", 1)[-1]
+        resolved.endpoint.auth = VolcengineKnowledgeIAMAuth(
+            access_key=config.api_key,
+            secret_key=secret_key,
+            host=host,
+            region=(
+                config.extra_config.get("region", "").strip()
+                or VOLCENGINE_DEFAULT_REGION
+            ),
+        )
+        client = VolcengineKnowledgeRerankClient(
+            resolved.endpoint,
+            resolved.settings,
+            instruction=(
+                config.extra_config.get("instruction", "").strip()
+                or VOLCENGINE_DEFAULT_INSTRUCTION
+            ),
+            retry=retry,
+        )
+    elif resolved.protocol == "dashscope-rerank":
         client = DashScopeRerankClient(
             resolved.endpoint, resolved.settings, retry=retry
         )

@@ -249,3 +249,75 @@ def test_tei_catalog_selects_native_protocol_and_omits_model_from_request(monkey
     assert "model" not in requests[0][1]
     assert requests[0][1]["raw_scores"] is False
     assert requests[0][2]["allow_array_response"] is True
+
+
+def test_volcengine_catalog_selects_signed_knowledge_rerank(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(provider="volcengine", model="doubao-seed-rerank")
+    )
+
+    assert resolved.protocol == "volcengine-knowledge-rerank"
+    assert resolved.base_url == (
+        "https://api-knowledgebase.mlp.cn-beijing.volces.com"
+    )
+    assert resolved.settings.max_documents == 200
+    assert resolved.settings.max_concurrency == 4
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="volcengine",
+            model_name="doubao-seed-rerank",
+            api_key="AKLT-test",
+            app_secret="secret-test",
+            extra_config={"region": "us-east-1", "instruction": "custom guidance"},
+        ),
+        runtime=runtime,
+    )
+    assert reranker.inner.endpoint.auth is not None
+    assert reranker.inner.endpoint.auth.region == "us-east-1"
+    assert reranker.inner.instruction == "custom guidance"
+    assert reranker.inner.url().endswith("/api/knowledge/service/rerank")
+    monkeypatch.setattr(
+        reranker.inner.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {},
+    )
+
+    with pytest.raises(ValueError, match="datas list too large"):
+        reranker.rerank("q", [f"doc-{index}" for index in range(51)])
+
+
+def test_volcengine_factory_reads_secret_key_from_legacy_extra_config(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="volcengine",
+            model_name="doubao-seed-rerank",
+            api_key="AKLT-test",
+            extra_config={"secret_key": "legacy-secret"},
+        )
+    )
+    assert reranker.inner.endpoint.auth is not None
+
+
+def test_volcengine_factory_requires_access_key_and_secret(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    with pytest.raises(ValueError, match="access key and secret key are required"):
+        create_remote_reranker(
+            RerankConfig(
+                source="remote",
+                provider="volcengine",
+                model_name="doubao-seed-rerank",
+                api_key="AKLT-test",
+            )
+        )

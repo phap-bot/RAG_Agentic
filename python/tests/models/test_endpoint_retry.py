@@ -44,6 +44,30 @@ def test_post_json_with_retry_retries_only_transport_failures(monkeypatch):
     assert responses[0].closed
 
 
+def test_post_json_with_retry_can_retry_selected_vendor_statuses(monkeypatch):
+    endpoint = Endpoint(base_url="https://api.example/v1")
+    attempts = 0
+
+    def post_json(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise HTTPError(503, "temporarily unavailable", {})
+        return _Response(b'{"ok": true}')
+
+    monkeypatch.setattr(endpoint, "post_json", post_json)
+
+    result = endpoint.post_json_with_retry(
+        "/rerank",
+        {},
+        retry=RetryPolicy(max_retries=1, base_delay_seconds=0, max_delay_seconds=0),
+        retryable_statuses={503},
+    )
+
+    assert result == {"ok": True}
+    assert attempts == 2
+
+
 @pytest.mark.parametrize(
     ("failure", "retry"),
     [

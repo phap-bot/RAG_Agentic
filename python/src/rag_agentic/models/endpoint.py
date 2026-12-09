@@ -71,6 +71,7 @@ class Endpoint:
     deployment_auth: bool = False
     deployment_header_keys: set[str] = field(default_factory=set)
     client: SSRFHTTPClient | None = None
+    user_agent: str = "WeKnora"
 
     def resolve(self, default_path: str) -> str:
         target = self.url or self.base_url.rstrip("/") + default_path
@@ -101,7 +102,7 @@ class Endpoint:
             name = key.strip()
             if name and name.lower() not in _RESERVED_HEADERS:
                 headers[name] = value
-        headers["User-Agent"] = "WeKnora"
+        headers["User-Agent"] = self.user_agent or "WeKnora"
         if stream:
             headers["Accept"] = "text/event-stream"
         for key in tuple(headers):
@@ -136,11 +137,12 @@ class Endpoint:
         timeout: float | None = None,
         cancellation_event: Event | None = None,
         allow_array_response: bool = False,
+        retryable_statuses: frozenset[int] | set[int] = frozenset(),
     ) -> dict[str, Any] | list[Any]:
         """Post JSON, retrying transport failures and decoding a complete reply.
 
-        Vendor rejections and malformed JSON are terminal: repeating those
-        requests does not change the response and may bill the same call again.
+        Malformed JSON and vendor rejections are terminal unless a protocol
+        explicitly marks particular HTTP statuses as retryable.
         """
         policy = retry or RetryPolicy()
         max_retries = max(0, policy.max_retries)
@@ -183,6 +185,9 @@ class Endpoint:
                 return decoded
             except TransportError as exc:
                 last_error = exc
+            except HTTPError as exc:
+                if attempt >= max_retries or exc.status not in retryable_statuses:
+                    raise
 
         assert last_error is not None
         raise TransportError(label, last_error) from last_error
