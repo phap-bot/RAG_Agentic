@@ -209,10 +209,20 @@ class OllamaEmbedder:
     ) -> list[list[float]]:
         if cancellation_event is not None and cancellation_event.is_set():
             raise RuntimeError("embedding batch canceled")
-        if timeout is None:
+        if timeout is None and cancellation_event is None:
             self.service.ensure_model_available(self.model_name)
-        else:
+        elif timeout is None:
+            self.service.ensure_model_available(
+                self.model_name, cancellation_event=cancellation_event
+            )
+        elif cancellation_event is None:
             self.service.ensure_model_available(self.model_name, timeout=timeout)
+        else:
+            self.service.ensure_model_available(
+                self.model_name,
+                timeout=timeout,
+                cancellation_event=cancellation_event,
+            )
         if cancellation_event is not None and cancellation_event.is_set():
             raise RuntimeError("embedding batch canceled")
         request = self.build_embedding_request(texts)

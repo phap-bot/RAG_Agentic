@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from typing import Any, Iterator, Mapping
 from urllib.parse import urljoin, urlsplit
@@ -63,11 +64,14 @@ class OllamaService:
         body: Mapping[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ):
         url = self.base_url + path
         current_method = method.upper()
         current_body = body
         for redirect_count in range(MAX_REDIRECTS + 1):
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise OllamaRequestCancelled("Ollama request canceled")
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError(f"invalid Ollama service URL: {url}")
@@ -91,15 +95,18 @@ class OllamaService:
                 ).encode("utf-8")
                 headers["Content-Type"] = "application/json"
             try:
-                connection.connect()
-                if connection.sock is not None:
-                    connection.sock.settimeout(timeout)
-                connection.request(
-                    current_method, request_path, body=encoded_body, headers=headers
-                )
-                response = connection.getresponse()
-            except Exception:
+                with _cancel_connection(connection, cancellation_event):
+                    connection.connect()
+                    if connection.sock is not None:
+                        connection.sock.settimeout(timeout)
+                    connection.request(
+                        current_method, request_path, body=encoded_body, headers=headers
+                    )
+                    response = connection.getresponse()
+            except Exception as exc:
                 connection.close()
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise OllamaRequestCancelled("Ollama request canceled") from exc
                 raise
 
             if response.status in (301, 302, 303, 307, 308) and response.getheader(
@@ -141,7 +148,13 @@ class OllamaService:
     ) -> bytes:
         if cancellation_event is not None and cancellation_event.is_set():
             raise OllamaRequestCancelled("Ollama request canceled")
-        connection, response = self._open(method, path, body, timeout=timeout)
+        connection, response = self._open(
+            method,
+            path,
+            body,
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
         stop_watcher = Event()
         watcher = None
         if cancellation_event is not None:
@@ -164,10 +177,19 @@ class OllamaService:
             if watcher is not None:
                 watcher.join()
 
-    def start_service(self, *, timeout: float | None = None) -> None:
+    def start_service(
+        self,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> None:
         with self._availability_lock:
             try:
-                self._request_bytes("GET", "/", timeout=timeout)
+                self._request_bytes(
+                    "GET", "/", timeout=timeout, cancellation_event=cancellation_event
+                )
+            except OllamaRequestCancelled:
+                raise
             except Exception as exc:
                 self._available = False
                 if self.optional:
@@ -176,14 +198,23 @@ class OllamaService:
             self._available = True
 
     def is_model_available(
-        self, model_name: str, *, timeout: float | None = None
+        self,
+        model_name: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> bool:
-        self.start_service(timeout=timeout)
+        self.start_service(timeout=timeout, cancellation_event=cancellation_event)
         if not self.is_available and self.optional:
             return False
         try:
             payload = json.loads(
-                self._request_bytes("GET", "/api/tags", timeout=timeout)
+                self._request_bytes(
+                    "GET",
+                    "/api/tags",
+                    timeout=timeout,
+                    cancellation_event=cancellation_event,
+                )
             )
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise RuntimeError(f"failed to get model list: {exc}") from exc
@@ -197,18 +228,36 @@ class OllamaService:
             for model in payload.get("models", [])
         )
 
-    def pull_model(self, model_name: str, *, timeout: float | None = None) -> None:
-        self.start_service(timeout=timeout)
+    def pull_model(
+        self,
+        model_name: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> None:
+        self.start_service(timeout=timeout, cancellation_event=cancellation_event)
         if not self.is_available and self.optional:
             return
-        if self.is_model_available(model_name, timeout=timeout):
+        if self.is_model_available(
+            model_name, timeout=timeout, cancellation_event=cancellation_event
+        ):
             return
         connection, response = self._open(
             "POST",
             "/api/pull",
             {"name": model_name, "stream": True},
             timeout=timeout,
+            cancellation_event=cancellation_event,
         )
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_close_on_cancellation,
+                args=(connection, cancellation_event, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
         try:
             for raw_line in response:
                 if not raw_line.strip():
@@ -219,23 +268,44 @@ class OllamaService:
                     raise ValueError(f"decode Ollama pull progress: {exc}") from exc
                 if isinstance(progress, dict) and progress.get("error"):
                     raise RuntimeError(f"failed to pull model: {progress['error']}")
+        except OSError as exc:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise OllamaRequestCancelled("Ollama request canceled") from exc
+            raise
         finally:
+            stop_watcher.set()
             response.close()
             connection.close()
+            if watcher is not None:
+                watcher.join()
 
     def ensure_model_available(
-        self, model_name: str, *, timeout: float | None = None
+        self,
+        model_name: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> None:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise OllamaRequestCancelled("Ollama request canceled")
         if not self.is_available and self.optional:
             return
         try:
-            available = self.is_model_available(model_name, timeout=timeout)
+            available = self.is_model_available(
+                model_name, timeout=timeout, cancellation_event=cancellation_event
+            )
+        except OllamaRequestCancelled:
+            raise
         except Exception:
             if self.optional:
                 return
             raise
         if not available:
-            self.pull_model(model_name, timeout=timeout)
+            self.pull_model(
+                model_name,
+                timeout=timeout,
+                cancellation_event=cancellation_event,
+            )
 
     def chat(
         self,
@@ -312,3 +382,22 @@ def _close_on_cancellation(connection, cancellation_event: Event, stop: Event) -
         if cancellation_event.wait(0.01):
             connection.close()
             return
+
+
+@contextmanager
+def _cancel_connection(connection, cancellation_event: Event | None):
+    stop = Event()
+    watcher = None
+    if cancellation_event is not None:
+        watcher = Thread(
+            target=_close_on_cancellation,
+            args=(connection, cancellation_event, stop),
+            daemon=True,
+        )
+        watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if watcher is not None:
+            watcher.join()

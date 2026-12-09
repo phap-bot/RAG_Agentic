@@ -183,8 +183,8 @@ def test_embedder_propagates_batch_cancellation_to_ollama_service():
     cancellation_event = Event()
 
     class Service:
-        def ensure_model_available(self, _model_name):
-            pass
+        def ensure_model_available(self, _model_name, *, cancellation_event=None):
+            captured["ensure_cancellation_event"] = cancellation_event
 
         def embeddings(self, _request, *, cancellation_event=None):
             captured["cancellation_event"] = cancellation_event
@@ -195,6 +195,7 @@ def test_embedder_propagates_batch_cancellation_to_ollama_service():
         [0.5]
     ]
     assert captured["cancellation_event"] is cancellation_event
+    assert captured["ensure_cancellation_event"] is cancellation_event
 
 
 def test_ollama_embedding_http_request_closes_when_cancelled():
@@ -241,6 +242,32 @@ def test_ollama_embedding_http_request_closes_when_cancelled():
         cancellation_event.set()
         with pytest.raises(OllamaRequestCancelled, match="Ollama request canceled"):
             request.result(timeout=2)
+
+
+def test_ensure_model_available_propagates_cancellation_to_check_and_pull(monkeypatch):
+    service = OllamaService(optional=False)
+    service._available = True
+    cancellation_event = Event()
+    calls = []
+
+    def model_unavailable(model_name, *, timeout=None, cancellation_event=None):
+        calls.append(("check", model_name, timeout, cancellation_event))
+        return False
+
+    def pull_model(model_name, *, timeout=None, cancellation_event=None):
+        calls.append(("pull", model_name, timeout, cancellation_event))
+
+    monkeypatch.setattr(service, "is_model_available", model_unavailable)
+    monkeypatch.setattr(service, "pull_model", pull_model)
+
+    service.ensure_model_available(
+        "m", timeout=2.5, cancellation_event=cancellation_event
+    )
+
+    assert calls == [
+        ("check", "m", 2.5, cancellation_event),
+        ("pull", "m", 2.5, cancellation_event),
+    ]
 
 
 def test_batch_embed_omits_unrequested_dimensions_and_nonpositive_truncation():
