@@ -7,7 +7,12 @@ name = "rag-agentic-backend"
 version = "0.1.0"
 description = "Python backend components for RAG Agentic"
 requires-python = ">=3.10"
-dependencies = ["redis>=5.0,<7"]
+dependencies = [
+    "redis>=5.0,<7",
+    "opentelemetry-api>=1.43,<2",
+    "opentelemetry-sdk>=1.43,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.43,<2",
+]
 
 [project.optional-dependencies]
 test = ["fakeredis[lua]>=2.26,<3"]
