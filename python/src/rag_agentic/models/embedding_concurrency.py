@@ -295,13 +295,18 @@ class ConcurrencyEmbedder:
         finally:
             release()
 
-    def batch_embed_with_pool(self, texts, *, cancellation_event=None):
+    def batch_embed_with_pool(self, texts, *, cancellation_event=None, model=None):
+        selected_model = self if model is None else model
         if self._pooler is None:
-            return self.batch_embed(texts, cancellation_event=cancellation_event)
+            if selected_model is self:
+                return self.batch_embed(texts, cancellation_event=cancellation_event)
+            return selected_model.batch_embed(
+                texts, cancellation_event=cancellation_event
+            )
         if cancellation_event is None:
-            return self._pooler.batch_embed_with_pool(self, texts)
+            return self._pooler.batch_embed_with_pool(selected_model, texts)
         return self._pooler.batch_embed_with_pool(
-            self, texts, cancellation_event=cancellation_event
+            selected_model, texts, cancellation_event=cancellation_event
         )
 
     def batch_embed_images(self, images, *, cancellation_event: Event | None = None):

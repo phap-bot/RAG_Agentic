@@ -289,14 +289,14 @@ def config_from_model(
 
 def create_local_ollama_embedder(
     config: EmbeddingConfig, *, service: OllamaService, pooler=None
-) -> ConcurrencyEmbedder:
+) -> Any:
     """Build the local Ollama embedder from the shared model-row config."""
     source = config.source.lower()
     if source == "remote":
         raise UnsupportedPythonEmbeddingSource(config.source)
     if source != "local":
         raise ValueError(f"unsupported embedder source: {config.source}")
-    return ConcurrencyEmbedder(
+    embedder = ConcurrencyEmbedder(
         OllamaEmbedder(
             service=service,
             model_name=config.model_name,
@@ -309,6 +309,9 @@ def create_local_ollama_embedder(
         max_concurrency=config.max_concurrency,
         pooler=pooler,
     )
+    from rag_agentic.models.embedding_langfuse import wrap_langfuse_embedder
+
+    return wrap_langfuse_embedder(embedder)
 
 
 def create_remote_embedder(
@@ -317,7 +320,7 @@ def create_remote_embedder(
     runtime: ModelRuntime | None = None,
     retry: RetryPolicy | None = None,
     pooler=None,
-) -> ConcurrencyEmbedder:
+) -> Any:
     """Build a supported remote embedding stack from a model row."""
     if config.source.lower() != "remote":
         raise ValueError(f"unsupported embedder source: {config.source}")
@@ -394,8 +397,11 @@ def create_remote_embedder(
         dimensions=config.dimensions,
         model_accepts_images=resolved.accepts_images,
     )
-    return ConcurrencyEmbedder(
+    embedder = ConcurrencyEmbedder(
         adapter,
         max_concurrency=config.max_concurrency,
         pooler=pooler,
     )
+    from rag_agentic.models.embedding_langfuse import wrap_langfuse_embedder
+
+    return wrap_langfuse_embedder(embedder)
