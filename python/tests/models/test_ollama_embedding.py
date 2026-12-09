@@ -1,12 +1,15 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 import time
 
 import pytest
 
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
-from rag_agentic.models.protocols.ollama_service import OllamaService
+from rag_agentic.models.protocols.ollama_service import (
+    OllamaRequestCancelled,
+    OllamaService,
+)
 
 
 class LocalAPI:
@@ -173,6 +176,71 @@ def test_embedder_propagates_caller_timeout_to_ollama_service():
     assert embedder.batch_embed(["text"], timeout=12.5) == [[0.5]]
     assert captured["ensure_timeout"] == 12.5
     assert captured["timeout"] == 12.5
+
+
+def test_embedder_propagates_batch_cancellation_to_ollama_service():
+    captured = {}
+    cancellation_event = Event()
+
+    class Service:
+        def ensure_model_available(self, _model_name):
+            pass
+
+        def embeddings(self, _request, *, cancellation_event=None):
+            captured["cancellation_event"] = cancellation_event
+            return {"embeddings": [[0.5]]}
+
+    embedder = OllamaEmbedder(service=Service(), model_name="m")
+    assert embedder.batch_embed(["text"], cancellation_event=cancellation_event) == [
+        [0.5]
+    ]
+    assert captured["cancellation_event"] is cancellation_event
+
+
+def test_ollama_embedding_http_request_closes_when_cancelled():
+    from concurrent.futures import ThreadPoolExecutor
+
+    class Connection:
+        def __init__(self):
+            self.closed = Event()
+
+        def close(self):
+            self.closed.set()
+
+    class Response:
+        def __init__(self, connection, read_started):
+            self.connection = connection
+            self.read_started = read_started
+
+        def read(self):
+            self.read_started.set()
+            assert self.connection.closed.wait(timeout=2)
+            raise OSError("socket closed")
+
+        def close(self):
+            pass
+
+    service = OllamaService(optional=True)
+    connection = Connection()
+    read_started = Event()
+    service._open = lambda *_args, **_kwargs: (  # type: ignore[method-assign]
+        connection,
+        Response(connection, read_started),
+    )
+    cancellation_event = Event()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(
+            service._request_bytes,
+            "POST",
+            "/api/embed",
+            {},
+            cancellation_event=cancellation_event,
+        )
+        assert read_started.wait(timeout=2)
+        cancellation_event.set()
+        with pytest.raises(OllamaRequestCancelled, match="Ollama request canceled"):
+            request.result(timeout=2)
 
 
 def test_batch_embed_omits_unrequested_dimensions_and_nonpositive_truncation():

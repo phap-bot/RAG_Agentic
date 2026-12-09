@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 import math
 import re
 import struct
+from threading import Event
 from typing import Any, Mapping, Sequence
 
 from rag_agentic.models.protocols.ollama_service import OllamaService
@@ -200,18 +201,36 @@ class OllamaEmbedder:
         return vectors[0]
 
     def batch_embed(
-        self, texts: Sequence[str], *, timeout: float | None = None
+        self,
+        texts: Sequence[str],
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> list[list[float]]:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RuntimeError("embedding batch canceled")
         if timeout is None:
             self.service.ensure_model_available(self.model_name)
         else:
             self.service.ensure_model_available(self.model_name, timeout=timeout)
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RuntimeError("embedding batch canceled")
         request = self.build_embedding_request(texts)
         try:
             if timeout is None:
-                response = self.service.embeddings(request)
+                if cancellation_event is None:
+                    response = self.service.embeddings(request)
+                else:
+                    response = self.service.embeddings(
+                        request, cancellation_event=cancellation_event
+                    )
             else:
-                response = self.service.embeddings(request, timeout=timeout)
+                if cancellation_event is None:
+                    response = self.service.embeddings(request, timeout=timeout)
+                else:
+                    response = self.service.embeddings(
+                        request, timeout=timeout, cancellation_event=cancellation_event
+                    )
             return _parse_embeddings(response)
         except Exception as exc:
             raise RuntimeError(f"failed to get embedding vectors: {exc}") from exc

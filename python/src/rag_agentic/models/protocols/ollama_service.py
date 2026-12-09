@@ -10,7 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Any, Iterator, Mapping
 from urllib.parse import urljoin, urlsplit
 
@@ -25,6 +25,10 @@ class OllamaHTTPError(RuntimeError):
         self.status = status
         self.message = message
         super().__init__(f"Ollama API request failed with status {status}: {message}")
+
+
+class OllamaRequestCancelled(RuntimeError):
+    """Raised when an in-flight Ollama request is cancelled by its caller."""
 
 
 class OllamaService:
@@ -127,14 +131,38 @@ class OllamaService:
         raise AssertionError("redirect loop exited without returning or raising")
 
     def _request_bytes(
-        self, method: str, path: str, body=None, *, timeout: float | None = None
+        self,
+        method: str,
+        path: str,
+        body=None,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> bytes:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise OllamaRequestCancelled("Ollama request canceled")
         connection, response = self._open(method, path, body, timeout=timeout)
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_close_on_cancellation,
+                args=(connection, cancellation_event, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
         try:
             return response.read()
+        except OSError as exc:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise OllamaRequestCancelled("Ollama request canceled") from exc
+            raise
         finally:
+            stop_watcher.set()
             response.close()
             connection.close()
+            if watcher is not None:
+                watcher.join()
 
     def start_service(self, *, timeout: float | None = None) -> None:
         with self._availability_lock:
@@ -245,11 +273,21 @@ class OllamaService:
             connection.close()
 
     def embeddings(
-        self, request: Mapping[str, Any], *, timeout: float | None = None
+        self,
+        request: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> dict[str, Any]:
         """Call Ollama's non-streaming ``/api/embed`` endpoint."""
         self.start_service(timeout=timeout)
-        raw = self._request_bytes("POST", "/api/embed", request, timeout=timeout)
+        raw = self._request_bytes(
+            "POST",
+            "/api/embed",
+            request,
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
         try:
             value = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -267,3 +305,10 @@ def _decode_response(raw: bytes) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Ollama chat response must be an object")
     return value
+
+
+def _close_on_cancellation(connection, cancellation_event: Event, stop: Event) -> None:
+    while not stop.is_set():
+        if cancellation_event.wait(0.01):
+            connection.close()
+            return
