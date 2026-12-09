@@ -37,6 +37,9 @@ CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+VOLCENGINE_EMBEDDING_BASE_URL = (
+    "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
+)
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -416,7 +419,7 @@ class ModelRuntime:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.
 
         The catalog supplies model compat; vendor defaults mirror the Go
-        provider definitions for OpenAI, Alibaba Cloud, and generic endpoints.
+        provider definitions for OpenAI, Alibaba Cloud, Volcengine, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -425,13 +428,13 @@ class ModelRuntime:
         if not requested_provider:
             requested_provider = self._detect_embedding_provider(base_url)
         if (
-            requested_provider not in ("openai", "generic", "aliyun")
+            requested_provider not in ("openai", "generic", "aliyun", "volcengine")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("openai", "generic", "aliyun")
+            if requested_provider in ("openai", "generic", "aliyun", "volcengine")
             else "generic"
         )
 
@@ -440,6 +443,8 @@ class ModelRuntime:
                 base_url = OPENAI_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
+            elif provider == "volcengine":
+                base_url = VOLCENGINE_EMBEDDING_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -459,11 +464,13 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider in ("openai", "aliyun"):
+        if provider in ("openai", "aliyun", "volcengine"):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
             if provider == "openai":
                 settings.max_batch_size = 2048
+            elif provider == "volcengine":
+                settings.max_batch_size = 1
         else:
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
@@ -495,7 +502,9 @@ class ModelRuntime:
                     f"{provider}/{spec.get('id', ref.model)}"
                 )
         else:
-            protocol = EmbeddingAPI.OPENAI
+            protocol = (
+                EmbeddingAPI.ARK if provider == "volcengine" else EmbeddingAPI.OPENAI
+            )
         settings.api = protocol
         if settings.image_format not in ("", "object", "messages"):
             raise ValueError(
@@ -534,6 +543,12 @@ class ModelRuntime:
                 )
             else:
                 endpoint_url = root + "/compatible-mode/v1/embeddings"
+        elif provider == "volcengine":
+            root = base_url.split("/api/", 1)[0]
+            if protocol == EmbeddingAPI.OPENAI:
+                endpoint_url = root + "/api/v3/embeddings"
+            else:
+                endpoint_url = root + "/api/v3/embeddings/multimodal"
         endpoint = Endpoint(
             base_url="" if endpoint_url else base_url,
             url=endpoint_url,

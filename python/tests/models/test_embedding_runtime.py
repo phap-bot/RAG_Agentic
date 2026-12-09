@@ -145,6 +145,56 @@ def test_remote_embedder_requires_a_model_name():
         create_remote_embedder(EmbeddingConfig(source="remote"))
 
 
+def test_real_volcengine_catalog_fuses_single_text_and_image_requests(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(provider="volcengine", model="doubao-embedding-vision-251215")
+    )
+    assert str(resolved.protocol) == "ark-embeddings"
+    assert resolved.settings.max_batch_size == 1
+    assert resolved.accepts_images
+    assert resolved.endpoint.url == (
+        "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
+    )
+
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="volcengine",
+            model_name="doubao-embedding-vision-251215",
+            api_key="secret",
+            supports_dimension_override=True,
+            dimensions=2048,
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": {"embedding": [float(len(body["input"]))]}}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+
+    text_vectors = embedder.batch_embed(["first", "second"])
+    image_vectors = embedder.batch_embed_images(
+        [EmbeddingImage(b"one", "image/png"), EmbeddingImage(b"two", "image/png")]
+    )
+
+    assert text_vectors == [[1.0], [1.0]]
+    assert image_vectors == [[1.0], [1.0]]
+    assert len(requests) == 4
+    assert all(url == resolved.endpoint.url for url, _ in requests)
+    assert all(body["dimensions"] == 2048 for _, body in requests)
+    assert [body["input"][0]["type"] for _, body in requests] == [
+        "text",
+        "text",
+        "image_url",
+        "image_url",
+    ]
+
+
 def test_real_aliyun_catalog_image_batching_runs_through_remote_factory(monkeypatch):
     _allow_test_base_url(monkeypatch)
     runtime = ModelRuntime()

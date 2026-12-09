@@ -183,6 +183,20 @@ def test_embedding_runtime_resolves_aliyun_openai_compatible_models():
     assert resolved.endpoint.url.endswith("/compatible-mode/v1/embeddings")
 
 
+def test_volcengine_retired_text_alias_keeps_openai_protocol_and_route():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="volcengine",
+            model="doubao-embedding-text-legacy",
+        )
+    )
+
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.settings.max_batch_size == 4
+    assert resolved.settings.dimensions_field == ""
+    assert resolved.endpoint.url.endswith("/api/v3/embeddings")
+
+
 def test_runtime_resolves_anthropic_model_alias_and_builds_authenticated_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

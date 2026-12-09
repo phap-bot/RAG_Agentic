@@ -28,6 +28,7 @@ from rag_agentic.models.protocols.openai_embeddings_client import (
 from rag_agentic.models.protocols.dashscope_embeddings_client import (
     DashScopeEmbeddingsClient,
 )
+from rag_agentic.models.protocols.ark_embeddings_client import ArkEmbeddingsClient
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
@@ -333,7 +334,11 @@ def create_remote_embedder(
             truncate_prompt_tokens=config.truncate_prompt_tokens,
         )
     )
-    if resolved.protocol not in (EmbeddingAPI.OPENAI, EmbeddingAPI.DASHSCOPE):
+    if resolved.protocol not in (
+        EmbeddingAPI.OPENAI,
+        EmbeddingAPI.DASHSCOPE,
+        EmbeddingAPI.ARK,
+    ):
         raise UnsupportedPythonEmbeddingProtocol(str(resolved.protocol))
     try:
         validate_url_for_ssrf(resolved.base_url)
@@ -349,6 +354,13 @@ def create_remote_embedder(
     request_dimensions = config.dimensions if config.supports_dimension_override else 0
     if resolved.protocol == EmbeddingAPI.DASHSCOPE:
         client = DashScopeEmbeddingsClient(
+            resolved.endpoint,
+            resolved.settings,
+            dimensions=request_dimensions,
+            retry=retry,
+        )
+    elif resolved.protocol == EmbeddingAPI.ARK:
+        client = ArkEmbeddingsClient(
             resolved.endpoint,
             resolved.settings,
             dimensions=request_dimensions,
