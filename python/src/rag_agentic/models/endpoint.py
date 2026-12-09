@@ -1,0 +1,143 @@
+"""Shared authenticated HTTP endpoint contract for model protocol clients.
+
+Ported from ``internal/models/api/endpoint.go`` (see the repository LICENSE).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
+
+from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, HTTPResponse, SSRFHTTPClient
+from rag_agentic.models.security import validate_url_for_ssrf
+
+
+AuthFunc = Callable[[dict[str, str], bytes], None]
+
+_RESERVED_HEADERS = frozenset(
+    {
+        "authorization", "api-key", "x-api-key", "x-goog-api-key", "content-type",
+        "content-length", "accept-encoding", "host", "connection", "transfer-encoding",
+    }
+)
+
+
+@dataclass
+class PreparedRequest:
+    method: str
+    url: str
+    headers: dict[str, str]
+    body: bytes
+
+
+class TransportError(OSError):
+    def __init__(self, op: str, cause: BaseException):
+        self.op = op
+        self.cause = cause
+        super().__init__(f"{op}: {cause}")
+
+
+@dataclass
+class Endpoint:
+    base_url: str = ""
+    url: str = ""
+    query: Mapping[str, str] = field(default_factory=dict)
+    model: str = ""
+    model_id: str = ""
+    auth: AuthFunc | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    deployment_secret_origin: str = ""
+    deployment_auth: bool = False
+    deployment_header_keys: set[str] = field(default_factory=set)
+    client: SSRFHTTPClient | None = None
+
+    def resolve(self, default_path: str) -> str:
+        target = self.url or self.base_url.rstrip("/") + default_path
+        if not self.query:
+            return target
+        separator = "&" if "?" in target else "?"
+        return target + separator + "&".join(f"{key}={value}" for key, value in self.query.items())
+
+    def new_request(self, url: str, body: Any, *, stream: bool = False, session_id: str = "") -> PreparedRequest:
+        try:
+            data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"marshal request: {exc}") from exc
+        try:
+            validate_url_for_ssrf(url)
+        except ValueError as exc:
+            raise ValueError(f"endpoint SSRF check failed: {exc}") from exc
+
+        headers = {"Content-Type": "application/json"}
+        origin_allowed = not self.deployment_secret_origin or same_url_origin(url, self.deployment_secret_origin)
+        if self.auth is not None and (not self.deployment_auth or origin_allowed):
+            self.auth(headers, data)
+        custom_headers = self.headers
+        if not origin_allowed and self.deployment_header_keys:
+            secret_keys = {key.lower() for key in self.deployment_header_keys}
+            custom_headers = {key: value for key, value in self.headers.items() if key.lower() not in secret_keys}
+        for key, value in custom_headers.items():
+            name = key.strip()
+            if name and name.lower() not in _RESERVED_HEADERS:
+                headers[name] = value
+        headers["User-Agent"] = "WeKnora"
+        if stream:
+            headers["Accept"] = "text/event-stream"
+        for key in tuple(headers):
+            if key.lower() == "x-conversation-id":
+                del headers[key]
+        if session_id:
+            headers["X-Conversation-ID"] = session_id
+        return PreparedRequest("POST", url, headers, data)
+
+    def do(self, request: PreparedRequest) -> HTTPResponse:
+        client = self.client or SSRFHTTPClient(HTTPClientConfig(timeout=30))
+        try:
+            return client.request(request.method, request.url, headers=request.headers, body=request.body)
+        except HTTPError:
+            raise
+        except OSError as exc:
+            raise TransportError("send request", exc) from exc
+
+    def post_json(self, url_or_path: str, body: Any) -> HTTPResponse:
+        url = url_or_path if "://" in url_or_path else self.resolve(url_or_path)
+        return self.do(self.new_request(url, body, stream=False))
+
+
+def bearer_auth(api_key: str) -> AuthFunc:
+    def apply(headers: dict[str, str], _body: bytes) -> None:
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+
+    return apply
+
+
+def header_auth(header: str, api_key: str) -> AuthFunc:
+    def apply(headers: dict[str, str], _body: bytes) -> None:
+        if api_key:
+            headers[header] = api_key
+
+    return apply
+
+
+def no_auth() -> AuthFunc:
+    def apply(_headers: dict[str, str], _body: bytes) -> None:
+        return None
+
+    return apply
+
+
+def same_url_origin(first: str, second: str) -> bool:
+    try:
+        a, b = urlsplit(first), urlsplit(second)
+        scheme_a, scheme_b = a.scheme.lower(), b.scheme.lower()
+        host_a, host_b = (a.hostname or "").lower(), (b.hostname or "").lower()
+        if scheme_a not in ("http", "https") or scheme_a != scheme_b or not host_a or host_a != host_b:
+            return False
+        port_a = a.port or (443 if scheme_a == "https" else 80)
+        port_b = b.port or (443 if scheme_b == "https" else 80)
+        return port_a == port_b
+    except ValueError:
+        return False

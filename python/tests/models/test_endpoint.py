@@ -1,0 +1,107 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import pytest
+
+from rag_agentic.models.endpoint import Endpoint, HTTPError, bearer_auth
+from rag_agentic.models.security import set_ssrf_whitelist_from_raw
+
+
+@pytest.fixture(autouse=True)
+def whitelist_fixture_hosts():
+    set_ssrf_whitelist_from_raw("api.example,other.example,127.0.0.1")
+
+
+def test_resolve_uses_explicit_url_or_base_path_and_appends_query():
+    assert Endpoint(base_url="https://api.example/v1/").resolve("/chat/completions") == "https://api.example/v1/chat/completions"
+    assert Endpoint(url="https://api.example/custom?x=1", query={"api-version": "2025-01"}).resolve("/ignored") == (
+        "https://api.example/custom?x=1&api-version=2025-01"
+    )
+
+
+def test_new_request_signs_exact_body_and_reserves_protocol_headers():
+    signed = []
+    endpoint = Endpoint(
+        base_url="https://api.example/v1",
+        model="m",
+        auth=lambda headers, body: (signed.append(body), headers.update({"Authorization": "signed"})),
+        headers={
+            "X-Custom": "value",
+            "authorization": "attacker",
+            "Content-Type": "text/plain",
+            "Accept": "application/json",
+            "X-Conversation-ID": "untrusted",
+        },
+    )
+
+    request = endpoint.new_request(
+        "https://api.example/v1/chat/completions",
+        {"prompt": "hi"},
+        stream=True,
+        session_id="conversation-1",
+    )
+
+    assert request.method == "POST"
+    assert request.body == b'{"prompt":"hi"}'
+    assert signed == [request.body]
+    assert request.headers["Authorization"] == "signed"
+    assert request.headers["Content-Type"] == "application/json"
+    assert request.headers["Accept"] == "text/event-stream"
+    assert request.headers["X-Custom"] == "value"
+    assert request.headers["User-Agent"] == "WeKnora"
+    assert request.headers["X-Conversation-ID"] == "conversation-1"
+
+    request_without_session = endpoint.new_request("https://api.example/v1/chat/completions", {})
+    assert "X-Conversation-ID" not in request_without_session.headers
+
+
+def test_deployment_auth_and_secret_headers_are_not_sent_off_origin():
+    endpoint = Endpoint(
+        base_url="https://api.example",
+        auth=bearer_auth("secret"),
+        headers={"X-Deployment-Token": "secret-header", "X-User-Header": "kept"},
+        deployment_secret_origin="https://api.example:443",
+        deployment_auth=True,
+        deployment_header_keys={"x-deployment-token"},
+    )
+
+    request = endpoint.new_request("https://other.example/chat", {}, stream=False)
+
+    assert "Authorization" not in request.headers
+    assert "X-Deployment-Token" not in request.headers
+    assert request.headers["X-User-Header"] == "kept"
+
+
+def test_endpoint_rejects_unsafe_url_before_preparing_request():
+    with pytest.raises(ValueError, match="endpoint SSRF check failed"):
+        Endpoint(base_url="https://api.example").new_request("http://169.254.169.254/latest", {})
+
+
+def test_do_posts_and_surfaces_http_errors():
+    received = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["path"] = self.path
+            received["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(429)
+            self.end_headers()
+            self.wfile.write(b"rate limited")
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    set_ssrf_whitelist_from_raw("127.0.0.1")
+    try:
+        endpoint = Endpoint(base_url=f"http://127.0.0.1:{httpd.server_port}")
+        with pytest.raises(HTTPError, match="status 429") as caught:
+            endpoint.post_json("/chat", {"model": "m"})
+        assert caught.value.body == "rate limited"
+        assert received == {"path": "/chat", "body": b'{"model":"m"}'}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
