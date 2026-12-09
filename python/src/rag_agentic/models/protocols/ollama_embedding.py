@@ -202,7 +202,10 @@ class OllamaEmbedder:
     def batch_embed(
         self, texts: Sequence[str], *, timeout: float | None = None
     ) -> list[list[float]]:
-        self.service.ensure_model_available(self.model_name)
+        if timeout is None:
+            self.service.ensure_model_available(self.model_name)
+        else:
+            self.service.ensure_model_available(self.model_name, timeout=timeout)
         request = self.build_embedding_request(texts)
         try:
             if timeout is None:

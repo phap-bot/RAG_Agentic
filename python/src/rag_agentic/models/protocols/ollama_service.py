@@ -136,10 +136,10 @@ class OllamaService:
             response.close()
             connection.close()
 
-    def start_service(self) -> None:
+    def start_service(self, *, timeout: float | None = None) -> None:
         with self._availability_lock:
             try:
-                self._request_bytes("GET", "/")
+                self._request_bytes("GET", "/", timeout=timeout)
             except Exception as exc:
                 self._available = False
                 if self.optional:
@@ -147,12 +147,16 @@ class OllamaService:
                 raise RuntimeError(f"Ollama service unavailable: {exc}") from exc
             self._available = True
 
-    def is_model_available(self, model_name: str) -> bool:
-        self.start_service()
+    def is_model_available(
+        self, model_name: str, *, timeout: float | None = None
+    ) -> bool:
+        self.start_service(timeout=timeout)
         if not self.is_available and self.optional:
             return False
         try:
-            payload = json.loads(self._request_bytes("GET", "/api/tags"))
+            payload = json.loads(
+                self._request_bytes("GET", "/api/tags", timeout=timeout)
+            )
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise RuntimeError(f"failed to get model list: {exc}") from exc
         if not isinstance(payload, dict) or not isinstance(
@@ -165,14 +169,17 @@ class OllamaService:
             for model in payload.get("models", [])
         )
 
-    def pull_model(self, model_name: str) -> None:
-        self.start_service()
+    def pull_model(self, model_name: str, *, timeout: float | None = None) -> None:
+        self.start_service(timeout=timeout)
         if not self.is_available and self.optional:
             return
-        if self.is_model_available(model_name):
+        if self.is_model_available(model_name, timeout=timeout):
             return
         connection, response = self._open(
-            "POST", "/api/pull", {"name": model_name, "stream": True}
+            "POST",
+            "/api/pull",
+            {"name": model_name, "stream": True},
+            timeout=timeout,
         )
         try:
             for raw_line in response:
@@ -188,17 +195,19 @@ class OllamaService:
             response.close()
             connection.close()
 
-    def ensure_model_available(self, model_name: str) -> None:
+    def ensure_model_available(
+        self, model_name: str, *, timeout: float | None = None
+    ) -> None:
         if not self.is_available and self.optional:
             return
         try:
-            available = self.is_model_available(model_name)
+            available = self.is_model_available(model_name, timeout=timeout)
         except Exception:
             if self.optional:
                 return
             raise
         if not available:
-            self.pull_model(model_name)
+            self.pull_model(model_name, timeout=timeout)
 
     def chat(
         self,
@@ -208,7 +217,7 @@ class OllamaService:
         timeout: float | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield chat response objects and reject successful-looking EOF."""
-        self.start_service()
+        self.start_service(timeout=timeout)
         connection, response = self._open("POST", "/api/chat", request, timeout=timeout)
         completed = False
         try:
@@ -239,7 +248,7 @@ class OllamaService:
         self, request: Mapping[str, Any], *, timeout: float | None = None
     ) -> dict[str, Any]:
         """Call Ollama's non-streaming ``/api/embed`` endpoint."""
-        self.start_service()
+        self.start_service(timeout=timeout)
         raw = self._request_bytes("POST", "/api/embed", request, timeout=timeout)
         try:
             value = json.loads(raw)

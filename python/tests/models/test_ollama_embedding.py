@@ -162,8 +162,8 @@ def test_embedder_propagates_caller_timeout_to_ollama_service():
     captured = {}
 
     class Service:
-        def ensure_model_available(self, _model_name):
-            pass
+        def ensure_model_available(self, _model_name, *, timeout=None):
+            captured["ensure_timeout"] = timeout
 
         def embeddings(self, _request, *, timeout=None):
             captured["timeout"] = timeout
@@ -171,6 +171,7 @@ def test_embedder_propagates_caller_timeout_to_ollama_service():
 
     embedder = OllamaEmbedder(service=Service(), model_name="m")
     assert embedder.batch_embed(["text"], timeout=12.5) == [[0.5]]
+    assert captured["ensure_timeout"] == 12.5
     assert captured["timeout"] == 12.5
 
 
