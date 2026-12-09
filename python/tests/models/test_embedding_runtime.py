@@ -195,6 +195,63 @@ def test_real_volcengine_catalog_fuses_single_text_and_image_requests(monkeypatc
     ]
 
 
+def test_real_gemini_catalog_uses_native_batch_method_and_header_auth(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="gemini",
+            model="gemini-embedding-2",
+            api_key="google-secret",
+        )
+    )
+    assert str(resolved.protocol) == "google-embeddings"
+    assert resolved.accepts_images
+    assert (
+        resolved.endpoint.base_url == "https://generativelanguage.googleapis.com/v1beta"
+    )
+    assert resolved.endpoint.auth is not None
+    auth_headers = {}
+    resolved.endpoint.auth(auth_headers, b"")
+    assert auth_headers == {"x-goog-api-key": "google-secret"}
+
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="gemini",
+            model_name="gemini-embedding-2",
+            api_key="google-secret",
+            model_id="google-row",
+            dimensions=1024,
+            supports_dimension_override=True,
+        ),
+        runtime=runtime,
+    )
+    client = embedder.inner.client
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "embeddings": [{"values": [i + 1]} for i, _ in enumerate(body["requests"])]
+        }
+
+    monkeypatch.setattr(client.endpoint, "post_json_with_retry", send)
+
+    vectors = embedder.batch_embed(["first", "second"])
+    image_vectors = embedder.batch_embed_images([EmbeddingImage(b"png", "image/png")])
+
+    assert vectors == [[1.0], [2.0]]
+    assert image_vectors == [[1.0]]
+    assert requests[0][0].endswith("/models/gemini-embedding-2:batchEmbedContents")
+    first_request = requests[0][1]["requests"][0]
+    assert first_request["model"] == "models/gemini-embedding-2"
+    assert first_request["embedContentConfig"] == {"outputDimensionality": 1024}
+    assert requests[1][1]["requests"][0]["content"]["parts"] == [
+        {"inlineData": {"mimeType": "image/png", "data": "cG5n"}}
+    ]
+
+
 def test_real_aliyun_catalog_image_batching_runs_through_remote_factory(monkeypatch):
     _allow_test_base_url(monkeypatch)
     runtime = ModelRuntime()

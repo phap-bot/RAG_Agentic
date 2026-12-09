@@ -29,6 +29,9 @@ from rag_agentic.models.protocols.dashscope_embeddings_client import (
     DashScopeEmbeddingsClient,
 )
 from rag_agentic.models.protocols.ark_embeddings_client import ArkEmbeddingsClient
+from rag_agentic.models.protocols.google_embeddings_client import (
+    GoogleEmbeddingsClient,
+)
 from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
@@ -338,6 +341,7 @@ def create_remote_embedder(
         EmbeddingAPI.OPENAI,
         EmbeddingAPI.DASHSCOPE,
         EmbeddingAPI.ARK,
+        EmbeddingAPI.GOOGLE,
     ):
         raise UnsupportedPythonEmbeddingProtocol(str(resolved.protocol))
     try:
@@ -361,6 +365,13 @@ def create_remote_embedder(
         )
     elif resolved.protocol == EmbeddingAPI.ARK:
         client = ArkEmbeddingsClient(
+            resolved.endpoint,
+            resolved.settings,
+            dimensions=request_dimensions,
+            retry=retry,
+        )
+    elif resolved.protocol == EmbeddingAPI.GOOGLE:
+        client = GoogleEmbeddingsClient(
             resolved.endpoint,
             resolved.settings,
             dimensions=request_dimensions,

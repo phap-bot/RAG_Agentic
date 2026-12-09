@@ -40,6 +40,7 @@ ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
 )
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -419,7 +420,8 @@ class ModelRuntime:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.
 
         The catalog supplies model compat; vendor defaults mirror the Go
-        provider definitions for OpenAI, Alibaba Cloud, Volcengine, and generic endpoints.
+        provider definitions for OpenAI, Alibaba Cloud, Volcengine, Gemini, and
+        generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -428,13 +430,15 @@ class ModelRuntime:
         if not requested_provider:
             requested_provider = self._detect_embedding_provider(base_url)
         if (
-            requested_provider not in ("openai", "generic", "aliyun", "volcengine")
+            requested_provider
+            not in ("openai", "generic", "aliyun", "volcengine", "gemini")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("openai", "generic", "aliyun", "volcengine")
+            if requested_provider
+            in ("openai", "generic", "aliyun", "volcengine", "gemini")
             else "generic"
         )
 
@@ -445,6 +449,8 @@ class ModelRuntime:
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
                 base_url = VOLCENGINE_EMBEDDING_BASE_URL
+            elif provider == "gemini":
+                base_url = GEMINI_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -476,6 +482,9 @@ class ModelRuntime:
             settings.dimensions_field = "dimensions"
             settings.accepts_truncate_prompt_tokens = True
             settings.image_format = "messages"
+            if provider == "gemini":
+                settings.send_encoding_format = False
+                settings.dimensions_field = "outputDimensionality"
 
         self._apply_embedding_compat(settings, spec.get("compat") or {})
         self._apply_embedding_compat(settings, override.get("compat") or {})
@@ -503,7 +512,11 @@ class ModelRuntime:
                 )
         else:
             protocol = (
-                EmbeddingAPI.ARK if provider == "volcengine" else EmbeddingAPI.OPENAI
+                EmbeddingAPI.ARK
+                if provider == "volcengine"
+                else EmbeddingAPI.GOOGLE
+                if provider == "gemini"
+                else EmbeddingAPI.OPENAI
             )
         settings.api = protocol
         if settings.image_format not in ("", "object", "messages"):
@@ -529,7 +542,13 @@ class ModelRuntime:
             settings.image_format = "messages"
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
-        auth = bearer_auth(ref.api_key) if ref.api_key else None
+        auth = None
+        if ref.api_key:
+            auth = (
+                header_auth("x-goog-api-key", ref.api_key)
+                if provider == "gemini"
+                else bearer_auth(ref.api_key)
+            )
         endpoint_url = ""
         if provider == "aliyun":
             root = base_url
