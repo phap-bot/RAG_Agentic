@@ -74,7 +74,7 @@ class OllamaService:
                 else http.client.HTTPConnection
             )
             connection = connection_type(
-                parsed.hostname, port, timeout=timeout or self.connect_timeout
+                parsed.hostname, port, timeout=self.connect_timeout
             )
             request_path = parsed.path or "/"
             if parsed.query:
@@ -87,6 +87,9 @@ class OllamaService:
                 ).encode("utf-8")
                 headers["Content-Type"] = "application/json"
             try:
+                connection.connect()
+                if connection.sock is not None:
+                    connection.sock.settimeout(timeout)
                 connection.request(
                     current_method, request_path, body=encoded_body, headers=headers
                 )
@@ -123,8 +126,10 @@ class OllamaService:
             return connection, response
         raise AssertionError("redirect loop exited without returning or raising")
 
-    def _request_bytes(self, method: str, path: str, body=None) -> bytes:
-        connection, response = self._open(method, path, body)
+    def _request_bytes(
+        self, method: str, path: str, body=None, *, timeout: float | None = None
+    ) -> bytes:
+        connection, response = self._open(method, path, body, timeout=timeout)
         try:
             return response.read()
         finally:
@@ -229,6 +234,20 @@ class OllamaService:
         finally:
             response.close()
             connection.close()
+
+    def embeddings(
+        self, request: Mapping[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Call Ollama's non-streaming ``/api/embed`` endpoint."""
+        self.start_service()
+        raw = self._request_bytes("POST", "/api/embed", request, timeout=timeout)
+        try:
+            value = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"decode Ollama embeddings response: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ValueError("Ollama embeddings response must be an object")
+        return value
 
 
 def _decode_response(raw: bytes) -> dict[str, Any]:
