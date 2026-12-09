@@ -200,6 +200,54 @@ def test_runtime_detects_hunyuan_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_moonshot_vendor_and_model_level_thinking_overrides():
+    runtime = ModelRuntime()
+    kimi = runtime.resolve(
+        ModelRef(provider="moonshot", model="kimi-k3", api_key="secret")
+    )
+    assert kimi.provider == "moonshot"
+    assert kimi.protocol == API.OPENAI_COMPLETIONS
+    assert kimi.base_url == "https://api.moonshot.ai/v1"
+    assert kimi.request_settings.max_tokens_field == "max_completion_tokens"
+    assert not kimi.request_settings.supports_temperature
+    assert kimi.request_settings.tool_choice_modes == ("none", "auto", "required")
+    assert kimi.thinking_settings.format == "openai"
+    assert kimi.thinking_settings.supports_reasoning_effort
+    assert kimi.response_settings.prompt_cache_accounting
+    headers = {}
+    kimi.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = kimi.create_client().build_request_body(
+        [], Options(reasoning_effort="high", temperature=0.2), stream=False
+    )
+    assert body["reasoning_effort"] == "high"
+    assert "temperature" not in body
+
+    k27 = runtime.resolve(
+        ModelRef(provider="moonshot", model="kimi-k2.7-code", api_key="secret")
+    )
+    assert k27.thinking_settings.format == "thinking-type"
+    assert k27.thinking_levels.values["off"] is None
+    off_body = k27.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+    assert "thinking" not in off_body
+
+
+def test_runtime_detects_moonshot_hosts_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="kimi-k3",
+            base_url="https://api.moonshot.cn/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "moonshot"
+    assert resolved.base_url == "https://api.moonshot.cn/v1"
+    with pytest.raises(ValueError, match="API key is required for Moonshot AI"):
+        ModelRuntime().resolve(ModelRef(provider="moonshot", model="kimi-k3"))
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

@@ -46,6 +46,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 HUNYUAN_BASE_URL = "https://api.hunyuan.cloud.tencent.com/v1"
+MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
 )
@@ -383,7 +384,7 @@ class ModelRuntime:
             requested_provider
             not in (
                 "anthropic", "openai", "gemini", "deepseek", "aliyun",
-                "hunyuan", "generic",
+                "hunyuan", "moonshot", "generic",
             )
             and requested_provider in self._providers
         ):
@@ -393,7 +394,7 @@ class ModelRuntime:
             if requested_provider
             in (
                 "anthropic", "openai", "gemini", "deepseek", "aliyun",
-                "hunyuan", "generic",
+                "hunyuan", "moonshot", "generic",
             )
             else "generic"
         )
@@ -410,6 +411,8 @@ class ModelRuntime:
                 base_url = ALIYUN_BASE_URL
             elif provider == "hunyuan":
                 base_url = HUNYUAN_BASE_URL
+            elif provider == "moonshot":
+                base_url = MOONSHOT_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -539,6 +542,10 @@ class ModelRuntime:
         elif provider == "hunyuan":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for Tencent Hunyuan")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "moonshot":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for Moonshot AI")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -991,6 +998,8 @@ class ModelRuntime:
             return "aliyun"
         if "hunyuan.cloud.tencent.com" in lowered:
             return "hunyuan"
+        if "moonshot.ai" in lowered or "moonshot.cn" in lowered:
+            return "moonshot"
         if "api.deepseek.com" in lowered:
             return "deepseek"
         if "api.openai.com" in lowered:
@@ -1193,7 +1202,11 @@ def _default_openai_settings(
     message = MessageSettings()
     response = ResponseSettings()
     thinking = ThinkingSettings(thinking_enabled_value="enabled")
-    if provider == "hunyuan":
+    if provider == "moonshot":
+        request.tool_choice_modes = ("none", "auto")
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+        response.prompt_cache_accounting = True
+    elif provider == "hunyuan":
         request.max_tokens_field = "max_tokens"
         request.tool_choice_modes = ("none", "auto")
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
