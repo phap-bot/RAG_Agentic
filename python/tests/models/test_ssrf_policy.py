@@ -132,3 +132,63 @@ def test_dns_failure_fails_closed(monkeypatch):
 
     with pytest.raises(ValueError, match="DNS resolution failed"):
         security.validate_url_for_ssrf("https://gateway.example/v1")
+
+
+def test_safe_dial_pins_to_prevalidated_dns_addresses(monkeypatch):
+    resolved = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443)),
+    ]
+    calls = []
+
+    def resolver(host, port, *, type):
+        calls.append(("resolve", host, port))
+        return resolved
+
+    def dialer(address, *, timeout):
+        calls.append(("dial", address, timeout))
+        if address[0] == "93.184.216.34":
+            raise OSError("first address unreachable")
+        return "connected"
+
+    monkeypatch.setattr(security, "_lookup_records", resolver)
+    security.set_ssrf_whitelist_from_raw("")
+
+    result = security.dial_safe_socket("gateway.example", 443, dialer=dialer)
+
+    assert result == "connected"
+    assert calls == [
+        ("resolve", "gateway.example", 443),
+        ("dial", ("93.184.216.34", 443), 5.0),
+        ("dial", ("1.1.1.1", 443), 5.0),
+    ]
+
+
+def test_safe_dial_checks_every_dns_answer_before_connecting(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "_lookup_records",
+        lambda host, port, *, type: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+        ],
+    )
+    security.set_ssrf_whitelist_from_raw("")
+    dials = []
+
+    with pytest.raises(ValueError, match=re.escape("resolves to restricted IP 10.0.0.5")):
+        security.dial_safe_socket("mixed.example", 443, dialer=lambda *args, **kwargs: dials.append(args))
+    assert dials == []
+
+
+def test_whitelisted_dial_skips_resolver_and_security_filter(monkeypatch):
+    monkeypatch.setattr(security, "_lookup_records", lambda *args, **kwargs: pytest.fail("unexpected DNS lookup"))
+    security.set_ssrf_whitelist_from_raw("service.internal")
+    calls = []
+
+    result = security.dial_safe_socket(
+        "service.internal", 6379, dialer=lambda address, *, timeout: calls.append((address, timeout)) or "connected"
+    )
+
+    assert result == "connected"
+    assert calls == [(("service.internal", 6379), 5.0)]

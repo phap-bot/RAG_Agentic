@@ -12,6 +12,7 @@ import os
 import re
 import socket
 from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 from rag_agentic.models.ipclass import IPClass, classify
 
@@ -250,5 +251,84 @@ def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
 
 
 def _lookup_ips(hostname: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    records = _lookup_records(hostname, None, type=socket.SOCK_STREAM)
     return [ipaddress.ip_address(record[4][0]) for record in records]
+
+
+def _lookup_records(hostname: str, port: int | None, *, type: int):
+    return socket.getaddrinfo(hostname, port, type=type)
+
+
+def dial_safe_socket(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 5.0,
+    resolver=None,
+    dialer=None,
+):
+    """Connect to validated DNS answers without resolving the hostname twice.
+
+    The returned socket is connected to a validated IP. HTTPS callers must
+    still use the original hostname for TLS SNI and certificate validation.
+    """
+    resolver = resolver or _lookup_records
+    dialer = dialer or socket.create_connection
+    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+    if _is_system_proxy(address) or is_whitelisted(host):
+        return dialer((host, port), timeout=timeout)
+
+    if ssrf_whitelist_only_enabled() and _parse_ip(host) is None:
+        if not _whitelisted_by_name(_load_whitelist(), host):
+            raise ValueError(
+                f"connection blocked: host is not in the SSRF whitelist: {host} "
+                "(SSRF_DNS_WHITELIST_ONLY is on; add it to SSRF_WHITELIST to allow it)"
+            )
+
+    port_text = str(port)
+    if port_text in _RESTRICTED_PORTS:
+        raise ValueError(f"connection blocked: port {port} is restricted")
+    lower_host = host.lower()
+    if lower_host in _RESTRICTED_HOSTNAMES:
+        raise ValueError(f"connection blocked: hostname {host} is restricted")
+    for suffix in _RESTRICTED_HOST_SUFFIXES:
+        if lower_host.endswith(suffix):
+            raise ValueError(f"connection blocked: hostname suffix {suffix} is restricted")
+
+    try:
+        records = resolver(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OSError(f"DNS resolution failed for {host}: {exc}") from exc
+    if not records:
+        raise OSError(f"DNS resolution returned no addresses for {host}")
+
+    pinned_addresses: list[str] = []
+    for record in records:
+        try:
+            ip = ipaddress.ip_address(record[4][0])
+        except (IndexError, TypeError, ValueError) as exc:
+            raise OSError(f"DNS resolution returned an invalid address for {host}") from exc
+        classification, reason = classify(ip)
+        if classification != IPClass.PUBLIC:
+            raise ValueError(f"connection blocked: {host} resolves to restricted IP {ip} ({reason})")
+        pinned_addresses.append(str(ip))
+
+    last_error: OSError | None = None
+    for ip in pinned_addresses:
+        try:
+            return dialer((ip, port), timeout=timeout)
+        except OSError as exc:
+            last_error = exc
+    raise OSError(f"failed to connect to validated addresses for {host}: {last_error}") from last_error
+
+
+def _is_system_proxy(address: str) -> bool:
+    for proxy in getproxies().values():
+        try:
+            parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        except ValueError:
+            continue
+        if parsed.netloc.lower() == address.lower():
+            return True
+    return False
