@@ -641,14 +641,21 @@ class ModelRuntime:
                 requested_provider = "nvidia"
             else:
                 requested_provider = "generic"
+        supported_providers = (
+            "cohere",
+            "generic",
+            "aliyun",
+            "nvidia",
+            "huggingface_tei",
+        )
         if (
-            requested_provider not in ("cohere", "generic", "aliyun", "nvidia")
+            requested_provider not in supported_providers
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("cohere", "generic", "aliyun", "nvidia")
+            if requested_provider in supported_providers
             else "generic"
         )
         if not base_url:
@@ -658,6 +665,8 @@ class ModelRuntime:
                 base_url = ALIYUN_RERANK_BASE_URL
             elif provider == "nvidia":
                 base_url = NVIDIA_RERANK_BASE_URL
+            elif provider == "huggingface_tei":
+                raise ValueError("base URL is required for huggingface_tei provider")
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -674,6 +683,8 @@ class ModelRuntime:
                 if provider == "aliyun"
                 else 512
                 if provider == "nvidia"
+                else 32
+                if provider == "huggingface_tei"
                 else 0
             ),
             score_scale="logit" if provider == "nvidia" else "probability",
@@ -761,6 +772,8 @@ class ModelRuntime:
                 if provider == "aliyun"
                 else "nim-rerank"
                 if provider == "nvidia"
+                else "tei-rerank"
+                if provider == "huggingface_tei"
                 else "cohere-rerank"
             ),
             base_url=base_url,

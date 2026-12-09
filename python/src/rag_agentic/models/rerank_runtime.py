@@ -16,6 +16,7 @@ from rag_agentic.models.endpoint import RetryPolicy
 from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
 from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
 from rag_agentic.models.protocols.nim_rerank_client import NimRerankClient
+from rag_agentic.models.protocols.tei_rerank_client import TeiRerankClient
 from rag_agentic.models.rerank_contracts import (
     DocumentInfo,
     ProtocolRerankResult,
@@ -48,7 +49,12 @@ class ProtocolReranker:
 
     def __init__(
         self,
-        client: CohereRerankClient | DashScopeRerankClient | NimRerankClient,
+        client: (
+            CohereRerankClient
+            | DashScopeRerankClient
+            | NimRerankClient
+            | TeiRerankClient
+        ),
         settings: RerankSettings,
         *,
         model_name: str,
@@ -240,6 +246,7 @@ def create_remote_reranker(
         "cohere-rerank",
         "dashscope-rerank",
         "nim-rerank",
+        "tei-rerank",
     ):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
@@ -252,6 +259,8 @@ def create_remote_reranker(
         )
     elif resolved.protocol == "nim-rerank":
         client = NimRerankClient(resolved.endpoint, resolved.settings, retry=retry)
+    elif resolved.protocol == "tei-rerank":
+        client = TeiRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     else:
         client = CohereRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     return ProtocolReranker(

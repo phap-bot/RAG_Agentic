@@ -208,3 +208,44 @@ def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
     assert len(results) == 513
     assert [len(body["passages"]) for _, body in requests] == [512, 1]
     assert requests[0][1]["passages"][0] == {"image": "data:image/png;base64,eA=="}
+
+
+def test_tei_catalog_selects_native_protocol_and_omits_model_from_request(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="huggingface_tei",
+            model="BAAI/bge-reranker-large",
+            base_url="http://tei.internal:8080",
+        )
+    )
+    assert resolved.protocol == "tei-rerank"
+    assert resolved.settings.max_documents == 32
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="huggingface_tei",
+            model_name="BAAI/bge-reranker-large",
+            base_url="http://tei.internal:8080",
+            model_id="tei-row",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **kwargs):
+        requests.append((url, body, kwargs))
+        return [{"index": 1, "score": 0.9}, {"index": 0, "score": 0.2}]
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("q", ["a", "b"])
+
+    assert [result.index for result in results] == [1, 0]
+    assert requests[0][0] == "http://tei.internal:8080/rerank"
+    assert "model" not in requests[0][1]
+    assert requests[0][1]["raw_scores"] is False
+    assert requests[0][2]["allow_array_response"] is True
