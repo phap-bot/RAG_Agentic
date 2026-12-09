@@ -17,6 +17,7 @@ from rag_agentic.models.endpoint import RetryPolicy
 from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
 from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
 from rag_agentic.models.protocols.nim_rerank_client import NimRerankClient
+from rag_agentic.models.protocols.pinecone_rerank_client import PineconeRerankClient
 from rag_agentic.models.protocols.tei_rerank_client import TeiRerankClient
 from rag_agentic.models.protocols.tencent_lkeap_rerank_client import (
     DEFAULT_MODEL as LKEAP_DEFAULT_MODEL,
@@ -70,6 +71,7 @@ class ProtocolReranker:
             | TeiRerankClient
             | VolcengineKnowledgeRerankClient
             | LkeapRerankClient
+            | PineconeRerankClient
         ),
         settings: RerankSettings,
         *,
@@ -265,6 +267,7 @@ def create_remote_reranker(
         "tei-rerank",
         "volcengine-knowledge-rerank",
         "tencent-lkeap-rerank",
+        "pinecone-rerank",
     ):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
@@ -321,6 +324,10 @@ def create_remote_reranker(
             resolved.endpoint.model.strip() or LKEAP_DEFAULT_MODEL
         )
         client = LkeapRerankClient(
+            resolved.endpoint, resolved.settings, retry=retry
+        )
+    elif resolved.protocol == "pinecone-rerank":
+        client = PineconeRerankClient(
             resolved.endpoint, resolved.settings, retry=retry
         )
     elif resolved.protocol == "dashscope-rerank":

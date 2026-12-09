@@ -393,3 +393,80 @@ def test_lkeap_url_detection_uses_tc3_endpoint_without_generic_headers():
     assert resolved.provider == "lkeap"
     assert resolved.protocol == "tencent-lkeap-rerank"
     assert resolved.endpoint.headers == {}
+
+
+def test_pinecone_catalog_and_factory_use_native_api_key_rerank(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(provider="pinecone", model="bge-reranker-v2-m3", api_key="pinecone-key")
+    )
+
+    assert resolved.protocol == "pinecone-rerank"
+    assert resolved.base_url == "https://api.pinecone.io"
+    assert resolved.settings.max_documents == 100
+    assert resolved.settings.truncate == "END"
+    assert resolved.endpoint.auth is not None
+    assert resolved.endpoint.headers["X-Pinecone-Api-Version"] == "2026-07"
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="pinecone",
+            model_name="bge-reranker-v2-m3",
+            api_key="pinecone-key",
+        ),
+        runtime=runtime,
+    )
+    assert reranker.inner.endpoint.auth is not None
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b"{}")
+    assert headers["Api-Key"] == "pinecone-key"
+
+
+def test_pinecone_url_detection_selects_native_protocol(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    resolved = ModelRuntime().resolve_rerank(
+        ModelRef(model="bge-reranker-v2-m3", base_url="https://api.pinecone.io")
+    )
+
+    assert resolved.provider == "pinecone"
+    assert resolved.protocol == "pinecone-rerank"
+
+
+def test_pinecone_catalog_limit_batches_101_documents(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="pinecone",
+            model_name="bge-reranker-v2-m3",
+            api_key="pinecone-key",
+        )
+    )
+    sent = []
+
+    def respond(_url, body, **_kwargs):
+        sent.append(body)
+        return {
+            "data": [
+                {"index": index, "score": 0.5}
+                for index in reversed(range(body["top_n"]))
+            ]
+        }
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", respond)
+    documents = [f"doc-{index}" for index in range(101)]
+
+    results = reranker.rerank("q", documents)
+
+    assert sorted(body["top_n"] for body in sent) == [1, 100]
+    assert all(len(body["documents"]) == body["top_n"] for body in sent)
+    assert {result.index for result in results} == set(range(101))
+    assert all(result.document.text == documents[result.index] for result in results)

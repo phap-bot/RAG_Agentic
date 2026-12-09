@@ -47,6 +47,7 @@ ALIYUN_RERANK_BASE_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 )
 NVIDIA_RERANK_BASE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"
+PINECONE_RERANK_BASE_URL = "https://api.pinecone.io"
 VOLCENGINE_RERANK_BASE_URL = (
     "https://api-knowledgebase.mlp.cn-beijing.volces.com"
 )
@@ -654,6 +655,8 @@ class ModelRuntime:
                 )
             ):
                 requested_provider = "lkeap"
+            elif "api.pinecone.io" in host:
+                requested_provider = "pinecone"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -664,6 +667,7 @@ class ModelRuntime:
             "huggingface_tei",
             "volcengine",
             "lkeap",
+            "pinecone",
         )
         if (
             requested_provider not in supported_providers
@@ -688,6 +692,8 @@ class ModelRuntime:
                 base_url = VOLCENGINE_RERANK_BASE_URL
             elif provider == "lkeap":
                 base_url = LKEAP_RERANK_BASE_URL
+            elif provider == "pinecone":
+                base_url = PINECONE_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -713,6 +719,8 @@ class ModelRuntime:
                 if provider == "volcengine"
                 else 60
                 if provider == "lkeap"
+                else 100
+                if provider == "pinecone"
                 else 0
             ),
             max_request_chars=2000 if provider == "lkeap" else 0,
@@ -796,12 +804,16 @@ class ModelRuntime:
             model=remote_model,
             model_id=ref.model_id,
             auth=(
-                bearer_auth(ref.api_key)
+                header_auth("Api-Key", ref.api_key)
+                if ref.api_key and provider == "pinecone"
+                else bearer_auth(ref.api_key)
                 if ref.api_key and provider not in ("volcengine", "lkeap")
                 else None
             ),
             headers=(
-                {} if provider == "lkeap" else dict(ref.custom_headers)
+                {"X-Pinecone-Api-Version": "2026-07", **ref.custom_headers}
+                if provider == "pinecone"
+                else {} if provider == "lkeap" else dict(ref.custom_headers)
             ),
         )
         return ResolvedRerankModel(
@@ -817,6 +829,8 @@ class ModelRuntime:
                 if provider == "volcengine"
                 else "tencent-lkeap-rerank"
                 if provider == "lkeap"
+                else "pinecone-rerank"
+                if provider == "pinecone"
                 else "cohere-rerank"
             ),
             base_url=base_url,
