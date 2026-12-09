@@ -26,6 +26,7 @@ from rag_agentic.models.protocols.openai_completions import (
     THINKING_FORMAT_CHAT_TEMPLATE_KWARGS,
     THINKING_FORMAT_OPENAI,
 )
+from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 
 
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
@@ -78,6 +79,18 @@ _OPENAI_COMPAT_FIELDS = {
     "reasoning_fields": "response_settings.reasoning_fields",
     "extra_body": "request_settings.extra_body",
 }
+_OPENAI_RESPONSES_COMPAT_FIELDS = {
+    "supports_developer_role": "supports_developer_role",
+    "supports_max_output_tokens": "supports_max_output_tokens",
+    "supports_reasoning_summary": "supports_reasoning_summary",
+    "supports_encrypted_reasoning": "supports_encrypted_reasoning",
+    "supports_store": "supports_store",
+    "supports_temperature": "supports_temperature",
+    "prompt_cache_key": "prompt_cache_key",
+    "supports_long_cache_retention": "supports_long_cache_retention",
+    "supports_parallel_tool_calls": "supports_parallel_tool_calls",
+    "extra_body": "extra_body",
+}
 _ALL_REASONING_LEVELS = tuple(ALL_REASONING_EFFORTS)
 
 
@@ -118,6 +131,7 @@ class ResolvedChatModel:
     message_settings: MessageSettings | None = None
     response_settings: ResponseSettings | None = None
     thinking_settings: ThinkingSettings | None = None
+    responses_settings: OpenAIResponsesSettings | None = None
 
     def create_client(self):
         if self.protocol == API.ANTHROPIC_MESSAGES:
@@ -132,6 +146,14 @@ class ResolvedChatModel:
                 message_settings=self.message_settings,
                 response_settings=self.response_settings,
                 thinking_settings=self.thinking_settings,
+                thinking_levels=self.thinking_levels,
+                reasoning=self.reasoning,
+            )
+        if self.protocol == API.OPENAI_RESPONSES:
+            return create_chat_client(
+                self.protocol,
+                self.endpoint,
+                settings=self.responses_settings,
                 thinking_levels=self.thinking_levels,
                 reasoning=self.reasoning,
             )
@@ -217,6 +239,7 @@ class ModelRuntime:
         message_settings = None
         response_settings = None
         thinking_settings = None
+        responses_settings = None
         if resolved_protocol == API.ANTHROPIC_MESSAGES:
             settings = AnthropicMessagesSettings(
                 thinking_levels=ThinkingLevelMap(levels)
@@ -252,6 +275,14 @@ class ModelRuntime:
                 thinking_settings.supports_reasoning_effort = False
                 thinking_settings.thinking_budget_field = ""
                 levels = {level: None for level in _ALL_REASONING_LEVELS}
+        elif resolved_protocol == API.OPENAI_RESPONSES:
+            responses_settings = OpenAIResponsesSettings()
+            model_compat = _compat_for_protocol(spec, catalog_api, resolved_protocol)
+            _apply_openai_responses_compat(responses_settings, model_compat)
+            if not override.get("api") or API(override["api"]) == resolved_protocol:
+                _apply_openai_responses_compat(
+                    responses_settings, override.get("compat") or {}
+                )
 
         auth = None
         if provider == "anthropic":
@@ -282,6 +313,7 @@ class ModelRuntime:
             message_settings=message_settings,
             response_settings=response_settings,
             thinking_settings=thinking_settings,
+            responses_settings=responses_settings,
         )
 
     def _detect_provider(self, base_url: str) -> str:
@@ -406,6 +438,30 @@ def _apply_openai_compat(
         setattr(targets[target_name], attribute, value)
         if wire_name == "tool_call_extra_fields":
             response.tool_call_extra_fields = value
+
+
+def _apply_openai_responses_compat(
+    settings: OpenAIResponsesSettings, compat: Mapping[str, Any]
+) -> None:
+    if not isinstance(compat, Mapping):
+        raise ValueError("openai-responses compat must be an object")
+    for wire_name, value in compat.items():
+        attribute = _OPENAI_RESPONSES_COMPAT_FIELDS.get(wire_name)
+        if attribute is None:
+            raise ValueError(f"openai-responses compat: unknown field {wire_name!r}")
+        if value is None:
+            continue
+        if wire_name == "extra_body":
+            if not isinstance(value, Mapping):
+                raise ValueError(
+                    "openai-responses compat: extra_body must be an object"
+                )
+            if not value:
+                continue
+            merged = dict(settings.extra_body)
+            merged.update(value)
+            value = merged
+        setattr(settings, attribute, value)
 
 
 def _apply_legacy_thinking_control(settings: ThinkingSettings, value: str) -> bool:

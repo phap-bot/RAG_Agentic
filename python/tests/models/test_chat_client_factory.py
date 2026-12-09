@@ -10,10 +10,9 @@ from rag_agentic.models.protocols.openai_completions import RequestSettings
 from rag_agentic.models.protocols.openai_completions_client import (
     OpenAICompletionsClient,
 )
-from rag_agentic.models.chat_factory import (
-    UnsupportedPythonChatProtocol,
-    create_chat_client,
-)
+from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
+from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
+from rag_agentic.models.chat_factory import create_chat_client
 
 
 def test_factory_routes_anthropic_messages_protocol_and_settings():
@@ -44,9 +43,15 @@ def test_factory_routes_openai_completions_and_client_configuration():
     assert client.session_id == "session-1"
 
 
-def test_factory_rejects_known_protocols_not_migrated_in_python_yet():
-    with pytest.raises(UnsupportedPythonChatProtocol, match="openai-responses"):
-        create_chat_client(API.OPENAI_RESPONSES, Endpoint(model="m"))
+def test_factory_routes_openai_responses_and_settings():
+    endpoint = Endpoint(base_url="https://api.openai.com/v1", model="gpt-5.6")
+    settings = OpenAIResponsesSettings(supports_reasoning_summary=False)
+
+    client = create_chat_client(API.OPENAI_RESPONSES, endpoint, settings=settings)
+
+    assert isinstance(client, OpenAIResponsesClient)
+    assert client.endpoint is endpoint
+    assert client.settings is settings
 
 
 def test_factory_rejects_unknown_protocol_ids():

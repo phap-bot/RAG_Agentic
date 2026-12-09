@@ -4,6 +4,7 @@ from rag_agentic.models.api import API, Options
 from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
 )
+from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
 from rag_agentic.models.runtime import ModelRef, ModelRuntime, UnsupportedPythonProvider
 
 
@@ -180,6 +181,31 @@ def test_runtime_selects_openai_responses_for_first_party_host():
     )
 
     assert resolved.protocol == API.OPENAI_RESPONSES
+    client = resolved.create_client()
+    assert isinstance(client, OpenAIResponsesClient)
+    assert client.settings.supports_encrypted_reasoning
+    assert client.settings.supports_reasoning_summary
+
+
+def test_runtime_applies_openai_responses_row_compat_overlay():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://api.openai.com/v1",
+            api_key="secret",
+            override={
+                "compat": {
+                    "supports_reasoning_summary": False,
+                    "extra_body": {"service_tier": "priority"},
+                }
+            },
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_RESPONSES
+    assert not resolved.responses_settings.supports_reasoning_summary
+    assert resolved.responses_settings.extra_body["service_tier"] == "priority"
 
 
 def test_openai_client_uses_resolved_model_thinking_level_mapping():

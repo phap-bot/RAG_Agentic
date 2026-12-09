@@ -13,6 +13,8 @@ from rag_agentic.models.protocols.anthropic_messages_client import (
 from rag_agentic.models.protocols.openai_completions_client import (
     OpenAICompletionsClient,
 )
+from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
+from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
 
 
 class UnsupportedPythonChatProtocol(NotImplementedError):
@@ -50,5 +52,11 @@ def create_chat_client(protocol: API | str, endpoint: Endpoint, **client_options
                 "response_settings, and thinking_settings"
             )
         return OpenAICompletionsClient(endpoint, **client_options)
+
+    if api == API.OPENAI_RESPONSES:
+        settings = client_options.pop("settings", None)
+        if settings is not None and not isinstance(settings, OpenAIResponsesSettings):
+            raise TypeError("settings must be an OpenAIResponsesSettings instance")
+        return OpenAIResponsesClient(endpoint, settings=settings, **client_options)
 
     raise UnsupportedPythonChatProtocol(api)
