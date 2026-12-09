@@ -1,11 +1,184 @@
 import pytest
 
 from rag_agentic.models.api import API, Options
+from rag_agentic.models.embedding_contracts import EmbeddingAPI
 from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
 )
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
 from rag_agentic.models.runtime import ModelRef, ModelRuntime, UnsupportedPythonProvider
+
+
+def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="openai",
+            model="text-embedding-3-small",
+            base_url="https://openai-relay.example.com/v1",
+            api_key="secret",
+            model_id="embedding-row",
+            extra={"remote_model_name": "embedding-alias"},
+        )
+    )
+
+    assert resolved.provider == "openai"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.cataloged
+    assert resolved.remote_model == "embedding-alias"
+    assert resolved.endpoint.model == "embedding-alias"
+    assert resolved.endpoint.model_id == "embedding-row"
+    assert (
+        resolved.endpoint.resolve("/embeddings")
+        == "https://openai-relay.example.com/v1/embeddings"
+    )
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.max_batch_size == 2048
+    assert not resolved.accepts_images
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+
+def test_runtime_resolves_generic_embedding_defaults_and_vllm_truncation(tmp_path):
+    catalog = tmp_path / "models.json"
+    catalog.write_text(
+        '{"version":1,"providers":{"generic":[{"id":"vision-model",'
+        '"type":"Embedding","input":["text","image"],"compat":'
+        '{"max_batch_size":7}}]}}',
+        encoding="utf-8",
+    )
+
+    resolved = ModelRuntime(catalog).resolve_embedding(
+        ModelRef(
+            provider="generic",
+            model="vision-model",
+            base_url="http://localhost:8000/v1",
+        )
+    )
+
+    assert resolved.cataloged
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.accepts_truncate_prompt_tokens
+    assert resolved.settings.truncate_prompt_tokens == 511
+    assert resolved.settings.image_format == "messages"
+    assert resolved.settings.max_batch_size == 7
+    assert resolved.accepts_images
+
+
+def test_embedding_model_and_row_compat_layers_merge_maps_but_replace_scalars(tmp_path):
+    catalog = tmp_path / "models.json"
+    catalog.write_text(
+        '{"version":1,"providers":{"openai":[{"id":"custom-embed",'
+        '"type":"Embedding","compat":{"max_batch_size":7,"extra_body":'
+        '{"model_key":"model","shared":"model"}}}]}}',
+        encoding="utf-8",
+    )
+
+    resolved = ModelRuntime(catalog).resolve_embedding(
+        ModelRef(
+            provider="openai",
+            model="custom-embed",
+            override={
+                "compat": {
+                    "max_batch_size": 3,
+                    "extra_body": {"row_key": "row", "shared": "row"},
+                }
+            },
+        )
+    )
+
+    assert resolved.settings.max_batch_size == 3
+    assert resolved.settings.extra_body == {
+        "model_key": "model",
+        "row_key": "row",
+        "shared": "row",
+    }
+    assert resolved.base_url == "https://api.openai.com/v1"
+
+
+def test_embedding_row_compat_overrides_catalog_and_vendor_settings():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="openai",
+            model="text-embedding-3-small",
+            base_url="https://relay.example/v1",
+            truncate_prompt_tokens=2048,
+            override={
+                "compat": {
+                    "send_encoding_format": False,
+                    "max_batch_size": 32,
+                    "extra_body": {"task": "search_document"},
+                }
+            },
+        )
+    )
+
+    assert not resolved.settings.send_encoding_format
+    assert resolved.settings.max_batch_size == 32
+    assert resolved.settings.extra_body == {"task": "search_document"}
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    assert resolved.settings.truncate_prompt_tokens == 0
+
+
+@pytest.mark.parametrize(
+    ("compat", "message"),
+    [
+        ({"unknown_flag": True}, "unknown field"),
+        ({"api": "unimplemented-embeddings"}, "unknown embedding api"),
+        ({"path": "//attacker.example/embeddings"}, "invalid path override"),
+        ({"max_batch_size": "many"}, "must be an integer"),
+        ({"image_format": "xml"}, "unknown embedding image_format"),
+    ],
+)
+def test_embedding_runtime_rejects_invalid_compat_values(tmp_path, compat, message):
+    catalog = tmp_path / "models.json"
+    import json
+
+    catalog.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "generic": [{"id": "embed", "type": "Embedding", "compat": compat}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=message):
+        ModelRuntime(catalog).resolve_embedding(
+            ModelRef(provider="generic", model="embed", base_url="http://localhost/v1")
+        )
+
+
+def test_embedding_lookup_does_not_match_a_chat_only_catalog_rule(tmp_path):
+    catalog = tmp_path / "models.json"
+    catalog.write_text(
+        '{"version":1,"providers":{"generic":[{"match":"acme-*",'
+        '"type":"KnowledgeQA","compat":{"max_batch_size":3}}]}}',
+        encoding="utf-8",
+    )
+
+    resolved = ModelRuntime(catalog).resolve_embedding(
+        ModelRef(provider="generic", model="acme-embed", base_url="http://localhost/v1")
+    )
+
+    assert not resolved.cataloged
+    assert resolved.settings.max_batch_size == 0
+
+
+def test_embedding_runtime_keeps_known_provider_urls_on_go_path():
+    with pytest.raises(UnsupportedPythonProvider, match="aliyun"):
+        ModelRuntime().resolve_embedding(
+            ModelRef(
+                model="text-embedding-v4",
+                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            )
+        )
 
 
 def test_runtime_resolves_anthropic_model_alias_and_builds_authenticated_client():

@@ -15,6 +15,10 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from rag_agentic.models.api import ALL_REASONING_EFFORTS, API, ThinkingLevelMap
+from rag_agentic.models.embedding_contracts import (
+    EmbeddingAPI,
+    EmbeddingsSettings,
+)
 from rag_agentic.models.endpoint import Endpoint, bearer_auth, header_auth
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
 from rag_agentic.models.chat_factory import create_chat_client
@@ -32,6 +36,82 @@ from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSetting
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
+_EMBEDDING_COMPAT_FIELDS = {
+    "api": "api",
+    "path": "path",
+    "send_encoding_format": "send_encoding_format",
+    "dimensions_field": "dimensions_field",
+    "truncate_field": "truncate_field",
+    "truncate_value": "truncate_value",
+    "input_type_field": "input_type_field",
+    "input_type_values": "input_type_values",
+    "max_batch_size": "max_batch_size",
+    "max_input_chars": "max_input_chars",
+    "accepts_truncate_prompt_tokens": "accepts_truncate_prompt_tokens",
+    "request_timeout_seconds": "request_timeout_seconds",
+    "extra_body": "extra_body",
+    "image_field": "image_field",
+    "max_image_batch_size": "max_image_batch_size",
+    "max_image_bytes": "max_image_bytes",
+    "image_mime_types": "image_mime_types",
+    "image_format": "image_format",
+    "image_prompt": "image_prompt",
+    "text_as_messages": "text_as_messages",
+    "batch_messages": "batch_messages",
+}
+_EMBEDDING_BOOL_FIELDS = {
+    "send_encoding_format",
+    "accepts_truncate_prompt_tokens",
+    "text_as_messages",
+    "batch_messages",
+}
+_EMBEDDING_INT_FIELDS = {
+    "max_batch_size",
+    "max_input_chars",
+    "request_timeout_seconds",
+    "max_image_batch_size",
+    "max_image_bytes",
+}
+_EMBEDDING_STRING_FIELDS = {
+    "path",
+    "dimensions_field",
+    "truncate_field",
+    "truncate_value",
+    "input_type_field",
+    "image_field",
+    "image_format",
+    "image_prompt",
+}
+_EMBEDDING_PROVIDER_URL_PATTERNS = {
+    "azure_openai": ("openai.azure.com",),
+    "aliyun": ("dashscope.aliyuncs.com",),
+    "gemini": ("generativelanguage.googleapis.com",),
+    "jina": ("api.jina.ai",),
+    "deepseek": ("api.deepseek.com",),
+    "gpustack": ("gpustack",),
+    "litellm": ("litellm",),
+    "hunyuan": ("hunyuan.cloud.tencent.com",),
+    "lkeap": ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
+    "longcat": ("longcat.chat",),
+    "mimo": ("xiaomimimo.com",),
+    "minimax": ("minimax.cn", "minimax.io", "minimaxi.com"),
+    "modelscope": ("modelscope.cn",),
+    "nvidia": ("nvidia.com",),
+    "openrouter": ("openrouter.ai",),
+    "novita": ("api.novita.ai", "novita.ai"),
+    "moonshot": ("moonshot.ai", "moonshot.cn"),
+    "qianfan": ("qianfan.baidubce.com", "baidubce.com"),
+    "requesty": ("router.requesty.ai", "requesty.ai"),
+    "qiniu": ("qiniuapi.com", "qiniu", "qnaigc.com", "modelink.ai"),
+    "runcrate": ("api.runcrate.ai",),
+    "volcengine": ("volces.com", "volcengine"),
+    "siliconflow": ("siliconflow.cn",),
+    "zhipu": ("open.bigmodel.cn", "zhipu"),
+    "cohere": ("api.cohere.com",),
+    "pinecone": ("api.pinecone.io",),
+    "weknoracloud": ("weknora.weixin.qq.com",),
+}
 _ANTHROPIC_VENDOR_LEVELS = {"minimal": "low"}
 _ANTHROPIC_COMPAT_FIELDS = {
     "thinking_mode": "thinking_mode",
@@ -114,6 +194,7 @@ class ModelRef:
     extra: Mapping[str, str] = field(default_factory=dict)
     custom_headers: Mapping[str, str] = field(default_factory=dict)
     override: Mapping[str, Any] | None = None
+    truncate_prompt_tokens: int = 0
 
 
 @dataclass
@@ -158,6 +239,20 @@ class ResolvedChatModel:
                 reasoning=self.reasoning,
             )
         return create_chat_client(self.protocol, self.endpoint)
+
+
+@dataclass
+class ResolvedEmbeddingModel:
+    """Resolved embedding protocol facts and authenticated endpoint."""
+
+    provider: str
+    protocol: EmbeddingAPI
+    base_url: str
+    remote_model: str
+    cataloged: bool
+    accepts_images: bool
+    endpoint: Endpoint
+    settings: EmbeddingsSettings
 
 
 class ModelRuntime:
@@ -316,12 +411,151 @@ class ModelRuntime:
             responses_settings=responses_settings,
         )
 
+    def resolve_embedding(self, ref: ModelRef) -> ResolvedEmbeddingModel:
+        """Resolve OpenAI-shaped remote embedding models from the shared catalog.
+
+        The catalog supplies model compat; vendor defaults mirror the Go
+        provider definitions for OpenAI and generic endpoints. Other known
+        providers remain on the Go compatibility path until their provider
+        contracts are migrated.
+        """
+        requested_provider = ref.provider.strip().lower()
+        base_url = ref.base_url.strip().rstrip("/")
+        if not requested_provider:
+            requested_provider = self._detect_embedding_provider(base_url)
+        if (
+            requested_provider not in ("openai", "generic")
+            and requested_provider in self._providers
+        ):
+            raise UnsupportedPythonProvider(requested_provider)
+        provider = (
+            requested_provider
+            if requested_provider in ("openai", "generic")
+            else "generic"
+        )
+
+        if not base_url:
+            if provider == "openai":
+                base_url = OPENAI_BASE_URL
+            else:
+                raise ValueError("base URL is required for generic provider")
+
+        spec = self._find_embedding_model(provider, ref.model)
+        cataloged = spec is not None
+        if spec is None:
+            spec = {"id": ref.model, "type": "Embedding"}
+        override = ref.override or {}
+        if not isinstance(override, Mapping):
+            raise ValueError("model override must be an object")
+        if "input" in override and override["input"] is not None:
+            if not isinstance(override["input"], list) or any(
+                not isinstance(item, str) for item in override["input"]
+            ):
+                raise ValueError("model override input must be an array of strings")
+            if override["input"]:
+                spec = {**spec, "input": override["input"]}
+
+        settings = EmbeddingsSettings.default()
+        if provider == "openai":
+            settings.send_encoding_format = True
+            settings.dimensions_field = "dimensions"
+            settings.max_batch_size = 2048
+        else:
+            settings.send_encoding_format = True
+            settings.dimensions_field = "dimensions"
+            settings.accepts_truncate_prompt_tokens = True
+            settings.image_format = "messages"
+
+        self._apply_embedding_compat(settings, spec.get("compat") or {})
+        self._apply_embedding_compat(settings, override.get("compat") or {})
+        if settings.path and (
+            not settings.path.startswith("/")
+            or settings.path.startswith("//")
+            or any(character in settings.path for character in " \t\r\n")
+        ):
+            raise ValueError(
+                f"embeddings compat: invalid path override {settings.path!r}: "
+                "must start with a single '/'"
+            )
+        if settings.accepts_truncate_prompt_tokens:
+            settings.truncate_prompt_tokens = ref.truncate_prompt_tokens
+            if settings.truncate_prompt_tokens <= 0:
+                settings.truncate_prompt_tokens = (
+                    LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS
+                )
+        if settings.api:
+            protocol = EmbeddingAPI(settings.api)
+            if not protocol.known():
+                raise ValueError(
+                    f"catalog: unknown embedding api {protocol!s} on "
+                    f"{provider}/{spec.get('id', ref.model)}"
+                )
+        else:
+            protocol = EmbeddingAPI.OPENAI
+        settings.api = protocol
+        if settings.image_format not in ("", "object", "messages"):
+            raise ValueError(
+                f"catalog: unknown embedding image_format {settings.image_format!r} "
+                f"on {provider}/{spec.get('id', ref.model)} "
+                '(expected "object" or "messages")'
+            )
+        model_input = spec.get("input", [])
+        if model_input is None:
+            model_input = []
+        if not isinstance(model_input, list) or any(
+            not isinstance(item, str) for item in model_input
+        ):
+            raise ValueError("embedding model input must be an array of strings")
+        accepts_images = "image" in model_input
+        if (
+            protocol == EmbeddingAPI.OPENAI
+            and accepts_images
+            and settings.image_format == ""
+            and settings.image_field == ""
+        ):
+            settings.image_format = "messages"
+
+        remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        auth = bearer_auth(ref.api_key) if ref.api_key else None
+        endpoint = Endpoint(
+            base_url=base_url,
+            model=remote_model,
+            model_id=ref.model_id,
+            auth=auth,
+            headers=dict(ref.custom_headers),
+        )
+        return ResolvedEmbeddingModel(
+            provider=provider,
+            protocol=protocol,
+            base_url=base_url,
+            remote_model=remote_model,
+            cataloged=cataloged,
+            accepts_images=accepts_images,
+            endpoint=endpoint,
+            settings=settings,
+        )
+
     def _detect_provider(self, base_url: str) -> str:
         lowered = base_url.lower()
         if "api.anthropic.com" in lowered:
             return "anthropic"
         if "api.openai.com" in lowered:
             return "openai"
+        return "generic"
+
+    def _detect_embedding_provider(self, base_url: str) -> str:
+        detected = self._detect_provider(base_url)
+        if detected != "generic" or not base_url:
+            return detected
+        lowered = base_url.lower()
+        matches = [
+            (pattern, provider)
+            for provider, patterns in _EMBEDDING_PROVIDER_URL_PATTERNS.items()
+            for pattern in patterns
+            if pattern in lowered
+        ]
+        if matches:
+            return max(matches, key=lambda item: len(item[0]))[1]
         return "generic"
 
     def _find_model(self, provider: str, model: str) -> dict[str, Any] | None:
@@ -346,6 +580,86 @@ class ModelRuntime:
         if not matches:
             return None
         return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+
+    def _find_embedding_model(self, provider: str, model: str) -> dict[str, Any] | None:
+        needle = model.strip().casefold()
+        if not needle:
+            return None
+        entries = [
+            entry
+            for entry in self._providers.get(provider, [])
+            if str(entry.get("type", "")).casefold() == "embedding"
+        ]
+        for entry in entries:
+            if str(entry.get("id", "")).casefold() == needle:
+                return entry
+        for entry in entries:
+            if any(
+                str(alias).casefold() == needle
+                for alias in (entry.get("aliases") or [])
+            ):
+                return entry
+        matches = [
+            entry
+            for entry in entries
+            if entry.get("match")
+            and _glob_match(str(entry["match"]).casefold(), needle)
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+
+    @staticmethod
+    def _apply_embedding_compat(
+        settings: EmbeddingsSettings, compat: Mapping[str, Any]
+    ) -> None:
+        if not isinstance(compat, Mapping):
+            raise ValueError("embeddings compat: expected an object")
+        for key, value in compat.items():
+            if key not in _EMBEDDING_COMPAT_FIELDS:
+                raise ValueError(
+                    f"embeddings compat: decode compat: unknown field {key!r}"
+                )
+            if value is None:
+                continue
+            field_name = _EMBEDDING_COMPAT_FIELDS[key]
+            if field_name in _EMBEDDING_BOOL_FIELDS:
+                if type(value) is not bool:
+                    raise ValueError(f"embeddings compat: {key} must be a boolean")
+            elif field_name in _EMBEDDING_INT_FIELDS:
+                if type(value) is not int or not -(1 << 63) <= value <= (1 << 63) - 1:
+                    raise ValueError(f"embeddings compat: {key} must be an integer")
+            elif field_name in _EMBEDDING_STRING_FIELDS:
+                if not isinstance(value, str):
+                    raise ValueError(f"embeddings compat: {key} must be a string")
+            elif key == "api":
+                if not isinstance(value, str):
+                    raise ValueError("embeddings compat: api must be a string")
+            elif key in ("input_type_values", "extra_body"):
+                if not isinstance(value, Mapping):
+                    raise ValueError(f"embeddings compat: {key} must be an object")
+                if key == "input_type_values" and any(
+                    not isinstance(k, str) or not isinstance(v, str)
+                    for k, v in value.items()
+                ):
+                    raise ValueError(
+                        "embeddings compat: input_type_values must map strings to strings"
+                    )
+                if value:
+                    current = getattr(settings, field_name)
+                    setattr(settings, field_name, {**current, **value})
+                continue
+            elif key == "image_mime_types":
+                if not isinstance(value, list) or any(
+                    not isinstance(item, str) for item in value
+                ):
+                    raise ValueError(
+                        "embeddings compat: image_mime_types must be an array of strings"
+                    )
+                if value:
+                    settings.image_mime_types = list(value)
+                continue
+            setattr(settings, field_name, value)
 
 
 def _infer_api_from_url(base_url: str, current: API) -> API:
