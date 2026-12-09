@@ -171,3 +171,47 @@ def split_batches(
         total += size
     batches.append(EmbeddingBatch(start, list(items[start:])))
     return batches
+
+
+def place_embeddings(
+    want: int, indexed_vectors: Sequence[tuple[int | None, list[float]]]
+) -> list[list[float]]:
+    """Restore vendor response order and reject missing or duplicated vectors.
+
+    Some gateways number one request as a slice of a server-side merged
+    request. When exactly ``want`` vectors form one contiguous positive index
+    run, rebase that run to zero as the Go contract does.
+    """
+    got = len(indexed_vectors)
+    indices = [
+        index if index is not None else position
+        for position, (index, _) in enumerate(indexed_vectors)
+    ]
+    vectors = [vector for _, vector in indexed_vectors]
+    if got == want and got > 0 and min(indices) > 0:
+        seen_indices = set()
+        for index in indices:
+            if index in seen_indices:
+                raise ValueError(f"embedding index {index} returned twice")
+            seen_indices.add(index)
+        if max(indices) - min(indices) + 1 == want:
+            offset = min(indices)
+        else:
+            offset = 0
+    else:
+        offset = 0
+
+    output: list[list[float] | None] = [None] * want
+    for index, vector in zip(indices, vectors, strict=True):
+        if type(index) is not int or not -(1 << 63) <= index <= (1 << 63) - 1:
+            raise ValueError("embedding index must be a 64-bit integer")
+        rebased = index - offset
+        if rebased < 0 or rebased >= want:
+            raise ValueError(f"embedding index {index} out of range for {want} inputs")
+        if output[rebased] is not None:
+            raise ValueError(f"embedding index {index} returned twice")
+        output[rebased] = vector
+    for index, vector in enumerate(output):
+        if not vector:
+            raise ValueError(f"no embedding returned for input {index} of {want}")
+    return [vector for vector in output if vector is not None]

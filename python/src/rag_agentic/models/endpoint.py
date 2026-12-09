@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import time
+from threading import Event
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
@@ -37,6 +39,23 @@ class TransportError(OSError):
         self.op = op
         self.cause = cause
         super().__init__(f"{op}: {cause}")
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Retry budget for outbound model calls; zero value means one try."""
+
+    max_retries: int = 3
+    base_delay_seconds: float = 1.0
+    max_delay_seconds: float = 10.0
+
+    def delay(self, attempt: int) -> float:
+        if self.base_delay_seconds <= 0:
+            return 0.0
+        delay = self.base_delay_seconds * (2 ** max(0, attempt - 1))
+        if self.max_delay_seconds > 0:
+            delay = min(delay, self.max_delay_seconds)
+        return delay
 
 
 @dataclass
@@ -106,6 +125,59 @@ class Endpoint:
     def post_json(self, url_or_path: str, body: Any, *, timeout: float | None = None) -> HTTPResponse:
         url = url_or_path if "://" in url_or_path else self.resolve(url_or_path)
         return self.do(self.new_request(url, body, stream=False), timeout=timeout)
+
+    def post_json_with_retry(
+        self,
+        url_or_path: str,
+        body: Any,
+        *,
+        retry: RetryPolicy | None = None,
+        label: str = "request",
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> dict[str, Any]:
+        """Post JSON, retrying transport failures and decoding a complete reply.
+
+        Vendor rejections and malformed JSON are terminal: repeating those
+        requests does not change the response and may bill the same call again.
+        """
+        policy = retry or RetryPolicy()
+        max_retries = max(0, policy.max_retries)
+        last_error: TransportError | None = None
+        for attempt in range(max_retries + 1):
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RuntimeError("request canceled")
+            if attempt:
+                delay = policy.delay(attempt)
+                if cancellation_event is not None:
+                    if cancellation_event.wait(delay):
+                        raise RuntimeError("request canceled")
+                elif delay:
+                    time.sleep(delay)
+            try:
+                response = self.post_json(url_or_path, body, timeout=timeout)
+                try:
+                    try:
+                        raw = response.read()
+                    except OSError as exc:
+                        raise TransportError("read response", exc) from exc
+                finally:
+                    try:
+                        response.close()
+                    except OSError:
+                        pass
+                try:
+                    decoded = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"decode response: {exc}") from exc
+                if not isinstance(decoded, dict):
+                    raise ValueError("decode response: JSON response must be an object")
+                return decoded
+            except TransportError as exc:
+                last_error = exc
+
+        assert last_error is not None
+        raise TransportError(label, last_error) from last_error
 
 
 def bearer_auth(api_key: str) -> AuthFunc:

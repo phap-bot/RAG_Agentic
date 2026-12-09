@@ -7,6 +7,7 @@ from rag_agentic.models.embedding_contracts import (
     EmbeddingImage,
     EmbeddingsSettings,
     EmbedInputType,
+    place_embeddings,
     split_batches,
 )
 
@@ -82,3 +83,27 @@ def test_split_batches_counts_unicode_code_points_and_keeps_empty_input_empty():
         EmbeddingBatch(1, ["鳥"]),
     ]
     assert split_batches([], limits=BatchLimits(max_items=1)) == []
+
+
+def test_place_embeddings_orders_indices_and_rebases_merged_gateway_indices():
+    assert place_embeddings(
+        2,
+        [(8, [8.0]), (7, [7.0])],
+    ) == [[7.0], [8.0]]
+    assert place_embeddings(2, [(None, [1.0]), (None, [2.0])]) == [[1.0], [2.0]]
+
+
+@pytest.mark.parametrize(
+    ("want", "items", "message"),
+    [
+        (2, [(0, [1.0]), (0, [2.0])], "returned twice"),
+        (2, [(0, [1.0])], "no embedding returned for input 1"),
+        (2, [(4, [1.0])], "out of range"),
+        (1, [(0, [])], "no embedding returned for input 0"),
+    ],
+)
+def test_place_embeddings_rejects_duplicates_gaps_and_invalid_counts(
+    want, items, message
+):
+    with pytest.raises(ValueError, match=message):
+        place_embeddings(want, items)

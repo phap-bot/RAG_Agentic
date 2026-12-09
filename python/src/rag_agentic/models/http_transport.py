@@ -20,7 +20,7 @@ from rag_agentic.models import security
 @dataclass
 class HTTPClientConfig:
     same_origin_redirects_only: bool = False
-    timeout: float = 30.0
+    timeout: float | None = 30.0
     max_redirects: int = 10
 
 
