@@ -68,6 +68,7 @@ class HTTPResponse:
 class _CancellationMonitor:
     def __init__(self, connection, cancellation_event: Event):
         self.connection = connection
+        self.connection_socket = connection.sock
         self.cancellation_event = cancellation_event
         self._stop = Event()
         self._thread = Thread(target=self._watch, daemon=True)
@@ -80,7 +81,7 @@ class _CancellationMonitor:
     def _watch(self) -> None:
         while not self._stop.wait(0.01):
             if self.cancelled:
-                connection_socket = self.connection.sock
+                connection_socket = self.connection.sock or self.connection_socket
                 if connection_socket is not None:
                     try:
                         connection_socket.shutdown(socket.SHUT_RDWR)
@@ -99,6 +100,7 @@ class _CancellableSocketReader(io.RawIOBase):
     def __init__(self, connection_socket, cancellation_event: Event, poll_interval=0.05):
         super().__init__()
         self._socket = connection_socket
+        self._socket_file = connection_socket.makefile("rb", buffering=0)
         self._cancellation_event = cancellation_event
         self._poll_interval = poll_interval
         self._original_timeout = connection_socket.gettimeout()
@@ -110,22 +112,25 @@ class _CancellableSocketReader(io.RawIOBase):
     def readinto(self, buffer) -> int:
         while not self._cancellation_event.is_set():
             try:
-                chunk = self._socket.recv(len(buffer))
+                size = self._socket_file.readinto(buffer)
             except socket.timeout:
                 continue
             except OSError as exc:
                 if self._cancellation_event.is_set():
                     raise RuntimeError("request canceled") from exc
                 raise
-            if not chunk:
+            if not size:
                 return 0
-            buffer[: len(chunk)] = chunk
-            return len(chunk)
+            return size
         raise RuntimeError("request canceled")
 
     def close(self) -> None:
         if self.closed:
             return
+        try:
+            self._socket_file.close()
+        except OSError:
+            pass
         try:
             self._socket.settimeout(self._original_timeout)
         except OSError:
