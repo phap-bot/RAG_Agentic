@@ -1,0 +1,201 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import pytest
+
+from rag_agentic.models.security import set_ssrf_whitelist_from_raw
+from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, SSRFHTTPClient
+
+
+class Server:
+    def __init__(self, handler):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+def server(handler):
+    value = Server(handler)
+    set_ssrf_whitelist_from_raw("127.0.0.1")
+    return value
+
+
+def test_request_follows_safe_redirect_and_returns_response_body():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/answer")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        response = SSRFHTTPClient().request("GET", srv.url + "/start")
+        assert response.status == 200
+        assert response.read() == b"ok"
+        response.close()
+    finally:
+        srv.close()
+
+
+def test_cross_origin_redirect_strips_sensitive_headers():
+    observed = {}
+
+    class Destination(BaseHTTPRequestHandler):
+        def do_GET(self):
+            observed.update(self.headers)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    dest = server(Destination)
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", dest.url + "/land")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    origin = server(Origin)
+    try:
+        response = SSRFHTTPClient().request(
+            "GET", origin.url + "/start", headers={"X-Auth-Token": "secret", "Accept": "text/plain"}
+        )
+        assert response.status == 200
+        response.close()
+        assert "X-Auth-Token" not in observed
+        assert observed["Accept"] == "text/plain"
+    finally:
+        origin.close()
+        dest.close()
+
+
+def test_cross_origin_redirect_does_not_replay_post_body():
+    class Destination(BaseHTTPRequestHandler):
+        def do_POST(self):
+            pytest.fail("cross-origin redirect replayed a POST")
+
+        def log_message(self, *_args):
+            pass
+
+    dest = server(Destination)
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header("Location", dest.url + "/land")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    origin = server(Origin)
+    try:
+        with pytest.raises(ValueError, match="cross-origin request replay is forbidden"):
+            SSRFHTTPClient().request("POST", origin.url + "/start", body=b"prompt")
+    finally:
+        origin.close()
+        dest.close()
+
+
+def test_non_success_response_raises_http_error_with_body():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(429)
+            self.end_headers()
+            self.wfile.write(b"rate limited")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        with pytest.raises(HTTPError, match="status 429") as caught:
+            SSRFHTTPClient().request("GET", srv.url)
+        assert caught.value.body == "rate limited"
+    finally:
+        srv.close()
+
+
+def test_redirect_count_is_limited():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"/hop{int(self.path[4:] or '0') + 1}")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        client = SSRFHTTPClient(HTTPClientConfig(max_redirects=2))
+        with pytest.raises(ValueError, match="stopped after 2 redirects"):
+            client.request("GET", srv.url + "/hop0")
+    finally:
+        srv.close()
+
+
+def test_redirect_target_is_revalidated_before_contacting_it():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        with pytest.raises(ValueError, match="direct IP address access is not allowed"):
+            SSRFHTTPClient().request("GET", srv.url + "/start")
+    finally:
+        srv.close()
+
+
+def test_same_origin_only_policy_rejects_cross_origin_redirect():
+    class Destination(BaseHTTPRequestHandler):
+        def do_GET(self):
+            pytest.fail("cross-origin redirect was followed")
+
+        def log_message(self, *_args):
+            pass
+
+    dest = server(Destination)
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", dest.url + "/land")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    origin = server(Origin)
+    try:
+        client = SSRFHTTPClient(HTTPClientConfig(same_origin_redirects_only=True))
+        with pytest.raises(ValueError, match="cross-origin redirect is forbidden"):
+            client.request("GET", origin.url + "/start")
+    finally:
+        origin.close()
+        dest.close()
