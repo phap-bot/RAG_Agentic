@@ -154,6 +154,52 @@ def test_runtime_detects_aliyun_by_base_url_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_hunyuan_provider_and_thinking_models():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(provider="hunyuan", model="hunyuan-a13b", api_key="secret")
+    )
+    assert resolved.provider == "hunyuan"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://api.hunyuan.cloud.tencent.com/v1"
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.request_settings.tool_choice_modes == ("none", "auto")
+    assert resolved.thinking_settings.format == "enable-thinking"
+    assert resolved.reasoning
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = resolved.create_client().build_request_body(
+        [], Options(thinking=True, max_tokens=1024), stream=False
+    )
+    assert body["max_tokens"] == 1024
+    assert body["enable_thinking"] is True
+
+    always_thinking = runtime.resolve(
+        ModelRef(provider="hunyuan", model="hunyuan-t1-latest", api_key="secret")
+    )
+    assert always_thinking.thinking_levels.values["off"] is None
+    off_body = always_thinking.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+    assert "enable_thinking" not in off_body
+
+
+def test_runtime_detects_hunyuan_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="hunyuan-a13b",
+            base_url="https://api.hunyuan.cloud.tencent.com/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "hunyuan"
+    with pytest.raises(ValueError, match="API key is required for Tencent Hunyuan"):
+        ModelRuntime().resolve(
+            ModelRef(provider="hunyuan", model="hunyuan-a13b")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
