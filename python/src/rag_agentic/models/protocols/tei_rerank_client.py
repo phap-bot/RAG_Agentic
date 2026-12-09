@@ -1,4 +1,8 @@
-"""Native Text Embeddings Inference rerank protocol client."""
+"""Native Text Embeddings Inference rerank protocol client.
+
+Ports wire behavior from ``internal/models/api/teirank/client.go``;
+Tencent/WeKnora attribution is retained under the repository LICENSE.
+"""
 
 from __future__ import annotations
 
