@@ -10,6 +10,7 @@ from typing import Any, Mapping
 from rag_agentic.models.embedding_contracts import split_batches
 from rag_agentic.models.endpoint import RetryPolicy
 from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
+from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
 from rag_agentic.models.rerank_contracts import (
     DocumentInfo,
     ProtocolRerankResult,
@@ -42,7 +43,7 @@ class ProtocolReranker:
 
     def __init__(
         self,
-        client: CohereRerankClient,
+        client: CohereRerankClient | DashScopeRerankClient,
         settings: RerankSettings,
         *,
         model_name: str,
@@ -166,14 +167,20 @@ def create_remote_reranker(
             override=config.spec,
         )
     )
-    if resolved.protocol != "cohere-rerank":
+    if resolved.protocol not in ("cohere-rerank", "dashscope-rerank"):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
         validate_url_for_ssrf(resolved.base_url)
     except ValueError as exc:
         raise ValueError(f"base URL SSRF check failed: {exc}") from exc
+    if resolved.protocol == "dashscope-rerank":
+        client = DashScopeRerankClient(
+            resolved.endpoint, resolved.settings, retry=retry
+        )
+    else:
+        client = CohereRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     return ProtocolReranker(
-        CohereRerankClient(resolved.endpoint, resolved.settings, retry=retry),
+        client,
         resolved.settings,
         model_name=config.model_name,
         model_id=config.model_id,

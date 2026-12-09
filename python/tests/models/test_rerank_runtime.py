@@ -104,3 +104,26 @@ def test_reranker_checks_query_and_document_character_budgets(monkeypatch):
         reranker.rerank("长查询", ["doc"])
     with pytest.raises(ValueError, match="document at index 0 is 5 characters"):
         reranker.rerank("q", ["长文档四字"])
+
+
+def test_aliyun_rerank_catalog_selects_dashscope_native_protocol(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(ModelRef(provider="aliyun", model="qwen3-rerank"))
+
+    assert resolved.protocol == "dashscope-rerank"
+    assert resolved.base_url.endswith("/api/v1/services/rerank/text-rerank/text-rerank")
+    assert resolved.settings.max_documents == 500
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="aliyun",
+            model_name="qwen3-rerank",
+            api_key="secret",
+        ),
+        runtime=runtime,
+    )
+    assert reranker.inner.endpoint.url == resolved.base_url

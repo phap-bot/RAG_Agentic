@@ -43,6 +43,9 @@ VOLCENGINE_EMBEDDING_BASE_URL = (
 )
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 COHERE_BASE_URL = "https://api.cohere.com/v2"
+ALIYUN_RERANK_BASE_URL = (
+    "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+)
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -628,22 +631,28 @@ class ModelRuntime:
         requested_provider = ref.provider.strip().lower()
         base_url = ref.base_url.strip().rstrip("/")
         if not requested_provider:
-            requested_provider = (
-                "cohere" if "api.cohere.com" in base_url.lower() else "generic"
-            )
+            host = base_url.lower()
+            if "api.cohere.com" in host:
+                requested_provider = "cohere"
+            elif "dashscope.aliyuncs.com" in host:
+                requested_provider = "aliyun"
+            else:
+                requested_provider = "generic"
         if (
-            requested_provider not in ("cohere", "generic")
+            requested_provider not in ("cohere", "generic", "aliyun")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("cohere", "generic")
+            if requested_provider in ("cohere", "generic", "aliyun")
             else "generic"
         )
         if not base_url:
             if provider == "cohere":
                 base_url = COHERE_BASE_URL
+            elif provider == "aliyun":
+                base_url = ALIYUN_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -653,7 +662,9 @@ class ModelRuntime:
             spec = {"id": ref.model, "type": "Rerank"}
 
         settings = RerankSettings(
-            max_documents=1000 if provider == "cohere" else 0,
+            max_documents=(
+                1000 if provider == "cohere" else 500 if provider == "aliyun" else 0
+            ),
             accepts_truncate_prompt_tokens=provider == "generic",
         )
         self._apply_rerank_compat(settings, spec.get("compat") or {})
@@ -710,7 +721,8 @@ class ModelRuntime:
             raise ValueError("rerank model input must be an array of strings")
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         endpoint = Endpoint(
-            base_url=base_url,
+            base_url="" if provider == "aliyun" else base_url,
+            url=base_url if provider == "aliyun" else "",
             model=remote_model,
             model_id=ref.model_id,
             auth=bearer_auth(ref.api_key) if ref.api_key else None,
@@ -718,7 +730,7 @@ class ModelRuntime:
         )
         return ResolvedRerankModel(
             provider=provider,
-            protocol="cohere-rerank",
+            protocol="dashscope-rerank" if provider == "aliyun" else "cohere-rerank",
             base_url=base_url,
             remote_model=remote_model,
             cataloged=cataloged,
