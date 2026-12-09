@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from rag_agentic.models.rerank_runtime import (
@@ -5,6 +7,7 @@ from rag_agentic.models.rerank_runtime import (
     create_remote_reranker,
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.embedding_contracts import EmbeddingImage
 
 
 def test_cohere_catalog_default_and_factory_build_authenticated_reranker(monkeypatch):
@@ -127,3 +130,81 @@ def test_aliyun_rerank_catalog_selects_dashscope_native_protocol(monkeypatch):
         runtime=runtime,
     )
     assert reranker.inner.endpoint.url == resolved.base_url
+
+
+def test_nim_rerank_logits_are_normalized_after_global_sort(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(provider="nvidia", model="nvidia/nv-rerankqa-mistral-4b-v3")
+    )
+    assert resolved.protocol == "nim-rerank"
+    assert resolved.settings.score_scale == "logit"
+    assert resolved.settings.truncate == "END"
+    assert resolved.settings.max_documents == 512
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="nvidia",
+            model_name="nvidia/nv-rerankqa-mistral-4b-v3",
+            api_key="secret",
+            spec={"compat": {"max_documents": 2}},
+        ),
+        runtime=runtime,
+    )
+    assert not reranker.accepts_images()
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        logits = [0.0, 2.0] if len(body["passages"]) == 2 else [-2.0]
+        return {
+            "rankings": [{"index": i, "logit": val} for i, val in enumerate(logits)]
+        }
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("q", ["first", "second", "third"])
+
+    assert [result.index for result in results] == [1, 0, 2]
+    assert [result.relevance_score for result in results] == pytest.approx(
+        [1 / (1 + math.exp(-2)), 0.5, 1 / (1 + math.exp(2))]
+    )
+    assert [len(body["passages"]) for _, body in requests] == [2, 1]
+
+
+def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="nvidia",
+            model_name="nvidia/llama-nemotron-rerank-vl-1b-v2",
+            api_key="secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+    assert reranker.accepts_images()
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "rankings": [
+                {"index": index, "logit": 1.0}
+                for index, _ in enumerate(body["passages"])
+            ]
+        }
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    images = [EmbeddingImage(b"x", "image/png") for _ in range(513)]
+
+    results = reranker.rerank_images("q", images)
+
+    assert len(results) == 513
+    assert [len(body["passages"]) for _, body in requests] == [512, 1]
+    assert requests[0][1]["passages"][0] == {"image": "data:image/png;base64,eA=="}

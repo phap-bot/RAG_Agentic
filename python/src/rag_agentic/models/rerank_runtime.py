@@ -7,10 +7,15 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping
 
-from rag_agentic.models.embedding_contracts import split_batches
+from rag_agentic.models.embedding_contracts import (
+    EmbeddingImage,
+    ImageInputLimits,
+    split_batches,
+)
 from rag_agentic.models.endpoint import RetryPolicy
 from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
 from rag_agentic.models.protocols.dashscope_rerank_client import DashScopeRerankClient
+from rag_agentic.models.protocols.nim_rerank_client import NimRerankClient
 from rag_agentic.models.rerank_contracts import (
     DocumentInfo,
     ProtocolRerankResult,
@@ -43,16 +48,24 @@ class ProtocolReranker:
 
     def __init__(
         self,
-        client: CohereRerankClient | DashScopeRerankClient,
+        client: CohereRerankClient | DashScopeRerankClient | NimRerankClient,
         settings: RerankSettings,
         *,
         model_name: str,
         model_id: str,
+        model_accepts_images: bool = False,
     ) -> None:
         self.inner = client
         self.settings = settings
         self._model_name = model_name
         self._model_id = model_id
+        accepts_images = getattr(client, "accepts_images", None)
+        self._accepts_images = (
+            model_accepts_images
+            and callable(accepts_images)
+            and accepts_images()
+            and callable(getattr(client, "rerank_images", None))
+        )
 
     def rerank(self, query: str, documents: list[str]) -> list[RankResult]:
         if not documents:
@@ -125,6 +138,62 @@ class ProtocolReranker:
     def get_model_id(self) -> str:
         return self._model_id
 
+    def accepts_images(self) -> bool:
+        return self._accepts_images
+
+    def image_limits(self) -> ImageInputLimits:
+        return ImageInputLimits(
+            max_bytes=self.settings.max_image_bytes,
+            mime_types=tuple(self.settings.image_mime_types),
+        )
+
+    def rerank_images(
+        self, query: str, images: list[EmbeddingImage]
+    ) -> list[RankResult]:
+        if not self.accepts_images():
+            raise ValueError(f"{self._model_name}: rerank model does not accept images")
+        if not images:
+            return []
+        if (
+            self.settings.max_query_chars > 0
+            and len(query) > self.settings.max_query_chars
+        ):
+            raise ValueError(
+                f"{self._model_name} rerank: query is {len(query)} characters; "
+                f"the limit is {self.settings.max_query_chars}"
+            )
+        limits = self.image_limits()
+        for index, image in enumerate(images):
+            try:
+                limits.check(image)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{self._model_name} rerank: image {index}: {exc}"
+                ) from exc
+        batch_size = self.settings.max_image_batch_size or 1
+        output = []
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            results = self.inner.rerank_images(query, batch)
+            for item in results:
+                index = item.index + start
+                if index < 0 or index >= len(images):
+                    raise ValueError(
+                        f"{self._model_name} rerank: index {index} out of range "
+                        f"for {len(images)} images"
+                    )
+                output.append(
+                    RankResult(
+                        index=index,
+                        document=DocumentInfo(item.text),
+                        relevance_score=self._normalize_score(
+                            item.score, self.settings.score_scale
+                        ),
+                    )
+                )
+        output.sort(key=lambda result: result.relevance_score, reverse=True)
+        return output
+
     def max_passage_runes(self, query: str) -> int:
         limit = self.settings.max_document_chars
         if self.settings.max_request_chars > 0:
@@ -167,7 +236,11 @@ def create_remote_reranker(
             override=config.spec,
         )
     )
-    if resolved.protocol not in ("cohere-rerank", "dashscope-rerank"):
+    if resolved.protocol not in (
+        "cohere-rerank",
+        "dashscope-rerank",
+        "nim-rerank",
+    ):
         raise UnsupportedPythonRerankProtocol(resolved.protocol)
     try:
         validate_url_for_ssrf(resolved.base_url)
@@ -177,6 +250,8 @@ def create_remote_reranker(
         client = DashScopeRerankClient(
             resolved.endpoint, resolved.settings, retry=retry
         )
+    elif resolved.protocol == "nim-rerank":
+        client = NimRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     else:
         client = CohereRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     return ProtocolReranker(
@@ -184,4 +259,5 @@ def create_remote_reranker(
         resolved.settings,
         model_name=config.model_name,
         model_id=config.model_id,
+        model_accepts_images=resolved.accepts_images,
     )

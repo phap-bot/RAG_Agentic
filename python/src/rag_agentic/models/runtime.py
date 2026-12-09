@@ -46,6 +46,7 @@ COHERE_BASE_URL = "https://api.cohere.com/v2"
 ALIYUN_RERANK_BASE_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 )
+NVIDIA_RERANK_BASE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -636,16 +637,18 @@ class ModelRuntime:
                 requested_provider = "cohere"
             elif "dashscope.aliyuncs.com" in host:
                 requested_provider = "aliyun"
+            elif "nvidia.com" in host:
+                requested_provider = "nvidia"
             else:
                 requested_provider = "generic"
         if (
-            requested_provider not in ("cohere", "generic", "aliyun")
+            requested_provider not in ("cohere", "generic", "aliyun", "nvidia")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("cohere", "generic", "aliyun")
+            if requested_provider in ("cohere", "generic", "aliyun", "nvidia")
             else "generic"
         )
         if not base_url:
@@ -653,6 +656,8 @@ class ModelRuntime:
                 base_url = COHERE_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_RERANK_BASE_URL
+            elif provider == "nvidia":
+                base_url = NVIDIA_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -663,7 +668,28 @@ class ModelRuntime:
 
         settings = RerankSettings(
             max_documents=(
-                1000 if provider == "cohere" else 500 if provider == "aliyun" else 0
+                1000
+                if provider == "cohere"
+                else 500
+                if provider == "aliyun"
+                else 512
+                if provider == "nvidia"
+                else 0
+            ),
+            score_scale="logit" if provider == "nvidia" else "probability",
+            truncate="END" if provider == "nvidia" else "",
+            max_image_batch_size=512 if provider == "nvidia" else 0,
+            image_mime_types=(
+                [
+                    "image/png",
+                    "image/jpeg",
+                    "image/webp",
+                    "image/gif",
+                    "image/bmp",
+                    "image/tiff",
+                ]
+                if provider == "nvidia"
+                else []
             ),
             accepts_truncate_prompt_tokens=provider == "generic",
         )
@@ -721,8 +747,8 @@ class ModelRuntime:
             raise ValueError("rerank model input must be an array of strings")
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         endpoint = Endpoint(
-            base_url="" if provider == "aliyun" else base_url,
-            url=base_url if provider == "aliyun" else "",
+            base_url="" if provider in ("aliyun", "nvidia") else base_url,
+            url=base_url if provider in ("aliyun", "nvidia") else "",
             model=remote_model,
             model_id=ref.model_id,
             auth=bearer_auth(ref.api_key) if ref.api_key else None,
@@ -730,7 +756,13 @@ class ModelRuntime:
         )
         return ResolvedRerankModel(
             provider=provider,
-            protocol="dashscope-rerank" if provider == "aliyun" else "cohere-rerank",
+            protocol=(
+                "dashscope-rerank"
+                if provider == "aliyun"
+                else "nim-rerank"
+                if provider == "nvidia"
+                else "cohere-rerank"
+            ),
             base_url=base_url,
             remote_model=remote_model,
             cataloged=cataloged,
