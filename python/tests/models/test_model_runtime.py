@@ -1,4 +1,6 @@
 import pytest
+import importlib
+import os
 
 from rag_agentic.models.api import API, Options
 from rag_agentic.models.embedding_contracts import EmbeddingAPI
@@ -77,6 +79,32 @@ def test_chat_runtime_carries_model_concurrency_to_created_client():
     assert resolved.max_concurrency == 3
     assert client.get_model_id() == "chat-42"
     assert client.max_concurrency == 3
+
+
+def test_chat_runtime_installs_debug_wrapper_when_debug_logging_is_enabled(tmp_path):
+    previous = os.environ.get("LLM_DEBUG_LOG")
+    os.environ["LLM_DEBUG_LOG"] = str(tmp_path)
+    import rag_agentic.models.runtime as runtime_module
+
+    try:
+        importlib.reload(runtime_module)
+        resolved = runtime_module.ModelRuntime().resolve(
+            runtime_module.ModelRef(
+                provider="generic",
+                model="chat-model",
+                base_url="http://localhost/v1",
+                model_id="chat-debug",
+            )
+        )
+        client = resolved.create_client()
+        assert client.inner.__class__.__name__ == "ChatDebugClient"
+        assert client.inner.inner.get_model_id() == "chat-debug"
+    finally:
+        if previous is None:
+            os.environ.pop("LLM_DEBUG_LOG", None)
+        else:
+            os.environ["LLM_DEBUG_LOG"] = previous
+        importlib.reload(runtime_module)
 
 
 def test_gemini_chat_runtime_applies_catalog_and_row_compat_overrides():

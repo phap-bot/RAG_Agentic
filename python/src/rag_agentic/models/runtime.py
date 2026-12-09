@@ -303,6 +303,14 @@ class ResolvedChatModel:
             client = create_chat_client(self.protocol, self.endpoint)
 
         from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
+        from rag_agentic.models.chat_debug import (
+            ChatDebugClient,
+            get_default_llm_debug_logger,
+        )
+
+        debug_logger = get_default_llm_debug_logger()
+        if debug_logger.enabled:
+            client = ChatDebugClient(client, debug_logger)
 
         return ConcurrencyChatClient(client, self.max_concurrency)
 
