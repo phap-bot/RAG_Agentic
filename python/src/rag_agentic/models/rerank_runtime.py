@@ -316,7 +316,7 @@ def create_remote_reranker(
     *,
     runtime: ModelRuntime | None = None,
     retry: RetryPolicy | None = None,
-) -> ProtocolReranker:
+) -> Any:
     """Create the Python implementation for a supported rerank model row."""
     if config.source.lower() != "remote":
         raise ValueError(f"unsupported reranker source: {config.source}")
@@ -415,10 +415,13 @@ def create_remote_reranker(
         client = TeiRerankClient(resolved.endpoint, resolved.settings, retry=retry)
     else:
         client = CohereRerankClient(resolved.endpoint, resolved.settings, retry=retry)
-    return ProtocolReranker(
+    reranker = ProtocolReranker(
         client,
         resolved.settings,
         model_name=config.model_name,
         model_id=config.model_id,
         model_accepts_images=resolved.accepts_images,
     )
+    from rag_agentic.models.rerank_langfuse import wrap_langfuse_reranker
+
+    return wrap_langfuse_reranker(reranker)
