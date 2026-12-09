@@ -1,9 +1,10 @@
 """Resolve chat provider/model metadata and assemble protocol endpoints.
 
 The generated model catalog remains a single shared source in the repository
-while Go and Python runtimes coexist. This module resolves the migrated
-Anthropic, OpenAI and native Gemini chat protocols; other built-in providers
-remain separate migration units.
+while Go and Python runtimes coexist. This module resolves migrated provider
+profiles against the shared Anthropic, OpenAI and native Gemini protocols.
+Vendor behavior is ported from Tencent/WeKnora's Go provider definitions;
+original attribution and terms are retained in the repository LICENSE.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from rag_agentic.models.protocols.openai_completions import (
     ThinkingSettings,
     THINKING_FORMAT_CHAT_TEMPLATE_KWARGS,
     THINKING_FORMAT_OPENAI,
+    THINKING_FORMAT_THINKING_TYPE,
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 
@@ -40,6 +42,7 @@ from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSetting
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -375,13 +378,15 @@ class ModelRuntime:
         if not requested_provider:
             requested_provider = self._detect_provider(base_url)
         if (
-            requested_provider not in ("anthropic", "openai", "gemini", "generic")
+            requested_provider
+            not in ("anthropic", "openai", "gemini", "deepseek", "generic")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("anthropic", "openai", "gemini", "generic")
+            if requested_provider
+            in ("anthropic", "openai", "gemini", "deepseek", "generic")
             else "generic"
         )
         if not base_url:
@@ -391,6 +396,8 @@ class ModelRuntime:
                 base_url = OPENAI_BASE_URL
             elif provider == "gemini":
                 base_url = GEMINI_BASE_URL
+            elif provider == "deepseek":
+                base_url = DEEPSEEK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -429,6 +436,15 @@ class ModelRuntime:
         levels: dict[str, str | None] = {}
         if provider == "anthropic":
             levels.update(_ANTHROPIC_VENDOR_LEVELS)
+        elif provider == "deepseek":
+            levels.update({
+                "minimal": "low",
+                "low": "low",
+                "medium": "high",
+                "high": "high",
+                "xhigh": "max",
+                "max": "max",
+            })
         levels.update(spec.get("thinking_levels") or {})
         levels.update(override.get("thinking_levels") or {})
         reasoning = bool(spec.get("reasoning", False))
@@ -500,6 +516,10 @@ class ModelRuntime:
                 raise ValueError("Anthropic provider: API key is required")
             if ref.api_key:
                 auth = header_auth("x-api-key", ref.api_key)
+        elif provider == "deepseek":
+            if not ref.api_key.strip():
+                raise ValueError("DeepSeek provider: API key is required")
+            auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
                 header_auth("x-goog-api-key", ref.api_key)
@@ -947,6 +967,8 @@ class ModelRuntime:
         lowered = base_url.lower()
         if "api.anthropic.com" in lowered:
             return "anthropic"
+        if "api.deepseek.com" in lowered:
+            return "deepseek"
         if "api.openai.com" in lowered:
             return "openai"
         if "generativelanguage.googleapis.com" in lowered:
@@ -1147,7 +1169,14 @@ def _default_openai_settings(
     message = MessageSettings()
     response = ResponseSettings()
     thinking = ThinkingSettings(thinking_enabled_value="enabled")
-    if provider == "openai":
+    if provider == "deepseek":
+        request.max_tokens_field = "max_tokens"
+        request.supports_store = False
+        request.tool_choice_modes = ("none", "auto")
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+        thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
+    elif provider == "openai":
         request.supports_store = True
         request.prompt_cache_key = True
         message.supports_developer_role = True

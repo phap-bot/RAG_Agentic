@@ -64,6 +64,48 @@ def test_runtime_resolves_gemini_chat_api_and_google_api_key_header():
     assert headers["x-goog-api-key"] == "secret"
 
 
+def test_runtime_resolves_deepseek_vendor_defaults_and_thinking_contract():
+    resolved = ModelRuntime().resolve(
+        ModelRef(provider="deepseek", model="deepseek-v4-pro", api_key="secret")
+    )
+
+    assert resolved.provider == "deepseek"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.base_url == "https://api.deepseek.com/v1"
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert not resolved.request_settings.supports_store
+    assert resolved.request_settings.tool_choice_modes == ("none", "auto")
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.thinking_levels.value("medium") == "high"
+    assert resolved.thinking_levels.value("xhigh") == "max"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+    body = resolved.create_client().build_request_body(
+        [], Options(max_tokens=1024, reasoning_effort="medium"), stream=False
+    )
+    assert body["max_tokens"] > 0
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["reasoning_effort"] == "high"
+
+
+def test_runtime_detects_deepseek_by_url_and_requires_native_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(model="deepseek-v4-pro", base_url="https://api.deepseek.com/v1", api_key="key")
+    )
+    assert resolved.provider == "deepseek"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+
+    with pytest.raises(ValueError, match="DeepSeek provider: API key is required"):
+        ModelRuntime().resolve(
+            ModelRef(provider="deepseek", model="deepseek-v4-pro")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
