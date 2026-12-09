@@ -33,6 +33,7 @@ from rag_agentic.models.protocols.openai_completions import (
     ResponseSettings,
     ThinkingSettings,
     THINKING_FORMAT_CHAT_TEMPLATE_KWARGS,
+    THINKING_FORMAT_ENABLE_THINKING,
     THINKING_FORMAT_OPENAI,
     THINKING_FORMAT_THINKING_TYPE,
 )
@@ -379,14 +380,14 @@ class ModelRuntime:
             requested_provider = self._detect_provider(base_url)
         if (
             requested_provider
-            not in ("anthropic", "openai", "gemini", "deepseek", "generic")
+            not in ("anthropic", "openai", "gemini", "deepseek", "aliyun", "generic")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
             if requested_provider
-            in ("anthropic", "openai", "gemini", "deepseek", "generic")
+            in ("anthropic", "openai", "gemini", "deepseek", "aliyun", "generic")
             else "generic"
         )
         if not base_url:
@@ -398,6 +399,8 @@ class ModelRuntime:
                 base_url = GEMINI_BASE_URL
             elif provider == "deepseek":
                 base_url = DEEPSEEK_BASE_URL
+            elif provider == "aliyun":
+                base_url = ALIYUN_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -519,6 +522,10 @@ class ModelRuntime:
         elif provider == "deepseek":
             if not ref.api_key.strip():
                 raise ValueError("DeepSeek provider: API key is required")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "aliyun":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for Alibaba Cloud DashScope")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -967,6 +974,8 @@ class ModelRuntime:
         lowered = base_url.lower()
         if "api.anthropic.com" in lowered:
             return "anthropic"
+        if "dashscope.aliyuncs.com" in lowered:
+            return "aliyun"
         if "api.deepseek.com" in lowered:
             return "deepseek"
         if "api.openai.com" in lowered:
@@ -1169,7 +1178,14 @@ def _default_openai_settings(
     message = MessageSettings()
     response = ResponseSettings()
     thinking = ThinkingSettings(thinking_enabled_value="enabled")
-    if provider == "deepseek":
+    if provider == "aliyun":
+        request.max_tokens_field = "max_completion_tokens"
+        request.cache_control_format = "anthropic"
+        thinking.format = THINKING_FORMAT_ENABLE_THINKING
+        thinking.thinking_budget_field = "thinking_budget"
+        thinking.supports_reasoning_effort = False
+        response.prompt_cache_accounting = True
+    elif provider == "deepseek":
         request.max_tokens_field = "max_tokens"
         request.supports_store = False
         request.tool_choice_modes = ("none", "auto")

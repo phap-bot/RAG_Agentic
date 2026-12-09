@@ -106,6 +106,54 @@ def test_runtime_detects_deepseek_by_url_and_requires_native_api_key():
         )
 
 
+def test_runtime_resolves_aliyun_chat_vendor_and_hybrid_thinking_defaults():
+    resolved = ModelRuntime().resolve(
+        ModelRef(provider="aliyun", model="qwen3.8-max", api_key="secret")
+    )
+    assert resolved.provider == "aliyun"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.request_settings.cache_control_format == "anthropic"
+    assert resolved.thinking_settings.format == "enable-thinking"
+    assert resolved.thinking_settings.thinking_always_send
+    assert resolved.thinking_settings.thinking_disable_on_non_stream
+    assert resolved.thinking_settings.thinking_budget_field == "thinking_budget"
+    assert resolved.thinking_settings.thinking_budget_excludes_effort
+    assert resolved.thinking_levels.value("high") == "medium"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+    client = resolved.create_client()
+    streamed = client.build_request_body(
+        [], Options(reasoning_effort="high", thinking_budget_tokens=2048), stream=True
+    )
+    assert streamed["enable_thinking"] is True
+    assert streamed["reasoning_effort"] == "medium"
+    assert "thinking_budget" not in streamed
+    non_streamed = client.build_request_body(
+        [], Options(reasoning_effort="high"), stream=False
+    )
+    assert non_streamed["enable_thinking"] is False
+
+
+def test_runtime_detects_aliyun_by_base_url_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="qwen3.8-max",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "aliyun"
+    with pytest.raises(ValueError, match="API key is required for Alibaba Cloud DashScope"):
+        ModelRuntime().resolve(
+            ModelRef(provider="aliyun", model="qwen3.8-max")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
