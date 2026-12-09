@@ -11,8 +11,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import os
+import re
 from threading import Condition, Event, Lock
-from typing import Callable, Iterator, Protocol
+from typing import Callable, Iterator, Mapping, Protocol
 
 
 Release = Callable[[], None]
@@ -139,6 +141,7 @@ class LocalModelLimiter:
 _governor_lock = Lock()
 _governor: ModelConcurrencyLimiter | None = None
 _global_limit = 0
+DEFAULT_MODEL_MAX_CONCURRENCY = 32
 
 
 def configure_governor(
@@ -156,6 +159,59 @@ def set_global_limit(limit: int) -> None:
     global _global_limit
     with _governor_lock:
         _global_limit = limit
+
+
+def initialize_model_governor(
+    *,
+    redis_client=None,
+    single_process: bool = False,
+    settings_get_int: Callable[[str, str, int], int] | None = None,
+    environ: Mapping[str, str] | None = None,
+):
+    """Install Redis governance or a local semaphore for Lite mode.
+
+    ``settings_get_int`` is the system-settings resolver and owns DB > env >
+    default precedence, matching the Go setting service contract.
+    """
+    if settings_get_int is not None:
+        default_limit = settings_get_int(
+            "model.max_concurrency",
+            "WEKNORA_MODEL_MAX_CONCURRENCY",
+            DEFAULT_MODEL_MAX_CONCURRENCY,
+        )
+        if type(default_limit) is not int:
+            raise TypeError("model.max_concurrency setting must be an integer")
+    else:
+        env = os.environ if environ is None else environ
+        raw_limit = env.get("WEKNORA_MODEL_MAX_CONCURRENCY", "")
+        if re.fullmatch(r"[+-]?[0-9]+", raw_limit):
+            default_limit = int(raw_limit)
+        else:
+            default_limit = DEFAULT_MODEL_MAX_CONCURRENCY
+
+    if single_process:
+        limiter = LocalModelLimiter()
+    else:
+        from rag_agentic.models.redis_limiter import RedisModelLimiter
+
+        limiter = RedisModelLimiter(redis_client)
+    configure_governor(limiter, default_limit)
+    return limiter
+
+
+def apply_model_max_concurrency(
+    settings_get_int: Callable[[str, str, int], int],
+) -> int:
+    """Apply a live system-setting update without replacing the backend."""
+    limit = settings_get_int(
+        "model.max_concurrency",
+        "WEKNORA_MODEL_MAX_CONCURRENCY",
+        DEFAULT_MODEL_MAX_CONCURRENCY,
+    )
+    if type(limit) is not int:
+        raise TypeError("model.max_concurrency setting must be an integer")
+    set_global_limit(limit)
+    return limit
 
 
 def gate_named(
@@ -192,7 +248,7 @@ def runtime_stats() -> tuple[list[EmbeddingRuntimeStat], bool, Exception | None]
     try:
         return inspect(), True, None
     except Exception as exc:
-        return [], True, exc
+        return list(getattr(exc, "stats", [])), True, exc
 
 
 @contextmanager

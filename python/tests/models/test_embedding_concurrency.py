@@ -10,8 +10,10 @@ from rag_agentic.models.embedding_concurrency import (
     ConcurrencyEmbedder,
     EmbeddingRuntimeStat,
     LocalModelLimiter,
+    apply_model_max_concurrency,
     background_task,
     configure_governor,
+    initialize_model_governor,
     runtime_stats,
     set_global_limit,
 )
@@ -250,6 +252,69 @@ def test_runtime_stats_reports_unsupported_and_backend_errors():
     assert stats == []
     assert supported is True
     assert isinstance(error, ConnectionError)
+
+
+def test_model_concurrency_runtime_bridge_resolves_and_applies_live_setting():
+    calls = []
+    setting = {"value": 7}
+
+    def get_int(key, env_name, default):
+        calls.append((key, env_name, default))
+        return setting["value"]
+
+    limiter = initialize_model_governor(settings_get_int=get_int, single_process=True)
+    assert isinstance(limiter, LocalModelLimiter)
+    assert calls == [("model.max_concurrency", "WEKNORA_MODEL_MAX_CONCURRENCY", 32)]
+
+    setting["value"] = 3
+    assert apply_model_max_concurrency(get_int) == 3
+    model = CountingEmbedder()
+    wrapped = ConcurrencyEmbedder(model)
+    with background_task():
+        wrapped.embed("runtime")
+    stats = limiter.runtime_stats()
+    assert stats[0].limit == 3
+
+
+def test_model_concurrency_runtime_bridge_selects_distributed_limiter():
+    import fakeredis
+
+    from rag_agentic.models.redis_limiter import RedisModelLimiter
+
+    limiter = initialize_model_governor(
+        redis_client=fakeredis.FakeRedis(decode_responses=True),
+        settings_get_int=lambda *_args: 5,
+    )
+    assert isinstance(limiter, RedisModelLimiter)
+
+
+def test_distributed_governor_without_redis_fails_open_instead_of_becoming_local():
+    from rag_agentic.models.redis_limiter import RedisModelLimiter
+
+    limiter = initialize_model_governor(settings_get_int=lambda *_args: 4)
+    assert isinstance(limiter, RedisModelLimiter)
+    with background_task():
+        ConcurrencyEmbedder(CountingEmbedder()).embed("fails-open")
+    assert limiter.runtime_stats() == []
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_limit"),
+    [("9", 9), ("0", None), ("invalid", 32), (None, 32)],
+)
+def test_model_concurrency_startup_resolves_env_and_default(env_value, expected_limit):
+    env = {} if env_value is None else {"WEKNORA_MODEL_MAX_CONCURRENCY": env_value}
+    limiter = initialize_model_governor(environ=env, single_process=True)
+    wrapped = ConcurrencyEmbedder(CountingEmbedder())
+
+    with background_task():
+        wrapped.embed("startup")
+
+    stats = limiter.runtime_stats()
+    if expected_limit is None:
+        assert stats == []
+    else:
+        assert stats[0].limit == expected_limit
 
 
 def test_image_embedding_methods_are_gated_and_forwarded():

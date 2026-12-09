@@ -7,7 +7,10 @@ name = "rag-agentic-backend"
 version = "0.1.0"
 description = "Python backend components for RAG Agentic"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["redis>=5.0,<7"]
+
+[project.optional-dependencies]
+test = ["fakeredis[lua]>=2.26,<3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
