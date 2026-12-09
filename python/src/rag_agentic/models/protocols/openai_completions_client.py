@@ -8,6 +8,7 @@ in their existing focused modules.
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 import os
 from typing import Iterable, Iterator
 
@@ -29,9 +30,12 @@ from rag_agentic.models.protocols.openai_completions import (
     process_stream,
 )
 from rag_agentic.models.stream import StreamResponse
+from rag_agentic.models.stream_dump import StreamPacketDumper
+from rag_agentic.models.usage_log import log_usage
 
 
 MAX_RESPONSE_BYTES = 64 << 20
+logger = logging.getLogger(__name__)
 
 
 def _timeout_from_env(name: str, fallback: int) -> int:
@@ -111,6 +115,7 @@ class OpenAICompletionsClient:
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds maximum size ({MAX_RESPONSE_BYTES} bytes)")
             result = parse_response(raw, settings=self.response_settings, options=options)
+            log_usage(self.endpoint.model, result.usage)
             return result
         finally:
             response.close()
@@ -118,26 +123,38 @@ class OpenAICompletionsClient:
     def chat_stream(
         self, messages: list[Message], options: Options | None = None
     ) -> Iterator[StreamResponse]:
-        response = self._send_stream_with_fallback(messages, options)
+        response, effective_messages = self._send_stream_with_fallback(messages, options)
+        request_body = self.build_request_body(effective_messages, options, stream=True)
+        dumper = StreamPacketDumper(self.endpoint.model, request_body)
+        if dumper.path is not None:
+            logger.info("[LLM Stream Raw Dump] writing packets to %s", dumper.path)
         try:
             yield from process_stream(
                 response,
                 model=self.endpoint.model,
                 options=options,
                 settings=self.response_settings,
+                on_packet=dumper.write_packet_raw,
+                on_usage=lambda usage: log_usage(self.endpoint.model, usage),
             )
+        except Exception as exc:
+            dumper.write_error(str(exc))
+            raise
         finally:
             response.close()
+            dumper.close()
 
     def _send_stream_with_fallback(self, messages: list[Message], options: Options | None):
         try:
-            return self._send(messages, options, stream=True, timeout=self.stream_timeout)
+            return self._send(messages, options, stream=True, timeout=self.stream_timeout), messages
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion stream: {exc}") from exc
             try:
-                return self._send(
-                    _strip_images(messages), options, stream=True, timeout=self.stream_timeout
+                effective_messages = _strip_images(messages)
+                return (
+                    self._send(effective_messages, options, stream=True, timeout=self.stream_timeout),
+                    effective_messages,
                 )
             except Exception as retry_error:
                 raise RuntimeError(f"create chat completion stream: {retry_error}") from retry_error

@@ -1,5 +1,8 @@
 import json
+import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
 from threading import Thread
 
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
@@ -24,8 +27,9 @@ class LocalAPI:
         self.thread.join(timeout=2)
 
 
-def test_chat_sends_body_auth_and_session_cache_affinity():
+def test_chat_sends_body_auth_and_session_cache_affinity(caplog):
     captured = {}
+    caplog.set_level(logging.INFO)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -60,6 +64,7 @@ def test_chat_sends_body_auth_and_session_cache_affinity():
         assert captured["headers"]["x-client-request-id"] == "business-session"
         assert captured["body"]["prompt_cache_key"] == "business-session"
         assert captured["body"]["model"] == "wire-model"
+        assert "[LLM Usage] model=wire-model" in caplog.text
     finally:
         api.close()
 
@@ -139,3 +144,64 @@ def test_chat_stream_yields_assembled_response_and_closes_http_response():
         assert events[-1].done
     finally:
         api.close()
+
+
+def test_chat_stream_raw_dump_records_request_and_provider_packets(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("WEKNORA_LLM_STREAM_RAW_DUMP_DIR", str(tmp_path))
+    monkeypatch.delenv("WEKNORA_LLM_STREAM_RAW_DUMP", raising=False)
+
+    class Response(BytesIO):
+        closed = False
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    response = Response(
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    set_ssrf_whitelist_from_raw("127.0.0.1")
+    client = OpenAICompletionsClient(Endpoint(base_url="http://127.0.0.1", model="wire/model"))
+    client.endpoint.do = lambda _request, timeout=None: response
+
+    events = list(client.chat_stream([Message(role="user", content="hi")]))
+
+    assert events[-1].usage.total_tokens == 7
+    assert "[LLM Usage] model=wire/model" in caplog.text
+    assert response.closed
+    dumps = list(Path(tmp_path).glob("llm_stream_wire_model_*.jsonl"))
+    assert len(dumps) == 1
+    lines = [json.loads(line) for line in dumps[0].read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["type"] == "request"
+    assert lines[0]["model"] == "wire/model"
+    assert lines[0]["data"]["messages"][0]["content"] == "hi"
+    assert lines[1] == {"choices": [{"delta": {"content": "answer"}}]}
+    assert lines[2]["usage"]["total_tokens"] == 7
+
+
+def test_chat_stream_close_after_first_event_closes_response(monkeypatch):
+    monkeypatch.delenv("WEKNORA_LLM_STREAM_RAW_DUMP_DIR", raising=False)
+    monkeypatch.delenv("WEKNORA_LLM_STREAM_RAW_DUMP", raising=False)
+
+    class Response(BytesIO):
+        was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    response = Response(
+        b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+    set_ssrf_whitelist_from_raw("127.0.0.1")
+    client = OpenAICompletionsClient(Endpoint(base_url="http://127.0.0.1", model="m"))
+    client.endpoint.do = lambda _request, timeout=None: response
+
+    stream = client.chat_stream([Message(role="user", content="hi")])
+    assert next(stream).content == "partial"
+    stream.close()
+    assert response.was_closed

@@ -559,6 +559,8 @@ def process_stream(
     options: Options | None = None,
     settings: ResponseSettings | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    on_packet: Callable[[bytes], None] | None = None,
+    on_usage: Callable[[TokenUsage | None], None] | None = None,
 ) -> Iterator[StreamResponse]:
     """Decode an OpenAI-compatible SSE response into neutral stream events.
 
@@ -608,6 +610,8 @@ def process_stream(
                 assembler.last_finish_reason = "tool_calls"
         if reasoning_details:
             assembler.reasoning_metadata = {"reasoning_details": reasoning_details}
+        if on_usage is not None:
+            on_usage(assembler.usage)
         yield from (assembler.end_at_eof() if at_eof else assembler.end())
 
     while not assembler.aborted:
@@ -624,6 +628,9 @@ def process_stream(
             return
         if not event.data:
             continue
+
+        if on_packet is not None:
+            on_packet(event.data if isinstance(event.data, bytes) else event.data.encode("utf-8"))
 
         try:
             envelope = json.loads(event.data)
