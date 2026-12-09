@@ -64,6 +64,31 @@ def test_factory_routes_ollama_protocol():
     assert client.endpoint is endpoint
 
 
+def test_factory_routes_native_google_generative_ai_with_reasoning_settings():
+    from rag_agentic.models.api import ThinkingLevelMap
+    from rag_agentic.models.protocols.google_generative_ai import (
+        GoogleGenerativeAISettings,
+    )
+
+    endpoint = Endpoint(base_url="https://generativelanguage.googleapis.com/v1beta", model="gemini-3.8-flash")
+    settings = GoogleGenerativeAISettings(thinking_mode="level")
+    levels = ThinkingLevelMap({"high": "high"})
+
+    client = create_chat_client(
+        API.GOOGLE_GENERATIVE_AI,
+        endpoint,
+        settings=settings,
+        thinking_levels=levels,
+        reasoning=True,
+    )
+
+    assert client.__class__.__name__ == "GoogleGenerativeAIClient"
+    assert client.endpoint is endpoint
+    assert client.settings is settings
+    assert client.thinking_levels is levels
+    assert client.reasoning
+
+
 def test_factory_rejects_unknown_protocol_ids():
     with pytest.raises(ValueError, match="unknown chat API"):
         create_chat_client("custom-api", Endpoint(model="m"))

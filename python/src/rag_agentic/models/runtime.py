@@ -1,9 +1,9 @@
 """Resolve chat provider/model metadata and assemble protocol endpoints.
 
 The generated model catalog remains a single shared source in the repository
-while Go and Python runtimes coexist. This module ports Anthropic and OpenAI
-Chat Completions resolution; other built-in vendors and chat protocols are
-migrated as separate units.
+while Go and Python runtimes coexist. This module resolves the migrated
+Anthropic, OpenAI and native Gemini chat protocols; other built-in providers
+remain separate migration units.
 """
 
 from __future__ import annotations
@@ -22,6 +22,9 @@ from rag_agentic.models.embedding_contracts import (
 from rag_agentic.models.rerank_contracts import RerankSettings
 from rag_agentic.models.endpoint import Endpoint, bearer_auth, header_auth
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
+from rag_agentic.models.protocols.google_generative_ai import (
+    GoogleGenerativeAISettings,
+)
 from rag_agentic.models.chat_factory import create_chat_client
 from rag_agentic.models.protocols.openai_completions import (
     MessageSettings,
@@ -207,6 +210,16 @@ _OPENAI_RESPONSES_COMPAT_FIELDS = {
     "supports_parallel_tool_calls": "supports_parallel_tool_calls",
     "extra_body": "extra_body",
 }
+_GOOGLE_GENERATIVE_AI_COMPAT_FIELDS = {
+    "thinking_mode",
+    "thinking_budgets",
+    "include_thoughts",
+    "supports_seed",
+    "supports_penalty",
+    "extra_generation_config",
+    "prompt_cache_accounting",
+    "api_version_prefix",
+}
 _ALL_REASONING_LEVELS = tuple(ALL_REASONING_EFFORTS)
 
 
@@ -249,6 +262,7 @@ class ResolvedChatModel:
     response_settings: ResponseSettings | None = None
     thinking_settings: ThinkingSettings | None = None
     responses_settings: OpenAIResponsesSettings | None = None
+    google_settings: GoogleGenerativeAISettings | None = None
 
     def create_client(self):
         if self.protocol == API.ANTHROPIC_MESSAGES:
@@ -271,6 +285,14 @@ class ResolvedChatModel:
                 self.protocol,
                 self.endpoint,
                 settings=self.responses_settings,
+                thinking_levels=self.thinking_levels,
+                reasoning=self.reasoning,
+            )
+        if self.protocol == API.GOOGLE_GENERATIVE_AI:
+            return create_chat_client(
+                self.protocol,
+                self.endpoint,
+                settings=self.google_settings,
                 thinking_levels=self.thinking_levels,
                 reasoning=self.reasoning,
             )
@@ -324,13 +346,13 @@ class ModelRuntime:
         if not requested_provider:
             requested_provider = self._detect_provider(base_url)
         if (
-            requested_provider not in ("anthropic", "openai", "generic")
+            requested_provider not in ("anthropic", "openai", "gemini", "generic")
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
-            if requested_provider in ("anthropic", "openai", "generic")
+            if requested_provider in ("anthropic", "openai", "gemini", "generic")
             else "generic"
         )
         if not base_url:
@@ -338,6 +360,8 @@ class ModelRuntime:
                 base_url = ANTHROPIC_BASE_URL
             elif provider == "openai":
                 base_url = OPENAI_BASE_URL
+            elif provider == "gemini":
+                base_url = GEMINI_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -350,6 +374,8 @@ class ModelRuntime:
             or (
                 API.ANTHROPIC_MESSAGES
                 if provider == "anthropic"
+                else API.GOOGLE_GENERATIVE_AI
+                if provider == "gemini"
                 else API.OPENAI_COMPLETIONS
             )
         )
@@ -385,6 +411,7 @@ class ModelRuntime:
         response_settings = None
         thinking_settings = None
         responses_settings = None
+        google_settings = None
         if resolved_protocol == API.ANTHROPIC_MESSAGES:
             settings = AnthropicMessagesSettings(
                 thinking_levels=ThinkingLevelMap(levels)
@@ -428,6 +455,15 @@ class ModelRuntime:
                 _apply_openai_responses_compat(
                     responses_settings, override.get("compat") or {}
                 )
+        elif resolved_protocol == API.GOOGLE_GENERATIVE_AI:
+            google_settings = GoogleGenerativeAISettings()
+            model_compat = _compat_for_protocol(spec, catalog_api, resolved_protocol)
+            _apply_google_compat(google_settings, model_compat)
+            if not override.get("api") or API(override["api"]) == resolved_protocol:
+                _apply_google_compat(google_settings, override.get("compat") or {})
+            if cataloged and not reasoning:
+                google_settings.thinking_mode = "none"
+                levels = {level: None for level in _ALL_REASONING_LEVELS}
 
         auth = None
         if provider == "anthropic":
@@ -436,7 +472,11 @@ class ModelRuntime:
             if ref.api_key:
                 auth = header_auth("x-api-key", ref.api_key)
         elif ref.api_key:
-            auth = bearer_auth(ref.api_key)
+            auth = (
+                header_auth("x-goog-api-key", ref.api_key)
+                if provider == "gemini" and resolved_protocol == API.GOOGLE_GENERATIVE_AI
+                else bearer_auth(ref.api_key)
+            )
         endpoint = Endpoint(
             base_url=base_url,
             model=model,
@@ -459,6 +499,7 @@ class ModelRuntime:
             response_settings=response_settings,
             thinking_settings=thinking_settings,
             responses_settings=responses_settings,
+            google_settings=google_settings,
         )
 
     def resolve_embedding(self, ref: ModelRef) -> ResolvedEmbeddingModel:
@@ -878,6 +919,8 @@ class ModelRuntime:
             return "anthropic"
         if "api.openai.com" in lowered:
             return "openai"
+        if "generativelanguage.googleapis.com" in lowered:
+            return "gemini"
         return "generic"
 
     def _detect_embedding_provider(self, base_url: str) -> str:
@@ -899,7 +942,12 @@ class ModelRuntime:
         needle = model.strip().casefold()
         if not needle:
             return None
-        entries = self._providers.get(provider, [])
+        entries = [
+            entry
+            for entry in self._providers.get(provider, [])
+            if str(entry.get("type", "KnowledgeQA")).casefold()
+            in ("knowledgeqa", "vllm")
+        ]
         for entry in entries:
             if str(entry.get("id", "")).casefold() == needle:
                 return entry
@@ -1031,6 +1079,10 @@ def _infer_api_from_url(base_url: str, current: API) -> API:
     lower = base_url.lower().rstrip("/")
     if lower.endswith("/anthropic") or lower.endswith("/anthropic/v1"):
         return API.ANTHROPIC_MESSAGES
+    if current == API.GOOGLE_GENERATIVE_AI and (
+        lower.endswith("/openai") or "/openai/" in lower
+    ):
+        return API.OPENAI_COMPLETIONS
     return current
 
 
@@ -1075,6 +1127,11 @@ def _default_openai_settings(
     else:
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
+        if provider == "gemini":
+            message.tool_call_extra_fields = ("extra_content",)
+            thinking.format = THINKING_FORMAT_OPENAI
+            thinking.supports_reasoning_effort = True
+            response.prompt_cache_accounting = True
     return request, message, response, thinking
 
 
@@ -1182,6 +1239,57 @@ def _apply_anthropic_compat(
         elif attribute == "extra_body":
             value = dict(value)
         setattr(settings, attribute, value)
+
+
+def _apply_google_compat(
+    settings: GoogleGenerativeAISettings, compat: Mapping[str, Any]
+) -> None:
+    if not isinstance(compat, Mapping):
+        raise ValueError("google-generative-ai compat must be an object")
+    bool_fields = {
+        "include_thoughts": "include_thoughts",
+        "supports_seed": "supports_seed",
+        "supports_penalty": "supports_penalty",
+        "prompt_cache_accounting": "prompt_cache_accounting",
+    }
+    for key, value in compat.items():
+        if key not in _GOOGLE_GENERATIVE_AI_COMPAT_FIELDS:
+            raise ValueError(f"google-generative-ai compat: unknown field {key!r}")
+        if value is None:
+            continue
+        if key in bool_fields:
+            if type(value) is not bool:
+                raise ValueError(f"google-generative-ai compat: {key} must be a boolean")
+            setattr(settings, bool_fields[key], value)
+        elif key == "thinking_mode":
+            if value not in ("budget", "level", "none"):
+                raise ValueError(
+                    f"google-generative-ai compat: unknown thinking mode {value!r}"
+                )
+            settings.thinking_mode = value
+        elif key == "thinking_budgets":
+            if not isinstance(value, Mapping) or any(
+                not isinstance(level, str)
+                or type(tokens) is not int
+                or not -(1 << 31) <= tokens < (1 << 31)
+                for level, tokens in value.items()
+            ):
+                raise ValueError(
+                    "google-generative-ai compat: thinking_budgets must map strings to integers"
+                )
+            settings.thinking_budgets = {**settings.thinking_budgets, **value}
+        elif key == "extra_generation_config":
+            if not isinstance(value, Mapping):
+                raise ValueError(
+                    "google-generative-ai compat: extra_generation_config must be an object"
+                )
+            settings.extra_generation = {**settings.extra_generation, **value}
+        elif key == "api_version_prefix":
+            if not isinstance(value, str):
+                raise ValueError(
+                    "google-generative-ai compat: api_version_prefix must be a string"
+                )
+            settings.api_version_prefix = value
 
 
 class UnsupportedPythonProvider(NotImplementedError):

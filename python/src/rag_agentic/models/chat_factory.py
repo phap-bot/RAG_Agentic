@@ -15,6 +15,8 @@ from rag_agentic.models.protocols.openai_completions_client import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
+from rag_agentic.models.protocols.google_generative_ai import GoogleGenerativeAISettings
+from rag_agentic.models.protocols.google_generative_ai_client import GoogleGenerativeAIClient
 from rag_agentic.models.protocols.ollama_client import OllamaChatClient
 
 
@@ -62,5 +64,11 @@ def create_chat_client(protocol: API | str, endpoint: Endpoint, **client_options
 
     if api == API.OLLAMA:
         return OllamaChatClient(endpoint, **client_options)
+
+    if api == API.GOOGLE_GENERATIVE_AI:
+        settings = client_options.pop("settings", None)
+        if settings is not None and not isinstance(settings, GoogleGenerativeAISettings):
+            raise TypeError("settings must be a GoogleGenerativeAISettings instance")
+        return GoogleGenerativeAIClient(endpoint, settings=settings, **client_options)
 
     raise UnsupportedPythonChatProtocol(api)

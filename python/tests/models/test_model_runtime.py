@@ -6,7 +6,7 @@ from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
 )
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
-from rag_agentic.models.runtime import ModelRef, ModelRuntime, UnsupportedPythonProvider
+from rag_agentic.models.runtime import ModelRef, ModelRuntime
 
 
 def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
@@ -38,6 +38,114 @@ def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
     headers = {}
     resolved.endpoint.auth(headers, b"")
     assert headers["Authorization"] == "Bearer secret"
+
+
+def test_runtime_resolves_gemini_chat_api_and_google_api_key_header():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            api_key="secret",
+            model_id="chat-row",
+        )
+    )
+
+    assert resolved.provider == "gemini"
+    assert resolved.protocol == API.GOOGLE_GENERATIVE_AI
+    assert resolved.cataloged
+    assert resolved.endpoint.base_url == "https://generativelanguage.googleapis.com/v1beta"
+    assert resolved.endpoint.model_id == "chat-row"
+    assert resolved.reasoning
+    assert resolved.google_settings.thinking_mode == "budget"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["x-goog-api-key"] == "secret"
+
+
+def test_gemini_chat_runtime_applies_catalog_and_row_compat_overrides():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://relay.example/gemini",
+            api_key="secret",
+            override={
+                "compat": {
+                    "thinking_mode": "none",
+                    "thinking_budgets": {"high": 4096},
+                    "include_thoughts": False,
+                    "supports_seed": False,
+                    "supports_penalty": False,
+                    "extra_generation_config": {"candidateCount": 2},
+                    "prompt_cache_accounting": False,
+                    "api_version_prefix": "/v1alpha",
+                }
+            },
+        )
+    )
+
+    assert resolved.google_settings.thinking_mode == "none"
+    assert resolved.google_settings.thinking_budgets["high"] == 4096
+    assert not resolved.google_settings.include_thoughts
+    assert not resolved.google_settings.supports_seed
+    assert not resolved.google_settings.supports_penalty
+    assert resolved.google_settings.extra_generation == {"candidateCount": 2}
+    assert not resolved.google_settings.prompt_cache_accounting
+    assert resolved.google_settings.api_version_prefix == "/v1alpha"
+
+
+def test_gemini_openai_facade_keeps_legacy_protocol_and_bearer_auth():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key="secret",
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.google_settings is None
+    assert resolved.message_settings.tool_call_extra_fields == ("extra_content",)
+    assert resolved.thinking_settings.format == "openai"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+
+def test_gemini_chat_resolution_does_not_match_embedding_catalog_rows():
+    resolved = ModelRuntime().resolve(
+        ModelRef(provider="gemini", model="gemini-embedding-001", api_key="key")
+    )
+
+    assert not resolved.cataloged
+    assert not resolved.reasoning
+    assert resolved.google_settings.thinking_mode == "budget"
+
+
+def test_gemini_chat_runtime_detects_provider_from_native_google_url():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="key",
+        )
+    )
+
+    assert resolved.provider == "gemini"
+    assert resolved.protocol == API.GOOGLE_GENERATIVE_AI
+
+
+def test_gemini_runtime_rejects_unknown_compat_fields():
+    with pytest.raises(ValueError, match="unknown field"):
+        ModelRuntime().resolve(
+            ModelRef(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                api_key="key",
+                override={"compat": {"unknown_gemini_field": True}},
+            )
+        )
 
 
 def test_runtime_resolves_generic_embedding_defaults_and_vllm_truncation(tmp_path):
@@ -301,15 +409,17 @@ def test_runtime_rejects_unknown_forced_protocol():
         )
 
 
-def test_runtime_keeps_known_unported_vendors_on_go_compatibility_path():
-    with pytest.raises(UnsupportedPythonProvider, match="gemini"):
-        ModelRuntime().resolve(
-            ModelRef(
-                provider="gemini",
-                model="gemini-2.5-flash",
-                base_url="https://generativelanguage.googleapis.com/v1beta",
-            )
+def test_gemini_chat_runtime_keeps_resolution_when_key_is_not_configured():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
         )
+    )
+
+    assert resolved.protocol == API.GOOGLE_GENERATIVE_AI
+    assert resolved.endpoint.auth is None
 
 
 def test_runtime_resolves_openai_completions_settings_from_vendor_and_catalog():
