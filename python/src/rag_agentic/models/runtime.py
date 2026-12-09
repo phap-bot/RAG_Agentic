@@ -312,6 +312,10 @@ class ResolvedChatModel:
         if debug_logger.enabled:
             client = ChatDebugClient(client, debug_logger)
 
+        from rag_agentic.models.chat_langfuse import wrap_chat_langfuse
+
+        client = wrap_chat_langfuse(client)
+
         return ConcurrencyChatClient(client, self.max_concurrency)
 
 
