@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import math
+from threading import Event
 from typing import Any, Sequence
 from urllib.parse import urljoin, urlsplit
 
@@ -132,7 +133,11 @@ class VolcengineKnowledgeRerankClient:
         }
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         if not documents:
             raise ValueError("datas list is empty")
@@ -145,6 +150,7 @@ class VolcengineKnowledgeRerankClient:
             label="rerank",
             timeout=REQUEST_TIMEOUT_SECONDS,
             retryable_statuses=frozenset({429, 500, 502, 503, 504}),
+            cancellation_event=cancellation_event,
         )
         if not isinstance(decoded, dict):
             raise ValueError("decode response: Volcengine response must be an object")

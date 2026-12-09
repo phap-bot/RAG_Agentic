@@ -1,5 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 
@@ -100,6 +100,7 @@ def test_cross_origin_redirect_does_not_replay_post_body():
 
     class Origin(BaseHTTPRequestHandler):
         def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(302)
             self.send_header("Location", dest.url + "/land")
             self.end_headers()
@@ -199,3 +200,114 @@ def test_same_origin_only_policy_rejects_cross_origin_redirect():
     finally:
         origin.close()
         dest.close()
+
+
+def test_cancellation_interrupts_an_inflight_response_read():
+    started = Event()
+    finish_response = Event()
+    cancellation = Event()
+    outcome = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            started.set()
+            finish_response.wait(timeout=5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+
+    def request():
+        try:
+            response = SSRFHTTPClient().request(
+                "POST",
+                srv.url,
+                body=b"payload",
+                timeout=10,
+                cancellation_event=cancellation,
+            )
+            outcome.append(response.read())
+            response.close()
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = Thread(target=request, daemon=True)
+    worker.start()
+    try:
+        assert started.wait(timeout=2)
+        cancellation.set()
+        worker.join(timeout=1)
+
+        assert not worker.is_alive()
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], RuntimeError)
+        assert "request canceled" in str(outcome[0])
+    finally:
+        finish_response.set()
+        worker.join(timeout=2)
+        srv.close()
+
+
+def test_cancellation_interrupts_an_inflight_response_body_read():
+    headers_sent = Event()
+    finish_response = Event()
+    cancellation = Event()
+    outcome = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.write(b"partial")
+            self.wfile.flush()
+            headers_sent.set()
+            finish_response.wait(timeout=5)
+            try:
+                self.wfile.write(b"x" * 57)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+
+    def request():
+        try:
+            response = SSRFHTTPClient().request(
+                "POST",
+                srv.url,
+                body=b"payload",
+                timeout=10,
+                cancellation_event=cancellation,
+            )
+            outcome.append(response.read())
+            response.close()
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = Thread(target=request, daemon=True)
+    worker.start()
+    try:
+        assert headers_sent.wait(timeout=2)
+        cancellation.set()
+        worker.join(timeout=1)
+
+        assert not worker.is_alive()
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], RuntimeError)
+        assert "request canceled" in str(outcome[0])
+    finally:
+        finish_response.set()
+        worker.join(timeout=2)
+        srv.close()

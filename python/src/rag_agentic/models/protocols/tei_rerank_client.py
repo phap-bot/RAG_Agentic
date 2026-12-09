@@ -7,6 +7,7 @@ Tencent/WeKnora attribution is retained under the repository LICENSE.
 from __future__ import annotations
 
 import math
+from threading import Event
 from typing import Any, Sequence
 
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
@@ -51,7 +52,11 @@ class TeiRerankClient:
         return body
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         decoded = self.endpoint.post_json_with_retry(
             self.url(),
@@ -59,6 +64,7 @@ class TeiRerankClient:
             retry=self.retry,
             label="rerank",
             allow_array_response=True,
+            cancellation_event=cancellation_event,
         )
         if not isinstance(decoded, list):
             raise ValueError("decode response: expected a bare rerank array")

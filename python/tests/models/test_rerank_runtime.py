@@ -1,4 +1,6 @@
 import math
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -470,3 +472,74 @@ def test_pinecone_catalog_limit_batches_101_documents(monkeypatch):
     assert all(len(body["documents"]) == body["top_n"] for body in sent)
     assert {result.index for result in results} == set(range(101))
     assert all(result.document.text == documents[result.index] for result in results)
+
+
+def test_rerank_caller_cancellation_reaches_active_protocol_request(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            api_key="key",
+        )
+    )
+    caller_cancellation = Event()
+    request_started = Event()
+
+    def send(_url, _body, *, cancellation_event=None, **_kwargs):
+        assert cancellation_event is not None
+        request_started.set()
+        assert cancellation_event.wait(timeout=2)
+        raise RuntimeError("provider request canceled")
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(
+            reranker.rerank,
+            "q",
+            ["doc"],
+            cancellation_event=caller_cancellation,
+        )
+        assert request_started.wait(timeout=2)
+        caller_cancellation.set()
+        with pytest.raises(RuntimeError, match="rerank canceled"):
+            pending.result(timeout=2)
+
+
+def test_rerank_failure_cancels_inflight_sibling_and_queued_batches(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            spec={"compat": {"max_documents": 1, "max_concurrency": 2}},
+        )
+    )
+    sibling_started = Event()
+    sent = []
+
+    def send(_url, body, *, cancellation_event=None, **_kwargs):
+        document = body["documents"][0]
+        sent.append(document)
+        assert cancellation_event is not None
+        if document == "fail":
+            assert sibling_started.wait(timeout=2)
+            raise ConnectionError("provider down")
+        if document == "sibling":
+            sibling_started.set()
+            assert cancellation_event.wait(timeout=2)
+            raise RuntimeError("sibling canceled")
+        raise AssertionError(f"queued batch was sent: {document}")
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+
+    with pytest.raises(ConnectionError, match="provider down"):
+        reranker.rerank("q", ["fail", "sibling", "queued"])
+
+    assert "queued" not in sent

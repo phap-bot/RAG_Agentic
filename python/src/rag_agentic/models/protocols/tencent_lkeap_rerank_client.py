@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import math
+from threading import Event
 from typing import Any, Sequence
 from urllib.parse import urlsplit
 
@@ -117,7 +118,11 @@ class LkeapRerankClient:
         }
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         decoded = self.endpoint.post_json_with_retry(
             self.url(),
@@ -125,6 +130,7 @@ class LkeapRerankClient:
             retry=self.retry,
             label="LKEAP RunRerank",
             timeout=REQUEST_TIMEOUT_SECONDS,
+            cancellation_event=cancellation_event,
         )
         if not isinstance(decoded, dict):
             raise ValueError("decode response: LKEAP response must be an object")

@@ -112,20 +112,42 @@ class Endpoint:
             headers["X-Conversation-ID"] = session_id
         return PreparedRequest("POST", url, headers, data)
 
-    def do(self, request: PreparedRequest, *, timeout: float | None = None) -> HTTPResponse:
+    def do(
+        self,
+        request: PreparedRequest,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> HTTPResponse:
         client = self.client or SSRFHTTPClient(HTTPClientConfig(timeout=30))
         try:
-            return client.request(
-                request.method, request.url, headers=request.headers, body=request.body, timeout=timeout
-            )
+            kwargs = {
+                "headers": request.headers,
+                "body": request.body,
+                "timeout": timeout,
+            }
+            if cancellation_event is not None:
+                kwargs["cancellation_event"] = cancellation_event
+            return client.request(request.method, request.url, **kwargs)
         except HTTPError:
             raise
         except OSError as exc:
             raise TransportError("send request", exc) from exc
 
-    def post_json(self, url_or_path: str, body: Any, *, timeout: float | None = None) -> HTTPResponse:
+    def post_json(
+        self,
+        url_or_path: str,
+        body: Any,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> HTTPResponse:
         url = url_or_path if "://" in url_or_path else self.resolve(url_or_path)
-        return self.do(self.new_request(url, body, stream=False), timeout=timeout)
+        return self.do(
+            self.new_request(url, body, stream=False),
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
 
     def post_json_with_retry(
         self,
@@ -158,7 +180,15 @@ class Endpoint:
                 elif delay:
                     time.sleep(delay)
             try:
-                response = self.post_json(url_or_path, body, timeout=timeout)
+                if cancellation_event is None:
+                    response = self.post_json(url_or_path, body, timeout=timeout)
+                else:
+                    response = self.post_json(
+                        url_or_path,
+                        body,
+                        timeout=timeout,
+                        cancellation_event=cancellation_event,
+                    )
                 try:
                     try:
                         raw = response.read()
@@ -169,6 +199,8 @@ class Endpoint:
                         response.close()
                     except OSError:
                         pass
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise RuntimeError("request canceled")
                 try:
                     decoded = json.loads(raw)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -184,8 +216,12 @@ class Endpoint:
                     )
                 return decoded
             except TransportError as exc:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise RuntimeError("request canceled") from exc
                 last_error = exc
             except HTTPError as exc:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise RuntimeError("request canceled") from exc
                 if attempt >= max_retries or exc.status not in retryable_statuses:
                     raise
 

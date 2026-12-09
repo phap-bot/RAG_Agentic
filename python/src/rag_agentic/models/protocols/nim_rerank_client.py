@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from threading import Event
 from typing import Any, Sequence
 
 from rag_agentic.models.embedding_contracts import EmbeddingImage
@@ -46,24 +47,47 @@ class NimRerankClient:
         return body
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
-        return self._post(self.build_request_body(query, documents), len(documents))
+        return self._post(
+            self.build_request_body(query, documents),
+            len(documents),
+            cancellation_event=cancellation_event,
+        )
 
     def accepts_images(self) -> bool:
         return True
 
     def rerank_images(
-        self, query: str, images: Sequence[EmbeddingImage]
+        self,
+        query: str,
+        images: Sequence[EmbeddingImage],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
-        return self._post(self.build_image_request_body(query, images), len(images))
+        return self._post(
+            self.build_image_request_body(query, images),
+            len(images),
+            cancellation_event=cancellation_event,
+        )
 
-    def _post(self, body: dict[str, Any], count: int) -> list[ProtocolRerankResult]:
+    def _post(
+        self,
+        body: dict[str, Any],
+        count: int,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[ProtocolRerankResult]:
         decoded = self.endpoint.post_json_with_retry(
             self.endpoint.resolve(self.settings.path),
             body,
             retry=self.retry,
             label="rerank",
+            cancellation_event=cancellation_event,
         )
         rankings = decoded.get("rankings")
         if not isinstance(rankings, list):

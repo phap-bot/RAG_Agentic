@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from threading import Event
 from typing import Any, Sequence
 
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
@@ -39,13 +40,18 @@ class DashScopeRerankClient:
         return body
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         decoded = self.endpoint.post_json_with_retry(
             self.endpoint.resolve(self.settings.path),
             self.build_request_body(query, documents),
             retry=self.retry,
             label="rerank",
+            cancellation_event=cancellation_event,
         )
         code, message = decoded.get("code", ""), decoded.get("message", "")
         if not isinstance(code, str) or not isinstance(message, str):

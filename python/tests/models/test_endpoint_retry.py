@@ -1,5 +1,6 @@
 import pytest
-from threading import Event
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
 
 from rag_agentic.models.endpoint import Endpoint, HTTPError, RetryPolicy, TransportError
 
@@ -143,3 +144,66 @@ def test_post_json_with_retry_cancellation_interrupts_backoff(monkeypatch):
         )
 
     assert attempts == 1
+
+
+def test_post_json_with_retry_cancels_an_inflight_transport(monkeypatch):
+    import rag_agentic.models.endpoint as endpoint_module
+    import rag_agentic.models.http_transport as transport_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(transport_module.security, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(transport_module.security, "is_whitelisted", lambda _host: True)
+    started = Event()
+    release = Event()
+    cancellation = Event()
+    outcome = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            started.set()
+            release.wait(timeout=5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    endpoint = Endpoint(base_url=f"http://127.0.0.1:{server.server_port}")
+
+    def call():
+        try:
+            endpoint.post_json_with_retry(
+                "/rank",
+                {"query": "q"},
+                retry=RetryPolicy(max_retries=3, base_delay_seconds=0),
+                cancellation_event=cancellation,
+            )
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = Thread(target=call, daemon=True)
+    worker.start()
+    try:
+        assert started.wait(timeout=2)
+        cancellation.set()
+        worker.join(timeout=1)
+
+        assert not worker.is_alive()
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], RuntimeError)
+        assert "request canceled" in str(outcome[0])
+    finally:
+        release.set()
+        worker.join(timeout=2)
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)

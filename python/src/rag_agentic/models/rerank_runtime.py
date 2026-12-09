@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 import math
+from threading import Event, Thread
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -59,6 +60,10 @@ class UnsupportedPythonRerankProtocol(NotImplementedError):
     """Raised while a configured rerank protocol remains on the Go path."""
 
 
+class RerankCancelledError(RuntimeError):
+    """Raised when a caller cancels reranking or a sibling batch fails."""
+
+
 class ProtocolReranker:
     """Split vendor-limited inputs and normalize/sort their results."""
 
@@ -91,9 +96,17 @@ class ProtocolReranker:
             and callable(getattr(client, "rerank_images", None))
         )
 
-    def rerank(self, query: str, documents: list[str]) -> list[RankResult]:
+    def rerank(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[RankResult]:
         if not documents:
             return []
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RerankCancelledError("rerank canceled")
         query_length = len(query)
         if (
             self.settings.max_query_chars > 0
@@ -114,26 +127,73 @@ class ProtocolReranker:
 
         concurrency = self.settings.max_concurrency or 4
         scored: dict[int, list[ProtocolRerankResult]] = {}
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            futures = {
-                executor.submit(self.inner.rerank, query, batch.items): (
-                    index,
-                    batch.start,
-                )
-                for index, batch in enumerate(batches)
-            }
+        canceled = Event()
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_forward_cancellation,
+                args=(cancellation_event, canceled, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
+
+        def rerank_batch(batch):
+            if canceled.is_set():
+                raise RerankCancelledError("rerank canceled")
             try:
+                return self.inner.rerank(
+                    query, batch.items, cancellation_event=canceled
+                )
+            except BaseException:
+                canceled.set()
+                raise
+
+        futures = {}
+        first_error: BaseException | None = None
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            try:
+                futures = {
+                    executor.submit(rerank_batch, batch): (index, batch.start)
+                    for index, batch in enumerate(batches)
+                }
                 for future in as_completed(futures):
                     batch_index, offset = futures[future]
-                    results = future.result()
+                    try:
+                        results = future.result()
+                    except BaseException as exc:
+                        first_error = (
+                            RerankCancelledError("rerank canceled")
+                            if cancellation_event is not None
+                            and cancellation_event.is_set()
+                            else exc
+                        )
+                        canceled.set()
+                        for sibling in futures:
+                            sibling.cancel()
+                        break
                     scored[batch_index] = [
                         ProtocolRerankResult(item.index + offset, item.score, item.text)
                         for item in results
                     ]
+
+                if first_error is not None:
+                    wait(futures)
+                    raise first_error
+                if cancellation_event is not None and cancellation_event.is_set():
+                    canceled.set()
+                    raise RerankCancelledError("rerank canceled")
             except BaseException:
+                canceled.set()
                 for future in futures:
                     future.cancel()
+                wait(futures)
                 raise
+            finally:
+                canceled.set()
+                stop_watcher.set()
+                if watcher is not None:
+                    watcher.join()
 
         output = []
         for batch_index in range(len(batches)):
@@ -172,7 +232,11 @@ class ProtocolReranker:
         )
 
     def rerank_images(
-        self, query: str, images: list[EmbeddingImage]
+        self,
+        query: str,
+        images: list[EmbeddingImage],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[RankResult]:
         if not self.accepts_images():
             raise ValueError(f"{self._model_name}: rerank model does not accept images")
@@ -197,8 +261,12 @@ class ProtocolReranker:
         batch_size = self.settings.max_image_batch_size or 1
         output = []
         for start in range(0, len(images), batch_size):
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RerankCancelledError("rerank canceled")
             batch = images[start : start + batch_size]
-            results = self.inner.rerank_images(query, batch)
+            results = self.inner.rerank_images(
+                query, batch, cancellation_event=cancellation_event
+            )
             for item in results:
                 index = item.index + start
                 if index < 0 or index >= len(images):
@@ -234,6 +302,13 @@ class ProtocolReranker:
             return 1.0 / (1.0 + math.exp(-score))
         exp_score = math.exp(score)
         return exp_score / (1.0 + exp_score)
+
+
+def _forward_cancellation(source: Event, target: Event, stop: Event) -> None:
+    while not stop.is_set():
+        if source.wait(0.01):
+            target.set()
+            return
 
 
 def create_remote_reranker(

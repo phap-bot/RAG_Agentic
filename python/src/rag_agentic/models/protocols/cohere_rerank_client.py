@@ -7,6 +7,7 @@ is used by Cohere and a number of self-hosted rerank services.
 from __future__ import annotations
 
 import math
+from threading import Event
 from typing import Any, Sequence
 
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
@@ -57,7 +58,11 @@ class CohereRerankClient:
         return body
 
     def rerank(
-        self, query: str, documents: Sequence[str]
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         body = self.build_request_body(query, documents)
         decoded = self.endpoint.post_json_with_retry(
@@ -66,6 +71,7 @@ class CohereRerankClient:
             retry=self.retry,
             label="rerank",
             allow_array_response=True,
+            cancellation_event=cancellation_event,
         )
         if isinstance(decoded, list):
             raw_results = decoded

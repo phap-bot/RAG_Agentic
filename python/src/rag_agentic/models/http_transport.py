@@ -8,9 +8,11 @@ the target hostname, and every redirect is checked before it is followed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 import http.client
 import socket
 import ssl
+from threading import Event, Thread, current_thread
 from urllib.parse import urljoin, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -33,22 +35,117 @@ class HTTPError(Exception):
 
 
 class HTTPResponse:
-    def __init__(self, status: int, headers, body, connection):
+    def __init__(self, status: int, headers, body, connection, cancellation_monitor=None):
         self.status = status
         self.headers = headers
         self._body = body
         self._connection = connection
+        self._cancellation_monitor = cancellation_monitor
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
-        return self._body.read(size)
+        if self._cancellation_monitor is not None and self._cancellation_monitor.cancelled:
+            raise RuntimeError("request canceled")
+        try:
+            return self._body.read(size)
+        except OSError as exc:
+            if self._cancellation_monitor is not None and self._cancellation_monitor.cancelled:
+                raise RuntimeError("request canceled") from exc
+            raise
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        self._body.close()
-        self._connection.close()
+        if self._cancellation_monitor is not None:
+            self._cancellation_monitor.stop()
+        try:
+            self._body.close()
+        finally:
+            self._connection.close()
+
+
+class _CancellationMonitor:
+    def __init__(self, connection, cancellation_event: Event):
+        self.connection = connection
+        self.cancellation_event = cancellation_event
+        self._stop = Event()
+        self._thread = Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancellation_event.is_set()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(0.01):
+            if self.cancelled:
+                connection_socket = self.connection.sock
+                if connection_socket is not None:
+                    try:
+                        connection_socket.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                self.connection.close()
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not current_thread():
+            self._thread.join(timeout=0.25)
+
+
+class _CancellableSocketReader(io.RawIOBase):
+    def __init__(self, connection_socket, cancellation_event: Event, poll_interval=0.05):
+        super().__init__()
+        self._socket = connection_socket
+        self._cancellation_event = cancellation_event
+        self._poll_interval = poll_interval
+        self._original_timeout = connection_socket.gettimeout()
+        connection_socket.settimeout(poll_interval)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        while not self._cancellation_event.is_set():
+            try:
+                chunk = self._socket.recv(len(buffer))
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if self._cancellation_event.is_set():
+                    raise RuntimeError("request canceled") from exc
+                raise
+            if not chunk:
+                return 0
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+        raise RuntimeError("request canceled")
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self._socket.settimeout(self._original_timeout)
+        except OSError:
+            pass
+        super().close()
+
+
+class _CancellableSocket:
+    def __init__(self, connection_socket, cancellation_event: Event):
+        self._socket = connection_socket
+        self._cancellation_event = cancellation_event
+
+    def makefile(self, mode="r", buffering=None, *, encoding=None, errors=None, newline=None):
+        if mode != "rb":
+            raise ValueError("cancellable HTTP socket only supports binary reads")
+        raw = _CancellableSocketReader(self._socket, self._cancellation_event)
+        return io.BufferedReader(raw, buffer_size=buffering or io.DEFAULT_BUFFER_SIZE)
+
+    def __getattr__(self, name):
+        return getattr(self._socket, name)
 
 
 class SSRFHTTPClient:
@@ -64,7 +161,10 @@ class SSRFHTTPClient:
         headers=None,
         body: bytes | None = None,
         timeout: float | None = None,
+        cancellation_event: Event | None = None,
     ) -> HTTPResponse:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RuntimeError("request canceled")
         method = method.upper()
         timeout = self.config.timeout if timeout is None else timeout
         current_url = url
@@ -72,16 +172,39 @@ class SSRFHTTPClient:
         initial_url, initial_method, initial_body = url, method, body
 
         for redirect_count in range(self.config.max_redirects + 1):
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RuntimeError("request canceled")
             security.validate_url_for_ssrf(current_url)
-            response = self._request_once(method, current_url, current_headers, body, timeout)
+            response = self._request_once(
+                method,
+                current_url,
+                current_headers,
+                body,
+                timeout,
+                cancellation_event=cancellation_event,
+            )
             location = response.getheader("Location")
             if response.status not in (301, 302, 303, 307, 308) or not location:
                 if response.status < 200 or response.status >= 300:
-                    error_body = response.read(1 << 20).decode("utf-8", errors="replace")
+                    try:
+                        error_body = response.read(1 << 20).decode(
+                            "utf-8", errors="replace"
+                        )
+                    except BaseException as exc:
+                        _close_response(response)
+                        if cancellation_event is not None and cancellation_event.is_set():
+                            raise RuntimeError("request canceled") from exc
+                        raise
                     headers_out = dict(response.getheaders())
                     _close_response(response)
                     raise HTTPError(response.status, error_body, headers_out)
-                return HTTPResponse(response.status, dict(response.getheaders()), response, response._safe_connection)
+                return HTTPResponse(
+                    response.status,
+                    dict(response.getheaders()),
+                    response,
+                    response._safe_connection,
+                    response._cancellation_monitor,
+                )
 
             if redirect_count >= self.config.max_redirects:
                 _close_response(response)
@@ -107,7 +230,14 @@ class SSRFHTTPClient:
         raise AssertionError("redirect loop exited without returning or raising")
 
     def _request_once(
-        self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        *,
+        cancellation_event: Event | None = None,
     ):
         parsed = urlsplit(url)
         host = parsed.hostname
@@ -131,19 +261,35 @@ class SSRFHTTPClient:
                 path += "?" + parsed.query
 
         connection = http.client.HTTPConnection(connection_host, connection_port, timeout=timeout)
+        cancellation_monitor = None
         try:
             connection.sock = security.dial_safe_socket(connection_host, connection_port, timeout=timeout)
+            if cancellation_event is not None:
+                cancellation_monitor = _CancellationMonitor(
+                    connection, cancellation_event
+                )
+                if cancellation_event.is_set():
+                    raise RuntimeError("request canceled")
             if proxy is not None and secure:
                 connection.set_tunnel(host, port)
                 connection._tunnel()
             if secure:
                 connection.sock = self.ssl_context.wrap_socket(connection.sock, server_hostname=host)
+            if cancellation_event is not None:
+                connection.sock = _CancellableSocket(
+                    connection.sock, cancellation_event
+                )
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             response._safe_connection = connection
+            response._cancellation_monitor = cancellation_monitor
             return response
-        except Exception:
+        except Exception as exc:
+            if cancellation_monitor is not None:
+                cancellation_monitor.stop()
             connection.close()
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RuntimeError("request canceled") from exc
             raise
 
 
@@ -153,6 +299,9 @@ def _same_origin(first: str, second: str) -> bool:
 
 
 def _close_response(response) -> None:
+    monitor = getattr(response, "_cancellation_monitor", None)
+    if monitor is not None:
+        monitor.stop()
     response.close()
     response._safe_connection.close()
 
