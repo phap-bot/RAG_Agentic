@@ -1,6 +1,6 @@
 import pytest
 
-from rag_agentic.models.api import API
+from rag_agentic.models.api import API, Options
 from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
 )
@@ -112,5 +112,156 @@ def test_runtime_rejects_unknown_forced_protocol():
 
 
 def test_runtime_keeps_known_unported_vendors_on_go_compatibility_path():
-    with pytest.raises(UnsupportedPythonProvider, match="openai"):
-        ModelRuntime().resolve(ModelRef(provider="openai", model="gpt-4.1"))
+    with pytest.raises(UnsupportedPythonProvider, match="gemini"):
+        ModelRuntime().resolve(
+            ModelRef(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+            )
+        )
+
+
+def test_runtime_resolves_openai_completions_settings_from_vendor_and_catalog():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://openai-relay.example/v1",
+            api_key="secret",
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.reasoning
+    assert not resolved.request_settings.supports_temperature
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.request_settings.supports_store
+    assert resolved.request_settings.prompt_cache_key
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.thinking_settings.format == "openai"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.message_settings.supports_developer_role
+    assert resolved.thinking_levels.value("minimal") == "low"
+    assert resolved.endpoint.auth is not None
+
+    client = resolved.create_client()
+    body = client.build_request_body([], None, stream=False)
+    assert body["model"] == "gpt-5.6"
+    assert body["store"] is False
+
+
+def test_runtime_uses_generic_provider_openai_compatible_defaults():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="generic",
+            model="self-hosted-model",
+            base_url="http://localhost:8000/v1",
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert not resolved.cataloged
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.thinking_settings.format == "chat-template-kwargs"
+    assert not resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.endpoint.auth is None
+
+
+def test_runtime_selects_openai_responses_for_first_party_host():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://api.openai.com/v1/",
+            api_key="secret",
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_RESPONSES
+
+
+def test_openai_client_uses_resolved_model_thinking_level_mapping():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://openai-relay.example/v1",
+            api_key="secret",
+        )
+    )
+
+    body = resolved.create_client().build_request_body(
+        [], Options(reasoning_effort="minimal"), stream=False
+    )
+    assert body["reasoning_effort"] == "low"
+
+
+def test_openai_runtime_resolution_preserves_empty_bearer_credential_behavior():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-4.1",
+            base_url="https://openai-relay.example/v1",
+        )
+    )
+
+    assert resolved.endpoint.auth is None
+
+
+def test_openai_compat_null_values_leave_defaults_unchanged():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://openai-relay.example/v1",
+            api_key="secret",
+            override={"compat": {"supports_temperature": None, "extra_body": None}},
+        )
+    )
+
+    assert resolved.request_settings.supports_temperature is False
+    assert resolved.request_settings.extra_body is None
+
+
+def test_openai_row_compat_overrides_catalog_and_reaches_request_body():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://openai-relay.example/v1",
+            api_key="secret",
+            override={
+                "compat": {
+                    "supports_temperature": True,
+                    "extra_body": {"service_tier": "flex"},
+                }
+            },
+        )
+    )
+
+    body = resolved.create_client().build_request_body(
+        [],
+        Options(temperature=0.2, max_tokens=88, reasoning_effort="minimal"),
+        stream=False,
+    )
+    assert body["temperature"] == 0.2
+    assert body["max_completion_tokens"] == 88
+    assert body["reasoning_effort"] == "low"
+    assert body["service_tier"] == "flex"
+
+
+def test_non_reasoning_openai_catalog_model_suppresses_thinking_controls():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-4.1",
+            base_url="https://openai-relay.example/v1",
+            api_key="secret",
+        )
+    )
+
+    assert not resolved.reasoning
+    assert resolved.thinking_settings.format == "none"
+    assert resolved.thinking_levels.supported_levels() == []

@@ -15,8 +15,8 @@ from typing import Iterable, Iterator
 from rag_agentic.models.api import (
     ChatResponse,
     Message,
-    MessageContentPart,
     Options,
+    ThinkingLevelMap,
     clamp_prompt_cache_key,
 )
 from rag_agentic.models.endpoint import Endpoint, HTTPError
@@ -60,6 +60,7 @@ class OpenAICompletionsClient:
         message_settings: MessageSettings | None = None,
         response_settings: ResponseSettings | None = None,
         thinking_settings: ThinkingSettings | None = None,
+        thinking_levels: ThinkingLevelMap | None = None,
         session_id: str = "",
         reasoning: bool = False,
         chat_timeout: float = DEFAULT_CHAT_TIMEOUT,
@@ -70,6 +71,7 @@ class OpenAICompletionsClient:
         self.message_settings = message_settings or MessageSettings()
         self.response_settings = response_settings or ResponseSettings()
         self.thinking_settings = thinking_settings or ThinkingSettings()
+        self.thinking_levels = thinking_levels or ThinkingLevelMap()
         self.session_id = session_id
         self.reasoning = reasoning
         self.chat_timeout = chat_timeout
@@ -91,6 +93,7 @@ class OpenAICompletionsClient:
             stream=stream,
             message_settings=self.message_settings,
             thinking_settings=self.thinking_settings,
+            thinking_levels=self.thinking_levels,
             reasoning=self.reasoning,
             session_id=self.session_id,
         )
