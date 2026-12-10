@@ -48,6 +48,9 @@ class FileService(Protocol):
     ) -> str:
         ...
 
+    def delete_file(self, storage_ref: str) -> None:
+        ...
+
 
 @dataclass
 class StoredImage:
@@ -55,6 +58,10 @@ class StoredImage:
     serving_url: str
     mime_type: str
     source_locators: Any = None
+
+
+class ImageStorageError(RuntimeError):
+    """An inline image could not be persisted during document resolution."""
 
 
 @dataclass(frozen=True)
@@ -470,6 +477,38 @@ class ImageResolver:
             logger.warning("failed to save image %s: %s", file_name, exc)
             return None
 
+    @staticmethod
+    def _save_inline(
+        file_service: FileService,
+        data: bytes,
+        tenant_id: int,
+        file_name: str,
+        original_ref: str,
+        mime_type: str,
+        operation: str,
+        saved_inline: Optional[list[StoredImage]],
+    ) -> StoredImage:
+        try:
+            serving_url = file_service.save_bytes(data, tenant_id, file_name, False)
+        except Exception as exc:
+            raise ImageStorageError(f"{operation}: {exc}") from exc
+        stored = StoredImage(original_ref, serving_url, mime_type)
+        if saved_inline is not None:
+            saved_inline.append(stored)
+        return stored
+
+    @staticmethod
+    def _rollback_inline_images(
+        file_service: FileService, images: list[StoredImage]
+    ) -> None:
+        for image in images:
+            try:
+                file_service.delete_file(image.serving_url)
+            except Exception as exc:
+                logger.warning(
+                    "failed to rollback inline image %s: %s", image.serving_url, exc
+                )
+
     def _save_referenced_image(
         self,
         ref_path: str,
@@ -519,11 +558,22 @@ class ImageResolver:
         tenant_id: int,
     ) -> tuple[str, list[StoredImage]]:
         markdown = unwrap_linked_images(result.markdown_content)
-        markdown, images = self.resolve_data_uri_images(markdown, file_service, tenant_id)
-        markdown, html_images = self.resolve_html_data_uri_images(markdown, file_service, tenant_id)
-        images.extend(html_images)
-        markdown, bare_images = self.resolve_bare_base64_content(markdown, file_service, tenant_id)
-        images.extend(bare_images)
+        saved_inline: list[StoredImage] = []
+        try:
+            markdown, images = self.resolve_data_uri_images(
+                markdown, file_service, tenant_id, _saved_inline=saved_inline
+            )
+            markdown, html_images = self.resolve_html_data_uri_images(
+                markdown, file_service, tenant_id, _saved_inline=saved_inline
+            )
+            images.extend(html_images)
+            markdown, bare_images = self.resolve_bare_base64_content(
+                markdown, file_service, tenant_id, _saved_inline=saved_inline
+            )
+            images.extend(bare_images)
+        except Exception:
+            self._rollback_inline_images(file_service, saved_inline)
+            raise
         if not result.image_refs:
             return markdown, images
 
@@ -552,7 +602,12 @@ class ImageResolver:
         return markdown, images
 
     def resolve_data_uri_images(
-        self, markdown: str, file_service: FileService, tenant_id: int
+        self,
+        markdown: str,
+        file_service: FileService,
+        tenant_id: int,
+        *,
+        _saved_inline: Optional[list[StoredImage]] = None,
     ) -> tuple[str, list[StoredImage]]:
         markdown = unwrap_linked_images(markdown)
         matches = list(_MARKDOWN_DATA_URI_RE.finditer(markdown))
@@ -575,17 +630,29 @@ class ImageResolver:
                 markdown = markdown[: match.start()] + markdown[match.end() :]
                 continue
             extension = ext_from_mime(mime_type) or ".png"
-            serving_url = self._save(file_service, data, tenant_id, str(uuid.uuid4()) + extension)
-            if serving_url is None:
-                continue
-            images.append(StoredImage(data_uri, serving_url, mime_type))
+            stored = self._save_inline(
+                file_service,
+                data,
+                tenant_id,
+                str(uuid.uuid4()) + extension,
+                data_uri,
+                mime_type,
+                "save Markdown data URI image",
+                _saved_inline,
+            )
+            images.append(stored)
             start, end = match.start(2), match.end(2)
-            markdown = markdown[:start] + serving_url + markdown[end:]
+            markdown = markdown[:start] + stored.serving_url + markdown[end:]
             processed += 1
         return markdown, images
 
     def resolve_html_data_uri_images(
-        self, markdown: str, file_service: FileService, tenant_id: int
+        self,
+        markdown: str,
+        file_service: FileService,
+        tenant_id: int,
+        *,
+        _saved_inline: Optional[list[StoredImage]] = None,
     ) -> tuple[str, list[StoredImage]]:
         matches = list(_HTML_DATA_URI_RE.finditer(markdown))
         images: list[StoredImage] = []
@@ -607,11 +674,22 @@ class ImageResolver:
                 markdown = markdown[: match.start()] + markdown[match.end() :]
                 continue
             extension = ext_from_mime(mime_type) or ".png"
-            serving_url = self._save(file_service, data, tenant_id, str(uuid.uuid4()) + extension)
-            if serving_url is None:
-                continue
-            images.append(StoredImage("html-img-data-uri", serving_url, mime_type))
-            markdown = markdown[: match.start()] + f"![image]({serving_url})" + markdown[match.end() :]
+            stored = self._save_inline(
+                file_service,
+                data,
+                tenant_id,
+                str(uuid.uuid4()) + extension,
+                "html-img-data-uri",
+                mime_type,
+                "save HTML data URI image",
+                _saved_inline,
+            )
+            images.append(stored)
+            markdown = (
+                markdown[: match.start()]
+                + f"![image]({stored.serving_url})"
+                + markdown[match.end() :]
+            )
             processed += 1
         return markdown, images
 
@@ -644,14 +722,28 @@ class ImageResolver:
         return markdown, images
 
     def resolve_bare_base64_content(
-        self, markdown: str, file_service: FileService, tenant_id: int
+        self,
+        markdown: str,
+        file_service: FileService,
+        tenant_id: int,
+        *,
+        _saved_inline: Optional[list[StoredImage]] = None,
     ) -> tuple[str, list[StoredImage]]:
-        markdown, first = self._resolve_bare_data_uris(markdown, file_service, tenant_id)
-        markdown, second = self._resolve_bare_base64_prefix(markdown, file_service, tenant_id)
+        markdown, first = self._resolve_bare_data_uris(
+            markdown, file_service, tenant_id, _saved_inline=_saved_inline
+        )
+        markdown, second = self._resolve_bare_base64_prefix(
+            markdown, file_service, tenant_id, _saved_inline=_saved_inline
+        )
         return markdown, first + second
 
     def _resolve_bare_data_uris(
-        self, markdown: str, file_service: FileService, tenant_id: int
+        self,
+        markdown: str,
+        file_service: FileService,
+        tenant_id: int,
+        *,
+        _saved_inline: Optional[list[StoredImage]] = None,
     ) -> tuple[str, list[StoredImage]]:
         matches = list(_BARE_DATA_URI_RE.finditer(markdown))
         images: list[StoredImage] = []
@@ -672,22 +764,33 @@ class ImageResolver:
             if is_icon_image(data):
                 markdown = markdown[: match.start()] + markdown[match.end() :]
                 continue
-            serving_url = self._save(
+            stored = self._save_inline(
                 file_service,
                 data,
                 tenant_id,
                 str(uuid.uuid4()) + (ext_from_mime(mime_type) or ".png"),
+                "bare-data-uri",
+                mime_type,
+                "save bare data URI image",
+                _saved_inline,
             )
-            if serving_url is None:
-                continue
-            images.append(StoredImage("bare-data-uri", serving_url, mime_type))
-            replacement = serving_url if inside_wrapper else f"![image]({serving_url})"
+            images.append(stored)
+            replacement = (
+                stored.serving_url
+                if inside_wrapper
+                else f"![image]({stored.serving_url})"
+            )
             markdown = markdown[: match.start()] + replacement + markdown[match.end() :]
             processed += 1
         return markdown, images
 
     def _resolve_bare_base64_prefix(
-        self, markdown: str, file_service: FileService, tenant_id: int
+        self,
+        markdown: str,
+        file_service: FileService,
+        tenant_id: int,
+        *,
+        _saved_inline: Optional[list[StoredImage]] = None,
     ) -> tuple[str, list[StoredImage]]:
         matches = list(_BARE_BASE64_RE.finditer(markdown))
         images: list[StoredImage] = []
@@ -706,16 +809,22 @@ class ImageResolver:
                 if mime_type and is_icon_image(data):
                     markdown = markdown[: match.start()] + markdown[match.end() :]
                 continue
-            serving_url = self._save(
+            stored = self._save_inline(
                 file_service,
                 data,
                 tenant_id,
                 str(uuid.uuid4()) + (ext_from_mime(mime_type) or ".png"),
+                "bare-base64",
+                mime_type,
+                "save bare base64 image",
+                _saved_inline,
             )
-            if serving_url is None:
-                continue
-            images.append(StoredImage("bare-base64", serving_url, mime_type))
-            markdown = markdown[: match.start()] + f"![image]({serving_url})" + markdown[match.end() :]
+            images.append(stored)
+            markdown = (
+                markdown[: match.start()]
+                + f"![image]({stored.serving_url})"
+                + markdown[match.end() :]
+            )
             processed += 1
         return markdown, images
 

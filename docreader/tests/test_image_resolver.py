@@ -25,10 +25,14 @@ def _png(size=(200, 120), color=(20, 120, 220)):
 class _Store:
     def __init__(self):
         self.saved = []
+        self.deleted = []
 
     def save_bytes(self, data, tenant_id, file_name, temp=False):
         self.saved.append((bytes(data), tenant_id, file_name, temp))
         return f"local://images/{file_name}"
+
+    def delete_file(self, storage_ref):
+        self.deleted.append(storage_ref)
 
 
 class _Response:
@@ -124,6 +128,32 @@ class ImageResolverTest(TestCase):
         self.assertEqual(data, store.saved[0][0])
         self.assertEqual(7, store.saved[0][1])
         self.assertTrue(store.saved[0][2].endswith(".png"))
+
+    def test_resolve_and_store_rolls_back_inline_images_after_a_later_save_fails(self):
+        class FailingStore(_Store):
+            def save_bytes(self, data, tenant_id, file_name, temp=False):
+                if len(self.saved) == 2:
+                    raise OSError("storage unavailable")
+                return super().save_bytes(data, tenant_id, file_name, temp)
+
+        data = _png()
+        encoded = base64.b64encode(data).decode()
+        markdown = (
+            f"![markdown](data:image/png;base64,{encoded})\n"
+            f'<img src="data:image/png;base64,{encoded}">\n'
+            f'<img src="data:image/png;base64,{encoded}">'
+        )
+        result = ReadResult(markdown_content=markdown)
+        store = FailingStore()
+
+        with self.assertRaisesRegex(RuntimeError, "save HTML data URI image: storage unavailable"):
+            ImageResolver().resolve_and_store(result, store, 7)
+
+        self.assertEqual(2, len(store.saved))
+        self.assertEqual(
+            [f"local://images/{saved[2]}" for saved in store.saved], store.deleted
+        )
+        self.assertEqual(markdown, result.markdown_content)
 
     def test_data_uri_handles_bracketed_alt_and_unknown_image_subtype(self):
         data = _png()
