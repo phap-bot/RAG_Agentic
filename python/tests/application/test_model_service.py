@@ -1,0 +1,128 @@
+import pytest
+
+from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
+from rag_agentic.application.model_service import ModelNotFoundError, ModelService
+from rag_agentic.models.transcription_contracts import (
+    TranscriptionResult,
+    TranscriptionSegment,
+)
+
+
+class ModelRepository:
+    def __init__(self, model=None, error=None):
+        self.model = model
+        self.error = error
+        self.calls = []
+
+    def get_by_id(self, tenant_id, model_id):
+        self.calls.append((tenant_id, model_id))
+        if self.error:
+            raise self.error
+        return self.model
+
+
+class FakeTranscriber:
+    def __init__(self, result):
+        self.result = result
+        self.call = None
+
+    def transcribe(self, audio, file_name, *, cancellation_event=None):
+        from rag_agentic.models.transcription_runtime import _language
+
+        self.call = (audio, file_name, _language(), cancellation_event)
+        return self.result
+
+
+def test_get_asr_model_is_tenant_scoped_and_wires_model_row_into_ingestion():
+    row = {
+        "id": "asr-row",
+        "name": "whisper-1",
+        "source": "remote",
+        "type": "ASR",
+        "status": "active",
+        "parameters": {
+            "base_url": "https://asr.example.test/v1",
+            "api_key": "secret",
+            "provider": "openai",
+            "extra_config": {"remote_model_name": "whisper-deployment"},
+            "custom_headers": {"X-Tenant": "workspace"},
+        },
+    }
+    repository = ModelRepository(row)
+    built = []
+    transcriber = FakeTranscriber(
+        TranscriptionResult(
+            text="hello world",
+            segments=[TranscriptionSegment(0.25, 1.5, " hello world ")],
+        )
+    )
+
+    def factory(config):
+        built.append(config)
+        return transcriber
+
+    service = ModelService(repository, transcriber_factory=factory)
+    asr = service.get_asr_model(42, "asr-row")
+    text, blocks = transcribe_audio_for_knowledge(
+        asr, b"audio", "meeting.wav", language="zh"
+    )
+
+    assert repository.calls == [(42, "asr-row")]
+    assert built[0].model_id == "asr-row"
+    assert built[0].model_name == "whisper-1"
+    assert built[0].extra_config == {"remote_model_name": "whisper-deployment"}
+    assert built[0].custom_headers == {"X-Tenant": "workspace"}
+    assert text == "hello world"
+    assert [(block.start, block.end) for block in blocks] == [(0, 11)]
+    assert blocks[0].locator.start_ms == 250
+    assert blocks[0].locator.end_ms == 1500
+    assert transcriber.call[:3] == (b"audio", "meeting.wav", "zh")
+
+
+def test_get_asr_model_rejects_empty_id_without_repository_access():
+    repository = ModelRepository({"id": "unexpected"})
+    service = ModelService(repository, transcriber_factory=lambda _config: object())
+
+    with pytest.raises(ValueError, match="model ID cannot be empty"):
+        service.get_asr_model(42, "")
+
+    assert repository.calls == []
+
+
+def test_get_asr_model_returns_not_found_for_missing_tenant_model():
+    repository = ModelRepository()
+    service = ModelService(repository, transcriber_factory=lambda _config: object())
+
+    with pytest.raises(ModelNotFoundError, match="model not found"):
+        service.get_asr_model(42, "missing")
+
+
+def test_get_asr_model_propagates_repository_failure():
+    failure = RuntimeError("database unavailable")
+    repository = ModelRepository(error=failure)
+    service = ModelService(repository, transcriber_factory=lambda _config: object())
+
+    with pytest.raises(RuntimeError, match="database unavailable") as caught:
+        service.get_asr_model(42, "asr-row")
+
+    assert caught.value is failure
+
+
+def test_get_asr_model_preserves_go_behavior_without_type_or_status_gate():
+    repository = ModelRepository(
+        {
+            "id": "legacy-row",
+            "name": "whisper-1",
+            "type": "chat",
+            "status": "inactive",
+            "parameters": {"base_url": "https://asr.example.test/v1"},
+        }
+    )
+    built = []
+    service = ModelService(
+        repository,
+        transcriber_factory=lambda config: built.append(config) or object(),
+    )
+
+    assert service.get_asr_model(42, "legacy-row") is not None
+    assert built[0].model_id == "legacy-row"
