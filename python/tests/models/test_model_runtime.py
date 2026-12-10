@@ -668,6 +668,69 @@ def test_runtime_detects_modelscope_url_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_siliconflow_thinking_and_effort_catalog_profiles():
+    runtime = ModelRuntime()
+    deepseek = runtime.resolve(
+        ModelRef(
+            provider="siliconflow",
+            model="deepseek-ai/DeepSeek-V4-Pro",
+            api_key="secret",
+        )
+    )
+    assert deepseek.provider == "siliconflow"
+    assert deepseek.protocol == API.OPENAI_COMPLETIONS
+    assert deepseek.base_url == "https://api.siliconflow.cn/v1"
+    assert deepseek.request_settings.max_tokens_field == "max_tokens"
+    assert deepseek.thinking_settings.format == "enable-thinking"
+    assert deepseek.thinking_settings.thinking_budget_field == "thinking_budget"
+    assert deepseek.response_settings.prompt_cache_accounting
+    assert deepseek.thinking_levels.value("minimal") == "high"
+    headers = {}
+    deepseek.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = deepseek.create_client().build_request_body(
+        [],
+        Options(
+            max_tokens=4096,
+            thinking=True,
+            thinking_budget_tokens=2048,
+            reasoning_effort="minimal",
+        ),
+        stream=True,
+    )
+    assert body["max_tokens"] == 4096
+    assert body["enable_thinking"] is True
+    assert body["thinking_budget"] == 2048
+    assert body["reasoning_effort"] == "high"
+
+    legacy_model = runtime.resolve(
+        ModelRef(
+            provider="siliconflow",
+            model="Pro/zai-org/GLM-5.1",
+            api_key="secret",
+        )
+    )
+    assert not legacy_model.thinking_settings.supports_reasoning_effort
+    assert legacy_model.create_client().build_request_body(
+        [], Options(reasoning_effort="high"), stream=False
+    ).get("reasoning_effort") is None
+
+
+def test_runtime_detects_siliconflow_and_requires_api_key():
+    detected = ModelRuntime().resolve(
+        ModelRef(
+            model="deepseek-ai/DeepSeek-V4-Pro",
+            base_url="https://api.siliconflow.cn/v1",
+            api_key="key",
+        )
+    )
+    assert detected.provider == "siliconflow"
+    with pytest.raises(ValueError, match="API key is required for SiliconFlow"):
+        ModelRuntime().resolve(
+            ModelRef(provider="siliconflow", model="deepseek-ai/DeepSeek-V4-Pro")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

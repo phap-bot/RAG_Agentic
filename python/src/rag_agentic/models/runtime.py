@@ -55,6 +55,7 @@ QINIU_BASE_URL = "https://api.qnaigc.com/v1"
 ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 ZHIPU_RERANK_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/rerank"
 MODELSCOPE_BASE_URL = "https://api-inference.modelscope.cn/v1"
+SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -74,7 +75,7 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "gemini", "deepseek", "aliyun",
         "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
-        "qianfan", "qiniu", "zhipu", "modelscope", "generic",
+        "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
@@ -430,6 +431,8 @@ class ModelRuntime:
                 base_url = ZHIPU_BASE_URL
             elif provider == "modelscope":
                 base_url = MODELSCOPE_BASE_URL
+            elif provider == "siliconflow":
+                base_url = SILICONFLOW_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -605,6 +608,10 @@ class ModelRuntime:
         elif provider == "modelscope":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for ModelScope")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "siliconflow":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for SiliconFlow")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1114,6 +1121,8 @@ class ModelRuntime:
             return "zhipu"
         if "modelscope.cn" in lowered:
             return "modelscope"
+        if "siliconflow.cn" in lowered:
+            return "siliconflow"
         if "qianfan.baidubce.com" in lowered or "baidubce.com" in lowered:
             return "qianfan"
         if "api.deepseek.com" in lowered:
@@ -1336,6 +1345,12 @@ def _default_openai_settings(
     elif provider == "modelscope":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
+    elif provider == "siliconflow":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_ENABLE_THINKING
+        thinking.thinking_budget_field = "thinking_budget"
+        thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
     elif provider == "nvidia":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
