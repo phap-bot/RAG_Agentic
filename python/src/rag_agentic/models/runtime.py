@@ -650,7 +650,7 @@ class ModelRuntime:
 
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Alibaba Cloud, Volcengine, Gemini,
-        Zhipu, and generic endpoints.
+        Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -667,6 +667,7 @@ class ModelRuntime:
                 "volcengine",
                 "gemini",
                 "zhipu",
+                "siliconflow",
             )
             and requested_provider in self._providers
         ):
@@ -681,6 +682,7 @@ class ModelRuntime:
                 "volcengine",
                 "gemini",
                 "zhipu",
+                "siliconflow",
             )
             else "generic"
         )
@@ -696,6 +698,8 @@ class ModelRuntime:
                 base_url = GEMINI_BASE_URL
             elif provider == "zhipu":
                 base_url = ZHIPU_BASE_URL
+            elif provider == "siliconflow":
+                base_url = SILICONFLOW_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -715,13 +719,15 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider in ("openai", "aliyun", "volcengine"):
+        if provider in ("openai", "aliyun", "volcengine", "siliconflow"):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
             if provider == "openai":
                 settings.max_batch_size = 2048
             elif provider == "volcengine":
                 settings.max_batch_size = 1
+            elif provider == "siliconflow":
+                settings.max_batch_size = 32
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -790,8 +796,9 @@ class ModelRuntime:
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         auth = None
-        if provider == "zhipu" and not ref.api_key.strip():
-            raise ValueError("API key is required for Zhipu BigModel")
+        if provider in ("zhipu", "siliconflow") and not ref.api_key.strip():
+            display_name = "Zhipu BigModel" if provider == "zhipu" else "SiliconFlow"
+            raise ValueError(f"API key is required for {display_name}")
         if ref.api_key:
             auth = (
                 header_auth("x-goog-api-key", ref.api_key)

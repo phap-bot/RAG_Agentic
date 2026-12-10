@@ -248,6 +248,64 @@ def test_real_zhipu_embedding_models_preserve_documented_batch_and_dimension_rul
         runtime.resolve_embedding(ModelRef(provider="zhipu", model="embedding-3"))
 
 
+def test_real_siliconflow_embeddings_keep_model_specific_dimension_rules(monkeypatch):
+    runtime = ModelRuntime()
+    bge = runtime.resolve_embedding(
+        ModelRef(provider="siliconflow", model="BAAI/bge-m3", api_key="secret")
+    )
+    assert bge.base_url == "https://api.siliconflow.cn/v1"
+    assert bge.settings.max_batch_size == 32
+    assert bge.settings.send_encoding_format
+    assert bge.settings.dimensions_field == ""
+
+    qwen = runtime.resolve_embedding(
+        ModelRef(
+            provider="siliconflow",
+            model="Qwen/Qwen3-Embedding-8B",
+            api_key="secret",
+        )
+    )
+    assert qwen.settings.dimensions_field == "dimensions"
+
+    import rag_agentic.models.embedding_runtime as embedding_runtime
+
+    monkeypatch.setattr(embedding_runtime, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="siliconflow",
+            model_name="Qwen/Qwen3-Embedding-8B",
+            api_key="secret",
+            dimensions=1024,
+            supports_dimension_override=True,
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.25]}]}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["sample"])[0] == pytest.approx([0.25])
+    assert requests == [
+        (
+            "https://api.siliconflow.cn/v1/embeddings",
+            {
+                "model": "Qwen/Qwen3-Embedding-8B",
+                "input": ["sample"],
+                "encoding_format": "float",
+                "dimensions": 1024,
+            },
+        )
+    ]
+    with pytest.raises(ValueError, match="API key is required for SiliconFlow"):
+        runtime.resolve_embedding(
+            ModelRef(provider="siliconflow", model="Qwen/Qwen3-Embedding-8B")
+        )
+
+
 def test_real_gemini_catalog_uses_native_batch_method_and_header_auth(monkeypatch):
     _allow_test_base_url(monkeypatch)
     runtime = ModelRuntime()
