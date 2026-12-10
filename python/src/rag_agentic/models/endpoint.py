@@ -85,15 +85,33 @@ class Endpoint:
             data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise ValueError(f"marshal request: {exc}") from exc
+        return self.new_encoded_request(
+            url,
+            data,
+            "application/json",
+            stream=stream,
+            session_id=session_id,
+        )
+
+    def new_encoded_request(
+        self,
+        url: str,
+        body: bytes,
+        content_type: str,
+        *,
+        stream: bool = False,
+        session_id: str = "",
+    ) -> PreparedRequest:
+        """Prepare pre-encoded bytes with the endpoint's shared auth and SSRF policy."""
         try:
             validate_url_for_ssrf(url)
         except ValueError as exc:
             raise ValueError(f"endpoint SSRF check failed: {exc}") from exc
 
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": content_type}
         origin_allowed = not self.deployment_secret_origin or same_url_origin(url, self.deployment_secret_origin)
         if self.auth is not None and (not self.deployment_auth or origin_allowed):
-            self.auth(headers, data)
+            self.auth(headers, body)
         custom_headers = self.headers
         if not origin_allowed and self.deployment_header_keys:
             secret_keys = {key.lower() for key in self.deployment_header_keys}
@@ -110,7 +128,7 @@ class Endpoint:
                 del headers[key]
         if session_id:
             headers["X-Conversation-ID"] = session_id
-        return PreparedRequest("POST", url, headers, data)
+        return PreparedRequest("POST", url, headers, body)
 
     def do(
         self,

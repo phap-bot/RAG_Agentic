@@ -55,6 +55,29 @@ def test_new_request_signs_exact_body_and_reserves_protocol_headers():
     assert "X-Conversation-ID" not in request_without_session.headers
 
 
+def test_new_encoded_request_preserves_prepared_multipart_bytes_and_content_type():
+    signed = []
+    body = b"--boundary\r\nfile-bytes\r\n--boundary--\r\n"
+    endpoint = Endpoint(
+        auth=lambda headers, payload: (
+            signed.append(payload), headers.update({"Authorization": "signed"})
+        ),
+        headers={"X-Tenant": "tenant", "Content-Type": "text/plain"},
+    )
+
+    request = endpoint.new_encoded_request(
+        "https://api.example/v1/audio/transcriptions",
+        body,
+        "multipart/form-data; boundary=boundary",
+    )
+
+    assert request.body is body
+    assert signed == [body]
+    assert request.headers["Authorization"] == "signed"
+    assert request.headers["Content-Type"] == "multipart/form-data; boundary=boundary"
+    assert request.headers["X-Tenant"] == "tenant"
+
+
 def test_new_request_uses_configured_user_agent():
     request = Endpoint(user_agent="vikingdb-go-sdk-knowledge/0.0.11").new_request(
         "https://api.example/rerank", {}

@@ -21,6 +21,13 @@ from rag_agentic.models.embedding_contracts import (
     EmbeddingsSettings,
 )
 from rag_agentic.models.rerank_contracts import RerankSettings
+from rag_agentic.models.transcription_contracts import (
+    LANGUAGE_ASR_OPTIONS,
+    LANGUAGE_FORM,
+    LANGUAGE_HEADER,
+    TranscriptionAPI,
+    TranscriptionsSettings,
+)
 from rag_agentic.models.endpoint import Endpoint, bearer_auth, header_auth
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
 from rag_agentic.models.protocols.google_generative_ai import (
@@ -56,6 +63,11 @@ ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 ZHIPU_RERANK_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/rerank"
 MODELSCOPE_BASE_URL = "https://api-inference.modelscope.cn/v1"
 SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
+MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
+GPUSTACK_BASE_URL = "http://your_gpustack_server_url/v1"
+LITELLM_BASE_URL = "http://your_litellm_proxy/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -78,6 +90,33 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
+_TRANSCRIPTION_PROVIDERS = frozenset(
+    {
+        "generic",
+        "aliyun",
+        "gpustack",
+        "litellm",
+        "mimo",
+        "minimax",
+        "openai",
+        "openrouter",
+        "requesty",
+        "siliconflow",
+        "zhipu",
+    }
+)
+_TRANSCRIPTION_DEFAULT_BASE_URLS = {
+    "aliyun": ALIYUN_BASE_URL,
+    "gpustack": GPUSTACK_BASE_URL,
+    "litellm": LITELLM_BASE_URL,
+    "mimo": MIMO_BASE_URL,
+    "minimax": MINIMAX_BASE_URL,
+    "openai": OPENAI_BASE_URL,
+    "openrouter": OPENROUTER_BASE_URL,
+    "requesty": REQUESTY_BASE_URL,
+    "siliconflow": SILICONFLOW_BASE_URL,
+    "zhipu": ZHIPU_BASE_URL,
+}
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -377,6 +416,19 @@ class ResolvedRerankModel:
     accepts_images: bool
     endpoint: Endpoint
     settings: RerankSettings
+
+
+@dataclass
+class ResolvedTranscriptionModel:
+    """Resolved transcription protocol facts and authenticated endpoint."""
+
+    provider: str
+    protocol: TranscriptionAPI
+    base_url: str
+    remote_model: str
+    cataloged: bool
+    endpoint: Endpoint
+    settings: TranscriptionsSettings
 
 
 class ModelRuntime:
@@ -1071,6 +1123,165 @@ class ModelRuntime:
             settings=settings,
         )
 
+    def resolve_transcription(self, ref: ModelRef) -> ResolvedTranscriptionModel:
+        """Resolve one ASR model using provider and catalog transcription rules."""
+        explicit_provider = ref.provider.strip().lower()
+        requested_provider = explicit_provider or self._detect_provider_from_patterns(
+            ref.base_url
+        )
+        if requested_provider not in _TRANSCRIPTION_PROVIDERS:
+            if explicit_provider and explicit_provider in self._providers:
+                display_name = {
+                    "azure_openai": "Azure OpenAI",
+                    "qianfan": "Baidu Qianfan",
+                    "volcengine": "Volcengine Ark",
+                }.get(explicit_provider, explicit_provider)
+                raise ValueError(
+                    f"{display_name} does not offer speech recognition in this build"
+                )
+            provider = "generic"
+        else:
+            provider = requested_provider
+
+        base_url = ref.base_url.strip().rstrip("/")
+        if not base_url:
+            base_url = _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
+            if not base_url:
+                raise ValueError("base URL is required for generic provider")
+
+        spec = self._find_transcription_model(provider, ref.model)
+        cataloged = spec is not None
+        if spec is None:
+            spec = {"id": ref.model}
+
+        settings = TranscriptionsSettings(
+            api=(
+                TranscriptionAPI.CHAT_AUDIO
+                if provider == "mimo"
+                else TranscriptionAPI.OPENAI
+            )
+        )
+        if provider in ("generic", "gpustack"):
+            settings.language_param = LANGUAGE_FORM
+        elif provider in ("openai", "openrouter"):
+            settings.max_file_bytes = 25 << 20
+            settings.language_param = LANGUAGE_FORM
+            if provider == "openai":
+                settings.formats = [
+                    "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm",
+                ]
+        elif provider == "requesty":
+            settings.max_file_bytes = 32 << 20
+            settings.formats = [
+                "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm",
+            ]
+            settings.language_param = LANGUAGE_FORM
+        elif provider == "siliconflow":
+            settings.max_file_bytes = 50 << 20
+        elif provider == "zhipu":
+            settings.max_file_bytes = 25 << 20
+            settings.formats = ["wav", "mp3"]
+        elif provider == "minimax":
+            settings.path = "/speech_to_text"
+            settings.max_file_bytes = 50 << 20
+            settings.formats = [
+                "wav", "aiff", "flac", "m4a", "mp3", "aac", "opus", "ogg",
+            ]
+            settings.language_param = LANGUAGE_HEADER
+        elif provider == "mimo":
+            settings.max_encoded_bytes = 10 << 20
+            settings.formats = ["wav", "mp3"]
+            settings.language_param = LANGUAGE_ASR_OPTIONS
+
+        override = ref.override or {}
+        if not isinstance(override, Mapping):
+            raise ValueError("model override must be an object")
+        self._apply_transcription_compat(settings, spec.get("compat") or {})
+        self._apply_transcription_compat(settings, override.get("compat") or {})
+        if settings.api and not TranscriptionAPI(settings.api).known():
+            raise ValueError(
+                f"catalog: unknown transcription api {settings.api!s} "
+                f"for provider {provider}"
+            )
+        settings.api = TranscriptionAPI(settings.api or TranscriptionAPI.OPENAI)
+        if settings.path and (
+            not settings.path.startswith("/")
+            or settings.path.startswith("//")
+            or any(character in settings.path for character in " \t\r\n")
+        ):
+            raise ValueError(
+                f"transcriptions compat: invalid path override {settings.path!r}: "
+                "must start with a single '/'"
+            )
+        if settings.language_param not in (
+            "",
+            LANGUAGE_FORM,
+            LANGUAGE_HEADER,
+            LANGUAGE_ASR_OPTIONS,
+        ):
+            raise ValueError(
+                f"catalog: unknown language_param {settings.language_param!r}"
+            )
+        if settings.unsupported_reason:
+            raise ValueError(
+                f"unsupported transcription model {provider}/"
+                f"{spec.get('id', ref.model)}: {settings.unsupported_reason}"
+            )
+
+        remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        endpoint = Endpoint(
+            base_url=base_url,
+            model=remote_model,
+            model_id=ref.model_id,
+            auth=bearer_auth(ref.api_key) if ref.api_key else None,
+            headers=dict(ref.custom_headers),
+        )
+        return ResolvedTranscriptionModel(
+            provider=provider,
+            protocol=settings.api,
+            base_url=base_url,
+            remote_model=remote_model,
+            cataloged=cataloged,
+            endpoint=endpoint,
+            settings=settings,
+        )
+
+    @staticmethod
+    def _apply_transcription_compat(
+        settings: TranscriptionsSettings, compat: Mapping[str, Any]
+    ) -> None:
+        if not isinstance(compat, Mapping):
+            raise ValueError("transcriptions compat: expected an object")
+        fields = {
+            "api": ("api", str),
+            "path": ("path", str),
+            "response_format": ("response_format", str),
+            "language_param": ("language_param", str),
+            "max_file_bytes": ("max_file_bytes", int),
+            "max_encoded_bytes": ("max_encoded_bytes", int),
+            "formats": ("formats", list),
+            "request_timeout_seconds": ("request_timeout_seconds", int),
+            "unsupported_reason": ("unsupported_reason", str),
+        }
+        for key, value in compat.items():
+            target = fields.get(key)
+            if target is None:
+                raise ValueError(f"transcriptions compat: unknown field {key!r}")
+            if value is None:
+                continue
+            attribute, expected = target
+            if expected is int:
+                valid = type(value) is int and 0 <= value <= (1 << 31) - 1
+            elif expected is list:
+                valid = isinstance(value, list) and all(
+                    isinstance(item, str) for item in value
+                )
+            else:
+                valid = isinstance(value, expected)
+            if not valid:
+                raise ValueError(f"transcriptions compat: invalid {key}")
+            setattr(settings, attribute, list(value) if expected is list else value)
+
     @staticmethod
     def _apply_rerank_compat(
         settings: RerankSettings, compat: Mapping[str, Any]
@@ -1146,6 +1357,21 @@ class ModelRuntime:
         if "generativelanguage.googleapis.com" in lowered:
             return "gemini"
         return "generic"
+
+    def _detect_provider_from_patterns(self, base_url: str) -> str:
+        detected = self._detect_provider(base_url)
+        if detected != "generic":
+            return detected
+        lowered = base_url.lower()
+        matches = [
+            (pattern, provider)
+            for provider, patterns in _EMBEDDING_PROVIDER_URL_PATTERNS.items()
+            for pattern in patterns
+            if pattern in lowered
+        ]
+        if not matches:
+            return "generic"
+        return max(matches, key=lambda item: len(item[0]))[1]
 
     def _detect_embedding_provider(self, base_url: str) -> str:
         detected = self._detect_provider(base_url)
@@ -1226,6 +1452,36 @@ class ModelRuntime:
             entry
             for entry in self._providers.get(provider, [])
             if str(entry.get("type", "")).casefold() == "rerank"
+        ]
+        for entry in entries:
+            if str(entry.get("id", "")).casefold() == needle:
+                return entry
+        for entry in entries:
+            if any(
+                str(alias).casefold() == needle
+                for alias in (entry.get("aliases") or [])
+            ):
+                return entry
+        matches = [
+            entry
+            for entry in entries
+            if entry.get("match")
+            and _glob_match(str(entry["match"]).casefold(), needle)
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+
+    def _find_transcription_model(
+        self, provider: str, model: str
+    ) -> dict[str, Any] | None:
+        needle = model.strip().casefold()
+        if not needle:
+            return None
+        entries = [
+            entry
+            for entry in self._providers.get(provider, [])
+            if str(entry.get("type", "")).casefold() == "asr"
         ]
         for entry in entries:
             if str(entry.get("id", "")).casefold() == needle:
