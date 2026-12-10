@@ -507,6 +507,47 @@ def test_runtime_detects_qianfan_url_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_qiniu_chat_compatibility_and_auth():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="qiniu",
+            model="deepseek/deepseek-v3.2-251201",
+            api_key="secret",
+        )
+    )
+
+    assert resolved.provider == "qiniu"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.base_url == "https://api.qnaigc.com/v1"
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = resolved.create_client().build_request_body(
+        [], Options(max_tokens=1024, reasoning_effort="medium"), stream=False
+    )
+    assert body["max_tokens"] == 1024
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["reasoning_effort"] == "medium"
+
+
+def test_runtime_detects_qiniu_url_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="z-ai/glm-4.7",
+            base_url="https://api.qnaigc.com/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "qiniu"
+    with pytest.raises(ValueError, match="API key is required for Qiniu Cloud"):
+        ModelRuntime().resolve(ModelRef(provider="qiniu", model="z-ai/glm-4.7"))
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

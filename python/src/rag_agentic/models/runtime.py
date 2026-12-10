@@ -51,6 +51,7 @@ LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
 MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 QIANFAN_BASE_URL = "https://qianfan.baidubce.com/v2"
+QINIU_BASE_URL = "https://api.qnaigc.com/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -70,7 +71,7 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "gemini", "deepseek", "aliyun",
         "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
-        "qianfan", "generic",
+        "qianfan", "qiniu", "generic",
     }
 )
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
@@ -420,6 +421,8 @@ class ModelRuntime:
                 base_url = NVIDIA_BASE_URL
             elif provider == "qianfan":
                 base_url = QIANFAN_BASE_URL
+            elif provider == "qiniu":
+                base_url = QINIU_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -573,6 +576,10 @@ class ModelRuntime:
         elif provider == "qianfan":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for Baidu Qianfan")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "qiniu":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for Qiniu Cloud")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1042,6 +1049,10 @@ class ModelRuntime:
             return "minimax"
         if "nvidia.com" in lowered:
             return "nvidia"
+        if any(host in lowered for host in ("qiniuapi.com", "qnaigc.com", "modelink.ai")):
+            return "qiniu"
+        if "qiniu" in lowered:
+            return "qiniu"
         if "qianfan.baidubce.com" in lowered or "baidubce.com" in lowered:
             return "qianfan"
         if "api.deepseek.com" in lowered:
@@ -1251,6 +1262,10 @@ def _default_openai_settings(
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
         thinking.thinking_budget_field = "thinking_budget"
         response.prompt_cache_accounting = True
+    elif provider == "qiniu":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+        thinking.supports_reasoning_effort = True
     elif provider == "nvidia":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
