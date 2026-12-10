@@ -53,6 +53,7 @@ NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 QIANFAN_BASE_URL = "https://qianfan.baidubce.com/v2"
 QINIU_BASE_URL = "https://api.qnaigc.com/v1"
 ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
+ZHIPU_RERANK_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/rerank"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -846,6 +847,8 @@ class ModelRuntime:
                 requested_provider = "lkeap"
             elif "api.pinecone.io" in host:
                 requested_provider = "pinecone"
+            elif "open.bigmodel.cn" in host or "zhipu" in host:
+                requested_provider = "zhipu"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -857,6 +860,7 @@ class ModelRuntime:
             "volcengine",
             "lkeap",
             "pinecone",
+            "zhipu",
         )
         if (
             requested_provider not in supported_providers
@@ -883,6 +887,8 @@ class ModelRuntime:
                 base_url = LKEAP_RERANK_BASE_URL
             elif provider == "pinecone":
                 base_url = PINECONE_RERANK_BASE_URL
+            elif provider == "zhipu":
+                base_url = ZHIPU_RERANK_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -910,8 +916,13 @@ class ModelRuntime:
                 if provider == "lkeap"
                 else 100
                 if provider == "pinecone"
+                else 128
+                if provider == "zhipu"
                 else 0
             ),
+            max_query_chars=4096 if provider == "zhipu" else 0,
+            max_document_chars=4096 if provider == "zhipu" else 0,
+            send_return_documents=provider == "zhipu",
             max_request_chars=2000 if provider == "lkeap" else 0,
             max_concurrency=(
                 1 if provider == "lkeap" else 4 if provider == "volcengine" else 0
@@ -987,6 +998,8 @@ class ModelRuntime:
         ):
             raise ValueError("rerank model input must be an array of strings")
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        if provider == "zhipu" and not ref.api_key.strip():
+            raise ValueError("API key is required for Zhipu BigModel")
         endpoint = Endpoint(
             base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
             url=base_url if provider in ("aliyun", "nvidia", "lkeap") else "",

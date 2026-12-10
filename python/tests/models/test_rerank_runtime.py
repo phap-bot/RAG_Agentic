@@ -134,6 +134,72 @@ def test_aliyun_rerank_catalog_selects_dashscope_native_protocol(monkeypatch):
     assert reranker.inner.endpoint.url == resolved.base_url
 
 
+def test_zhipu_rerank_uses_full_cohere_endpoint_and_vendor_limits(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(provider="zhipu", model="rerank", api_key="secret")
+    )
+    assert resolved.provider == "zhipu"
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.base_url == "https://open.bigmodel.cn/api/paas/v4/rerank"
+    assert resolved.settings.max_documents == 128
+    assert resolved.settings.max_query_chars == 4096
+    assert resolved.settings.max_document_chars == 4096
+    assert resolved.settings.send_return_documents
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="rerank",
+            base_url="https://open.bigmodel.cn/api/paas/v4/rerank",
+            api_key="secret",
+        )
+    )
+    assert detected.provider == "zhipu"
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="zhipu",
+            model_name="rerank",
+            api_key="secret",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "results": [
+                {"index": index, "relevance_score": 0.8}
+                for index in range(len(body["documents"]))
+            ]
+        }
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("query", [f"doc-{index}" for index in range(129)])
+
+    assert [len(body["documents"]) for _, body in requests] == [128, 1]
+    assert all(url == resolved.base_url for url, _ in requests)
+    assert all(body["return_documents"] is True for _, body in requests)
+    assert len(results) == 129
+    assert [result.index for result in results] == list(range(129))
+    with pytest.raises(ValueError, match="query is 4097 characters; the limit is 4096"):
+        reranker.rerank("q" * 4097, ["doc"])
+    with pytest.raises(
+        ValueError,
+        match="document at index 0 is 4097 characters; the per-document limit is 4096",
+    ):
+        reranker.rerank("q", ["d" * 4097])
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    with pytest.raises(ValueError, match="API key is required for Zhipu BigModel"):
+        runtime.resolve_rerank(ModelRef(provider="zhipu", model="rerank"))
+
+
 def test_nim_rerank_logits_are_normalized_after_global_sort(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
