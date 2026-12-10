@@ -343,6 +343,60 @@ def test_runtime_detects_longcat_host_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_minimax_chat_and_anthropic_facade_profiles():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(provider="minimax", model="MiniMax-M2.7", api_key="secret")
+    )
+    assert resolved.provider == "minimax"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://api.minimax.cn/v1"
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert resolved.thinking_settings.thinking_enabled_value == "adaptive"
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.thinking_levels.values["off"] is None
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    assert "thinking" not in resolved.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+    m4 = runtime.resolve(
+        ModelRef(provider="minimax", model="MiniMax-M4", api_key="key")
+    )
+    assert m4.request_settings.max_tokens_field == "max_tokens"
+    assert m4.thinking_settings.supports_reasoning_effort
+    assert m4.thinking_levels.value("xhigh") == "xhigh"
+
+    anthropic = runtime.resolve(
+        ModelRef(
+            provider="minimax", model="MiniMax-M4",
+            base_url="https://api.minimax.io/anthropic", api_key="key",
+        )
+    )
+    assert anthropic.protocol == API.ANTHROPIC_MESSAGES
+    assert anthropic.settings.thinking_mode == "adaptive"
+    assert anthropic.settings.supports_effort
+
+
+def test_runtime_detects_minimax_regions_and_requires_api_key():
+    global_endpoint = ModelRuntime().resolve(
+        ModelRef(
+            model="MiniMax-M3",
+            base_url="https://api.minimax.io/v1",
+            api_key="key",
+        )
+    )
+    assert global_endpoint.provider == "minimax"
+    assert global_endpoint.base_url == "https://api.minimax.io/v1"
+    with pytest.raises(ValueError, match="API key is required for MiniMax"):
+        ModelRuntime().resolve(
+            ModelRef(provider="minimax", model="MiniMax-M3")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

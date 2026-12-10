@@ -48,6 +48,7 @@ ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 HUNYUAN_BASE_URL = "https://api.hunyuan.cloud.tencent.com/v1"
 MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
 LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
+MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -66,7 +67,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "gemini", "deepseek", "aliyun",
-        "hunyuan", "moonshot", "lkeap", "longcat", "generic",
+        "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "generic",
     }
 )
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
@@ -410,6 +411,8 @@ class ModelRuntime:
                 base_url = LKEAP_BASE_URL
             elif provider == "longcat":
                 base_url = LONGCAT_BASE_URL
+            elif provider == "minimax":
+                base_url = MINIMAX_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -551,6 +554,10 @@ class ModelRuntime:
         elif provider == "longcat":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for LongCat AI")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "minimax":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for MiniMax")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1016,6 +1023,8 @@ class ModelRuntime:
             return "lkeap"
         if "longcat.chat" in lowered:
             return "longcat"
+        if any(host in lowered for host in ("minimax.cn", "minimax.io", "minimaxi.com")):
+            return "minimax"
         if "api.deepseek.com" in lowered:
             return "deepseek"
         if "api.openai.com" in lowered:
@@ -1218,7 +1227,11 @@ def _default_openai_settings(
     message = MessageSettings()
     response = ResponseSettings()
     thinking = ThinkingSettings(thinking_enabled_value="enabled")
-    if provider == "moonshot":
+    if provider == "minimax":
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+        thinking.thinking_enabled_value = "adaptive"
+        response.prompt_cache_accounting = True
+    elif provider == "moonshot":
         request.tool_choice_modes = ("none", "auto")
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         response.prompt_cache_accounting = True
