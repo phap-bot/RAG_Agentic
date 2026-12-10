@@ -397,6 +397,59 @@ def test_runtime_detects_minimax_regions_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_nvidia_profiles_and_catalog_protocol_overrides():
+    runtime = ModelRuntime()
+    nemotron = runtime.resolve(
+        ModelRef(
+            provider="nvidia",
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            api_key="secret",
+        )
+    )
+    assert nemotron.provider == "nvidia"
+    assert nemotron.protocol == API.OPENAI_COMPLETIONS
+    assert nemotron.base_url == "https://integrate.api.nvidia.com/v1"
+    assert nemotron.request_settings.max_tokens_field == "max_tokens"
+    assert nemotron.thinking_settings.format == "chat-template-kwargs"
+    headers = {}
+    nemotron.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+    glm = runtime.resolve(
+        ModelRef(provider="nvidia", model="z-ai/glm-5.3", api_key="key")
+    )
+    assert glm.thinking_settings.format == "openai"
+    assert glm.thinking_settings.supports_reasoning_effort
+
+    gemma = runtime.resolve(
+        ModelRef(provider="nvidia", model="google/gemma-4-31b-it", api_key="key")
+    )
+    assert gemma.thinking_settings.format == "none"
+    assert gemma.request_settings.max_tokens_field == "max_completion_tokens"
+
+    kimi = runtime.resolve(
+        ModelRef(provider="nvidia", model="moonshotai/kimi-k3", api_key="key")
+    )
+    assert kimi.request_settings.max_tokens_field == "max_completion_tokens"
+    assert kimi.thinking_settings.format == "openai"
+    assert kimi.thinking_levels.value("medium") == "high"
+
+
+def test_runtime_detects_nvidia_host_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "nvidia"
+    with pytest.raises(ValueError, match="API key is required for NVIDIA"):
+        ModelRuntime().resolve(
+            ModelRef(provider="nvidia", model="nvidia/nemotron-3-ultra-550b-a55b")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
