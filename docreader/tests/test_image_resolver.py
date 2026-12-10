@@ -63,6 +63,48 @@ class ImageResolverTest(TestCase):
         self.assertTrue(is_icon_image(b"tiny"))
         self.assertFalse(is_icon_image(b"x" * 512))
 
+    def test_compact_metafile_bounds_keep_diagrams_and_filter_icons(self):
+        samples = (
+            (
+                "compact-wmf",
+                "d7cdc69a0000000000008016e010a00500000000d1540100090000031c000000000007000000"
+                "00000400000003010800050000000c02e0108016070000001b04681008167800780003000000"
+                "0000",
+                False,
+            ),
+            (
+                "compact-emf",
+                "010000006c00000000000000000000001f010000d70000000000000000000000b0270000c41d"
+                "000020454d4600000100980000000300000001000000000000000000000000000000e0060000"
+                "de030000200200002f010000000000000000000000000000004d0800989f04002b0000001800"
+                "000000000000000000001f010000d70000000e00000014000000000000001000000014000000",
+                False,
+            ),
+            (
+                "icon-wmf",
+                "d7cdc69a000000000000e0016801a0050000000039520100090000031c000000000007000000"
+                "00000400000003010800050000000c026801e001070000001b045901d1010f000f0003000000"
+                "0000",
+                True,
+            ),
+            (
+                "icon-emf",
+                "010000006c00000000000000000000001f0000001700000000000000000000004f0300007b02"
+                "000020454d4600000100980000000300000001000000000000000000000000000000e0060000"
+                "de030000200200002f010000000000000000000000000000004d0800989f04002b0000001800"
+                "000000000000000000001f000000170000000e00000014000000000000001000000014000000",
+                True,
+            ),
+        )
+
+        for name, encoded, expected_icon in samples:
+            with self.subTest(name=name):
+                data = bytes.fromhex(encoded)
+                self.assertLess(len(data), 512)
+                self.assertEqual(expected_icon, is_icon_image(data))
+                if not expected_icon:
+                    self.assertTrue(is_icon_image(data[:-6]))
+
     def test_markdown_scanner_and_strip_handle_titles_and_nested_parens(self):
         markdown = 'before ![a](<nested(foo).png> "title") after ![b](two.png)'
         spans = scan_markdown_image_targets(markdown)

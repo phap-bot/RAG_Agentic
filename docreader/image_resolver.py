@@ -17,6 +17,7 @@ import logging
 import os
 import posixpath
 import re
+import struct
 import threading
 from typing import Any, Optional, Protocol
 from urllib.parse import urlsplit
@@ -66,12 +67,62 @@ class MarkdownImageTargetSpan:
 def is_icon_image(data: bytes) -> bool:
     """Filter small icons using decoded dimensions, then byte size fallback."""
 
+    is_emf = len(data) >= 44 and struct.unpack_from("<I", data, 40)[0] == 0x464D4520
+    is_wmf = len(data) >= 4 and struct.unpack_from("<I", data, 0)[0] == 0x9AC6CDD7
+    if is_emf or is_wmf:
+        return len(data) < MIN_IMAGE_BYTES and not _has_large_metafile_bounds(data)
+
     try:
         with Image.open(io.BytesIO(data)) as image:
             width, height = image.size
     except Exception:
-        return len(data) < MIN_IMAGE_BYTES
+        return len(data) < MIN_IMAGE_BYTES and not _has_large_metafile_bounds(data)
     return width < MIN_IMAGE_DIMENSION and height < MIN_IMAGE_DIMENSION
+
+
+def _has_large_metafile_bounds(data: bytes) -> bool:
+    """Read EMF/WMF headers so compact full-size diagrams are not discarded."""
+    if (
+        len(data) >= 88
+        and struct.unpack_from("<I", data, 0)[0] == 1
+        and struct.unpack_from("<I", data, 40)[0] == 0x464D4520
+    ):
+        header_size = struct.unpack_from("<I", data, 4)[0]
+        if (
+            header_size < 88
+            or header_size > len(data)
+            or struct.unpack_from("<I", data, 48)[0] != len(data)
+        ):
+            return False
+        left, top, right, bottom = struct.unpack_from("<4i", data, 8)
+        width = right - left + 1
+        height = bottom - top + 1
+        return width > 0 and height > 0 and max(width, height) >= MIN_IMAGE_DIMENSION
+
+    if (
+        len(data) < 46
+        or struct.unpack_from("<I", data, 0)[0] != 0x9AC6CDD7
+        or struct.unpack_from("<H", data, 24)[0] != 9
+    ):
+        return False
+
+    wmf_bytes = len(data) - 22
+    if wmf_bytes % 2 or struct.unpack_from("<I", data, 28)[0] != wmf_bytes // 2:
+        return False
+    checksum = 0
+    for offset in range(0, 20, 2):
+        checksum ^= struct.unpack_from("<H", data, offset)[0]
+    units_per_inch = struct.unpack_from("<H", data, 14)[0]
+    if checksum != struct.unpack_from("<H", data, 20)[0] or units_per_inch == 0:
+        return False
+    x_min, y_min, x_max, y_max = struct.unpack_from("<4h", data, 6)
+    width = x_max - x_min
+    height = y_max - y_min
+    return (
+        width > 0
+        and height > 0
+        and max(width, height) * 96 >= MIN_IMAGE_DIMENSION * units_per_inch
+    )
 
 
 def ext_from_mime(mime_type: str) -> str:
