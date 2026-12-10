@@ -450,6 +450,63 @@ def test_runtime_detects_nvidia_host_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_qianfan_default_and_model_thinking_overrides():
+    runtime = ModelRuntime()
+    ernie = runtime.resolve(
+        ModelRef(
+            provider="qianfan",
+            model="ernie-5.0-thinking-preview",
+            api_key="secret",
+        )
+    )
+    assert ernie.provider == "qianfan"
+    assert ernie.protocol == API.OPENAI_COMPLETIONS
+    assert ernie.base_url == "https://qianfan.baidubce.com/v2"
+    assert ernie.request_settings.max_tokens_field == "max_completion_tokens"
+    assert ernie.thinking_settings.format == "enable-thinking"
+    assert ernie.thinking_settings.thinking_budget_field == "thinking_budget"
+    assert ernie.response_settings.prompt_cache_accounting
+    headers = {}
+    ernie.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = ernie.create_client().build_request_body(
+        [], Options(thinking=True, thinking_budget_tokens=4096), stream=True
+    )
+    assert body["enable_thinking"] is True
+    assert body["thinking_budget"] == 4096
+
+    deepseek = runtime.resolve(
+        ModelRef(provider="qianfan", model="deepseek-v3.2", api_key="key")
+    )
+    assert deepseek.thinking_settings.format == "thinking-type"
+    assert deepseek.create_client().build_request_body(
+        [], Options(thinking=True), stream=False
+    )["thinking"] == {"type": "enabled"}
+
+    always_on = runtime.resolve(
+        ModelRef(provider="qianfan", model="ernie-x1-turbo-32k", api_key="key")
+    )
+    assert always_on.thinking_levels.values["off"] is None
+    assert "enable_thinking" not in always_on.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+
+def test_runtime_detects_qianfan_url_and_requires_api_key():
+    detected = ModelRuntime().resolve(
+        ModelRef(
+            model="ernie-4.5-turbo-128k",
+            base_url="https://qianfan.baidubce.com/v2",
+            api_key="key",
+        )
+    )
+    assert detected.provider == "qianfan"
+    with pytest.raises(ValueError, match="API key is required for Baidu Qianfan"):
+        ModelRuntime().resolve(
+            ModelRef(provider="qianfan", model="ernie-4.5-turbo-128k")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
