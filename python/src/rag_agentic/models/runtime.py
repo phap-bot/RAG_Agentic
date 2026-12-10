@@ -634,8 +634,8 @@ class ModelRuntime:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.
 
         The catalog supplies model compat; vendor defaults mirror the Go
-        provider definitions for OpenAI, Alibaba Cloud, Volcengine, Gemini, and
-        generic endpoints.
+        provider definitions for OpenAI, Alibaba Cloud, Volcengine, Gemini,
+        Zhipu, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -645,14 +645,28 @@ class ModelRuntime:
             requested_provider = self._detect_embedding_provider(base_url)
         if (
             requested_provider
-            not in ("openai", "generic", "aliyun", "volcengine", "gemini")
+            not in (
+                "openai",
+                "generic",
+                "aliyun",
+                "volcengine",
+                "gemini",
+                "zhipu",
+            )
             and requested_provider in self._providers
         ):
             raise UnsupportedPythonProvider(requested_provider)
         provider = (
             requested_provider
             if requested_provider
-            in ("openai", "generic", "aliyun", "volcengine", "gemini")
+            in (
+                "openai",
+                "generic",
+                "aliyun",
+                "volcengine",
+                "gemini",
+                "zhipu",
+            )
             else "generic"
         )
 
@@ -665,6 +679,8 @@ class ModelRuntime:
                 base_url = VOLCENGINE_EMBEDDING_BASE_URL
             elif provider == "gemini":
                 base_url = GEMINI_BASE_URL
+            elif provider == "zhipu":
+                base_url = ZHIPU_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -691,6 +707,8 @@ class ModelRuntime:
                 settings.max_batch_size = 2048
             elif provider == "volcengine":
                 settings.max_batch_size = 1
+        elif provider == "zhipu":
+            settings.dimensions_field = "dimensions"
         else:
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
@@ -757,6 +775,8 @@ class ModelRuntime:
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         auth = None
+        if provider == "zhipu" and not ref.api_key.strip():
+            raise ValueError("API key is required for Zhipu BigModel")
         if ref.api_key:
             auth = (
                 header_auth("x-goog-api-key", ref.api_key)

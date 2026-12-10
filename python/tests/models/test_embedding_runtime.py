@@ -195,6 +195,59 @@ def test_real_volcengine_catalog_fuses_single_text_and_image_requests(monkeypatc
     ]
 
 
+def test_real_zhipu_embedding_models_preserve_documented_batch_and_dimension_rules(
+    monkeypatch,
+):
+    runtime = ModelRuntime()
+    embedding3 = runtime.resolve_embedding(
+        ModelRef(provider="zhipu", model="embedding-3", api_key="secret")
+    )
+    assert str(embedding3.protocol) == "openai-embeddings"
+    assert embedding3.base_url == "https://open.bigmodel.cn/api/paas/v4"
+    assert embedding3.settings.dimensions_field == "dimensions"
+    assert embedding3.settings.max_batch_size == 64
+    assert not embedding3.settings.send_encoding_format
+    headers = {}
+    embedding3.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+
+    import rag_agentic.models.embedding_runtime as embedding_runtime
+
+    monkeypatch.setattr(embedding_runtime, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="zhipu",
+            model_name="embedding-3",
+            api_key="secret",
+            dimensions=1024,
+            supports_dimension_override=True,
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.1]}]}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["sample"])[0] == pytest.approx([0.1])
+    assert requests == [
+        (
+            "https://open.bigmodel.cn/api/paas/v4/embeddings",
+            {"model": "embedding-3", "input": ["sample"], "dimensions": 1024},
+        )
+    ]
+
+    embedding2 = runtime.resolve_embedding(
+        ModelRef(provider="zhipu", model="embedding-2", api_key="secret")
+    )
+    assert embedding2.settings.dimensions_field == ""
+    with pytest.raises(ValueError, match="API key is required for Zhipu BigModel"):
+        runtime.resolve_embedding(ModelRef(provider="zhipu", model="embedding-3"))
+
+
 def test_real_gemini_catalog_uses_native_batch_method_and_header_auth(monkeypatch):
     _allow_test_base_url(monkeypatch)
     runtime = ModelRuntime()
