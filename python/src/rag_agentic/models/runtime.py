@@ -47,6 +47,7 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 HUNYUAN_BASE_URL = "https://api.hunyuan.cloud.tencent.com/v1"
 MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
+LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
 )
@@ -61,6 +62,12 @@ VOLCENGINE_RERANK_BASE_URL = (
     "https://api-knowledgebase.mlp.cn-beijing.volces.com"
 )
 LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
+_PYTHON_CHAT_PROVIDERS = frozenset(
+    {
+        "anthropic", "openai", "gemini", "deepseek", "aliyun",
+        "hunyuan", "moonshot", "lkeap", "generic",
+    }
+)
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -380,24 +387,9 @@ class ModelRuntime:
         base_url = ref.base_url.strip().rstrip("/")
         if not requested_provider:
             requested_provider = self._detect_provider(base_url)
-        if (
-            requested_provider
-            not in (
-                "anthropic", "openai", "gemini", "deepseek", "aliyun",
-                "hunyuan", "moonshot", "generic",
-            )
-            and requested_provider in self._providers
-        ):
+        if requested_provider not in _PYTHON_CHAT_PROVIDERS and requested_provider in self._providers:
             raise UnsupportedPythonProvider(requested_provider)
-        provider = (
-            requested_provider
-            if requested_provider
-            in (
-                "anthropic", "openai", "gemini", "deepseek", "aliyun",
-                "hunyuan", "moonshot", "generic",
-            )
-            else "generic"
-        )
+        provider = requested_provider if requested_provider in _PYTHON_CHAT_PROVIDERS else "generic"
         if not base_url:
             if provider == "anthropic":
                 base_url = ANTHROPIC_BASE_URL
@@ -413,6 +405,8 @@ class ModelRuntime:
                 base_url = HUNYUAN_BASE_URL
             elif provider == "moonshot":
                 base_url = MOONSHOT_BASE_URL
+            elif provider == "lkeap":
+                base_url = LKEAP_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -546,6 +540,10 @@ class ModelRuntime:
         elif provider == "moonshot":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for Moonshot AI")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "lkeap":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for Tencent Cloud LKEAP")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1000,6 +998,15 @@ class ModelRuntime:
             return "hunyuan"
         if "moonshot.ai" in lowered or "moonshot.cn" in lowered:
             return "moonshot"
+        if any(
+            marker in lowered
+            for marker in (
+                "lkeap.cloud.tencent.com",
+                "api.lkeap",
+                "lkeap.tencentcloudapi.com",
+            )
+        ):
+            return "lkeap"
         if "api.deepseek.com" in lowered:
             return "deepseek"
         if "api.openai.com" in lowered:
@@ -1206,6 +1213,9 @@ def _default_openai_settings(
         request.tool_choice_modes = ("none", "auto")
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         response.prompt_cache_accounting = True
+    elif provider == "lkeap":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
     elif provider == "hunyuan":
         request.max_tokens_field = "max_tokens"
         request.tool_choice_modes = ("none", "auto")

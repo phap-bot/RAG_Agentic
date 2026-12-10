@@ -248,6 +248,56 @@ def test_runtime_detects_moonshot_hosts_and_requires_api_key():
         ModelRuntime().resolve(ModelRef(provider="moonshot", model="kimi-k3"))
 
 
+def test_runtime_resolves_lkeap_chat_and_deepseek_thinking_behavior():
+    runtime = ModelRuntime()
+    v32 = runtime.resolve(
+        ModelRef(provider="lkeap", model="deepseek-v3.2", api_key="secret")
+    )
+    assert v32.provider == "lkeap"
+    assert v32.protocol == API.OPENAI_COMPLETIONS
+    assert v32.base_url == "https://api.lkeap.cloud.tencent.com/v1"
+    assert v32.request_settings.max_tokens_field == "max_tokens"
+    assert v32.thinking_settings.format == "thinking-type"
+    assert v32.reasoning
+    headers = {}
+    v32.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = v32.create_client().build_request_body(
+        [], Options(thinking=True, max_tokens=2048), stream=False
+    )
+    assert body["max_tokens"] == 2048
+    assert body["thinking"] == {"type": "enabled"}
+
+    r1 = runtime.resolve(
+        ModelRef(provider="lkeap", model="deepseek-r1-0528", api_key="secret")
+    )
+    assert r1.thinking_levels.values["off"] is None
+    assert "thinking" not in r1.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+    v3_0324 = runtime.resolve(
+        ModelRef(provider="lkeap", model="deepseek-v3-0324", api_key="secret")
+    )
+    assert not v3_0324.reasoning
+    assert v3_0324.thinking_settings.format == "none"
+
+
+def test_runtime_detects_lkeap_chat_host_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="deepseek-v3.2",
+            base_url="https://api.lkeap.cloud.tencent.com/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "lkeap"
+    with pytest.raises(ValueError, match="API key is required for Tencent Cloud LKEAP"):
+        ModelRuntime().resolve(
+            ModelRef(provider="lkeap", model="deepseek-v3.2")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
