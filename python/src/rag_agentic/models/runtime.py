@@ -870,6 +870,8 @@ class ModelRuntime:
                 requested_provider = "pinecone"
             elif "open.bigmodel.cn" in host or "zhipu" in host:
                 requested_provider = "zhipu"
+            elif "siliconflow.cn" in host:
+                requested_provider = "siliconflow"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -882,6 +884,7 @@ class ModelRuntime:
             "lkeap",
             "pinecone",
             "zhipu",
+            "siliconflow",
         )
         if (
             requested_provider not in supported_providers
@@ -910,6 +913,8 @@ class ModelRuntime:
                 base_url = PINECONE_RERANK_BASE_URL
             elif provider == "zhipu":
                 base_url = ZHIPU_RERANK_BASE_URL
+            elif provider == "siliconflow":
+                base_url = SILICONFLOW_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1021,6 +1026,8 @@ class ModelRuntime:
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
         if provider == "zhipu" and not ref.api_key.strip():
             raise ValueError("API key is required for Zhipu BigModel")
+        if provider == "siliconflow" and not ref.api_key.strip():
+            raise ValueError("API key is required for SiliconFlow")
         endpoint = Endpoint(
             base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
             url=base_url if provider in ("aliyun", "nvidia", "lkeap") else "",

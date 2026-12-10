@@ -200,6 +200,61 @@ def test_zhipu_rerank_uses_full_cohere_endpoint_and_vendor_limits(monkeypatch):
         runtime.resolve_rerank(ModelRef(provider="zhipu", model="rerank"))
 
 
+def test_siliconflow_rerank_uses_cohere_shape_without_undocumented_limits(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="siliconflow",
+            model="BAAI/bge-reranker-v2-m3",
+            api_key="secret",
+        )
+    )
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.base_url == "https://api.siliconflow.cn/v1"
+    assert resolved.settings.max_documents == 0
+    assert not resolved.settings.send_return_documents
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="siliconflow",
+            model_name="BAAI/bge-reranker-v2-m3",
+            api_key="secret",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"results": [{"index": 0, "relevance_score": 0.75}]}
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("query", ["document"])
+    assert results[0].index == 0
+    assert results[0].relevance_score == 0.75
+    assert requests == [
+        (
+            "https://api.siliconflow.cn/v1/rerank",
+            {
+                "model": "BAAI/bge-reranker-v2-m3",
+                "query": "query",
+                "documents": ["document"],
+            },
+        )
+    ]
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    with pytest.raises(ValueError, match="API key is required for SiliconFlow"):
+        runtime.resolve_rerank(
+            ModelRef(provider="siliconflow", model="BAAI/bge-reranker-v2-m3")
+        )
+
+
 def test_nim_rerank_logits_are_normalized_after_global_sort(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
