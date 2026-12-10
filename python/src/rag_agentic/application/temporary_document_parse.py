@@ -24,6 +24,12 @@ _AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "flac", "ogg", "aac"}
 class FileService(Protocol):
     def get_file(self, resource_ref: str) -> BinaryIO: ...
 
+    def save_bytes(
+        self, data: bytes, tenant_id: int, file_name: str, temp: bool = False
+    ) -> str: ...
+
+    def delete_file(self, storage_ref: str, *, timeout: float) -> None: ...
+
 
 class DocumentReader(Protocol):
     def read(self, request: Any, *, timeout: float | None = None) -> Any: ...
@@ -33,11 +39,41 @@ class ASRModelService(Protocol):
     def get_asr_model(self, tenant_id: int, model_id: str): ...
 
 
+class ResolvedImage(Protocol):
+    original_ref: str
+    serving_url: str
+    mime_type: str
+
+
+class TemporaryImageResolver(Protocol):
+    def resolve_and_store(
+        self, result: Any, file_service: FileService, tenant_id: int
+    ) -> tuple[str, list[ResolvedImage]]: ...
+
+
+class ResourceCatalog(Protocol):
+    def bind(
+        self, reference: str, owner_type: str, owner_id: str, relation: str
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class TemporaryDocumentImage:
+    original_ref: str
+    url: str
+    mime_type: str
+
+
 @dataclass(frozen=True)
 class TemporaryDocumentParseResult:
     content: str
     image_refs: list[Any] | None
     metadata: dict[str, str]
+    stored_images: list[TemporaryDocumentImage] | None = None
+
+
+_RESOURCE_OWNER_TEMPORARY_DOCUMENT = "temporary_document"
+_RESOURCE_RELATION_EXTRACTED_IMAGE = "extracted_image"
 
 
 def max_file_size_bytes() -> int:
@@ -119,13 +155,20 @@ def parse_temporary_document(
     max_file_bytes: int | None = None,
     timeout: float | None = None,
     request_factory: Callable[..., Any] | None = None,
+    image_resolver: TemporaryImageResolver | None = None,
+    resource_catalog: ResourceCatalog | None = None,
+    document_id: str | None = None,
 ) -> TemporaryDocumentParseResult:
     """Load one temporary file and route it to text, ASR, or DocReader.
 
     File storage and DocReader are dependencies, so this function can run with
     the concrete adapters selected by the application composition root.
-    Image persistence and VLM enrichment happen after this parse boundary.
+    Image storage and resource binding run after DocReader parsing when their
+    application dependencies are provided. VLM enrichment happens later.
     """
+    if image_resolver is not None and resource_catalog is not None and not document_id:
+        raise ValueError("document_id is required when resource_catalog is configured")
+
     try:
         source = file_service.get_file(resource_ref)
     except Exception as exc:
@@ -201,8 +244,42 @@ def parse_temporary_document(
     if "parser" not in metadata:
         metadata["parser"] = engine or "document_reader"
     content = (result.markdown_content or "").replace("\r\n", "\n").replace("\r", "\n")
+    stored_images = None
+    if image_resolver is not None:
+        try:
+            resolved_content, resolved_images = image_resolver.resolve_and_store(
+                result, file_service, tenant_id
+            )
+        except Exception:
+            logger.warning("temporary document image resolution failed", exc_info=True)
+            stored_images = []
+        else:
+            content = (resolved_content or "").replace("\r\n", "\n").replace("\r", "\n")
+            stored_images = [
+                TemporaryDocumentImage(
+                    original_ref=image.original_ref,
+                    url=image.serving_url,
+                    mime_type=image.mime_type,
+                )
+                for image in resolved_images
+            ]
+            if resource_catalog is not None:
+                for image in stored_images:
+                    try:
+                        resource_catalog.bind(
+                            image.url,
+                            _RESOURCE_OWNER_TEMPORARY_DOCUMENT,
+                            document_id,
+                            _RESOURCE_RELATION_EXTRACTED_IMAGE,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "failed to bind temporary document image resource",
+                            exc_info=True,
+                        )
     return TemporaryDocumentParseResult(
         content=content,
         image_refs=result.image_refs,
         metadata=metadata,
+        stored_images=stored_images,
     )

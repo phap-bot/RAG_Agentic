@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from rag_agentic.application.temporary_document_parse import (
+    TemporaryDocumentImage,
     parse_temporary_document,
 )
 
@@ -93,6 +94,132 @@ def test_temporary_document_resolves_engine_and_dispatches_docreader_request():
     assert parsed.content == "# Parsed\ncontent"
     assert parsed.image_refs == [image]
     assert parsed.metadata == {"page_count": "2", "parser": "mineru"}
+
+
+def test_temporary_document_stores_resolved_images_and_binds_them_to_owner():
+    reader_result = SimpleNamespace(
+        markdown_content="![chart](images/chart.png)\r\n",
+        image_refs=[object()],
+        metadata={"page_count": "1"},
+        error="",
+    )
+    stored = SimpleNamespace(
+        original_ref="images/chart.png",
+        serving_url="resource://chart-ref",
+        mime_type="image/png",
+    )
+    calls = {}
+
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            return reader_result
+
+    class ImageResolver:
+        def resolve_and_store(self, result, file_service, tenant_id):
+            calls["resolve"] = (result, file_service, tenant_id)
+            return "![chart](resource://chart-ref)\r\n", [stored]
+
+    class ResourceCatalog:
+        def bind(self, reference, owner_type, owner_id, relation):
+            calls.setdefault("bindings", []).append(
+                (reference, owner_type, owner_id, relation)
+            )
+
+    files = FileService(b"pdf")
+    parsed = parse_temporary_document(
+        files,
+        Reader(),
+        None,
+        tenant_id=8,
+        resource_ref="pdf-ref",
+        file_name="scan.pdf",
+        file_type=".pdf",
+        request_factory=request_factory,
+        image_resolver=ImageResolver(),
+        resource_catalog=ResourceCatalog(),
+        document_id="temporary-document-8",
+    )
+
+    assert calls["resolve"] == (reader_result, files, 8)
+    assert parsed.content == "![chart](resource://chart-ref)\n"
+    assert parsed.stored_images == [
+        TemporaryDocumentImage(
+            original_ref="images/chart.png",
+            url="resource://chart-ref",
+            mime_type="image/png",
+        )
+    ]
+    assert calls["bindings"] == [
+        (
+            "resource://chart-ref",
+            "temporary_document",
+            "temporary-document-8",
+            "extracted_image",
+        )
+    ]
+
+
+def test_temporary_document_keeps_parser_content_when_image_resolution_fails():
+    reader_result = SimpleNamespace(
+        markdown_content="original parser markdown\r\n",
+        image_refs=[object()],
+        metadata={},
+        error="",
+    )
+
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            return reader_result
+
+    class ImageResolver:
+        def resolve_and_store(self, _result, _files, _tenant_id):
+            raise RuntimeError("storage unavailable")
+
+    parsed = parse_temporary_document(
+        FileService(b"pdf"),
+        Reader(),
+        None,
+        tenant_id=8,
+        resource_ref="pdf-ref",
+        file_name="scan.pdf",
+        file_type=".pdf",
+        request_factory=request_factory,
+        image_resolver=ImageResolver(),
+    )
+
+    assert parsed.content == "original parser markdown\n"
+    assert parsed.stored_images == []
+    assert reader_result.markdown_content == "original parser markdown\r\n"
+
+
+def test_temporary_document_does_not_require_owner_id_when_images_are_not_resolved():
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            return SimpleNamespace(
+                markdown_content="plain parser content",
+                image_refs=None,
+                metadata={},
+                error="",
+            )
+
+    class ResourceCatalog:
+        def bind(self, *_args):
+            raise AssertionError("catalog is unused without an image resolver")
+
+    parsed = parse_temporary_document(
+        FileService(b"pdf"),
+        Reader(),
+        None,
+        tenant_id=8,
+        resource_ref="pdf-ref",
+        file_name="scan.pdf",
+        file_type=".pdf",
+        request_factory=request_factory,
+        resource_catalog=ResourceCatalog(),
+    )
+
+    assert parsed.content == "plain parser content"
+    assert parsed.stored_images is None
 
 
 def test_temporary_document_uses_markitdown_default_for_presentation_files():
