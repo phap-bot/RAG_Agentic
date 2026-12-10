@@ -47,6 +47,7 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 ALIYUN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 HUNYUAN_BASE_URL = "https://api.hunyuan.cloud.tencent.com/v1"
 MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
+LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -65,7 +66,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "gemini", "deepseek", "aliyun",
-        "hunyuan", "moonshot", "lkeap", "generic",
+        "hunyuan", "moonshot", "lkeap", "longcat", "generic",
     }
 )
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
@@ -407,6 +408,8 @@ class ModelRuntime:
                 base_url = MOONSHOT_BASE_URL
             elif provider == "lkeap":
                 base_url = LKEAP_BASE_URL
+            elif provider == "longcat":
+                base_url = LONGCAT_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -544,6 +547,10 @@ class ModelRuntime:
         elif provider == "lkeap":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for Tencent Cloud LKEAP")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "longcat":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for LongCat AI")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1007,6 +1014,8 @@ class ModelRuntime:
             )
         ):
             return "lkeap"
+        if "longcat.chat" in lowered:
+            return "longcat"
         if "api.deepseek.com" in lowered:
             return "deepseek"
         if "api.openai.com" in lowered:
@@ -1214,6 +1223,9 @@ def _default_openai_settings(
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         response.prompt_cache_accounting = True
     elif provider == "lkeap":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+    elif provider == "longcat":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_THINKING_TYPE
     elif provider == "hunyuan":

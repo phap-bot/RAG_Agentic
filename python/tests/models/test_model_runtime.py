@@ -298,6 +298,51 @@ def test_runtime_detects_lkeap_chat_host_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_longcat_endpoint_auth_and_thinking_profile():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(provider="longcat", model="LongCat-2.0", api_key="secret")
+    )
+    assert resolved.provider == "longcat"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://api.longcat.chat/openai/v1"
+    assert resolved.cataloged and resolved.reasoning
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert not resolved.thinking_settings.supports_reasoning_effort
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = resolved.create_client().build_request_body(
+        [], Options(thinking=True, max_tokens=512), stream=False
+    )
+    assert body["max_tokens"] == 512
+    assert body["thinking"] == {"type": "enabled"}
+
+    retired = runtime.resolve(
+        ModelRef(provider="longcat", model="LongCat-Flash-Thinking", api_key="secret")
+    )
+    assert retired.thinking_levels.values["off"] is None
+    assert "thinking" not in retired.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+
+def test_runtime_detects_longcat_host_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="LongCat-2.0",
+            base_url="https://api.longcat.chat/openai/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "longcat"
+    with pytest.raises(ValueError, match="API key is required for LongCat AI"):
+        ModelRuntime().resolve(
+            ModelRef(provider="longcat", model="LongCat-2.0")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
