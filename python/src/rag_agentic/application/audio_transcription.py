@@ -34,6 +34,10 @@ class Transcriber(Protocol):
     ) -> TranscriptionResult | None: ...
 
 
+class ASRModelService(Protocol):
+    def get_asr_model(self, tenant_id: int, model_id: str) -> Transcriber: ...
+
+
 def transcript_with_segments(
     result: TranscriptionResult | None,
 ) -> tuple[str, list[SourceBlock] | None]:
@@ -89,3 +93,28 @@ def transcribe_audio_for_knowledge(
     if not text:
         return "[No speech detected in audio file]", None
     return text, blocks
+
+
+def transcribe_temporary_document_audio(
+    model_service: ASRModelService,
+    tenant_id: int,
+    model_id: str,
+    audio: bytes,
+    file_name: str,
+    *,
+    cancellation_event: Event | None = None,
+) -> tuple[str, None, dict[str, str]]:
+    """Parse a temporary audio document using its configured ASR model."""
+    if model_id == "":
+        raise ValueError("audio transcription model is not configured")
+    try:
+        transcriber = model_service.get_asr_model(tenant_id, model_id)
+    except Exception as exc:
+        raise RuntimeError(f"load ASR model: {exc}") from exc
+    try:
+        result = transcriber.transcribe(
+            audio, file_name, cancellation_event=cancellation_event
+        )
+    except Exception as exc:
+        raise RuntimeError(f"transcribe audio: {exc}") from exc
+    return result.text, None, {"parser": "asr"}
