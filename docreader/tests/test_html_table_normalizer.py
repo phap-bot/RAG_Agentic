@@ -1,6 +1,9 @@
 import unittest
 
-from docreader.parser.html_table_normalizer import normalize_html_tables
+from docreader.parser.html_table_normalizer import (
+    normalize_html_tables,
+    strip_html_layout_attrs,
+)
 
 
 class HTMLTableNormalizerTest(unittest.TestCase):
@@ -78,6 +81,23 @@ class HTMLTableNormalizerTest(unittest.TestCase):
         source = "<table><tr><td colspan=\"6\">Total</td></tr></table>"
         once = normalize_html_tables(source)
         self.assertEqual(once, normalize_html_tables(once))
+
+    def test_layout_attribute_removal_preserves_semantic_values_and_text(self):
+        source = (
+            "<td colspan=\"2\" title='example class=important' "
+            'style="color:red">A &amp; B<!-- class=example --></td>'
+        )
+
+        result = strip_html_layout_attrs(source)
+
+        for expected in (
+            "title=\"example class=important\"",
+            'colspan="2"',
+            "A &amp; B",
+            "<!-- class=example -->",
+        ):
+            self.assertIn(expected, result)
+        self.assertNotIn("style=", result)
 
 
 if __name__ == "__main__":

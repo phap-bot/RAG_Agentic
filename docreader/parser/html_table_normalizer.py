@@ -8,6 +8,7 @@ attributes removed and rows separated so downstream chunkers can split them.
 
 from __future__ import annotations
 
+from html import escape, unescape
 import re
 
 from markdownify import markdownify
@@ -17,11 +18,8 @@ _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | 
 _FENCED_CODE_BLOCK_RE = re.compile(
     r"(?:```|~~~)[^\n]*\n.*?(?:```|~~~)", re.DOTALL
 )
-_HTML_LAYOUT_ATTR_RE = re.compile(
-    r"\s+(?:style|class|align|valign|width|height|bgcolor)\s*="
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
-    re.IGNORECASE | re.DOTALL,
-)
+_HTML_LAYOUT_ATTRS = {"style", "class", "align", "valign", "width", "height", "bgcolor"}
+_HTML_START_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9:-]*")
 _HTML_SPAN_ATTR_RE = re.compile(
     r"\b(?:row|col)span\s*=\s*[\"']?(?:[2-9]|\d{2,})", re.IGNORECASE
 )
@@ -45,9 +43,113 @@ def _unescape_markdown_image_syntax(content: str) -> str:
 
 
 def strip_html_layout_attrs(fragment: str) -> str:
-    """Remove visual HTML attributes while retaining structural attributes."""
+    """Remove visual attributes from start tags without changing text values."""
 
-    return _HTML_LAYOUT_ATTR_RE.sub("", fragment)
+    parts: list[str] = []
+    cursor = 0
+    while cursor < len(fragment):
+        start = fragment.find("<", cursor)
+        if start < 0:
+            parts.append(fragment[cursor:])
+            break
+        parts.append(fragment[cursor:start])
+
+        if fragment.startswith("<!--", start):
+            end = fragment.find("-->", start + 4)
+            if end < 0:
+                parts.append(fragment[start:])
+                break
+            end += 3
+            parts.append(fragment[start:end])
+            cursor = end
+            continue
+
+        match = _HTML_START_TAG_RE.match(fragment, start)
+        if match is None:
+            parts.append("<")
+            cursor = start + 1
+            continue
+
+        quote = ""
+        end = match.end()
+        while end < len(fragment):
+            char = fragment[end]
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in "\"'":
+                quote = char
+            elif char == ">":
+                end += 1
+                break
+            end += 1
+
+        tag = fragment[start:end]
+        parts.append(_strip_layout_attrs_from_start_tag(tag, match.end() - start))
+        cursor = end
+
+    return "".join(parts)
+
+
+def _strip_layout_attrs_from_start_tag(tag: str, attrs_start: int) -> str:
+    attributes: list[str] = []
+    changed = False
+    cursor = attrs_start
+    while cursor < len(tag):
+        segment_start = cursor
+        while cursor < len(tag) and tag[cursor].isspace():
+            cursor += 1
+        if cursor >= len(tag) or tag[cursor] in "/>" :
+            tail = tag[segment_start:]
+            break
+
+        name_start = cursor
+        while cursor < len(tag) and not tag[cursor].isspace() and tag[cursor] not in "=/>":
+            cursor += 1
+        if cursor == name_start:
+            tail = tag[segment_start:]
+            break
+        name = tag[name_start:cursor].lower()
+
+        while cursor < len(tag) and tag[cursor].isspace():
+            cursor += 1
+        value = None
+        if cursor < len(tag) and tag[cursor] == "=":
+            cursor += 1
+            while cursor < len(tag) and tag[cursor].isspace():
+                cursor += 1
+            if cursor < len(tag) and tag[cursor] in "\"'":
+                quote = tag[cursor]
+                cursor += 1
+                value_start = cursor
+                while cursor < len(tag) and tag[cursor] != quote:
+                    cursor += 1
+                value = tag[value_start:cursor]
+                if cursor < len(tag):
+                    cursor += 1
+            else:
+                value_start = cursor
+                while cursor < len(tag) and not tag[cursor].isspace() and tag[cursor] != ">":
+                    if tag[cursor] == "/" and cursor + 1 < len(tag) and tag[cursor + 1] == ">":
+                        break
+                    cursor += 1
+                value = tag[value_start:cursor]
+
+        if name in _HTML_LAYOUT_ATTRS:
+            changed = True
+            continue
+        leading_space = tag[segment_start:name_start]
+        if value is None:
+            attributes.append(f"{leading_space}{name}")
+        else:
+            escaped_value = escape(unescape(value), quote=True)
+            attributes.append(f'{leading_space}{name}="{escaped_value}"')
+    else:
+        tail = ""
+
+    if not changed:
+        return tag
+    return tag[:attrs_start] + "".join(attributes) + tail
 
 
 def split_html_table_rows(fragment: str) -> str:
