@@ -606,6 +606,68 @@ def test_runtime_detects_zhipu_and_supports_its_anthropic_facade():
         runtime.resolve(ModelRef(provider="zhipu", model="glm-5.3"))
 
 
+def test_runtime_resolves_modelscope_chat_and_catalog_thinking_profiles():
+    runtime = ModelRuntime()
+    reasoning = runtime.resolve(
+        ModelRef(
+            provider="modelscope",
+            model="ZhipuAI/GLM-4.6",
+            api_key="secret",
+        )
+    )
+    assert reasoning.provider == "modelscope"
+    assert reasoning.protocol == API.OPENAI_COMPLETIONS
+    assert reasoning.base_url == "https://api-inference.modelscope.cn/v1"
+    assert reasoning.request_settings.max_tokens_field == "max_tokens"
+    assert reasoning.thinking_settings.format == "enable-thinking"
+    headers = {}
+    reasoning.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    body = reasoning.create_client().build_request_body(
+        [], Options(max_tokens=2048, thinking=True), stream=False
+    )
+    assert body["max_tokens"] == 2048
+    assert body["enable_thinking"] is True
+
+    instruct = runtime.resolve(
+        ModelRef(
+            provider="modelscope",
+            model="Qwen/Qwen3-235B-A22B-Instruct-2507",
+            api_key="secret",
+        )
+    )
+    assert not instruct.reasoning
+    assert instruct.thinking_settings.format == "none"
+    assert not instruct.thinking_settings.supports_reasoning_effort
+
+    thinking = runtime.resolve(
+        ModelRef(
+            provider="modelscope",
+            model="Qwen/Qwen3-235B-A22B-Thinking-2507",
+            api_key="secret",
+        )
+    )
+    assert thinking.thinking_levels.values["off"] is None
+    assert "enable_thinking" not in thinking.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+
+def test_runtime_detects_modelscope_url_and_requires_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            model="ZhipuAI/GLM-4.6",
+            base_url="https://api-inference.modelscope.cn/v1",
+            api_key="key",
+        )
+    )
+    assert resolved.provider == "modelscope"
+    with pytest.raises(ValueError, match="API key is required for ModelScope"):
+        ModelRuntime().resolve(
+            ModelRef(provider="modelscope", model="ZhipuAI/GLM-4.6")
+        )
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(
