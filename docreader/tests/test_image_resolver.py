@@ -26,13 +26,15 @@ class _Store:
     def __init__(self):
         self.saved = []
         self.deleted = []
+        self.delete_timeouts = []
 
     def save_bytes(self, data, tenant_id, file_name, temp=False):
         self.saved.append((bytes(data), tenant_id, file_name, temp))
         return f"local://images/{file_name}"
 
-    def delete_file(self, storage_ref):
+    def delete_file(self, storage_ref, *, timeout=None):
         self.deleted.append(storage_ref)
+        self.delete_timeouts.append(timeout)
 
 
 class _Response:
@@ -153,6 +155,7 @@ class ImageResolverTest(TestCase):
         self.assertEqual(
             [f"local://images/{saved[2]}" for saved in store.saved], store.deleted
         )
+        self.assertEqual([5.0, 5.0], store.delete_timeouts)
         self.assertEqual(markdown, result.markdown_content)
 
     def test_data_uri_handles_bracketed_alt_and_unknown_image_subtype(self):

@@ -38,6 +38,7 @@ MIN_IMAGE_BYTES = 512
 MAX_REMOTE_IMAGE_SIZE = 10 * 1024 * 1024
 MAX_REMOTE_IMAGES = 30
 REMOTE_IMAGE_FETCH_TIMEOUT = 15.0
+INLINE_IMAGE_ROLLBACK_TIMEOUT_SECONDS = 5.0
 
 
 class FileService(Protocol):
@@ -48,7 +49,7 @@ class FileService(Protocol):
     ) -> str:
         ...
 
-    def delete_file(self, storage_ref: str) -> None:
+    def delete_file(self, storage_ref: str, *, timeout: float) -> None:
         ...
 
 
@@ -503,7 +504,10 @@ class ImageResolver:
     ) -> None:
         for image in images:
             try:
-                file_service.delete_file(image.serving_url)
+                file_service.delete_file(
+                    image.serving_url,
+                    timeout=INLINE_IMAGE_ROLLBACK_TIMEOUT_SECONDS,
+                )
             except Exception as exc:
                 logger.warning(
                     "failed to rollback inline image %s: %s", image.serving_url, exc
