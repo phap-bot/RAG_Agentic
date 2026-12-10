@@ -548,6 +548,64 @@ def test_runtime_detects_qiniu_url_and_requires_api_key():
         ModelRuntime().resolve(ModelRef(provider="qiniu", model="z-ai/glm-4.7"))
 
 
+def test_runtime_resolves_zhipu_reasoning_catalog_and_chat_defaults():
+    runtime = ModelRuntime()
+    glm53 = runtime.resolve(
+        ModelRef(provider="zhipu", model="glm-5.3", api_key="secret")
+    )
+    assert glm53.provider == "zhipu"
+    assert glm53.protocol == API.OPENAI_COMPLETIONS
+    assert glm53.base_url == "https://open.bigmodel.cn/api/paas/v4"
+    assert glm53.request_settings.max_tokens_field == "max_tokens"
+    assert glm53.request_settings.tool_choice_modes == ("auto",)
+    assert glm53.thinking_settings.format == "thinking-type"
+    assert glm53.thinking_settings.supports_reasoning_effort
+    assert glm53.response_settings.prompt_cache_accounting
+    assert glm53.thinking_levels.values["off"] is None
+    assert glm53.thinking_levels.value("medium") == "high"
+    body = glm53.create_client().build_request_body(
+        [], Options(max_tokens=4096, reasoning_effort="medium"), stream=True
+    )
+    assert body["max_tokens"] == 4096
+    assert body["reasoning_effort"] == "high"
+
+    glm47 = runtime.resolve(
+        ModelRef(provider="zhipu", model="glm-4.7", api_key="secret")
+    )
+    assert not glm47.thinking_settings.supports_reasoning_effort
+    assert glm47.create_client().build_request_body(
+        [], Options(reasoning_effort="high"), stream=False
+    ).get("reasoning_effort") is None
+
+
+def test_runtime_detects_zhipu_and_supports_its_anthropic_facade():
+    runtime = ModelRuntime()
+    openai = runtime.resolve(
+        ModelRef(
+            model="glm-5.3",
+            base_url="https://open.bigmodel.cn/api/paas/v4",
+            api_key="secret",
+        )
+    )
+    assert openai.provider == "zhipu"
+    assert openai.protocol == API.OPENAI_COMPLETIONS
+
+    anthropic = runtime.resolve(
+        ModelRef(
+            model="glm-5.3",
+            base_url="https://open.bigmodel.cn/api/anthropic",
+            api_key="secret",
+        )
+    )
+    assert anthropic.provider == "zhipu"
+    assert anthropic.protocol == API.ANTHROPIC_MESSAGES
+    headers = {}
+    anthropic.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer secret"
+    with pytest.raises(ValueError, match="API key is required for Zhipu BigModel"):
+        runtime.resolve(ModelRef(provider="zhipu", model="glm-5.3"))
+
+
 def test_chat_runtime_carries_model_concurrency_to_created_client():
     resolved = ModelRuntime().resolve(
         ModelRef(

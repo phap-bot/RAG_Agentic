@@ -52,6 +52,7 @@ MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 QIANFAN_BASE_URL = "https://qianfan.baidubce.com/v2"
 QINIU_BASE_URL = "https://api.qnaigc.com/v1"
+ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -71,7 +72,7 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "gemini", "deepseek", "aliyun",
         "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
-        "qianfan", "qiniu", "generic",
+        "qianfan", "qiniu", "zhipu", "generic",
     }
 )
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
@@ -423,6 +424,8 @@ class ModelRuntime:
                 base_url = QIANFAN_BASE_URL
             elif provider == "qiniu":
                 base_url = QINIU_BASE_URL
+            elif provider == "zhipu":
+                base_url = ZHIPU_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -468,6 +471,16 @@ class ModelRuntime:
                 "medium": "high",
                 "high": "high",
                 "xhigh": "max",
+                "max": "max",
+            })
+        elif provider == "zhipu":
+            levels.update({
+                "off": "none",
+                "minimal": "minimal",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
                 "max": "max",
             })
         levels.update(spec.get("thinking_levels") or {})
@@ -580,6 +593,10 @@ class ModelRuntime:
         elif provider == "qiniu":
             if not ref.api_key.strip():
                 raise ValueError("API key is required for Qiniu Cloud")
+            auth = bearer_auth(ref.api_key)
+        elif provider == "zhipu":
+            if not ref.api_key.strip():
+                raise ValueError("API key is required for Zhipu BigModel")
             auth = bearer_auth(ref.api_key)
         elif ref.api_key:
             auth = (
@@ -1053,6 +1070,8 @@ class ModelRuntime:
             return "qiniu"
         if "qiniu" in lowered:
             return "qiniu"
+        if "open.bigmodel.cn" in lowered or "zhipu" in lowered:
+            return "zhipu"
         if "qianfan.baidubce.com" in lowered or "baidubce.com" in lowered:
             return "qianfan"
         if "api.deepseek.com" in lowered:
@@ -1266,6 +1285,12 @@ def _default_openai_settings(
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         thinking.supports_reasoning_effort = True
+    elif provider == "zhipu":
+        request.max_tokens_field = "max_tokens"
+        request.tool_choice_modes = ("auto",)
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
+        thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
     elif provider == "nvidia":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
