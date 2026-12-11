@@ -1253,7 +1253,8 @@ def test_runtime_overlay_patches_catalog_entries_and_reloads_from_baseline(tmp_p
                             {"id": "custom-new", "context_window": 1024},
                         ],
                         "model_overrides": {"custom-chat": {"reasoning": False}},
-                    }
+                    },
+                    "openai": {"base_url": "https://overlay.example/v1"},
                 }
             }
         )
@@ -1268,6 +1269,7 @@ def test_runtime_overlay_patches_catalog_entries_and_reloads_from_baseline(tmp_p
 
     runtime.reload_overlay('{"providers":{"generic":{"models":[]}}}')
     assert runtime._find_model("generic", "custom-new") is None
+    assert runtime._configured_base_url("openai", "KnowledgeQA") is None
     runtime.restore_snapshot(snapshot)
     assert runtime._find_model("generic", "custom-new") is None
     assert runtime._find_model("generic", "custom-chat")["reasoning"] is True
@@ -1281,6 +1283,116 @@ def test_runtime_overlay_validation_is_transactional():
             '{"providers":{"generic":{"models":[{"id":"x","bogus":1}]}}}'
         )
     assert runtime._providers == before.current
+
+
+def test_runtime_overlay_base_urls_follow_model_type_and_row_precedence():
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_url": "https://deployment.example/chat/v1",
+                    "base_urls": {
+                        "Embedding": "https://deployment.example/embed/v1",
+                        "VLLM": "https://deployment.example/vlm/v1",
+                        "ASR": "https://deployment.example/asr",
+                    },
+                },
+                "cohere": {
+                    "base_urls": {"Rerank": "https://deployment.example/rerank"}
+                },
+            }
+        }
+    )
+
+    chat = runtime.resolve(ModelRef(provider="openai", model="gpt-5.6"))
+    vlm = runtime.resolve(
+        ModelRef(provider="openai", model="gpt-5.6", model_type="VLLM")
+    )
+    explicit = runtime.resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://row.example/v1",
+        )
+    )
+    embedding = runtime.resolve_embedding(
+        ModelRef(provider="openai", model="text-embedding-3-small")
+    )
+    rerank = runtime.resolve_rerank(
+        ModelRef(provider="cohere", model="rerank-v3.5")
+    )
+    transcription = runtime.resolve_transcription(
+        ModelRef(provider="openai", model="whisper-1")
+    )
+
+    assert chat.base_url == "https://deployment.example/chat/v1"
+    assert vlm.base_url == "https://deployment.example/vlm/v1"
+    assert explicit.base_url == "https://row.example/v1"
+    assert embedding.base_url == "https://deployment.example/embed/v1"
+    assert rerank.base_url == "https://deployment.example/rerank"
+    assert transcription.base_url == "https://deployment.example/asr"
+
+
+def test_runtime_overlay_preserves_explicit_empty_model_type_url():
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {"providers": {"openai": {"base_urls": {"KnowledgeQA": ""}}}}
+    )
+    assert runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).base_url == ""
+
+
+def test_runtime_load_overlay_uses_models_config_and_expands_environment(tmp_path, monkeypatch):
+    import json
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    selected = tmp_path / "selected-models.json"
+    selected.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai": {"base_url": "https://${LLM_HOST}/v1"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MODELS_CONFIG", str(selected))
+    monkeypatch.setenv("LLM_HOST", "llm.internal")
+
+    runtime = ModelRuntime()
+    runtime.load_overlay(config_dir)
+
+    assert runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).base_url == (
+        "https://llm.internal/v1"
+    )
+
+
+def test_runtime_load_overlay_reads_config_directory_and_missing_file_is_noop(
+    tmp_path, monkeypatch
+):
+    import json
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "models.json").write_text(
+        json.dumps(
+            {"providers": {"openai": {"base_url": "https://config.internal/v1"}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MODELS_CONFIG", raising=False)
+    runtime = ModelRuntime()
+    runtime.load_overlay(config_dir)
+    assert runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).base_url == (
+        "https://config.internal/v1"
+    )
+
+    runtime.load_overlay(tmp_path / "without-models-json")
+    assert runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).base_url == (
+        "https://config.internal/v1"
+    )
 
 
 def test_openai_client_uses_resolved_model_thinking_level_mapping():

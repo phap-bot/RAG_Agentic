@@ -199,6 +199,33 @@ def test_remote_vlm_factory_uses_catalog_resolved_chat_protocol(monkeypatch):
     assert vlm.get_model_id() == "vision-1"
 
 
+def test_remote_vlm_factory_uses_vllm_provider_default_url(monkeypatch):
+    import rag_agentic.models.vlm_runtime as vlm_runtime
+
+    monkeypatch.setattr(vlm_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_urls": {"VLLM": "https://vision-gateway.example/v1"}
+                }
+            }
+        }
+    )
+    config = VLMConfig(
+        source="remote",
+        model_name="gpt-5.6",
+        model_id="vision-1",
+        provider="openai",
+        api_key="secret",
+    )
+
+    vlm = create_vlm(config, runtime=runtime)
+
+    assert vlm._inner.chat.endpoint.base_url == "https://vision-gateway.example/v1"
+
+
 def test_ollama_vlm_uses_native_images_and_explicit_thinking():
     service = type("Service", (), {"base_url": "http://localhost:11434"})()
     vlm = OllamaVLM(

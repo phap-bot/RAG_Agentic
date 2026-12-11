@@ -457,7 +457,7 @@ def create_vlm(config: VLMConfig, *, runtime: ModelRuntime | None = None,
             provider=config.provider, model=config.model_name, base_url=config.base_url,
             api_key=config.api_key, model_id=config.model_id, extra=config.extra,
             custom_headers=config.custom_headers, override=config.override,
-            max_concurrency=config.max_concurrency,
+            max_concurrency=config.max_concurrency, model_type="VLLM",
         ))
         try:
             temperature = float(config.extra.get("temperature", DEFAULT_TEMPERATURE))

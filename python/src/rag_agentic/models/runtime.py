@@ -12,7 +12,9 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -302,6 +304,28 @@ def _catalog_path() -> Path:
     )
 
 
+_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_MODEL_TYPE_NAMES = {
+    "knowledgeqa": "KnowledgeQA",
+    "embedding": "Embedding",
+    "rerank": "Rerank",
+    "vllm": "VLLM",
+    "asr": "ASR",
+}
+
+
+def _interpolate_env(value: str) -> str:
+    return _ENV_REFERENCE.sub(
+        lambda match: os.environ.get(match.group(1) or match.group(2), ""), value
+    )
+
+
+def _canonical_model_type(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return _MODEL_TYPE_NAMES.get(value.casefold())
+
+
 @dataclass
 class ModelRef:
     provider: str = ""
@@ -314,6 +338,7 @@ class ModelRef:
     override: Mapping[str, Any] | None = None
     truncate_prompt_tokens: int = 0
     max_concurrency: int = 0
+    model_type: str = ""
 
 
 @dataclass
@@ -444,6 +469,8 @@ class ModelRuntimeSnapshot:
 
     current: dict[str, list[dict[str, Any]]]
     baseline: dict[str, list[dict[str, Any]]]
+    current_base_urls: dict[str, dict[str, str]]
+    baseline_base_urls: dict[str, dict[str, str]]
 
 
 class ModelRuntime:
@@ -463,12 +490,16 @@ class ModelRuntime:
         self._providers: dict[str, list[dict[str, Any]]] = copy.deepcopy(
             self._baseline
         )
+        self._baseline_base_urls: dict[str, dict[str, str]] = {}
+        self._provider_base_urls: dict[str, dict[str, str]] = {}
 
     def snapshot_current(self) -> ModelRuntimeSnapshot:
         """Capture independent current and built-in catalog generations."""
         return ModelRuntimeSnapshot(
             current=copy.deepcopy(self._providers),
             baseline=copy.deepcopy(self._baseline),
+            current_base_urls=copy.deepcopy(self._provider_base_urls),
+            baseline_base_urls=copy.deepcopy(self._baseline_base_urls),
         )
 
     def restore_snapshot(self, snapshot: ModelRuntimeSnapshot) -> None:
@@ -477,28 +508,54 @@ class ModelRuntime:
             raise TypeError("snapshot must be a ModelRuntimeSnapshot")
         self._providers = copy.deepcopy(snapshot.current)
         self._baseline = copy.deepcopy(snapshot.baseline)
+        self._provider_base_urls = copy.deepcopy(snapshot.current_base_urls)
+        self._baseline_base_urls = copy.deepcopy(snapshot.baseline_base_urls)
 
     def apply_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
         """Atomically replace the current catalog using a Go-compatible model overlay.
 
-        Provider definition fields are still owned by the Go compatibility
-        runtime. This Python catalog unit ports model upserts and overrides,
-        including fresh-baseline reload and transactional publication.
+        Provider authentication and presentation fields are still owned by the
+        Go compatibility runtime. Python owns model catalogs and endpoint base
+        URL overrides, including fresh-baseline reload and transactional
+        publication.
         """
         overlay = self._decode_overlay(data)
         candidate = copy.deepcopy(self._baseline)
+        candidate_base_urls = copy.deepcopy(self._baseline_base_urls)
         for raw_provider_id, provider_overlay in overlay["providers"].items():
             provider_id = str(raw_provider_id).strip().lower()
             if not provider_id:
                 raise ValueError("provider id is empty")
             if not isinstance(provider_overlay, dict):
                 raise ValueError(f"provider {provider_id}: expected an object")
-            unknown = set(provider_overlay) - {"models", "model_overrides"}
+            unknown = set(provider_overlay) - {
+                "base_url", "base_urls", "models", "model_overrides"
+            }
             if unknown:
                 raise ValueError(
                     f"provider {provider_id}: unsupported provider fields: "
                     f"{', '.join(sorted(unknown))}"
                 )
+            base_urls = candidate_base_urls.setdefault(provider_id, {})
+            base_url = provider_overlay.get("base_url", "")
+            if base_url:
+                if not isinstance(base_url, str):
+                    raise ValueError(f"provider {provider_id}: base_url must be a string")
+                base_urls["KnowledgeQA"] = _interpolate_env(base_url)
+            type_urls = provider_overlay.get("base_urls", {})
+            if not isinstance(type_urls, dict):
+                raise ValueError(f"provider {provider_id}: base_urls must be an object")
+            for model_type, url in type_urls.items():
+                canonical_type = _canonical_model_type(model_type)
+                if canonical_type is None:
+                    raise ValueError(
+                        f"provider {provider_id}: unknown model type {model_type!r} in base_urls"
+                    )
+                if not isinstance(url, str):
+                    raise ValueError(
+                        f"provider {provider_id}: base_urls.{model_type} must be a string"
+                    )
+                base_urls[canonical_type] = _interpolate_env(url)
             entries = candidate.setdefault(provider_id, [])
             models = provider_overlay.get("models", [])
             if not isinstance(models, list):
@@ -513,9 +570,22 @@ class ModelRuntime:
             for model_id, patch in overrides.items():
                 self._patch_overlay_model(entries, str(model_id), patch)
         self._providers = candidate
+        self._provider_base_urls = candidate_base_urls
 
     def reload_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
         """Validate and publish a replacement overlay from the built-in baseline."""
+        self.apply_overlay(data)
+
+    def load_overlay(self, config_dir: str | Path) -> None:
+        """Load MODELS_CONFIG or config/models.json; a missing file is a no-op."""
+        configured_path = os.environ.get("MODELS_CONFIG", "")
+        path = Path(configured_path) if configured_path else Path(config_dir) / "models.json"
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"read {path}: {exc}") from exc
         self.apply_overlay(data)
 
     @staticmethod
@@ -535,6 +605,13 @@ class ModelRuntime:
         if not isinstance(providers, dict):
             raise ValueError("parse models overlay: providers must be an object")
         return {"providers": providers}
+
+    def _configured_base_url(self, provider: str, model_type: str) -> str | None:
+        """Return an overlay URL, falling back to its chat URL like Go GetDefaultURL."""
+        urls = self._provider_base_urls.get(provider, {})
+        if model_type in urls:
+            return urls[model_type]
+        return urls.get("KnowledgeQA")
 
     @classmethod
     def _upsert_overlay_model(
@@ -630,7 +707,11 @@ class ModelRuntime:
         if requested_provider not in _PYTHON_CHAT_PROVIDERS and requested_provider in self._providers:
             raise UnsupportedPythonProvider(requested_provider)
         provider = requested_provider if requested_provider in _PYTHON_CHAT_PROVIDERS else "generic"
-        if not base_url:
+        model_type = _canonical_model_type(ref.model_type) or "KnowledgeQA"
+        configured_base_url = self._configured_base_url(provider, model_type)
+        if not base_url and configured_base_url is not None:
+            base_url = configured_base_url
+        if not base_url and configured_base_url is None:
             if provider == "anthropic":
                 base_url = ANTHROPIC_BASE_URL
             elif provider == "openai":
@@ -917,7 +998,10 @@ class ModelRuntime:
             else "generic"
         )
 
-        if not base_url:
+        configured_base_url = self._configured_base_url(provider, "Embedding")
+        if not base_url and configured_base_url is not None:
+            base_url = configured_base_url
+        if not base_url and configured_base_url is None:
             if provider == "openai":
                 base_url = OPENAI_BASE_URL
             elif provider == "aliyun":
@@ -1126,7 +1210,10 @@ class ModelRuntime:
             if requested_provider in supported_providers
             else "generic"
         )
-        if not base_url:
+        configured_base_url = self._configured_base_url(provider, "Rerank")
+        if not base_url and configured_base_url is not None:
+            base_url = configured_base_url
+        if not base_url and configured_base_url is None:
             if provider == "cohere":
                 base_url = COHERE_BASE_URL
             elif provider == "aliyun":
@@ -1322,7 +1409,10 @@ class ModelRuntime:
             provider = requested_provider
 
         base_url = ref.base_url.strip().rstrip("/")
-        if not base_url:
+        configured_base_url = self._configured_base_url(provider, "ASR")
+        if not base_url and configured_base_url is not None:
+            base_url = configured_base_url
+        if not base_url and configured_base_url is None:
             base_url = _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
             if not base_url:
                 raise ValueError("base URL is required for generic provider")
