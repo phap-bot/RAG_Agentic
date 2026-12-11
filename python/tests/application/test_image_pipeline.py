@@ -1,4 +1,5 @@
 from rag_agentic.application.image_pipeline import (
+    run_default_image_pipeline,
     run_smart_ocr_pipeline,
     smart_ocr_pipeline_spec,
 )
@@ -34,6 +35,79 @@ class FakePreprocessor:
         if self.error:
             raise self.error
         return self.result
+
+
+def test_default_pipeline_runs_caption_then_ocr_and_keeps_business_rules_out_of_ocr():
+    model = FakeVLM("  A dashboard with three alerts.  ", "Alert 17: pressure low")
+    result = run_default_image_pipeline(
+        model,
+        b"original",
+        image_source_type="image",
+        params={
+            "default.caption.thinking_enabled": True,
+            "default.ocr.thinking_enabled": False,
+        },
+        description_language="en-US",
+        custom_instructions="Mention the most important alert.",
+    )
+
+    assert result.trace["actions"] == ["caption", "ocr"]
+    assert result.caption == "A dashboard with three alerts."
+    assert result.ocr_text == "Alert 17: pressure low"
+    assert result.trace["caption.result"] == "done"
+    assert result.trace["ocr.result"] == "done"
+    assert result.trace["config"] == {
+        "default.caption_enabled": True,
+        "default.ocr_enabled": True,
+        "default.caption.thinking_enabled": True,
+        "default.ocr.thinking_enabled": False,
+    }
+    assert "Mention the most important alert." in model.calls[0][1]
+    assert "OCR assistant" in model.calls[1][1]
+    assert "Mention the most important alert." not in model.calls[1][1]
+    assert model.calls[0][2].thinking is True
+    assert model.calls[1][2].thinking is False
+    assert [call[4] for call in model.calls] == [("image_caption", ""), ("image_ocr", "")]
+
+
+def test_default_pipeline_records_caption_failure_and_still_runs_ocr():
+    model = FakeVLM(RuntimeError("caption endpoint unavailable"), "Visible text")
+
+    result = run_default_image_pipeline(model, b"original")
+
+    assert result.caption == ""
+    assert result.ocr_text == "Visible text"
+    assert result.trace["caption.result"] == "failed"
+    assert result.trace["caption.error"] == "caption endpoint unavailable"
+    assert result.trace["ocr.result"] == "done"
+    assert result.vlm_error.args == ("caption endpoint unavailable",)
+
+
+def test_default_pipeline_records_ocr_failure_without_losing_caption():
+    model = FakeVLM("A clear photo of a warning sign.", RuntimeError("OCR endpoint unavailable"))
+
+    result = run_default_image_pipeline(model, b"original")
+
+    assert result.caption == "A clear photo of a warning sign."
+    assert result.ocr_text == ""
+    assert result.trace["ocr.result"] == "failed"
+    assert result.trace["ocr.error_code"] == "OCR_REQUEST_FAILED"
+    assert result.vlm_error.args == ("OCR endpoint unavailable",)
+
+
+def test_default_pipeline_switches_leave_explicit_skipped_trace_results():
+    model = FakeVLM("unused", "unused")
+    result = run_default_image_pipeline(
+        model,
+        b"original",
+        params={"default.caption_enabled": False, "default.ocr_enabled": False},
+    )
+
+    assert result.trace["actions"] == ["caption", "ocr"]
+    assert result.trace["caption.result"] == "skipped_disabled"
+    assert result.trace["ocr.result"] == "skipped_disabled"
+    assert result.caption == result.ocr_text == ""
+    assert not model.calls
 
 
 def test_smart_ocr_observes_then_preprocesses_and_reads_in_order():

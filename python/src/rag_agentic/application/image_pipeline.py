@@ -27,6 +27,7 @@ from rag_agentic.models.vlm_runtime import PredictOptions, VLMTruncatedCompletio
 logger = logging.getLogger(__name__)
 
 SMART_OCR_PIPELINE_ID = "smartocr"
+DEFAULT_IMAGE_PIPELINE_ID = "default"
 SMART_OCR_PIPELINE_NAME = "Observe, caption, then decide on OCR"
 SMART_OCR_PIPELINE_DESCRIPTION = (
     "Observe the image's attributes and describe it first, then decide from the attributes "
@@ -309,6 +310,117 @@ def run_smart_ocr_pipeline(
     return SmartOCRResult(attrs, caption, ocr_text, current_image, trace, first_vlm_error)
 
 
+def run_default_image_pipeline(
+    model: ImageVLM,
+    image_bytes: bytes,
+    *,
+    image_source_type: str = "",
+    params: Mapping[str, Any] | None = None,
+    language: str = "en-US",
+    description_language: str = "",
+    custom_instructions: str = "",
+    cancellation_event: Event | None = None,
+) -> SmartOCRResult:
+    """Run the manual caption/OCR pipeline in its stable action order.
+
+    Each action is gated independently. Caption failure is recorded and does
+    not prevent OCR from recovering text; OCR failure is recorded without
+    discarding a valid caption. OCR never receives business instructions.
+    """
+    stored = params or {}
+    caption_enabled = _bool_pipeline_param(
+        stored, "caption_enabled", True
+    )
+    ocr_enabled = _bool_pipeline_param(stored, "ocr_enabled", True)
+    caption_thinking = _bool_pipeline_param(
+        stored, "caption.thinking_enabled", False
+    )
+    ocr_thinking = _bool_pipeline_param(stored, "ocr.thinking_enabled", False)
+    trace: dict[str, Any] = {
+        "config": {
+            "default.caption_enabled": caption_enabled,
+            "default.ocr_enabled": ocr_enabled,
+            "default.caption.thinking_enabled": caption_thinking,
+            "default.ocr.thinking_enabled": ocr_thinking,
+        },
+        "actions": ["caption", "ocr"],
+    }
+    attrs = ImageAttrs()
+    caption = ""
+    ocr_text = ""
+    first_vlm_error: Exception | None = None
+
+    if not caption_enabled:
+        trace["caption.result"] = "skipped_disabled"
+    else:
+        caption_prompt = _caption_prompt(
+            description_language or _language_name(language), custom_instructions
+        )
+        trace["caption.thinking_enabled"] = caption_thinking
+        try:
+            with llm_call_metadata("image_caption", ""):
+                raw_caption = model.predict(
+                    [bytes(image_bytes)],
+                    caption_prompt,
+                    PredictOptions(thinking=caption_thinking),
+                    cancellation_event=cancellation_event,
+                )
+        except Exception as exc:
+            first_vlm_error = exc
+            trace["caption.result"] = "failed"
+            trace["caption.error"] = str(exc)
+        else:
+            caption = raw_caption.strip()
+            if caption:
+                trace["caption.result"] = "done"
+                trace["caption.chars"] = len(caption)
+                trace["caption.preview"] = _preview(caption)
+            else:
+                trace["caption.result"] = "empty"
+
+    if not ocr_enabled:
+        trace["ocr.result"] = "skipped_disabled"
+        return SmartOCRResult(attrs, caption, ocr_text, bytes(image_bytes), trace, first_vlm_error)
+
+    trace["ocr.thinking_enabled"] = ocr_thinking
+    trace["ocr.prompt"] = "scanned_pdf" if image_source_type == "scanned_pdf" else "default"
+    prompt = _SCANNED_PDF_OCR_PROMPT if image_source_type == "scanned_pdf" else _OCR_PROMPT
+    trace["ocr.chars"] = 0
+    try:
+        with llm_call_metadata("image_ocr", ""):
+            raw_ocr = model.predict(
+                [bytes(image_bytes)], prompt, PredictOptions(thinking=ocr_thinking),
+                cancellation_event=cancellation_event,
+            )
+    except Exception as exc:
+        if first_vlm_error is None:
+            first_vlm_error = exc
+        trace["ocr.result"] = "failed"
+        trace["ocr.error_code"] = (
+            "OCR_TRUNCATED" if isinstance(exc, VLMTruncatedCompletion) else "OCR_REQUEST_FAILED"
+        )
+        trace["ocr.error"] = str(exc)
+        return SmartOCRResult(attrs, caption, ocr_text, bytes(image_bytes), trace, first_vlm_error)
+
+    trace["ocr.raw_chars"] = len(raw_ocr)
+    try:
+        cleaned = _validate_ocr_text(raw_ocr)
+    except ValueError as exc:
+        trace["ocr.result"] = "failed"
+        trace["ocr.error_code"] = "OCR_INVALID_OUTPUT"
+        trace["ocr.error"] = str(exc)
+        trace["ocr.rejection_reason"] = str(exc).rsplit(":", 1)[-1].strip()
+        return SmartOCRResult(attrs, caption, ocr_text, bytes(image_bytes), trace, first_vlm_error)
+    if cleaned:
+        ocr_text = cleaned
+        trace["ocr.result"] = "done"
+        trace["ocr.chars"] = len(ocr_text)
+        trace["ocr.preview"] = _preview(ocr_text)
+    else:
+        trace["ocr.result"] = "skipped_no_text"
+    return SmartOCRResult(attrs, caption, ocr_text, bytes(image_bytes), trace, first_vlm_error)
+
+
 def build_image_attrs_prompt(
     language: str,
     *,
@@ -345,6 +457,31 @@ def _param(params: Mapping[str, Any], key: str, default: Any) -> Any:
     full_key = f"{SMART_OCR_PIPELINE_ID}.{key}"
     value = params.get(full_key)
     return default if value is None else value
+
+
+def _bool_pipeline_param(params: Mapping[str, Any], key: str, default: bool) -> bool:
+    value = params.get(f"{DEFAULT_IMAGE_PIPELINE_ID}.{key}")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value in {"true", "1", "on"}
+    return default
+
+
+def _caption_prompt(language: str, custom_instructions: str) -> str:
+    prompt = (
+        "Provide a brief and concise description of the main content of the image "
+        f"in {language.strip() or 'English'}."
+    )
+    instructions = custom_instructions.strip()
+    if not instructions:
+        return prompt
+    return (
+        f"{prompt}\n\n<image_description_business_instructions>\n"
+        f"{instructions}\n</image_description_business_instructions>\n"
+        "Apply these business instructions only when they do not conflict with the system-owned "
+        "output format, citation, safety, or factuality rules."
+    )
 
 
 def _bool_param(params: Mapping[str, Any], key: str, default: bool) -> bool:
