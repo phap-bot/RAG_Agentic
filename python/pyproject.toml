@@ -13,6 +13,7 @@ dependencies = [
     "opentelemetry-sdk>=1.43,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.43,<2",
     "Pillow>=10.4,<13",
+    "markdownify>=0.13.1,<2",
 ]
 
 [project.optional-dependencies]

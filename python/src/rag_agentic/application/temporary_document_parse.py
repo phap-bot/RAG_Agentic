@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from html import unescape
 import json
 import logging
 import os
 import re
+from threading import Event
+import unicodedata
 from typing import Any, BinaryIO, Callable, Mapping, Protocol
+
+from markdownify import markdownify
 
 from rag_agentic.application.audio_transcription import (
     transcribe_temporary_document_audio,
@@ -19,6 +25,45 @@ _TEXT_EXTENSIONS = {
     ".md", ".markdown", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml", ".log",
 }
 _AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "flac", "ogg", "aac"}
+_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp"}
+_IMAGE_MARKDOWN = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_TAG = re.compile(r"<[^>]+>")
+_CODE_FENCE = re.compile(r"(?s)^\s*```[a-zA-Z]*\s*\n(.*?)\n\s*```\s*$")
+_HTML_DOCUMENT = re.compile(r"(?i)^\s*(<!DOCTYPE|<html|<body|<div|<p[\s>]|<table|<h[1-6][\s>])")
+_MULTIPLE_NEWLINES = re.compile(r"\n{3,}")
+_EMPTY_OCR_REPLIES = {
+    "无文字内容", "无法识别", "no text", "no text content", "no content", "empty",
+    "图片中没有文字", "图片中没有可识别的文字",
+}
+_OCR_PROMPT = (
+    "You are an OCR assistant. Transcribe only text that is visibly present in the image, "
+    "preserving its original language.\n"
+    "The image may be a screenshot, photograph, diagram, or document. For scattered labels, "
+    "buttons, scores, and other UI text, output plain text in reading order, one item per line. "
+    "Do not force this content into a table.\n"
+    "Use Markdown tables only when the image contains a real table with readable cells. Never "
+    "output empty table cells, invented layout, repeated filler, or descriptions of the image.\n"
+    "Preserve readable numbers and symbols. Do not guess unreadable text. Stop after all visible "
+    "text has been transcribed; repeat text only when it visibly appears more than once.\n"
+    "Output only the extracted text, without explanations, HTML tags, or code fences. If no text "
+    "is recognizable, reply only: No text content."
+)
+_SCANNED_PDF_OCR_PROMPT = (
+    "<system_prompt>\n"
+    "You are an OCR and document layout extraction assistant. The input image is a page from a scanned PDF document.\n"
+    "Your task is to carefully extract all text and layout structure from the image, and output the result in pure Markdown format.\n"
+    "</system_prompt>\n\n<instructions>\n"
+    "1. Ignore headers, footers, and page numbers.\n"
+    "2. Preserve the original document's paragraph and hierarchical structure as much as possible.\n"
+    "3. If there are tables, use Markdown table syntax to represent them.\n"
+    "4. If there are mathematical formulas, use LaTeX format wrapped in $ or $$.\n"
+    "5. Output ONLY the extracted text content. Do NOT include any HTML tags, reasoning, or unrelated comments.\n"
+    "6. If there is absolutely no recognizable text content in the image, reply ONLY with: No text content.\n"
+    "</instructions>"
+)
+_DEFAULT_OCR_MAX_PAGES = 8
+_LOW_TEXT_RUNES = 200
+_OCR_SUFFICIENT_RUNES = 32
 
 
 class FileService(Protocol):
@@ -37,6 +82,16 @@ class DocumentReader(Protocol):
 
 class ASRModelService(Protocol):
     def get_asr_model(self, tenant_id: int, model_id: str): ...
+
+
+class VLMModel(Protocol):
+    def predict(
+        self, image_bytes: list[bytes], prompt: str, *, cancellation_event: Event | None = None
+    ) -> str: ...
+
+
+class VLMModelService(Protocol):
+    def get_vlm_model(self, tenant_id: int, model_id: str) -> VLMModel: ...
 
 
 class ResolvedImage(Protocol):
@@ -158,13 +213,17 @@ def parse_temporary_document(
     image_resolver: TemporaryImageResolver | None = None,
     resource_catalog: ResourceCatalog | None = None,
     document_id: str | None = None,
+    vlm_model_service: VLMModelService | None = None,
+    language: str = "English",
+    cancellation_event: Event | None = None,
 ) -> TemporaryDocumentParseResult:
     """Load one temporary file and route it to text, ASR, or DocReader.
 
     File storage and DocReader are dependencies, so this function can run with
     the concrete adapters selected by the application composition root.
     Image storage and resource binding run after DocReader parsing when their
-    application dependencies are provided. VLM enrichment happens later.
+    application dependencies are provided. VLM fallback consumes original
+    inline image bytes before resolution rewrites their markdown URLs.
     """
     if image_resolver is not None and resource_catalog is not None and not document_id:
         raise ValueError("document_id is required when resource_catalog is configured")
@@ -244,6 +303,17 @@ def parse_temporary_document(
     if "parser" not in metadata:
         metadata["parser"] = engine or "document_reader"
     content = (result.markdown_content or "").replace("\r\n", "\n").replace("\r", "\n")
+    page_limit = _positive_env_int(
+        "WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES", _DEFAULT_OCR_MAX_PAGES
+    )
+    option_page_limit = options.get("ocr_max_pages", 0)
+    if (
+        isinstance(option_page_limit, int)
+        and not isinstance(option_page_limit, bool)
+        and option_page_limit > 0
+    ):
+        page_limit = option_page_limit
+    page_images = _collect_image_bytes(result.image_refs, page_limit)
     stored_images = None
     if image_resolver is not None:
         try:
@@ -277,9 +347,239 @@ def parse_temporary_document(
                             "failed to bind temporary document image resource",
                             exc_info=True,
                         )
+    if vlm_model_service is not None:
+        enriched = _apply_image_understanding(
+            vlm_model_service,
+            tenant_id,
+            _normalize_file_type(file_type),
+            options,
+            data,
+            page_images,
+            content,
+            language,
+            cancellation_event,
+        )
+        if enriched:
+            content = enriched
+            metadata["image_understanding"] = "vlm"
     return TemporaryDocumentParseResult(
         content=content,
         image_refs=result.image_refs,
         metadata=metadata,
         stored_images=stored_images,
     )
+
+
+def _positive_env_int(name: str, fallback: int) -> int:
+    try:
+        value = int(os.getenv(name, "").strip())
+    except ValueError:
+        return fallback
+    return value if value > 0 else fallback
+
+
+def _collect_image_bytes(image_refs: Any, limit: int) -> list[bytes]:
+    if limit <= 0:
+        return []
+    images = []
+    for ref in image_refs or []:
+        image_data = getattr(ref, "image_data", b"")
+        if image_data:
+            images.append(bytes(image_data))
+            if len(images) >= limit:
+                break
+    return images
+
+
+def _approx_text_runes(content: str) -> int:
+    return len(_IMAGE_MARKDOWN.sub("", content).strip())
+
+
+def _apply_image_understanding(
+    service: VLMModelService,
+    tenant_id: int,
+    extension: str,
+    options: Mapping[str, Any],
+    file_data: bytes,
+    page_images: list[bytes],
+    content: str,
+    language: str,
+    cancellation_event: Event | None,
+) -> str:
+    model_id = options.get("vlm_model_id", "")
+    if not isinstance(model_id, str) or not model_id:
+        return ""
+    low_text = _approx_text_runes(content) < _LOW_TEXT_RUNES
+    is_image = extension.lower().removeprefix(".") in _IMAGE_EXTENSIONS
+    if is_image:
+        if not low_text or not file_data:
+            return ""
+        images, scanned, caption_fallback = [file_data], False, True
+    elif options.get("image_understanding") is True and low_text and page_images:
+        images, scanned, caption_fallback = page_images, True, False
+    else:
+        return ""
+    try:
+        model = service.get_vlm_model(tenant_id, model_id)
+    except Exception:
+        logger.warning("temporary document VLM model load failed", exc_info=True)
+        return ""
+
+    ocr_prompt = _SCANNED_PDF_OCR_PROMPT if scanned else _OCR_PROMPT
+    ocr_results = [""] * len(images)
+    concurrency = _positive_env_int("WEKNORA_CHAT_ATTACHMENT_OCR_CONCURRENCY", 8)
+
+    def run_ocr(index: int, image: bytes) -> tuple[int, str]:
+        try:
+            raw = _predict_vlm(model, [image], ocr_prompt, cancellation_event)
+        except Exception:
+            logger.warning("temporary document VLM OCR failed on image %d", index, exc_info=True)
+            return index, ""
+        try:
+            return index, _validate_ocr_text(raw)
+        except ValueError:
+            logger.warning("temporary document VLM OCR rejected on image %d", index, exc_info=True)
+            return index, ""
+
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = [
+            executor.submit(run_ocr, i, image)
+            for i, image in enumerate(images)
+            if image
+        ]
+        for future in as_completed(futures):
+            index, text = future.result()
+            ocr_results[index] = text
+
+    parts = [text for text in ocr_results if text]
+    ocr_runes = sum(map(len, parts))
+    if caption_fallback and images and images[0] and ocr_runes < _OCR_SUFFICIENT_RUNES:
+        caption_prompt = (
+            "Provide a brief and concise description of the main content of the image in "
+            f"{language.strip() or 'English'}."
+        )
+        try:
+            caption = _predict_vlm(
+                model, [images[0]], caption_prompt, cancellation_event
+            ).strip()
+        except Exception:
+            logger.warning("temporary document VLM caption failed", exc_info=True)
+        else:
+            if caption:
+                parts.insert(0, caption)
+    extracted = "\n\n".join(parts).strip()
+    if not extracted:
+        return ""
+    return extracted if not content.strip() else f"{content}\n\n{extracted}"
+
+
+def _predict_vlm(
+    model: VLMModel,
+    images: list[bytes],
+    prompt: str,
+    cancellation_event: Event | None,
+) -> str:
+    if cancellation_event is None:
+        return model.predict(images, prompt)
+    return model.predict(images, prompt, cancellation_event=cancellation_event)
+
+
+def _validate_ocr_text(raw: str) -> str:
+    text = _normalize_ocr_text(raw)
+    if _is_known_empty_reply(text):
+        return ""
+    if not text:
+        raise ValueError("invalid OCR output: empty_content")
+    if not any(
+        char.isalpha() or char.isnumeric()
+        or (unicodedata.category(char).startswith("S") and char not in "|~`")
+        for char in text
+    ):
+        raise ValueError("invalid OCR output: no_readable_content")
+    if _has_ocr_repetition(text):
+        raise ValueError("invalid OCR output: repetitive_content")
+    return text
+
+
+def _normalize_ocr_text(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    match = _CODE_FENCE.fullmatch(text)
+    if match:
+        text = match.group(1).strip()
+    plain = _HTML_TAG.sub("", text).strip()
+    if _HTML_TAG.search(text):
+        if _is_known_empty_reply(plain):
+            return plain
+        if len(plain) < 10:
+            return ""
+    text = _normalize_inline_html_tables(text)
+    if _looks_like_html(text):
+        converted = markdownify(text, heading_style="ATX", bullets="-").strip()
+        text = converted or text
+    return _MULTIPLE_NEWLINES.sub("\n\n", text).strip()
+
+
+def _normalize_inline_html_tables(text: str) -> str:
+    table_pattern = re.compile(r"(?is)<table\b[^>]*>(.*?)</table>")
+
+    def convert_table(match: re.Match[str]) -> str:
+        rows = []
+        for row in re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>", match.group(1)):
+            cells = [
+                re.sub(r"\s+", " ", _HTML_TAG.sub("", unescape(cell))).strip()
+                for cell in re.findall(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>", row)
+            ]
+            if cells:
+                rows.append(cells)
+        if not rows:
+            return ""
+        width = max(map(len, rows))
+        rows = [row + [""] * (width - len(row)) for row in rows]
+        rendered = ["| " + " | ".join(row) + " |" for row in rows]
+        rendered.insert(1, "| " + " | ".join(["---"] * width) + " |")
+        return "\n" + "\n".join(rendered) + "\n"
+
+    return table_pattern.sub(convert_table, text)
+
+
+def _looks_like_html(text: str) -> bool:
+    if _HTML_DOCUMENT.match(text):
+        return True
+    tags = _HTML_TAG.findall(text)
+    return bool(tags) and sum(map(len, tags)) / len(text) > 0.3
+
+
+def _is_known_empty_reply(text: str) -> bool:
+    normalized = text.strip().casefold().rstrip(".!?。！？")
+    return normalized in {reply.casefold() for reply in _EMPTY_OCR_REPLIES}
+
+
+def _has_ocr_repetition(text: str) -> bool:
+    runes = " ".join(text.split())
+    if len(runes) < 512:
+        return False
+    coverage = [0] * (len(runes) + 1)
+    for period in range(1, min(64, len(runes) // 32) + 1):
+        matched = 0
+
+        def record(end: int) -> None:
+            span = matched + period
+            if span >= 512 and span >= period * 32:
+                coverage[end - span] += 1
+                coverage[end] -= 1
+
+        for i in range(period, len(runes)):
+            if runes[i] == runes[i - period]:
+                matched += 1
+            else:
+                record(i)
+                matched = 0
+        record(len(runes))
+    active = repeated = 0
+    for i in range(len(runes)):
+        active += coverage[i]
+        if active > 0:
+            repeated += 1
+    return repeated * 5 >= len(runes) * 4

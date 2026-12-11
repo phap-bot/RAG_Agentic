@@ -126,3 +126,80 @@ def test_get_asr_model_preserves_go_behavior_without_type_or_status_gate():
 
     assert service.get_asr_model(42, "legacy-row") is not None
     assert built[0].model_id == "legacy-row"
+
+
+def test_get_vlm_model_maps_tenant_scoped_row_to_vlm_factory():
+    row = {
+        "id": "vision-row",
+        "name": "vision-model",
+        "source": "remote",
+        "type": "VLLM",
+        "parameters": {
+            "base_url": "https://vision.example.test/v1",
+            "api_key": "secret",
+            "provider": "openai",
+            "interface_type": "openai",
+            "max_concurrency": 3,
+            "extra_config": {"temperature": "0.2"},
+            "custom_headers": {"X-Tenant": "workspace"},
+            "spec": {"protocol": "responses"},
+        },
+    }
+    repository = ModelRepository(row)
+    configs = []
+    model = object()
+    service = ModelService(
+        repository,
+        vlm_factory=lambda config: configs.append(config) or model,
+    )
+
+    assert service.get_vlm_model(42, "vision-row") is model
+    assert repository.calls == [(42, "vision-row")]
+    assert configs[0].model_id == "vision-row"
+    assert configs[0].model_name == "vision-model"
+    assert configs[0].base_url == "https://vision.example.test/v1"
+    assert configs[0].extra == {"temperature": "0.2"}
+    assert configs[0].custom_headers == {"X-Tenant": "workspace"}
+    assert configs[0].override == {"protocol": "responses"}
+    assert configs[0].max_concurrency == 3
+
+
+def test_get_vlm_model_defaults_local_interface_to_ollama():
+    repository = ModelRepository(
+        {"id": "local", "name": "llava", "source": "local", "parameters": {}}
+    )
+    configs = []
+    service = ModelService(
+        repository,
+        vlm_factory=lambda config: configs.append(config) or object(),
+    )
+
+    service.get_vlm_model(9, "local")
+
+    assert configs[0].interface_type == "ollama"
+
+
+def test_get_vlm_model_resolves_missing_tenant_cloud_credentials():
+    repository = ModelRepository(
+        {
+            "id": "cloud",
+            "name": "cloud-vision",
+            "source": "remote",
+            "parameters": {"provider": "weknoracloud"},
+        }
+    )
+    configs = []
+    resolved = []
+    service = ModelService(
+        repository,
+        vlm_factory=lambda config: configs.append(config) or object(),
+        vlm_cloud_credentials_resolver=lambda tenant, parameters: (
+            resolved.append((tenant, parameters)) or ("app", "secret")
+        ),
+    )
+
+    service.get_vlm_model(17, "cloud")
+
+    assert resolved == [(17, {"provider": "weknoracloud"})]
+    assert configs[0].app_id == "app"
+    assert configs[0].app_secret == "secret"
