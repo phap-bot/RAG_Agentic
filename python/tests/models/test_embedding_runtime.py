@@ -106,6 +106,44 @@ def test_remote_openai_factory_connects_runtime_protocol_and_concurrency(
     assert checked_urls == ["http://127.0.0.1:8000/v1"]
 
 
+def test_remote_azure_embedding_builds_legacy_request_with_api_key(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="azure_openai",
+            base_url="https://resource.openai.azure.com",
+            model_name="model-row-name",
+            api_key="azure-secret",
+            dimensions=256,
+            supports_dimension_override=True,
+            extra_config={
+                "remote_model_name": "production-deployment",
+                "api_version": "2024-10-21",
+            },
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    url = client.url()
+    body = client.build_request_body(["hello"], "document")
+    request = client.endpoint.new_request(url, body)
+
+    assert url == (
+        "https://resource.openai.azure.com/openai/deployments/"
+        "production-deployment/embeddings?api-version=2024-10-21"
+    )
+    assert request.headers["api-key"] == "azure-secret"
+    assert request.body == (
+        b'{"model":"production-deployment","input":["hello"],'
+        b'"encoding_format":"float","dimensions":256}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

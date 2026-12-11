@@ -150,6 +150,7 @@ _CHAT_DEFAULT_BASE_URLS = {
 }
 _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
+    "azure_openai": AZURE_OPENAI_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1084,9 +1085,8 @@ class ModelRuntime:
         )
         auth = None
         if provider == "azure_openai":
-            if self._requires_api_key(provider, True) and not connection.api_key.strip():
-                raise ValueError("API key is required for Azure OpenAI")
-            auth = header_auth("api-key", connection.api_key)
+            if connection.api_key:
+                auth = header_auth("api-key", connection.api_key)
         elif provider == "anthropic":
             if (
                 self._requires_api_key(provider, True)
@@ -1213,8 +1213,8 @@ class ModelRuntime:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.
 
         The catalog supplies model compat; vendor defaults mirror the Go
-        provider definitions for OpenAI, Alibaba Cloud, Volcengine, Gemini,
-        Zhipu, SiliconFlow, and generic endpoints.
+        provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
+        Volcengine, Gemini, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1226,6 +1226,7 @@ class ModelRuntime:
             requested_provider
             not in (
                 "openai",
+                "azure_openai",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1241,6 +1242,7 @@ class ModelRuntime:
             if requested_provider
             in (
                 "openai",
+                "azure_openai",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1257,6 +1259,8 @@ class ModelRuntime:
         if not base_url and configured_base_url is None:
             if provider == "openai":
                 base_url = OPENAI_BASE_URL
+            elif provider == "azure_openai":
+                base_url = AZURE_OPENAI_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1286,7 +1290,7 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider in ("openai", "aliyun", "volcengine", "siliconflow"):
+        if provider in ("openai", "azure_openai", "aliyun", "volcengine", "siliconflow"):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
             if provider == "openai":
@@ -1378,10 +1382,13 @@ class ModelRuntime:
             auth = (
                 header_auth("x-goog-api-key", connection.api_key)
                 if provider == "gemini"
+                else header_auth("api-key", connection.api_key)
+                if provider == "azure_openai"
                 else bearer_auth(connection.api_key)
             )
         auth = self._apply_auth_style(provider, None, auth, connection.api_key)
         endpoint_url = ""
+        endpoint_query: dict[str, str] = {}
         if provider == "aliyun":
             root = base_url
             for marker in ("/compatible-mode", "/api/v1"):
@@ -1400,9 +1407,22 @@ class ModelRuntime:
                 endpoint_url = root + "/api/v3/embeddings"
             else:
                 endpoint_url = root + "/api/v3/embeddings/multimodal"
+        elif provider == "azure_openai":
+            root = base_url.rstrip("/")
+            api_version = ref.extra.get("api_version", "").strip()
+            if api_version:
+                endpoint_url = (
+                    f"{root}/openai/deployments/{quote(remote_model, safe='')}/embeddings"
+                )
+                endpoint_query["api-version"] = api_version
+            elif root.endswith("/openai/v1"):
+                endpoint_url = root + "/embeddings"
+            else:
+                endpoint_url = root + "/openai/v1/embeddings"
         endpoint = Endpoint(
             base_url="" if endpoint_url else base_url,
             url=endpoint_url,
+            query=endpoint_query,
             model=remote_model,
             model_id=ref.model_id,
             auth=auth,

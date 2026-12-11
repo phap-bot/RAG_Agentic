@@ -42,6 +42,79 @@ def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
     assert headers["Authorization"] == "Bearer secret"
 
 
+def test_azure_openai_embedding_uses_v1_endpoint_and_provider_defaults():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="azure_openai",
+            model="my-deployment",
+            base_url="https://resource.openai.azure.com",
+            api_key="azure-secret",
+        )
+    )
+
+    assert resolved.provider == "azure_openai"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.endpoint.url == (
+        "https://resource.openai.azure.com/openai/v1/embeddings"
+    )
+    assert resolved.endpoint.model == "my-deployment"
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.max_batch_size == 0
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers == {"api-key": "azure-secret"}
+
+    explicit_v1_root = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="azure_openai",
+            model="my-deployment",
+            base_url="https://resource.openai.azure.com/openai/v1",
+            api_key="azure-secret",
+        )
+    )
+    assert explicit_v1_root.endpoint.url == (
+        "https://resource.openai.azure.com/openai/v1/embeddings"
+    )
+
+
+def test_azure_openai_embedding_legacy_route_uses_remote_deployment_and_version():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="azure_openai",
+            model="local-alias",
+            base_url="https://resource.openai.azure.com",
+            api_key="azure-secret",
+            extra={
+                "remote_model_name": "deployment with space",
+                "api_version": "2024-10-21",
+            },
+        )
+    )
+
+    assert resolved.remote_model == "deployment with space"
+    assert resolved.endpoint.url == (
+        "https://resource.openai.azure.com/openai/deployments/"
+        "deployment%20with%20space/embeddings"
+    )
+    assert resolved.endpoint.query == {"api-version": "2024-10-21"}
+    assert resolved.endpoint.resolve("/ignored").endswith(
+        "?api-version=2024-10-21"
+    )
+
+
+def test_azure_openai_embedding_allows_runtime_resolution_without_an_api_key():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="azure_openai",
+            model="my-deployment",
+            base_url="https://resource.openai.azure.com",
+        )
+    )
+
+    assert resolved.endpoint.auth is None
+
+
 def test_runtime_resolves_gemini_chat_api_and_google_api_key_header():
     resolved = ModelRuntime().resolve(
         ModelRef(
@@ -1149,15 +1222,16 @@ def test_azure_openai_routes_responses_api_and_encodes_api_version_query():
     )
 
 
-def test_azure_openai_requires_an_api_key():
-    with pytest.raises(ValueError, match="API key is required for Azure OpenAI"):
-        ModelRuntime().resolve(
-            ModelRef(
-                provider="azure_openai",
-                model="gpt-4o-prod",
-                base_url="https://my-resource.openai.azure.com",
-            )
+def test_azure_openai_allows_runtime_resolution_without_an_api_key():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="azure_openai",
+            model="gpt-4o-prod",
+            base_url="https://my-resource.openai.azure.com",
         )
+    )
+
+    assert resolved.endpoint.auth is None
 
 
 def test_azure_openai_resolves_gpt5_deployment_reasoning_contract():
@@ -1910,8 +1984,8 @@ def test_runtime_url_detection_uses_longest_builtin_pattern_before_chat_fallback
     runtime = ModelRuntime()
     url = "https://api.openai.com.proxy.openai.azure.com/v1"
 
-    with pytest.raises(ValueError, match="API key is required for Azure OpenAI"):
-        runtime.resolve(ModelRef(model="deployment", base_url=url))
+    resolved = runtime.resolve(ModelRef(model="deployment", base_url=url))
+    assert resolved.provider == "azure_openai"
 
 
 def test_runtime_url_detection_breaks_equal_matches_by_go_provider_order_and_id():
