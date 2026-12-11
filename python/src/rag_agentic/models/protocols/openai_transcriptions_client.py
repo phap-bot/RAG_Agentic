@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
-import posixpath
 from dataclasses import replace
 from threading import Event
 from typing import Any
-from uuid import uuid4
 
-from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.endpoint import Endpoint, RetryPolicy, encode_multipart
 from rag_agentic.models.transcription_contracts import (
     LANGUAGE_FORM,
     TranscriptionRequest,
@@ -20,20 +17,18 @@ from rag_agentic.models.transcription_contracts import (
 )
 
 
-def _safe_file_name(value: str) -> str:
-    return posixpath.basename(value.replace("\\", "/")) or "audio.mp3"
-
-
-def _quote_disposition(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
-
-
 class OpenAITranscriptionsClient:
     """Encode multipart audio requests and decode OpenAI transcription replies."""
 
-    def __init__(self, endpoint: Endpoint, settings: TranscriptionsSettings):
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        settings: TranscriptionsSettings,
+        retry: RetryPolicy | None = None,
+    ):
         self.endpoint = endpoint
         self.settings = settings
+        self.retry = retry if retry is not None else RetryPolicy(max_retries=0)
 
     def url(self) -> str:
         if self.endpoint.url:
@@ -52,37 +47,12 @@ class OpenAITranscriptionsClient:
         return fields
 
     def encode_multipart(self, request: TranscriptionRequest) -> tuple[bytes, str]:
-        boundary = "rag-agentic-" + uuid4().hex
-        delimiter = boundary.encode("ascii")
-        chunks: list[bytes] = []
-        file_name = _safe_file_name(request.file_name)
-        chunks.extend(
-            (
-                b"--" + delimiter + b"\r\n",
-                (
-                    'Content-Disposition: form-data; name="file"; filename="'
-                    + _quote_disposition(file_name)
-                    + '"\r\n\r\n'
-                ).encode("utf-8"),
-                request.audio,
-                b"\r\n",
-            )
+        return encode_multipart(
+            self.form_fields(request),
+            file_field="file",
+            file_name=request.file_name,
+            file_data=request.audio,
         )
-        for name, value in self.form_fields(request):
-            chunks.extend(
-                (
-                    b"--" + delimiter + b"\r\n",
-                    (
-                        'Content-Disposition: form-data; name="'
-                        + _quote_disposition(name)
-                        + '"\r\n\r\n'
-                        + value
-                        + "\r\n"
-                    ).encode("utf-8"),
-                )
-            )
-        chunks.append(b"--" + delimiter + b"--\r\n")
-        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
     def transcribe(
         self,
@@ -97,22 +67,15 @@ class OpenAITranscriptionsClient:
                 endpoint,
                 headers={**endpoint.headers, "language": request.language},
             )
-        prepared = endpoint.new_encoded_request(self.url(), body, content_type)
-        response = endpoint.do(
-            prepared,
+        decoded = endpoint.post_multipart_with_retry(
+            self.url(),
+            body,
+            content_type,
+            retry=self.retry,
+            label="transcription",
             timeout=self.settings.request_timeout_seconds,
             cancellation_event=cancellation_event,
         )
-        try:
-            raw = response.read()
-        finally:
-            response.close()
-        try:
-            decoded = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"decode response: {exc}") from exc
-        if not isinstance(decoded, dict):
-            raise ValueError("decode response: JSON response must be an object")
         return _decode_transcription(decoded)
 
 

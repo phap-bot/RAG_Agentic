@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import posixpath
 import time
 from threading import Event
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, HTTPResponse, SSRFHTTPClient
 from rag_agentic.models.security import validate_url_for_ssrf
@@ -56,6 +58,51 @@ class RetryPolicy:
         if self.max_delay_seconds > 0:
             delay = min(delay, self.max_delay_seconds)
         return delay
+
+
+def encode_multipart(
+    fields: Sequence[tuple[str, str]],
+    *,
+    file_field: str,
+    file_name: str,
+    file_data: bytes,
+    boundary: str | None = None,
+) -> tuple[bytes, str]:
+    """Encode one file and ordered text fields as a reusable multipart body."""
+    boundary = boundary or "rag-agentic-" + uuid4().hex
+    delimiter = boundary.encode("ascii")
+    safe_name = posixpath.basename(file_name.replace("\\", "/")) or "audio.mp3"
+    chunks = [
+        b"--" + delimiter + b"\r\n",
+        (
+            'Content-Disposition: form-data; name="'
+            + _quote_disposition(file_field)
+            + '"; filename="'
+            + _quote_disposition(safe_name)
+            + '"\r\n\r\n'
+        ).encode("utf-8"),
+        file_data,
+        b"\r\n",
+    ]
+    for name, value in fields:
+        chunks.extend(
+            (
+                b"--" + delimiter + b"\r\n",
+                (
+                    'Content-Disposition: form-data; name="'
+                    + _quote_disposition(name)
+                    + '"\r\n\r\n'
+                    + value
+                    + "\r\n"
+                ).encode("utf-8"),
+            )
+        )
+    chunks.append(b"--" + delimiter + b"--\r\n")
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _quote_disposition(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
 
 
 @dataclass
@@ -184,6 +231,59 @@ class Endpoint:
         Malformed JSON and vendor rejections are terminal unless a protocol
         explicitly marks particular HTTP statuses as retryable.
         """
+        def send() -> HTTPResponse:
+            kwargs = {"timeout": timeout}
+            if cancellation_event is not None:
+                kwargs["cancellation_event"] = cancellation_event
+            return self.post_json(url_or_path, body, **kwargs)
+
+        return self._with_retry(
+            send,
+            retry=retry,
+            label=label,
+            cancellation_event=cancellation_event,
+            allow_array_response=allow_array_response,
+            retryable_statuses=retryable_statuses,
+        )
+
+    def post_multipart_with_retry(
+        self,
+        url_or_path: str,
+        body: bytes,
+        content_type: str,
+        *,
+        retry: RetryPolicy | None = None,
+        label: str = "request",
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> dict[str, Any]:
+        """Post a pre-encoded multipart body, retrying transport errors only."""
+        if not content_type.startswith("multipart/"):
+            raise ValueError(f'{label}: not a multipart content type: "{content_type}"')
+        url = url_or_path if "://" in url_or_path else self.resolve(url_or_path)
+        return self._with_retry(
+            lambda: self.do(
+                self.new_encoded_request(url, body, content_type),
+                timeout=timeout,
+                cancellation_event=cancellation_event,
+            ),
+            retry=retry,
+            label=label,
+            cancellation_event=cancellation_event,
+            allow_array_response=False,
+            retryable_statuses=frozenset(),
+        )
+
+    def _with_retry(
+        self,
+        send: Callable[[], HTTPResponse],
+        *,
+        retry: RetryPolicy | None,
+        label: str,
+        cancellation_event: Event | None,
+        allow_array_response: bool,
+        retryable_statuses: frozenset[int] | set[int],
+    ) -> dict[str, Any] | list[Any]:
         policy = retry or RetryPolicy()
         max_retries = max(0, policy.max_retries)
         last_error: TransportError | None = None
@@ -198,15 +298,7 @@ class Endpoint:
                 elif delay:
                     time.sleep(delay)
             try:
-                if cancellation_event is None:
-                    response = self.post_json(url_or_path, body, timeout=timeout)
-                else:
-                    response = self.post_json(
-                        url_or_path,
-                        body,
-                        timeout=timeout,
-                        cancellation_event=cancellation_event,
-                    )
+                response = send()
                 try:
                     try:
                         raw = response.read()
@@ -226,12 +318,8 @@ class Endpoint:
                 if not isinstance(decoded, dict) and not (
                     allow_array_response and isinstance(decoded, list)
                 ):
-                    expected = (
-                        "an object or array" if allow_array_response else "an object"
-                    )
-                    raise ValueError(
-                        f"decode response: JSON response must be {expected}"
-                    )
+                    expected = "an object or array" if allow_array_response else "an object"
+                    raise ValueError(f"decode response: JSON response must be {expected}")
                 return decoded
             except TransportError as exc:
                 if cancellation_event is not None and cancellation_event.is_set():
