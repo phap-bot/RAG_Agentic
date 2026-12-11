@@ -31,7 +31,12 @@ from rag_agentic.models.transcription_contracts import (
     TranscriptionAPI,
     TranscriptionsSettings,
 )
-from rag_agentic.models.endpoint import Endpoint, bearer_auth, header_auth
+from rag_agentic.models.endpoint import (
+    Endpoint,
+    bearer_auth,
+    header_auth,
+    same_url_origin,
+)
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
 from rag_agentic.models.protocols.google_generative_ai import (
     GoogleGenerativeAISettings,
@@ -119,6 +124,42 @@ _TRANSCRIPTION_DEFAULT_BASE_URLS = {
     "requesty": REQUESTY_BASE_URL,
     "siliconflow": SILICONFLOW_BASE_URL,
     "zhipu": ZHIPU_BASE_URL,
+}
+_CHAT_DEFAULT_BASE_URLS = {
+    "anthropic": ANTHROPIC_BASE_URL,
+    "openai": OPENAI_BASE_URL,
+    "gemini": GEMINI_BASE_URL,
+    "deepseek": DEEPSEEK_BASE_URL,
+    "aliyun": ALIYUN_BASE_URL,
+    "hunyuan": HUNYUAN_BASE_URL,
+    "moonshot": MOONSHOT_BASE_URL,
+    "lkeap": LKEAP_BASE_URL,
+    "longcat": LONGCAT_BASE_URL,
+    "minimax": MINIMAX_BASE_URL,
+    "nvidia": NVIDIA_BASE_URL,
+    "qianfan": QIANFAN_BASE_URL,
+    "qiniu": QINIU_BASE_URL,
+    "zhipu": ZHIPU_BASE_URL,
+    "modelscope": MODELSCOPE_BASE_URL,
+    "siliconflow": SILICONFLOW_BASE_URL,
+}
+_EMBEDDING_DEFAULT_BASE_URLS = {
+    "openai": OPENAI_BASE_URL,
+    "aliyun": ALIYUN_BASE_URL,
+    "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
+    "gemini": GEMINI_BASE_URL,
+    "zhipu": ZHIPU_BASE_URL,
+    "siliconflow": SILICONFLOW_BASE_URL,
+}
+_RERANK_DEFAULT_BASE_URLS = {
+    "cohere": COHERE_BASE_URL,
+    "aliyun": ALIYUN_RERANK_BASE_URL,
+    "nvidia": NVIDIA_RERANK_BASE_URL,
+    "volcengine": VOLCENGINE_RERANK_BASE_URL,
+    "lkeap": LKEAP_RERANK_BASE_URL,
+    "pinecone": PINECONE_RERANK_BASE_URL,
+    "zhipu": ZHIPU_RERANK_BASE_URL,
+    "siliconflow": SILICONFLOW_BASE_URL,
 }
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
@@ -471,6 +512,17 @@ class ModelRuntimeSnapshot:
     baseline: dict[str, list[dict[str, Any]]]
     current_base_urls: dict[str, dict[str, str]]
     baseline_base_urls: dict[str, dict[str, str]]
+    current_options: dict[str, dict[str, Any]] = field(repr=False)
+    baseline_options: dict[str, dict[str, Any]] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _EndpointConnection:
+    api_key: str = field(repr=False)
+    headers: dict[str, str] = field(repr=False)
+    deployment_secret_origin: str
+    deployment_auth: bool
+    deployment_header_keys: set[str]
 
 
 class ModelRuntime:
@@ -492,6 +544,8 @@ class ModelRuntime:
         )
         self._baseline_base_urls: dict[str, dict[str, str]] = {}
         self._provider_base_urls: dict[str, dict[str, str]] = {}
+        self._baseline_options: dict[str, dict[str, Any]] = {}
+        self._provider_options: dict[str, dict[str, Any]] = {}
 
     def snapshot_current(self) -> ModelRuntimeSnapshot:
         """Capture independent current and built-in catalog generations."""
@@ -500,6 +554,8 @@ class ModelRuntime:
             baseline=copy.deepcopy(self._baseline),
             current_base_urls=copy.deepcopy(self._provider_base_urls),
             baseline_base_urls=copy.deepcopy(self._baseline_base_urls),
+            current_options=copy.deepcopy(self._provider_options),
+            baseline_options=copy.deepcopy(self._baseline_options),
         )
 
     def restore_snapshot(self, snapshot: ModelRuntimeSnapshot) -> None:
@@ -510,18 +566,20 @@ class ModelRuntime:
         self._baseline = copy.deepcopy(snapshot.baseline)
         self._provider_base_urls = copy.deepcopy(snapshot.current_base_urls)
         self._baseline_base_urls = copy.deepcopy(snapshot.baseline_base_urls)
+        self._provider_options = copy.deepcopy(snapshot.current_options)
+        self._baseline_options = copy.deepcopy(snapshot.baseline_options)
 
     def apply_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
         """Atomically replace the current catalog using a Go-compatible model overlay.
 
-        Provider authentication and presentation fields are still owned by the
-        Go compatibility runtime. Python owns model catalogs and endpoint base
-        URL overrides, including fresh-baseline reload and transactional
-        publication.
+        Python owns model catalogs, endpoint URLs, deployment API keys and
+        overlay headers. Provider auth styles and presentation fields remain
+        on the Go compatibility runtime in this migration unit.
         """
         overlay = self._decode_overlay(data)
         candidate = copy.deepcopy(self._baseline)
         candidate_base_urls = copy.deepcopy(self._baseline_base_urls)
+        candidate_options = copy.deepcopy(self._baseline_options)
         for raw_provider_id, provider_overlay in overlay["providers"].items():
             provider_id = str(raw_provider_id).strip().lower()
             if not provider_id:
@@ -529,7 +587,8 @@ class ModelRuntime:
             if not isinstance(provider_overlay, dict):
                 raise ValueError(f"provider {provider_id}: expected an object")
             unknown = set(provider_overlay) - {
-                "base_url", "base_urls", "models", "model_overrides"
+                "base_url", "base_urls", "api_key", "headers", "models",
+                "model_overrides",
             }
             if unknown:
                 raise ValueError(
@@ -538,9 +597,9 @@ class ModelRuntime:
                 )
             base_urls = candidate_base_urls.setdefault(provider_id, {})
             base_url = provider_overlay.get("base_url", "")
+            if not isinstance(base_url, str):
+                raise ValueError(f"provider {provider_id}: base_url must be a string")
             if base_url:
-                if not isinstance(base_url, str):
-                    raise ValueError(f"provider {provider_id}: base_url must be a string")
                 base_urls["KnowledgeQA"] = _interpolate_env(base_url)
             type_urls = provider_overlay.get("base_urls", {})
             if not isinstance(type_urls, dict):
@@ -556,6 +615,24 @@ class ModelRuntime:
                         f"provider {provider_id}: base_urls.{model_type} must be a string"
                     )
                 base_urls[canonical_type] = _interpolate_env(url)
+            options = candidate_options.setdefault(provider_id, {})
+            api_key = provider_overlay.get("api_key", "")
+            if not isinstance(api_key, str):
+                raise ValueError(f"provider {provider_id}: api_key must be a string")
+            if api_key:
+                options["api_key"] = _interpolate_env(api_key)
+            headers = provider_overlay.get("headers", {})
+            if not isinstance(headers, dict):
+                raise ValueError(f"provider {provider_id}: headers must be an object")
+            if headers:
+                if any(not isinstance(key, str) or not isinstance(value, str)
+                       for key, value in headers.items()):
+                    raise ValueError(
+                        f"provider {provider_id}: header names and values must be strings"
+                    )
+                options["headers"] = {
+                    key: _interpolate_env(value) for key, value in headers.items()
+                }
             entries = candidate.setdefault(provider_id, [])
             models = provider_overlay.get("models", [])
             if not isinstance(models, list):
@@ -571,6 +648,7 @@ class ModelRuntime:
                 self._patch_overlay_model(entries, str(model_id), patch)
         self._providers = candidate
         self._provider_base_urls = candidate_base_urls
+        self._provider_options = candidate_options
 
     def reload_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
         """Validate and publish a replacement overlay from the built-in baseline."""
@@ -612,6 +690,57 @@ class ModelRuntime:
         if model_type in urls:
             return urls[model_type]
         return urls.get("KnowledgeQA")
+
+    def _default_provider_url(self, provider: str, model_type: str) -> str:
+        configured = self._configured_base_url(provider, model_type)
+        if configured is not None:
+            return configured
+        if model_type == "Embedding":
+            return _EMBEDDING_DEFAULT_BASE_URLS.get(provider, "")
+        if model_type == "Rerank":
+            return _RERANK_DEFAULT_BASE_URLS.get(provider, "")
+        if model_type == "ASR":
+            return _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
+        return _CHAT_DEFAULT_BASE_URLS.get(provider, "")
+
+    def _endpoint_connection(
+        self,
+        provider: str,
+        model_type: str,
+        base_url: str,
+        api_key: str,
+        row_headers: Mapping[str, str],
+        *,
+        protocol_headers: Mapping[str, str] | None = None,
+    ) -> _EndpointConnection:
+        options = self._provider_options.get(provider, {})
+        default_url = self._default_provider_url(provider, model_type)
+        same_origin = bool(default_url) and same_url_origin(base_url, default_url)
+        configured_key = options.get("api_key", "")
+        use_deployment_key = not api_key and bool(configured_key) and same_origin
+        effective_key = api_key or (configured_key if use_deployment_key else "")
+
+        overlay_headers = options.get("headers", {})
+        headers = dict(protocol_headers or {}) if not overlay_headers else {}
+        included_overlay_headers = overlay_headers if same_origin else {}
+        headers.update(included_overlay_headers)
+        deployment_header_keys = set(included_overlay_headers)
+        for key, value in row_headers.items():
+            headers[key] = value
+            deployment_header_keys.discard(key)
+
+        secret_origin = (
+            default_url
+            if use_deployment_key or deployment_header_keys
+            else ""
+        )
+        return _EndpointConnection(
+            api_key=effective_key,
+            headers=headers,
+            deployment_secret_origin=secret_origin,
+            deployment_auth=use_deployment_key,
+            deployment_header_keys=deployment_header_keys,
+        )
 
     @classmethod
     def _upsert_overlay_model(
@@ -866,76 +995,82 @@ class ModelRuntime:
                 google_settings.thinking_mode = "none"
                 levels = {level: None for level in _ALL_REASONING_LEVELS}
 
+        connection = self._endpoint_connection(
+            provider, model_type, base_url, ref.api_key, ref.custom_headers
+        )
         auth = None
         if provider == "anthropic":
-            if not ref.api_key.strip() and resolved_protocol == API.ANTHROPIC_MESSAGES:
+            if not connection.api_key.strip() and resolved_protocol == API.ANTHROPIC_MESSAGES:
                 raise ValueError("Anthropic provider: API key is required")
-            if ref.api_key:
-                auth = header_auth("x-api-key", ref.api_key)
+            if connection.api_key:
+                auth = header_auth("x-api-key", connection.api_key)
         elif provider == "deepseek":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("DeepSeek provider: API key is required")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "aliyun":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Alibaba Cloud DashScope")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "hunyuan":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Tencent Hunyuan")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "moonshot":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Moonshot AI")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "lkeap":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Tencent Cloud LKEAP")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "longcat":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for LongCat AI")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "minimax":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for MiniMax")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "nvidia":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for NVIDIA")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "qianfan":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Baidu Qianfan")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "qiniu":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Qiniu Cloud")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "zhipu":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for Zhipu BigModel")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "modelscope":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for ModelScope")
-            auth = bearer_auth(ref.api_key)
+            auth = bearer_auth(connection.api_key)
         elif provider == "siliconflow":
-            if not ref.api_key.strip():
+            if not connection.api_key.strip():
                 raise ValueError("API key is required for SiliconFlow")
-            auth = bearer_auth(ref.api_key)
-        elif ref.api_key:
+            auth = bearer_auth(connection.api_key)
+        elif connection.api_key:
             auth = (
-                header_auth("x-goog-api-key", ref.api_key)
+                header_auth("x-goog-api-key", connection.api_key)
                 if provider == "gemini" and resolved_protocol == API.GOOGLE_GENERATIVE_AI
-                else bearer_auth(ref.api_key)
+                else bearer_auth(connection.api_key)
             )
         endpoint = Endpoint(
             base_url=base_url,
             model=model,
             model_id=ref.model_id,
             auth=auth,
-            headers=dict(ref.custom_headers),
+            headers=connection.headers,
+            deployment_secret_origin=connection.deployment_secret_origin,
+            deployment_auth=connection.deployment_auth,
+            deployment_header_keys=connection.deployment_header_keys,
         )
         return ResolvedChatModel(
             provider=provider,
@@ -1109,15 +1244,18 @@ class ModelRuntime:
             settings.image_format = "messages"
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        connection = self._endpoint_connection(
+            provider, "Embedding", base_url, ref.api_key, ref.custom_headers
+        )
         auth = None
-        if provider in ("zhipu", "siliconflow") and not ref.api_key.strip():
+        if provider in ("zhipu", "siliconflow") and not connection.api_key.strip():
             display_name = "Zhipu BigModel" if provider == "zhipu" else "SiliconFlow"
             raise ValueError(f"API key is required for {display_name}")
-        if ref.api_key:
+        if connection.api_key:
             auth = (
-                header_auth("x-goog-api-key", ref.api_key)
+                header_auth("x-goog-api-key", connection.api_key)
                 if provider == "gemini"
-                else bearer_auth(ref.api_key)
+                else bearer_auth(connection.api_key)
             )
         endpoint_url = ""
         if provider == "aliyun":
@@ -1144,7 +1282,10 @@ class ModelRuntime:
             model=remote_model,
             model_id=ref.model_id,
             auth=auth,
-            headers=dict(ref.custom_headers),
+            headers=connection.headers,
+            deployment_secret_origin=connection.deployment_secret_origin,
+            deployment_auth=connection.deployment_auth,
+            deployment_header_keys=connection.deployment_header_keys,
         )
         return ResolvedEmbeddingModel(
             provider=provider,
@@ -1341,9 +1482,21 @@ class ModelRuntime:
         ):
             raise ValueError("rerank model input must be an array of strings")
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
-        if provider == "zhipu" and not ref.api_key.strip():
+        connection = self._endpoint_connection(
+            provider,
+            "Rerank",
+            base_url,
+            ref.api_key,
+            ref.custom_headers,
+            protocol_headers=(
+                {"X-Pinecone-Api-Version": "2026-07"}
+                if provider == "pinecone"
+                else None
+            ),
+        )
+        if provider == "zhipu" and not connection.api_key.strip():
             raise ValueError("API key is required for Zhipu BigModel")
-        if provider == "siliconflow" and not ref.api_key.strip():
+        if provider == "siliconflow" and not connection.api_key.strip():
             raise ValueError("API key is required for SiliconFlow")
         endpoint = Endpoint(
             base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
@@ -1351,17 +1504,16 @@ class ModelRuntime:
             model=remote_model,
             model_id=ref.model_id,
             auth=(
-                header_auth("Api-Key", ref.api_key)
-                if ref.api_key and provider == "pinecone"
-                else bearer_auth(ref.api_key)
-                if ref.api_key and provider not in ("volcengine", "lkeap")
+                header_auth("Api-Key", connection.api_key)
+                if connection.api_key and provider == "pinecone"
+                else bearer_auth(connection.api_key)
+                if connection.api_key and provider not in ("volcengine", "lkeap")
                 else None
             ),
-            headers=(
-                {"X-Pinecone-Api-Version": "2026-07", **ref.custom_headers}
-                if provider == "pinecone"
-                else {} if provider == "lkeap" else dict(ref.custom_headers)
-            ),
+            headers=connection.headers,
+            deployment_secret_origin=connection.deployment_secret_origin,
+            deployment_auth=connection.deployment_auth,
+            deployment_header_keys=connection.deployment_header_keys,
         )
         return ResolvedRerankModel(
             provider=provider,
@@ -1497,12 +1649,18 @@ class ModelRuntime:
             )
 
         remote_model = ref.extra.get("remote_model_name", "").strip() or ref.model
+        connection = self._endpoint_connection(
+            provider, "ASR", base_url, ref.api_key, ref.custom_headers
+        )
         endpoint = Endpoint(
             base_url=base_url,
             model=remote_model,
             model_id=ref.model_id,
-            auth=bearer_auth(ref.api_key) if ref.api_key else None,
-            headers=dict(ref.custom_headers),
+            auth=bearer_auth(connection.api_key) if connection.api_key else None,
+            headers=connection.headers,
+            deployment_secret_origin=connection.deployment_secret_origin,
+            deployment_auth=connection.deployment_auth,
+            deployment_header_keys=connection.deployment_header_keys,
         )
         return ResolvedTranscriptionModel(
             provider=provider,

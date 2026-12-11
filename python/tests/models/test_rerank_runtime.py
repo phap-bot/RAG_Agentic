@@ -504,7 +504,7 @@ def test_lkeap_factory_reads_legacy_secret_and_requires_credentials(monkeypatch)
         )
 
 
-def test_lkeap_url_detection_uses_tc3_endpoint_without_generic_headers():
+def test_lkeap_url_detection_preserves_row_headers_for_tc3_endpoint():
     resolved = ModelRuntime().resolve_rerank(
         ModelRef(
             model="lke-reranker-base",
@@ -515,7 +515,7 @@ def test_lkeap_url_detection_uses_tc3_endpoint_without_generic_headers():
 
     assert resolved.provider == "lkeap"
     assert resolved.protocol == "tencent-lkeap-rerank"
-    assert resolved.endpoint.headers == {}
+    assert resolved.endpoint.headers == {"X-TC-Action": "WrongAction"}
 
 
 def test_pinecone_catalog_and_factory_use_native_api_key_rerank(monkeypatch):

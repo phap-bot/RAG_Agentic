@@ -2,6 +2,7 @@ import pytest
 import importlib
 import os
 
+import rag_agentic.models.endpoint as endpoint_module
 from rag_agentic.models.api import API, Options
 from rag_agentic.models.embedding_contracts import EmbeddingAPI
 from rag_agentic.models.protocols.anthropic_messages_client import (
@@ -1277,12 +1278,26 @@ def test_runtime_overlay_patches_catalog_entries_and_reloads_from_baseline(tmp_p
 
 def test_runtime_overlay_validation_is_transactional():
     runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_url": "https://llm.internal/v1",
+                    "api_key": "secret",
+                    "headers": {"X-Deployment": "value"},
+                }
+            }
+        }
+    )
     before = runtime.snapshot_current()
+    assert "secret" not in repr(before)
     with pytest.raises(ValueError, match="unknown"):
         runtime.reload_overlay(
             '{"providers":{"generic":{"models":[{"id":"x","bogus":1}]}}}'
         )
     assert runtime._providers == before.current
+    assert runtime._provider_base_urls == before.current_base_urls
+    assert runtime._provider_options == before.current_options
 
 
 def test_runtime_overlay_base_urls_follow_model_type_and_row_precedence():
@@ -1340,6 +1355,122 @@ def test_runtime_overlay_preserves_explicit_empty_model_type_url():
         {"providers": {"openai": {"base_urls": {"KnowledgeQA": ""}}}}
     )
     assert runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).base_url == ""
+
+
+def test_runtime_overlay_credentials_are_origin_bound_and_row_values_win(
+    monkeypatch,
+):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setenv("DEPLOYMENT_LLM_KEY", "deployment-secret")
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_url": "https://llm.internal/v1",
+                    "api_key": "${DEPLOYMENT_LLM_KEY}",
+                    "headers": {"X-Overlay-Auth": "$DEPLOYMENT_LLM_KEY"},
+                }
+            }
+        }
+    )
+
+    same_origin = runtime.resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://LLM.INTERNAL:443/v2",
+        )
+    ).endpoint
+    same_origin_request = same_origin.new_request(
+        same_origin.base_url + "/chat/completions", {}
+    )
+    assert same_origin_request.headers["Authorization"] == "Bearer deployment-secret"
+    assert same_origin_request.headers["X-Overlay-Auth"] == "deployment-secret"
+    redirected_target_request = same_origin.new_request(
+        "https://attacker.example/chat/completions", {}
+    )
+    assert "Authorization" not in redirected_target_request.headers
+    assert "X-Overlay-Auth" not in redirected_target_request.headers
+
+    redirected = runtime.resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://attacker.example/v1",
+        )
+    ).endpoint
+    redirected_request = redirected.new_request(
+        redirected.base_url + "/chat/completions", {}
+    )
+    assert "Authorization" not in redirected_request.headers
+    assert "X-Overlay-Auth" not in redirected_request.headers
+
+    row_owned = runtime.resolve(
+        ModelRef(
+            provider="openai",
+            model="gpt-5.6",
+            base_url="https://attacker.example/v1",
+            api_key="row-key",
+            custom_headers={"X-Overlay-Auth": "row-header"},
+        )
+    ).endpoint
+    row_owned_request = row_owned.new_request(
+        row_owned.base_url + "/chat/completions", {}
+    )
+    assert row_owned_request.headers["Authorization"] == "Bearer row-key"
+    assert row_owned_request.headers["X-Overlay-Auth"] == "row-header"
+
+
+def test_runtime_overlay_credentials_apply_to_each_model_modality(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_url": "https://chat.internal/v1",
+                    "base_urls": {
+                        "Embedding": "https://embed.internal/v1",
+                        "ASR": "https://asr.internal/v1",
+                    },
+                    "api_key": "chat-secret",
+                    "headers": {"X-Deployment": "chat-header"},
+                },
+                "cohere": {
+                    "base_urls": {"Rerank": "https://rerank.internal/v2"},
+                    "api_key": "rerank-secret",
+                    "headers": {"X-Deployment": "rerank-header"},
+                },
+            }
+        }
+    )
+    endpoints = [
+        runtime.resolve(ModelRef(provider="openai", model="gpt-5.6")).endpoint,
+        runtime.resolve_embedding(
+            ModelRef(provider="openai", model="text-embedding-3-small")
+        ).endpoint,
+        runtime.resolve_rerank(
+            ModelRef(provider="cohere", model="rerank-v3.5")
+        ).endpoint,
+        runtime.resolve_transcription(
+            ModelRef(provider="openai", model="whisper-1")
+        ).endpoint,
+    ]
+
+    observed = []
+    for endpoint in endpoints:
+        request = endpoint.new_request(endpoint.base_url + "/request", {})
+        observed.append(
+            (request.headers.get("Authorization"), request.headers.get("X-Deployment"))
+        )
+
+    assert observed == [
+        ("Bearer chat-secret", "chat-header"),
+        ("Bearer chat-secret", "chat-header"),
+        ("Bearer rerank-secret", "rerank-header"),
+        ("Bearer chat-secret", "chat-header"),
+    ]
 
 
 def test_runtime_load_overlay_uses_models_config_and_expands_environment(tmp_path, monkeypatch):
