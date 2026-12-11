@@ -19,6 +19,7 @@ from rag_agentic.models.security import validate_url_for_ssrf
 
 
 AuthFunc = Callable[[dict[str, str], bytes], None]
+MAX_RESPONSE_BYTES = 64 << 20
 
 _RESERVED_HEADERS = frozenset(
     {
@@ -41,6 +42,25 @@ class TransportError(OSError):
         self.op = op
         self.cause = cause
         super().__init__(f"{op}: {cause}")
+
+
+class ResponseTooLargeError(ValueError):
+    """A complete provider reply exceeded the non-streaming response cap."""
+
+
+def read_response_capped(body, limit: int = 0) -> bytes:
+    """Read a whole response up to the cap, refusing oversized bodies."""
+    if limit <= 0:
+        limit = MAX_RESPONSE_BYTES
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = body.read(min(64 << 10, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > limit:
+            raise ResponseTooLargeError(f"response exceeds maximum size ({limit} bytes)")
+    return bytes(data)
 
 
 @dataclass(frozen=True)
@@ -301,7 +321,7 @@ class Endpoint:
                 response = send()
                 try:
                     try:
-                        raw = response.read()
+                        raw = read_response_capped(response)
                     except OSError as exc:
                         raise TransportError("read response", exc) from exc
                 finally:

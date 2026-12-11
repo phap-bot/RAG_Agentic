@@ -1,5 +1,6 @@
 import pytest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from threading import Event, Thread
 
 from rag_agentic.models.endpoint import Endpoint, HTTPError, RetryPolicy, TransportError
@@ -7,11 +8,11 @@ from rag_agentic.models.endpoint import Endpoint, HTTPError, RetryPolicy, Transp
 
 class _Response:
     def __init__(self, body):
-        self.body = body
+        self.body = BytesIO(body)
         self.closed = False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        return self.body.read(size)
 
     def close(self):
         self.closed = True

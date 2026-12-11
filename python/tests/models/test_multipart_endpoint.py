@@ -1,5 +1,6 @@
 from email import policy
 from email.parser import BytesParser
+from io import BytesIO
 
 import pytest
 
@@ -7,9 +8,12 @@ import rag_agentic.models.endpoint as endpoint_module
 from rag_agentic.models.endpoint import (
     Endpoint,
     HTTPError,
+    MAX_RESPONSE_BYTES,
+    ResponseTooLargeError,
     RetryPolicy,
     TransportError,
     encode_multipart,
+    read_response_capped,
 )
 from rag_agentic.models.protocols.openai_transcriptions_client import (
     OpenAITranscriptionsClient,
@@ -19,11 +23,11 @@ from rag_agentic.models.transcription_contracts import TranscriptionRequest, Tra
 
 class Response:
     def __init__(self, body):
-        self.body = body
+        self.body = BytesIO(body)
         self.closed = False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        return self.body.read(size)
 
     def close(self):
         self.closed = True
@@ -139,3 +143,44 @@ def test_openai_transcription_uses_go_default_zero_retry_budget(monkeypatch):
         client.transcribe(TranscriptionRequest(b"audio", "meeting.wav"))
 
     assert attempts == 1
+
+
+def test_read_response_capped_accepts_exact_limit_and_rejects_without_truncation():
+    assert MAX_RESPONSE_BYTES == 64 << 20
+    assert read_response_capped(BytesIO(b"abcd"), 4) == b"abcd"
+    with pytest.raises(ResponseTooLargeError, match="response exceeds maximum size"):
+        read_response_capped(BytesIO(b"abcdef"), 4)
+
+
+def test_read_response_capped_uses_production_limit_when_limit_is_non_positive(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "MAX_RESPONSE_BYTES", 4)
+    assert read_response_capped(BytesIO(b"abcd"), 0) == b"abcd"
+    with pytest.raises(ResponseTooLargeError):
+        read_response_capped(BytesIO(b"abcde"), -1)
+
+
+def test_oversized_multipart_reply_is_not_retried(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(endpoint_module, "MAX_RESPONSE_BYTES", 4)
+    endpoint = Endpoint()
+    attempts = 0
+    responses = []
+
+    def do(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        response = Response(b"12345")
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(endpoint, "do", do)
+    with pytest.raises(ResponseTooLargeError):
+        endpoint.post_multipart_with_retry(
+            "https://api.example/audio/transcriptions",
+            b"request",
+            "multipart/form-data; boundary=x",
+            retry=RetryPolicy(max_retries=3, base_delay_seconds=0, max_delay_seconds=0),
+        )
+
+    assert attempts == 1
+    assert responses[0].closed
