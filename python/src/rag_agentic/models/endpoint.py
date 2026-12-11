@@ -11,7 +11,7 @@ import posixpath
 import time
 from threading import Event
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, HTTPResponse, SSRFHTTPClient
@@ -144,8 +144,12 @@ class Endpoint:
         target = self.url or self.base_url.rstrip("/") + default_path
         if not self.query:
             return target
-        separator = "&" if "?" in target else "?"
-        return target + separator + "&".join(f"{key}={value}" for key, value in self.query.items())
+        parts = urlsplit(target)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        query.extend(self.query.items())
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+        )
 
     def new_request(self, url: str, body: Any, *, stream: bool = False, session_id: str = "") -> PreparedRequest:
         try:

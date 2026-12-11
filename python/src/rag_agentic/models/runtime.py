@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from rag_agentic.models.api import ALL_REASONING_EFFORTS, API, ThinkingLevelMap
 from rag_agentic.models.embedding_contracts import (
@@ -78,6 +78,7 @@ MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
 GPUSTACK_BASE_URL = "http://your_gpustack_server_url/v1"
 LITELLM_BASE_URL = "http://your_litellm_proxy/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
+AZURE_OPENAI_BASE_URL = "https://{resource}.openai.azure.com"
 WEKNORA_CLOUD_BASE_URL = "https://weknora.weixin.qq.com"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
@@ -95,7 +96,7 @@ VOLCENGINE_RERANK_BASE_URL = (
 LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
-        "anthropic", "openai", "gemini", "deepseek", "aliyun",
+        "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
         "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
@@ -130,6 +131,7 @@ _TRANSCRIPTION_DEFAULT_BASE_URLS = {
 _CHAT_DEFAULT_BASE_URLS = {
     "anthropic": ANTHROPIC_BASE_URL,
     "openai": OPENAI_BASE_URL,
+    "azure_openai": AZURE_OPENAI_BASE_URL,
     "gemini": GEMINI_BASE_URL,
     "deepseek": DEEPSEEK_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
@@ -922,6 +924,8 @@ class ModelRuntime:
                 base_url = ANTHROPIC_BASE_URL
             elif provider == "openai":
                 base_url = OPENAI_BASE_URL
+            elif provider == "azure_openai":
+                base_url = AZURE_OPENAI_BASE_URL
             elif provider == "gemini":
                 base_url = GEMINI_BASE_URL
             elif provider == "deepseek":
@@ -1079,7 +1083,11 @@ class ModelRuntime:
             provider, model_type, ref, connection, resolved_protocol
         )
         auth = None
-        if provider == "anthropic":
+        if provider == "azure_openai":
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
+                raise ValueError("API key is required for Azure OpenAI")
+            auth = header_auth("api-key", connection.api_key)
+        elif provider == "anthropic":
             if (
                 self._requires_api_key(provider, True)
                 and not connection.api_key.strip()
@@ -1149,8 +1157,31 @@ class ModelRuntime:
         auth = self._apply_auth_style(
             provider, resolved_protocol, auth, connection.api_key
         )
+        endpoint_url = ""
+        endpoint_query: dict[str, str] = {}
+        if provider == "azure_openai":
+            path = (
+                "/responses"
+                if resolved_protocol == API.OPENAI_RESPONSES
+                else "/chat/completions"
+            )
+            root = base_url.rstrip("/")
+            api_version = ref.extra.get("api_version", "").strip()
+            if api_version:
+                deployment = quote(model, safe="")
+                endpoint_url = (
+                    f"{root}/openai/deployments/{deployment}{path}"
+                )
+                endpoint_query["api-version"] = api_version
+            elif root.endswith("/openai/v1"):
+                endpoint_url = root + path
+            else:
+                endpoint_url = root + "/openai/v1" + path
+
         endpoint = Endpoint(
             base_url=base_url,
+            url=endpoint_url,
+            query=endpoint_query,
             model=model,
             model_id=ref.model_id,
             auth=auth,
@@ -2132,7 +2163,7 @@ def _default_openai_settings(
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         thinking.supports_reasoning_effort = True
         response.prompt_cache_accounting = True
-    elif provider == "openai":
+    elif provider in {"openai", "azure_openai"}:
         request.supports_store = True
         request.prompt_cache_key = True
         message.supports_developer_role = True

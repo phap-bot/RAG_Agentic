@@ -1087,6 +1087,99 @@ def test_runtime_detects_native_anthropic_by_url_when_provider_is_omitted():
     assert resolved.endpoint.auth is not None
 
 
+def test_azure_openai_uses_v1_deployment_body_and_api_key_header():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="azure_openai",
+            model="gpt-4o-prod",
+            base_url="https://my-resource.openai.azure.com",
+            api_key="azure-secret",
+        )
+    )
+
+    assert resolved.provider == "azure_openai"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.endpoint.url == (
+        "https://my-resource.openai.azure.com/openai/v1/chat/completions"
+    )
+    headers = {}
+    resolved.endpoint.auth(headers, b"{}")
+    assert headers == {"api-key": "azure-secret"}
+    assert resolved.model == "gpt-4o-prod"
+
+
+def test_azure_openai_explicit_api_version_uses_escaped_legacy_deployment_route():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="azure_openai",
+            model="deployment with space",
+            base_url="https://my-resource.openai.azure.com",
+            api_key="azure-secret",
+            extra={"api_version": "2025-01-01-preview"},
+        )
+    )
+
+    assert resolved.endpoint.url == (
+        "https://my-resource.openai.azure.com/openai/deployments/"
+        "deployment%20with%20space/chat/completions"
+    )
+    assert resolved.endpoint.query == {"api-version": "2025-01-01-preview"}
+    assert resolved.endpoint.resolve("/ignored").endswith(
+        "?api-version=2025-01-01-preview"
+    )
+
+
+def test_azure_openai_routes_responses_api_and_encodes_api_version_query():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="azure_openai",
+            model="responses-deployment",
+            base_url="https://my-resource.openai.azure.com",
+            api_key="azure-secret",
+            extra={"api": "openai-responses", "api_version": "preview&other=value"},
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_RESPONSES
+    assert resolved.endpoint.url.endswith(
+        "/openai/deployments/responses-deployment/responses"
+    )
+    assert resolved.endpoint.resolve("/ignored").endswith(
+        "?api-version=preview%26other%3Dvalue"
+    )
+
+
+def test_azure_openai_requires_an_api_key():
+    with pytest.raises(ValueError, match="API key is required for Azure OpenAI"):
+        ModelRuntime().resolve(
+            ModelRef(
+                provider="azure_openai",
+                model="gpt-4o-prod",
+                base_url="https://my-resource.openai.azure.com",
+            )
+        )
+
+
+def test_azure_openai_resolves_gpt5_deployment_reasoning_contract():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="azure_openai",
+            model="gpt-5.4-prod",
+            base_url="https://my-resource.openai.azure.com",
+            api_key="azure-secret",
+        )
+    )
+
+    assert resolved.cataloged
+    assert resolved.reasoning
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert not resolved.request_settings.supports_temperature
+    assert resolved.request_settings.supports_store
+    assert resolved.request_settings.prompt_cache_key
+    assert resolved.message_settings.supports_developer_role
+    assert resolved.response_settings.prompt_cache_accounting
+
+
 def test_runtime_infers_anthropic_compatibility_suffix_for_generic_proxy():
     resolved = ModelRuntime().resolve(
         ModelRef(
@@ -1817,10 +1910,8 @@ def test_runtime_url_detection_uses_longest_builtin_pattern_before_chat_fallback
     runtime = ModelRuntime()
     url = "https://api.openai.com.proxy.openai.azure.com/v1"
 
-    with pytest.raises(NotImplementedError) as caught:
+    with pytest.raises(ValueError, match="API key is required for Azure OpenAI"):
         runtime.resolve(ModelRef(model="deployment", base_url=url))
-
-    assert caught.value.provider == "azure_openai"
 
 
 def test_runtime_url_detection_breaks_equal_matches_by_go_provider_order_and_id():

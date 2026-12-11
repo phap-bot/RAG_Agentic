@@ -359,6 +359,26 @@ def test_create_weknora_cloud_vlm_uses_builtin_provider_url(monkeypatch):
     assert vlm._inner.base_url == "https://weknora.weixin.qq.com"
 
 
+def test_create_azure_openai_vlm_uses_resolved_deployment_endpoint():
+    vlm = create_vlm(
+        VLMConfig(
+            provider="azure_openai",
+            base_url="https://resource.openai.azure.com",
+            model_name="vision-deployment",
+            api_key="azure-secret",
+            extra={"api_version": "2025-01-01-preview"},
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    assert isinstance(vlm._inner, RemoteAPIVLM)
+    assert vlm._inner.chat.endpoint.url == (
+        "https://resource.openai.azure.com/openai/deployments/"
+        "vision-deployment/chat/completions"
+    )
+    assert vlm._inner.chat.endpoint.query == {"api-version": "2025-01-01-preview"}
+
+
 def test_vlm_concurrency_wrapper_passes_options_once():
     inner = FakeVLM()
     wrapped = ConcurrencyVLM(inner)
