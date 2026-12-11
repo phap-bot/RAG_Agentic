@@ -17,6 +17,7 @@ from rag_agentic.models.imageprep import prepare_embedding_image
 
 
 IMAGE_SOURCE_TYPE = 3
+TEXT_CHUNK_SOURCE_TYPE = 0
 CHUNK_STATUS_INDEXED = 2
 
 
@@ -45,6 +46,55 @@ class PrecomputedVectorIndex(Protocol):
         rows: list[dict[str, Any]],
         vectors: list[list[float]],
     ) -> None: ...
+
+
+class TextChunkIndex(Protocol):
+    def batch_index(
+        self, model: Any, rows: list[dict[str, Any]]
+    ) -> None: ...
+
+
+def index_image_chunks(
+    *,
+    chunks: Sequence[Mapping[str, Any]],
+    needs_embedding_model: bool,
+    repository: ImageChunkRepository,
+    embedding_model: Any | None,
+    text_index: TextChunkIndex | None,
+) -> None:
+    """Index OCR/caption chunks as normal text sources and persist their status.
+
+    KBs with no embedding-backed pipeline still mark stored multimodal chunks
+    as indexed, matching the Wiki-only KB path. Repository status failures are
+    best-effort; an indexing failure leaves every chunk in its stored state.
+    """
+    if needs_embedding_model:
+        if embedding_model is None or text_index is None:
+            return
+        rows = [
+            {
+                "content": chunk["content"],
+                "source_id": chunk["id"],
+                "source_type": TEXT_CHUNK_SOURCE_TYPE,
+                "chunk_id": chunk["id"],
+                "knowledge_id": chunk["knowledge_id"],
+                "knowledge_base_id": chunk["knowledge_base_id"],
+                "is_enabled": bool(chunk.get("is_enabled", False)),
+            }
+            for chunk in chunks
+        ]
+        try:
+            text_index.batch_index(embedding_model, rows)
+        except Exception:
+            return
+
+    for chunk in chunks:
+        try:
+            stored_chunk = dict(repository.get_chunk_by_id_only(chunk["id"]))
+            stored_chunk["status"] = CHUNK_STATUS_INDEXED
+            repository.update_chunk(stored_chunk)
+        except Exception:
+            continue
 
 
 def index_image_vector(
