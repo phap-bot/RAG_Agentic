@@ -1302,3 +1302,24 @@ def test_non_reasoning_openai_catalog_model_suppresses_thinking_controls():
     assert not resolved.reasoning
     assert resolved.thinking_settings.format == "none"
     assert resolved.thinking_levels.supported_levels() == []
+
+
+def test_runtime_url_detection_uses_longest_builtin_pattern_before_chat_fallback():
+    runtime = ModelRuntime()
+    url = "https://api.openai.com.proxy.openai.azure.com/v1"
+
+    with pytest.raises(NotImplementedError) as caught:
+        runtime.resolve(ModelRef(model="deployment", base_url=url))
+
+    assert caught.value.provider == "azure_openai"
+
+
+def test_runtime_url_detection_breaks_equal_matches_by_go_provider_order_and_id():
+    runtime = ModelRuntime()
+
+    assert (
+        runtime._detect_provider(
+            "https://api.deepseek.com.proxy.api.openai.com/v1"
+        )
+        == "deepseek"
+    )

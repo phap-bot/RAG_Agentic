@@ -164,34 +164,40 @@ _EMBEDDING_STRING_FIELDS = {
     "image_format",
     "image_prompt",
 }
-_EMBEDDING_PROVIDER_URL_PATTERNS = {
-    "azure_openai": ("openai.azure.com",),
-    "aliyun": ("dashscope.aliyuncs.com",),
-    "gemini": ("generativelanguage.googleapis.com",),
-    "jina": ("api.jina.ai",),
-    "deepseek": ("api.deepseek.com",),
-    "gpustack": ("gpustack",),
-    "litellm": ("litellm",),
-    "hunyuan": ("hunyuan.cloud.tencent.com",),
-    "lkeap": ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
-    "longcat": ("longcat.chat",),
-    "mimo": ("xiaomimimo.com",),
-    "minimax": ("minimax.cn", "minimax.io", "minimaxi.com"),
-    "modelscope": ("modelscope.cn",),
-    "nvidia": ("nvidia.com",),
-    "openrouter": ("openrouter.ai",),
-    "novita": ("api.novita.ai", "novita.ai"),
-    "moonshot": ("moonshot.ai", "moonshot.cn"),
-    "qianfan": ("qianfan.baidubce.com", "baidubce.com"),
-    "requesty": ("router.requesty.ai", "requesty.ai"),
-    "qiniu": ("qiniuapi.com", "qiniu", "qnaigc.com", "modelink.ai"),
-    "runcrate": ("api.runcrate.ai",),
-    "volcengine": ("volces.com", "volcengine"),
-    "siliconflow": ("siliconflow.cn",),
-    "zhipu": ("open.bigmodel.cn", "zhipu"),
-    "cohere": ("api.cohere.com",),
-    "pinecone": ("api.pinecone.io",),
-    "weknoracloud": ("weknora.weixin.qq.com",),
+_PROVIDER_URL_PATTERNS = {
+    # (UI order, URL substrings), mirrored from internal/models/providers.
+    "aliyun": (10, ("dashscope.aliyuncs.com",)),
+    "anthropic": (32, ("api.anthropic.com",)),
+    "azure_openai": (31, ("openai.azure.com",)),
+    "cohere": (57, ("api.cohere.com",)),
+    "deepseek": (30, ("api.deepseek.com",)),
+    "gemini": (33, ("generativelanguage.googleapis.com",)),
+    "gpustack": (60, ("gpustack",)),
+    "hunyuan": (13, ("hunyuan.cloud.tencent.com",)),
+    "jina": (50, ("api.jina.ai",)),
+    "litellm": (41, ("litellm",)),
+    "lkeap": (
+        23,
+        ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
+    ),
+    "longcat": (22, ("longcat.chat",)),
+    "mimo": (18, ("xiaomimimo.com",)),
+    "minimax": (16, ("minimax.cn", "minimax.io", "minimaxi.com")),
+    "modelscope": (19, ("modelscope.cn",)),
+    "moonshot": (17, ("moonshot.ai", "moonshot.cn")),
+    "novita": (52, ("api.novita.ai", "novita.ai")),
+    "nvidia": (51, ("nvidia.com",)),
+    "openai": (30, ("api.openai.com",)),
+    "openrouter": (40, ("openrouter.ai",)),
+    "pinecone": (56, ("api.pinecone.io",)),
+    "qianfan": (20, ("qianfan.baidubce.com", "baidubce.com")),
+    "qiniu": (21, ("qiniuapi.com", "qiniu", "qnaigc.com", "modelink.ai")),
+    "requesty": (42, ("router.requesty.ai", "requesty.ai")),
+    "runcrate": (53, ("api.runcrate.ai",)),
+    "siliconflow": (14, ("siliconflow.cn",)),
+    "volcengine": (12, ("volces.com", "volcengine")),
+    "weknoracloud": (1, ("weknora.weixin.qq.com",)),
+    "zhipu": (11, ("open.bigmodel.cn", "zhipu")),
 }
 _RERANK_COMPAT_FIELDS = {
     "path": ("path", str),
@@ -1315,78 +1321,19 @@ class ModelRuntime:
 
     def _detect_provider(self, base_url: str) -> str:
         lowered = base_url.lower()
-        if "api.anthropic.com" in lowered:
-            return "anthropic"
-        if "dashscope.aliyuncs.com" in lowered:
-            return "aliyun"
-        if "hunyuan.cloud.tencent.com" in lowered:
-            return "hunyuan"
-        if "moonshot.ai" in lowered or "moonshot.cn" in lowered:
-            return "moonshot"
-        if any(
-            marker in lowered
-            for marker in (
-                "lkeap.cloud.tencent.com",
-                "api.lkeap",
-                "lkeap.tencentcloudapi.com",
-            )
-        ):
-            return "lkeap"
-        if "longcat.chat" in lowered:
-            return "longcat"
-        if any(host in lowered for host in ("minimax.cn", "minimax.io", "minimaxi.com")):
-            return "minimax"
-        if "nvidia.com" in lowered:
-            return "nvidia"
-        if any(host in lowered for host in ("qiniuapi.com", "qnaigc.com", "modelink.ai")):
-            return "qiniu"
-        if "qiniu" in lowered:
-            return "qiniu"
-        if "open.bigmodel.cn" in lowered or "zhipu" in lowered:
-            return "zhipu"
-        if "modelscope.cn" in lowered:
-            return "modelscope"
-        if "siliconflow.cn" in lowered:
-            return "siliconflow"
-        if "qianfan.baidubce.com" in lowered or "baidubce.com" in lowered:
-            return "qianfan"
-        if "api.deepseek.com" in lowered:
-            return "deepseek"
-        if "api.openai.com" in lowered:
-            return "openai"
-        if "generativelanguage.googleapis.com" in lowered:
-            return "gemini"
-        return "generic"
+        matches = [
+            (-len(pattern), order, provider)
+            for provider, (order, patterns) in _PROVIDER_URL_PATTERNS.items()
+            for pattern in patterns
+            if pattern and pattern in lowered
+        ]
+        return min(matches)[2] if matches else "generic"
 
     def _detect_provider_from_patterns(self, base_url: str) -> str:
-        detected = self._detect_provider(base_url)
-        if detected != "generic":
-            return detected
-        lowered = base_url.lower()
-        matches = [
-            (pattern, provider)
-            for provider, patterns in _EMBEDDING_PROVIDER_URL_PATTERNS.items()
-            for pattern in patterns
-            if pattern in lowered
-        ]
-        if not matches:
-            return "generic"
-        return max(matches, key=lambda item: len(item[0]))[1]
+        return self._detect_provider(base_url)
 
     def _detect_embedding_provider(self, base_url: str) -> str:
-        detected = self._detect_provider(base_url)
-        if detected != "generic" or not base_url:
-            return detected
-        lowered = base_url.lower()
-        matches = [
-            (pattern, provider)
-            for provider, patterns in _EMBEDDING_PROVIDER_URL_PATTERNS.items()
-            for pattern in patterns
-            if pattern in lowered
-        ]
-        if matches:
-            return max(matches, key=lambda item: len(item[0]))[1]
-        return "generic"
+        return self._detect_provider(base_url)
 
     def _find_model(self, provider: str, model: str) -> dict[str, Any] | None:
         needle = model.strip().casefold()
