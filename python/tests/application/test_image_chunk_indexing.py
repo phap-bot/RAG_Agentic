@@ -53,7 +53,7 @@ def test_indexes_ocr_and_caption_as_text_sources_then_marks_database_rows_indexe
     repository = Repository(chunks)
     engine, model = TextIndex(), object()
 
-    index_image_chunks(
+    image_index_eligible = index_image_chunks(
         chunks=chunks,
         needs_embedding_model=True,
         repository=repository,
@@ -62,6 +62,7 @@ def test_indexes_ocr_and_caption_as_text_sources_then_marks_database_rows_indexe
     )
 
     assert engine.model is model
+    assert image_index_eligible is True
     assert engine.rows == [
         {
             "content": "Invoice 12", "source_id": "ocr", "source_type": 0,
@@ -82,7 +83,7 @@ def test_skips_embedding_pipeline_but_marks_chunks_indexed_for_wiki_only_kb():
     repository = Repository(chunks)
     engine = TextIndex()
 
-    index_image_chunks(
+    image_index_eligible = index_image_chunks(
         chunks=chunks,
         needs_embedding_model=False,
         repository=repository,
@@ -91,6 +92,7 @@ def test_skips_embedding_pipeline_but_marks_chunks_indexed_for_wiki_only_kb():
     )
 
     assert not engine.rows
+    assert image_index_eligible is False
     assert [repository.chunks[chunk_id]["status"] for chunk_id in ("ocr", "caption")] == [2, 2]
 
 
@@ -99,7 +101,7 @@ def test_does_not_mark_chunks_indexed_when_text_indexing_fails():
     repository = Repository(chunks)
     engine = TextIndex(ConnectionError("embedding/index failed"))
 
-    index_image_chunks(
+    image_index_eligible = index_image_chunks(
         chunks=chunks,
         needs_embedding_model=True,
         repository=repository,
@@ -108,6 +110,7 @@ def test_does_not_mark_chunks_indexed_when_text_indexing_fails():
     )
 
     assert [repository.chunks[chunk_id]["status"] for chunk_id in ("ocr", "caption")] == [1, 1]
+    assert image_index_eligible is False
 
 
 def test_status_read_and_update_failures_do_not_undo_successful_indexing():

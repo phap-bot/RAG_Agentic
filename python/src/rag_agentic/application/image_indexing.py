@@ -61,7 +61,7 @@ def index_image_chunks(
     repository: ImageChunkRepository,
     embedding_model: Any | None,
     text_index: TextChunkIndex | None,
-) -> None:
+) -> bool:
     """Index OCR/caption chunks as normal text sources and persist their status.
 
     KBs with no embedding-backed pipeline still mark stored multimodal chunks
@@ -70,7 +70,7 @@ def index_image_chunks(
     """
     if needs_embedding_model:
         if embedding_model is None or text_index is None:
-            return
+            return False
         rows = [
             {
                 "content": chunk["content"],
@@ -86,7 +86,7 @@ def index_image_chunks(
         try:
             text_index.batch_index(embedding_model, rows)
         except Exception:
-            return
+            return False
 
     for chunk in chunks:
         try:
@@ -95,6 +95,7 @@ def index_image_chunks(
             repository.update_chunk(stored_chunk)
         except Exception:
             continue
+    return needs_embedding_model
 
 
 def index_image_vector(
