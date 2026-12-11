@@ -146,6 +146,115 @@ def smart_ocr_pipeline_spec() -> dict[str, Any]:
     }
 
 
+def default_image_pipeline_spec() -> dict[str, Any]:
+    """Return the manual pipeline settings and validation rule from Go."""
+    return {
+        "id": DEFAULT_IMAGE_PIPELINE_ID,
+        "name": "Manual: pick the parsing actions",
+        "description": "The user switches the parsing actions on or off to fit the task.",
+        "fields": [
+            {
+                "key": "caption_enabled",
+                "type": "bool",
+                "label": "Enable caption",
+                "description": (
+                    "Ask the model for a one-line description of every image and store it as the caption."
+                ),
+                "default": True,
+                "options": [],
+                "decides_action": True,
+            },
+            {
+                "key": "ocr_enabled",
+                "type": "bool",
+                "label": "Enable OCR",
+                "description": "Extract the text that appears in the image.",
+                "default": True,
+                "options": [],
+                "decides_action": True,
+            },
+            {
+                "key": "caption.thinking_enabled",
+                "type": "bool",
+                "label": "Caption with thinking",
+                "description": (
+                    "Let the model think before writing the caption. Rarely needed: it costs latency, "
+                    "and on some models long reasoning truncates the caption. Enable only when necessary."
+                ),
+                "default": False,
+                "options": [],
+                "group": "advanced",
+                "decides_action": False,
+            },
+            {
+                "key": "ocr.thinking_enabled",
+                "type": "bool",
+                "label": "OCR with thinking",
+                "description": (
+                    "Let the model think before transcribing. Rarely needed: it costs latency, and on some "
+                    "models long reasoning truncates the text. Enable only when necessary."
+                ),
+                "default": False,
+                "options": [],
+                "group": "advanced",
+                "decides_action": False,
+            },
+            {
+                "key": "note_actions",
+                "type": "note",
+                "label": "The two actions are independent",
+                "description": (
+                    "Switch them separately: with OCR off the image is still described, and with caption "
+                    "off its text is still read. Only switching both off leaves an image untouched, "
+                    "which is why the panel refuses that combination."
+                ),
+                "default": None,
+                "options": [],
+                "group": "note",
+                "decides_action": False,
+            },
+        ],
+        "rules": [{
+            "at_least_one": ["caption_enabled", "ocr_enabled"],
+            "message_key": "imagePipeline.errors.noActionEnabled",
+        }],
+    }
+
+
+def list_image_pipelines() -> list[dict[str, Any]]:
+    """List pipeline settings in stable ID order, matching the Go registry."""
+    specs = [default_image_pipeline_spec(), smart_ocr_pipeline_spec()]
+    return sorted(specs, key=lambda spec: spec["id"])
+
+
+def resolve_image_pipeline_id(pipeline_id: str | None, attrs_enabled: bool = False) -> str:
+    """Resolve current and legacy IDs; unknown values use the legacy flag fallback."""
+    pipeline_id = (pipeline_id or "").strip()
+    aliases = {"caption_ocr": DEFAULT_IMAGE_PIPELINE_ID, "ob_cap_ocr": SMART_OCR_PIPELINE_ID}
+    normalized = aliases.get(pipeline_id, pipeline_id)
+    if normalized in {DEFAULT_IMAGE_PIPELINE_ID, SMART_OCR_PIPELINE_ID}:
+        return normalized
+    return SMART_OCR_PIPELINE_ID if attrs_enabled else DEFAULT_IMAGE_PIPELINE_ID
+
+
+def broken_image_pipeline_rules(
+    pipeline_id: str | None, params: Mapping[str, Any] | None
+) -> list[dict[str, str]]:
+    """Return every broken setting rule using the same defaults as execution."""
+    resolved_id = resolve_image_pipeline_id(pipeline_id)
+    if resolved_id != DEFAULT_IMAGE_PIPELINE_ID:
+        return []
+    values = params or {}
+    caption = _bool_pipeline_param(values, "caption_enabled", True)
+    ocr = _bool_pipeline_param(values, "ocr_enabled", True)
+    if caption or ocr:
+        return []
+    return [{
+        "message_key": "imagePipeline.errors.noActionEnabled",
+        "field": "caption_enabled",
+    }]
+
+
 def run_smart_ocr_pipeline(
     model: ImageVLM,
     image_bytes: bytes,
@@ -460,7 +569,13 @@ def _param(params: Mapping[str, Any], key: str, default: Any) -> Any:
 
 
 def _bool_pipeline_param(params: Mapping[str, Any], key: str, default: bool) -> bool:
-    value = params.get(f"{DEFAULT_IMAGE_PIPELINE_ID}.{key}")
+    return _bool_pipeline_value(params, DEFAULT_IMAGE_PIPELINE_ID, key, default)
+
+
+def _bool_pipeline_value(
+    params: Mapping[str, Any], pipeline_id: str, key: str, default: bool
+) -> bool:
+    value = params.get(f"{pipeline_id}.{key}")
     if isinstance(value, bool):
         return value
     if isinstance(value, str):

@@ -1,8 +1,68 @@
 from rag_agentic.application.image_pipeline import (
+    broken_image_pipeline_rules,
+    list_image_pipelines,
+    resolve_image_pipeline_id,
     run_default_image_pipeline,
     run_smart_ocr_pipeline,
     smart_ocr_pipeline_spec,
 )
+
+
+def test_pipeline_registry_lists_default_and_smartocr_with_manual_rule():
+    specs = list_image_pipelines()
+
+    assert [spec["id"] for spec in specs] == ["default", "smartocr"]
+    default = specs[0]
+    assert default["name"] == "Manual: pick the parsing actions"
+    assert [field["key"] for field in default["fields"]] == [
+        "caption_enabled",
+        "ocr_enabled",
+        "caption.thinking_enabled",
+        "ocr.thinking_enabled",
+        "note_actions",
+    ]
+    assert default["rules"] == [{
+        "at_least_one": ["caption_enabled", "ocr_enabled"],
+        "message_key": "imagePipeline.errors.noActionEnabled",
+    }]
+    assert "rules" not in specs[1]
+
+
+def test_pipeline_selector_preserves_legacy_ids_and_falls_back_for_unknown_ids():
+    assert resolve_image_pipeline_id(" smartocr ") == "smartocr"
+    assert resolve_image_pipeline_id("caption_ocr") == "default"
+    assert resolve_image_pipeline_id("ob_cap_ocr") == "smartocr"
+    assert resolve_image_pipeline_id("removed", attrs_enabled=True) == "smartocr"
+    assert resolve_image_pipeline_id("removed") == "default"
+    assert resolve_image_pipeline_id("", attrs_enabled=True) == "smartocr"
+
+
+def test_pipeline_rules_use_runtime_defaults_scoped_values_and_go_bool_coercion():
+    assert broken_image_pipeline_rules("", {}) == []
+    assert broken_image_pipeline_rules("default", {
+        "default.caption_enabled": False,
+        "default.ocr_enabled": False,
+    }) == [{
+        "message_key": "imagePipeline.errors.noActionEnabled",
+        "field": "caption_enabled",
+    }]
+    assert broken_image_pipeline_rules("caption_ocr", {
+        "default.caption_enabled": "false",
+        "default.ocr_enabled": "1",
+    }) == []
+    assert broken_image_pipeline_rules("default", {
+        "smartocr.caption_enabled": False,
+        "caption_enabled": False,
+        "default.caption_enabled": None,
+        "default.ocr_enabled": False,
+    }) == []
+    assert broken_image_pipeline_rules("future_pipeline", {
+        "default.caption_enabled": False,
+        "default.ocr_enabled": False,
+    }) == [{
+        "message_key": "imagePipeline.errors.noActionEnabled",
+        "field": "caption_enabled",
+    }]
 
 
 class FakeVLM:
