@@ -294,6 +294,71 @@ def test_weknora_cloud_vlm_signs_exact_json_and_parses_result(monkeypatch):
     assert captured["kwargs"]["timeout"] == 180
 
 
+def test_create_weknora_cloud_vlm_uses_deployment_vllm_url_when_row_url_is_empty(monkeypatch):
+    monkeypatch.setattr("rag_agentic.models.vlm_runtime.validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.reload_overlay({
+        "providers": {
+            "weknoracloud": {
+                "base_urls": {"VLLM": "https://cloud-deployment.example"},
+            }
+        }
+    })
+
+    vlm = create_vlm(
+        VLMConfig(
+            provider="weknoracloud",
+            model_name="vision",
+            app_id="app",
+            app_secret="secret",
+        ),
+        runtime=runtime,
+    )
+
+    assert vlm._inner.base_url == "https://cloud-deployment.example"
+
+
+def test_create_weknora_cloud_vlm_row_url_overrides_deployment_vllm_url(monkeypatch):
+    monkeypatch.setattr("rag_agentic.models.vlm_runtime.validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.reload_overlay({
+        "providers": {
+            "weknoracloud": {
+                "base_urls": {"VLLM": "https://cloud-deployment.example"},
+            }
+        }
+    })
+
+    vlm = create_vlm(
+        VLMConfig(
+            provider="weknoracloud",
+            base_url="https://model-row.example",
+            model_name="vision",
+            app_id="app",
+            app_secret="secret",
+        ),
+        runtime=runtime,
+    )
+
+    assert vlm._inner.base_url == "https://model-row.example"
+
+
+def test_create_weknora_cloud_vlm_uses_builtin_provider_url(monkeypatch):
+    monkeypatch.setattr("rag_agentic.models.vlm_runtime.validate_url_for_ssrf", lambda _url: None)
+
+    vlm = create_vlm(
+        VLMConfig(
+            provider="weknora-cloud",
+            model_name="vision",
+            app_id="app",
+            app_secret="secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    assert vlm._inner.base_url == "https://weknora.weixin.qq.com"
+
+
 def test_vlm_concurrency_wrapper_passes_options_once():
     inner = FakeVLM()
     wrapped = ConcurrencyVLM(inner)

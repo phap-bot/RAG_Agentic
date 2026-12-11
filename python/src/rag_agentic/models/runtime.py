@@ -78,6 +78,7 @@ MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
 GPUSTACK_BASE_URL = "http://your_gpustack_server_url/v1"
 LITELLM_BASE_URL = "http://your_litellm_proxy/v1"
 LKEAP_BASE_URL = "https://api.lkeap.cloud.tencent.com/v1"
+WEKNORA_CLOUD_BASE_URL = "https://weknora.weixin.qq.com"
 VOLCENGINE_EMBEDDING_BASE_URL = (
     "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal"
 )
@@ -143,6 +144,7 @@ _CHAT_DEFAULT_BASE_URLS = {
     "zhipu": ZHIPU_BASE_URL,
     "modelscope": MODELSCOPE_BASE_URL,
     "siliconflow": SILICONFLOW_BASE_URL,
+    "weknoracloud": WEKNORA_CLOUD_BASE_URL,
 }
 _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
@@ -726,6 +728,10 @@ class ModelRuntime:
         if model_type == "ASR":
             return _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
         return _CHAT_DEFAULT_BASE_URLS.get(provider, "")
+
+    def default_base_url(self, provider: str, model_type: str) -> str:
+        """Resolve the overlay-aware provider URL for a model capability."""
+        return self._default_provider_url(provider.strip().lower(), model_type)
 
     def _endpoint_connection(
         self,

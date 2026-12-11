@@ -14,7 +14,7 @@ import os
 import secrets
 import string
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from threading import Event
 from typing import Mapping
@@ -450,7 +450,15 @@ def create_vlm(config: VLMConfig, *, runtime: ModelRuntime | None = None,
         vlm = OllamaVLM(config, service)
     elif (config.provider.strip().lower() in {"weknoracloud", "weknora-cloud"}
           or "weknora.weixin.qq.com" in config.base_url.lower()):
-        vlm = WeKnoraCloudVLM(config, timeout_seconds=vlm_http_timeout())
+        runtime = runtime or ModelRuntime()
+        cloud_config = replace(
+            config,
+            base_url=(
+                config.base_url
+                or runtime.default_base_url("weknoracloud", "VLLM")
+            ),
+        )
+        vlm = WeKnoraCloudVLM(cloud_config, timeout_seconds=vlm_http_timeout())
     else:
         runtime = runtime or ModelRuntime()
         resolved = runtime.resolve(ModelRef(
