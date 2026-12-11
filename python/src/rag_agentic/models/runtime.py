@@ -9,6 +9,7 @@ original attribution and terms are retained in the repository LICENSE.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -437,6 +438,14 @@ class ResolvedTranscriptionModel:
     settings: TranscriptionsSettings
 
 
+@dataclass(frozen=True)
+class ModelRuntimeSnapshot:
+    """Owned current and built-in catalog generations for rollback."""
+
+    current: dict[str, list[dict[str, Any]]]
+    baseline: dict[str, list[dict[str, Any]]]
+
+
 class ModelRuntime:
     """Per-runtime catalog view for protocol and connection resolution."""
 
@@ -448,7 +457,170 @@ class ModelRuntime:
             raise ValueError(f"load model catalog {path}: {exc}") from exc
         if data.get("version") != 1 or not isinstance(data.get("providers"), dict):
             raise ValueError(f"unsupported generated model catalog format: {path}")
-        self._providers: dict[str, list[dict[str, Any]]] = data["providers"]
+        self._baseline: dict[str, list[dict[str, Any]]] = copy.deepcopy(
+            data["providers"]
+        )
+        self._providers: dict[str, list[dict[str, Any]]] = copy.deepcopy(
+            self._baseline
+        )
+
+    def snapshot_current(self) -> ModelRuntimeSnapshot:
+        """Capture independent current and built-in catalog generations."""
+        return ModelRuntimeSnapshot(
+            current=copy.deepcopy(self._providers),
+            baseline=copy.deepcopy(self._baseline),
+        )
+
+    def restore_snapshot(self, snapshot: ModelRuntimeSnapshot) -> None:
+        """Restore an owned copy of a previously captured runtime state."""
+        if not isinstance(snapshot, ModelRuntimeSnapshot):
+            raise TypeError("snapshot must be a ModelRuntimeSnapshot")
+        self._providers = copy.deepcopy(snapshot.current)
+        self._baseline = copy.deepcopy(snapshot.baseline)
+
+    def apply_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
+        """Atomically replace the current catalog using a Go-compatible model overlay.
+
+        Provider definition fields are still owned by the Go compatibility
+        runtime. This Python catalog unit ports model upserts and overrides,
+        including fresh-baseline reload and transactional publication.
+        """
+        overlay = self._decode_overlay(data)
+        candidate = copy.deepcopy(self._baseline)
+        for raw_provider_id, provider_overlay in overlay["providers"].items():
+            provider_id = str(raw_provider_id).strip().lower()
+            if not provider_id:
+                raise ValueError("provider id is empty")
+            if not isinstance(provider_overlay, dict):
+                raise ValueError(f"provider {provider_id}: expected an object")
+            unknown = set(provider_overlay) - {"models", "model_overrides"}
+            if unknown:
+                raise ValueError(
+                    f"provider {provider_id}: unsupported provider fields: "
+                    f"{', '.join(sorted(unknown))}"
+                )
+            entries = candidate.setdefault(provider_id, [])
+            models = provider_overlay.get("models", [])
+            if not isinstance(models, list):
+                raise ValueError(f"provider {provider_id}: models must be an array")
+            for raw_model in models:
+                self._upsert_overlay_model(entries, raw_model)
+            overrides = provider_overlay.get("model_overrides", {})
+            if not isinstance(overrides, dict):
+                raise ValueError(
+                    f"provider {provider_id}: model_overrides must be an object"
+                )
+            for model_id, patch in overrides.items():
+                self._patch_overlay_model(entries, str(model_id), patch)
+        self._providers = candidate
+
+    def reload_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
+        """Validate and publish a replacement overlay from the built-in baseline."""
+        self.apply_overlay(data)
+
+    @staticmethod
+    def _decode_overlay(data: str | bytes | Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            overlay = json.loads(data) if isinstance(data, (str, bytes)) else data
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"parse models overlay: {exc}") from exc
+        if not isinstance(overlay, dict):
+            raise ValueError("parse models overlay: expected an object")
+        unknown = set(overlay) - {"providers"}
+        if unknown:
+            raise ValueError(
+                f"parse models overlay: unknown fields: {', '.join(sorted(unknown))}"
+            )
+        providers = overlay.get("providers", {})
+        if not isinstance(providers, dict):
+            raise ValueError("parse models overlay: providers must be an object")
+        return {"providers": providers}
+
+    @classmethod
+    def _upsert_overlay_model(
+        cls, entries: list[dict[str, Any]], raw_model: Any
+    ) -> None:
+        allowed = {
+            "id", "name", "type", "api", "aliases", "match", "reasoning",
+            "input", "context_window", "max_output_tokens", "cost",
+            "thinking_levels", "compat", "alternate_compat", "dimension",
+            "deprecated", "source",
+        }
+        if not isinstance(raw_model, dict):
+            raise ValueError("model entry must be an object")
+        unknown = set(raw_model) - allowed
+        if unknown:
+            raise ValueError(f"model entry: unknown fields: {', '.join(sorted(unknown))}")
+        model_id = raw_model.get("id")
+        if not isinstance(model_id, str) or not model_id:
+            raise ValueError("model without id")
+        model_type = raw_model.get("type", "")
+        matches = [
+            item for item in entries
+            if str(item.get("id", "")).casefold() == model_id.casefold()
+        ]
+        if not model_type and len(matches) > 1:
+            raise ValueError(f"model {model_id} matches multiple types; specify type")
+        for index, entry in enumerate(entries):
+            if str(entry.get("id", "")).casefold() != model_id.casefold():
+                continue
+            if model_type and str(entry.get("type", "KnowledgeQA")).casefold() != str(model_type).casefold():
+                continue
+            merged = copy.deepcopy(entry)
+            merged.update(copy.deepcopy(raw_model))
+            entries[index] = merged
+            return
+        entries.append(copy.deepcopy(raw_model))
+
+    @classmethod
+    def _patch_overlay_model(
+        cls, entries: list[dict[str, Any]], model_id: str, patch: Any
+    ) -> None:
+        if not isinstance(patch, dict):
+            raise ValueError(f"model_overrides {model_id}: expected an object")
+        allowed = {
+            "name", "api", "reasoning", "input", "context_window",
+            "max_output_tokens", "cost", "thinking_levels", "compat",
+            "aliases", "deprecated",
+        }
+        unknown = set(patch) - allowed
+        if unknown:
+            raise ValueError(
+                f"model_overrides {model_id}: unknown fields: {', '.join(sorted(unknown))}"
+            )
+        matches = [
+            (index, entry) for index, entry in enumerate(entries)
+            if str(entry.get("id", "")).casefold() == model_id.casefold()
+        ]
+        if len(matches) > 1:
+            raise ValueError(
+                f"model_overrides {model_id} matches multiple types; "
+                "use models with an explicit type"
+            )
+        if matches:
+            index, existing = matches[0]
+            updated = copy.deepcopy(existing)
+        else:
+            index, updated = len(entries), {"id": model_id}
+        for key, value in patch.items():
+            if key in {"name", "api"} and not value:
+                continue
+            if key in {"input", "thinking_levels", "aliases"} and not value:
+                continue
+            if key in {"context_window", "max_output_tokens"} and value <= 0:
+                continue
+            if key == "compat" and isinstance(value, dict):
+                updated[key] = {**updated.get(key, {}), **copy.deepcopy(value)}
+            elif key == "thinking_levels" and isinstance(value, dict):
+                updated[key] = {**updated.get(key, {}), **copy.deepcopy(value)}
+            elif key == "aliases" and isinstance(value, list):
+                updated[key] = [*updated.get(key, []), *copy.deepcopy(value)]
+            else:
+                updated[key] = copy.deepcopy(value)
+        if index == len(entries):
+            entries.append(updated)
+        else:
+            entries[index] = updated
 
     def resolve(self, ref: ModelRef) -> ResolvedChatModel:
         requested_provider = ref.provider.strip().lower()

@@ -22,7 +22,6 @@ def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
             extra={"remote_model_name": "embedding-alias"},
         )
     )
-
     assert resolved.provider == "openai"
     assert resolved.protocol == EmbeddingAPI.OPENAI
     assert resolved.cataloged
@@ -1213,10 +1212,75 @@ def test_runtime_applies_openai_responses_row_compat_overlay():
             },
         )
     )
-
     assert resolved.protocol == API.OPENAI_RESPONSES
     assert not resolved.responses_settings.supports_reasoning_summary
     assert resolved.responses_settings.extra_body["service_tier"] == "priority"
+
+
+def test_runtime_overlay_patches_catalog_entries_and_reloads_from_baseline(tmp_path):
+    import json
+
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "generic": [
+                        {
+                            "id": "custom-chat",
+                            "reasoning": True,
+                            "input": ["text", "image"],
+                            "context_window": 32768,
+                            "compat": {"supports_temperature": False},
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime = ModelRuntime(catalog)
+    snapshot = runtime.snapshot_current()
+
+    runtime.apply_overlay(
+        json.dumps(
+            {
+                "providers": {
+                    "generic": {
+                        "models": [
+                            {"id": "custom-chat", "max_output_tokens": 4096},
+                            {"id": "custom-new", "context_window": 1024},
+                        ],
+                        "model_overrides": {"custom-chat": {"reasoning": False}},
+                    }
+                }
+            }
+        )
+    )
+    assert runtime._find_model("generic", "custom-chat")["reasoning"] is False
+    updated = runtime._find_model("generic", "custom-chat")
+    assert updated["input"] == ["text", "image"]
+    assert updated["context_window"] == 32768
+    assert updated["max_output_tokens"] == 4096
+    assert updated["compat"] == {"supports_temperature": False}
+    assert runtime._find_model("generic", "custom-new")["context_window"] == 1024
+
+    runtime.reload_overlay('{"providers":{"generic":{"models":[]}}}')
+    assert runtime._find_model("generic", "custom-new") is None
+    runtime.restore_snapshot(snapshot)
+    assert runtime._find_model("generic", "custom-new") is None
+    assert runtime._find_model("generic", "custom-chat")["reasoning"] is True
+
+
+def test_runtime_overlay_validation_is_transactional():
+    runtime = ModelRuntime()
+    before = runtime.snapshot_current()
+    with pytest.raises(ValueError, match="unknown"):
+        runtime.reload_overlay(
+            '{"providers":{"generic":{"models":[{"id":"x","bogus":1}]}}}'
+        )
+    assert runtime._providers == before.current
 
 
 def test_openai_client_uses_resolved_model_thinking_level_mapping():
