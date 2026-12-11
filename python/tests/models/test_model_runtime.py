@@ -42,6 +42,38 @@ def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
     assert headers["Authorization"] == "Bearer secret"
 
 
+def test_openrouter_embedding_uses_provider_url_and_compatibility_defaults():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="openrouter",
+            model="openai/text-embedding-3-small",
+            api_key="openrouter-secret",
+        )
+    )
+
+    assert resolved.provider == "openrouter"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://openrouter.ai/api/v1"
+    assert resolved.endpoint.resolve("/embeddings") == (
+        "https://openrouter.ai/api/v1/embeddings"
+    )
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.max_batch_size == 0
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer openrouter-secret"
+
+    detected = ModelRuntime().resolve_embedding(
+        ModelRef(
+            model="openai/text-embedding-3-small",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="openrouter-secret",
+        )
+    )
+    assert detected.provider == "openrouter"
+
+
 def test_azure_openai_embedding_uses_v1_endpoint_and_provider_defaults():
     resolved = ModelRuntime().resolve_embedding(
         ModelRef(

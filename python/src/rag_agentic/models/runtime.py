@@ -151,6 +151,7 @@ _CHAT_DEFAULT_BASE_URLS = {
 _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
     "azure_openai": AZURE_OPENAI_BASE_URL,
+    "openrouter": OPENROUTER_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1227,6 +1228,7 @@ class ModelRuntime:
             not in (
                 "openai",
                 "azure_openai",
+                "openrouter",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1243,6 +1245,7 @@ class ModelRuntime:
             in (
                 "openai",
                 "azure_openai",
+                "openrouter",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1261,6 +1264,8 @@ class ModelRuntime:
                 base_url = OPENAI_BASE_URL
             elif provider == "azure_openai":
                 base_url = AZURE_OPENAI_BASE_URL
+            elif provider == "openrouter":
+                base_url = OPENROUTER_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1290,7 +1295,9 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider in ("openai", "azure_openai", "aliyun", "volcengine", "siliconflow"):
+        if provider in (
+            "openai", "azure_openai", "openrouter", "aliyun", "volcengine", "siliconflow"
+        ):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
             if provider == "openai":

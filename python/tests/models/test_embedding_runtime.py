@@ -144,6 +144,36 @@ def test_remote_azure_embedding_builds_legacy_request_with_api_key(monkeypatch):
     )
 
 
+def test_remote_openrouter_embedding_builds_compatible_request(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="openrouter",
+            model_name="openai/text-embedding-3-small",
+            api_key="openrouter-secret",
+            dimensions=256,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body(["hello"], "document")
+    )
+
+    assert request.url == "https://openrouter.ai/api/v1/embeddings"
+    assert request.headers["Authorization"] == "Bearer openrouter-secret"
+    assert request.body == (
+        b'{"model":"openai/text-embedding-3-small","input":["hello"],'
+        b'"encoding_format":"float","dimensions":256}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):
