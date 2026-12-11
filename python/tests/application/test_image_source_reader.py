@@ -2,7 +2,10 @@ from io import BytesIO
 
 import pytest
 
-from rag_agentic.application.image_source_reader import read_image_bytes
+from rag_agentic.application.image_source_reader import (
+    read_image_bytes,
+    resolve_image_file_service,
+)
 
 
 class FileService:
@@ -52,6 +55,32 @@ class HTTPClient:
         if self.error:
             raise self.error
         return self.response
+
+
+class TenantRepository:
+    def __init__(self, tenant=None, error=None):
+        self.tenant = tenant
+        self.error = error
+        self.tenant_ids = []
+
+    def get_tenant_by_id(self, tenant_id):
+        self.tenant_ids.append(tenant_id)
+        if self.error:
+            raise self.error
+        return self.tenant
+
+
+class StorageResolver:
+    def __init__(self, file_service=None, error=None):
+        self.file_service = file_service
+        self.error = error
+        self.calls = []
+
+    def resolve_file_service(self, tenant, backend_id, provider, local_base_dir):
+        self.calls.append((tenant, backend_id, provider, local_base_dir))
+        if self.error:
+            raise self.error
+        return self.file_service
 
 
 def test_provider_and_resource_references_are_read_only_through_file_service():
@@ -165,3 +194,113 @@ def test_null_json_fields_match_zero_value_strings_in_go_payloads():
 
     assert result == b"remote"
     assert client.requests[0][1] == ""
+
+
+def test_storage_backend_url_resolves_its_explicit_backend_before_kb_defaults():
+    tenant, selected = {"id": 7}, FileService()
+    tenant_repo = TenantRepository(tenant)
+    resolver = StorageResolver(selected)
+
+    result = resolve_image_file_service(
+        "storage://backend-4/minio://bucket/key.png",
+        tenant_id=7,
+        tenant_repository=tenant_repo,
+        storage_resolver=resolver,
+        default_file_service=FileService(b"fallback"),
+        knowledge_base_loader=lambda: pytest.fail("explicit provider makes KB lookup unnecessary"),
+        local_base_dir="  C:/storage  ",
+    )
+
+    assert result is selected
+    assert tenant_repo.tenant_ids == [7]
+    assert resolver.calls == [(tenant, "backend-4", "minio", "C:/storage")]
+
+
+def test_image_reader_uses_the_selected_storage_service_for_provider_urls():
+    selected = FileService(b"backend object")
+    resolver = StorageResolver(selected)
+
+    result = read_image_bytes(
+        {"image_url": "local://tenant/images/image.png"},
+        file_service=None,
+        tenant_id=7,
+        tenant_repository=TenantRepository({"id": 7}),
+        storage_resolver=resolver,
+        default_file_service=FileService(b"fallback"),
+    )
+
+    assert result == b"backend object"
+    assert selected.references == ["local://tenant/images/image.png"]
+
+
+def test_resource_catalog_binding_overrides_kb_storage_and_resolution_errors_fall_back():
+    tenant, selected = {"id": 7}, FileService()
+
+    class ResourceCatalog:
+        def resolve(self, reference):
+            assert reference == "resource://Abcdefghijklmnopqrstuv"
+            return {"storage_backend_id": "resource-backend", "provider": " COS "}
+
+    resolver = StorageResolver(selected)
+
+    def knowledge_base_loader():
+        pytest.fail("resource binding already has provider")
+
+    result = resolve_image_file_service(
+        "resource://Abcdefghijklmnopqrstuv",
+        tenant_id=7,
+        tenant_repository=TenantRepository(tenant),
+        storage_resolver=resolver,
+        default_file_service=FileService(b"fallback"),
+        resource_catalog=ResourceCatalog(),
+        knowledge_base_loader=knowledge_base_loader,
+    )
+    assert result is selected
+    assert resolver.calls == [(tenant, "resource-backend", "cos", "")]
+
+    resolver = StorageResolver(error=OSError("backend unavailable"))
+    fallback = FileService()
+    assert resolve_image_file_service(
+        "local://tenant/file.png",
+        tenant_id=7,
+        tenant_repository=TenantRepository(tenant),
+        storage_resolver=resolver,
+        default_file_service=fallback,
+    ) is fallback
+
+
+def test_kb_defaults_are_used_only_when_url_does_not_name_a_provider():
+    tenant = {"id": 7}
+    resolver = StorageResolver(FileService())
+    kb = {
+        "storage_backend_id": "kb-backend",
+        "storage_provider_config": {"provider": " COS "},
+    }
+    resolve_image_file_service(
+        "resource://Abcdefghijklmnopqrstuv",
+        tenant_id=7,
+        tenant_repository=TenantRepository(tenant),
+        storage_resolver=resolver,
+        default_file_service=FileService(),
+        knowledge_base_loader=lambda: kb,
+    )
+    assert resolver.calls == [(tenant, "kb-backend", "cos", "")]
+
+
+def test_missing_tenant_or_resolver_uses_default_file_service():
+    fallback = FileService()
+    assert resolve_image_file_service(
+        "local://tenant/file.png",
+        tenant_id=7,
+        tenant_repository=TenantRepository(),
+        storage_resolver=StorageResolver(FileService()),
+        default_file_service=fallback,
+    ) is fallback
+
+    assert resolve_image_file_service(
+        "local://tenant/file.png",
+        tenant_id=7,
+        tenant_repository=TenantRepository({"id": 7}),
+        storage_resolver=None,
+        default_file_service=fallback,
+    ) is fallback

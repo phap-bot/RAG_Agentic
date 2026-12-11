@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
+import os
 from pathlib import Path
 from threading import Event
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from rag_agentic.application.temporary_document_parse import (
     FileService,
@@ -22,6 +23,7 @@ _PROVIDER_SCHEMES = {"local", "minio", "cos", "tos", "s3", "oss", "ks3", "obs", 
 _RESOURCE_HANDLE_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 )
+logger = logging.getLogger(__name__)
 
 
 class ImageHTTPResponse(Protocol):
@@ -44,6 +46,82 @@ class ImageHTTPClient(Protocol):
     ) -> ImageHTTPResponse: ...
 
 
+class TenantRepository(Protocol):
+    def get_tenant_by_id(self, tenant_id: int) -> Any: ...
+
+
+class ResourceCatalog(Protocol):
+    def resolve(self, reference: str) -> Any: ...
+
+
+class StorageBackendResolver(Protocol):
+    def resolve_file_service(
+        self, tenant: Any, backend_id: str, provider: str, local_base_dir: str
+    ) -> FileService: ...
+
+
+def resolve_image_file_service(
+    image_url: str,
+    *,
+    tenant_id: int,
+    tenant_repository: TenantRepository | None,
+    storage_resolver: StorageBackendResolver | None,
+    default_file_service: FileService | None,
+    resource_catalog: ResourceCatalog | None = None,
+    knowledge_base_loader: Any | None = None,
+    local_base_dir: str | None = None,
+) -> FileService | None:
+    """Select the storage adapter holding an image, with Go's fallback order.
+
+    Tenant lookup failure, resource lookup failure, or backend resolution
+    failure falls back to the process-wide FileService. A resource's recorded
+    backend wins over the current knowledge-base storage settings.
+    """
+    if tenant_repository is None:
+        return default_file_service
+    try:
+        tenant = tenant_repository.get_tenant_by_id(tenant_id)
+    except Exception:
+        logger.warning("tenant lookup failed while resolving image storage", exc_info=True)
+        return default_file_service
+    if tenant is None:
+        logger.warning("tenant %s missing while resolving image storage", tenant_id)
+        return default_file_service
+
+    backend_id, provider_path, wrapped = _storage_backend_parts(image_url)
+    provider = _provider_scheme(provider_path if wrapped else image_url)
+    if _is_resource_reference(image_url) and resource_catalog is not None:
+        try:
+            resource = resource_catalog.resolve(image_url)
+        except Exception:
+            logger.warning("resource lookup failed while resolving image storage", exc_info=True)
+        else:
+            if resource is not None:
+                backend_id = _resource_value(resource, "storage_backend_id") or ""
+                provider = _normalized_provider(_resource_value(resource, "provider"))
+
+    if not provider and knowledge_base_loader is not None:
+        try:
+            knowledge_base = knowledge_base_loader()
+        except Exception:
+            logger.warning("knowledge-base lookup failed while resolving image storage", exc_info=True)
+            knowledge_base = None
+        if knowledge_base is not None:
+            kb_provider, kb_backend_id = _knowledge_base_storage(knowledge_base)
+            provider = kb_provider
+            if not backend_id:
+                backend_id = kb_backend_id
+
+    if storage_resolver is None:
+        return default_file_service
+    base_dir = os.getenv("LOCAL_STORAGE_BASE_DIR", "").strip() if local_base_dir is None else local_base_dir.strip()
+    try:
+        return storage_resolver.resolve_file_service(tenant, backend_id, provider, base_dir)
+    except Exception:
+        logger.warning("storage backend resolution failed; using default file service", exc_info=True)
+        return default_file_service
+
+
 def read_image_bytes(
     payload: Mapping[str, Any],
     *,
@@ -51,6 +129,13 @@ def read_image_bytes(
     http_client: ImageHTTPClient | None = None,
     max_file_bytes: int | None = None,
     cancellation_event: Event | None = None,
+    tenant_id: int | None = None,
+    tenant_repository: TenantRepository | None = None,
+    storage_resolver: StorageBackendResolver | None = None,
+    default_file_service: FileService | None = None,
+    resource_catalog: ResourceCatalog | None = None,
+    knowledge_base_loader: Any | None = None,
+    local_base_dir: str | None = None,
 ) -> bytes:
     """Mirror Go's readImageBytes routing and bounded SSRF-safe HTTP fetch.
 
@@ -62,10 +147,22 @@ def read_image_bytes(
     image_url = _string_field(payload.get("image_url"))
     local_path = _string_field(payload.get("image_local_path"))
     if _is_stored_image_url(image_url):
-        if file_service is None:
+        selected_file_service = file_service
+        if selected_file_service is None and tenant_id is not None:
+            selected_file_service = resolve_image_file_service(
+                image_url,
+                tenant_id=tenant_id,
+                tenant_repository=tenant_repository,
+                storage_resolver=storage_resolver,
+                default_file_service=default_file_service,
+                resource_catalog=resource_catalog,
+                knowledge_base_loader=knowledge_base_loader,
+                local_base_dir=local_base_dir,
+            )
+        if selected_file_service is None:
             raise RuntimeError(f"no file service available for {image_url}")
         try:
-            source = file_service.get_file(image_url)
+            source = selected_file_service.get_file(image_url)
         except Exception as error:
             raise RuntimeError(f"file service get {image_url}: {error}") from error
         try:
@@ -131,13 +228,43 @@ def _is_resource_reference(image_url: str) -> bool:
 
 
 def _provider_scheme(image_url: str) -> str:
-    candidate = image_url
-    if candidate.startswith("storage://"):
-        _, separator, candidate = candidate[len("storage://") :].partition("/")
-        if not separator:
-            return ""
-    scheme = urlsplit(candidate).scheme.lower()
-    return scheme if scheme in _PROVIDER_SCHEMES else ""
+    candidate = _storage_backend_parts(image_url)[1]
+    scheme, separator, _ = candidate.partition("://")
+    return scheme if separator and scheme in _PROVIDER_SCHEMES else ""
+
+
+def _storage_backend_parts(image_url: str) -> tuple[str, str, bool]:
+    if not image_url.startswith("storage://"):
+        return "", image_url, False
+    backend_id, separator, provider_path = image_url[len("storage://") :].partition("/")
+    if not separator or not backend_id.strip() or not provider_path:
+        return "", image_url, False
+    return backend_id, provider_path, True
+
+
+def _resource_value(resource: Any, key: str) -> Any:
+    if isinstance(resource, Mapping):
+        return resource.get(key)
+    return getattr(resource, key, None)
+
+
+def _normalized_provider(value: Any) -> str:
+    provider = value.strip().lower() if isinstance(value, str) else ""
+    return "" if provider == "__pending_env__" else provider
+
+
+def _knowledge_base_storage(knowledge_base: Any) -> tuple[str, str]:
+    getter = getattr(knowledge_base, "get_storage_provider", None)
+    if callable(getter):
+        provider = _normalized_provider(getter())
+    else:
+        provider_config = _resource_value(knowledge_base, "storage_provider_config")
+        provider = _normalized_provider(_resource_value(provider_config, "provider"))
+        if not provider:
+            legacy_config = _resource_value(knowledge_base, "storage_config")
+            provider = _normalized_provider(_resource_value(legacy_config, "provider"))
+    backend_id = _resource_value(knowledge_base, "storage_backend_id") or ""
+    return provider, backend_id if isinstance(backend_id, str) else ""
 
 
 def _content_length(headers: Mapping[str, Any]) -> int | None:
