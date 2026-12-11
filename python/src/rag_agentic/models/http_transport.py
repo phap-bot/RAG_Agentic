@@ -8,8 +8,11 @@ the target hostname, and every redirect is checked before it is followed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import io
 import http.client
+import re
 import socket
 import ssl
 from threading import Event, Thread, current_thread
@@ -30,8 +33,48 @@ class HTTPError(Exception):
     def __init__(self, status: int, body: str, headers):
         self.status = status
         self.body = body
-        self.headers = headers
+        self.headers = headers or {}
         super().__init__(f"API request failed with status {status}: {body}")
+
+    def retry_after(self, *, now: datetime | None = None) -> timedelta:
+        """Return the vendor's Retry-After delay, or zero if it is unusable."""
+        value = next(
+            (
+                header_value
+                for name, header_value in self.headers.items()
+                if name.casefold() == "retry-after"
+            ),
+            "",
+        )
+        return parse_retry_after(value, now=now)
+
+
+def parse_retry_after(value: str, *, now: datetime | None = None) -> timedelta:
+    """Parse the seconds or HTTP-date forms accepted by Go's API endpoint."""
+    value = value.strip()
+    if not value:
+        return timedelta(0)
+
+    if re.fullmatch(r"[+-]?[0-9]+", value):
+        seconds = int(value)
+        if seconds <= 0 or not -(1 << 63) <= seconds < (1 << 63):
+            return timedelta(0)
+        nanoseconds = (seconds * 1_000_000_000) & ((1 << 64) - 1)
+        if nanoseconds >= (1 << 63):
+            nanoseconds -= 1 << 64
+        return timedelta(microseconds=nanoseconds // 1_000)
+
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return timedelta(0)
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    delay = retry_at - current_time
+    return delay if delay > timedelta(0) else timedelta(0)
 
 
 class HTTPResponse:

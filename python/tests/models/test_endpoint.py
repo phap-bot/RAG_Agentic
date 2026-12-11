@@ -1,9 +1,12 @@
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
 
 from rag_agentic.models.endpoint import Endpoint, HTTPError, bearer_auth
+from rag_agentic.models.http_transport import parse_retry_after
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 
 
@@ -116,6 +119,7 @@ def test_do_posts_and_surfaces_http_errors():
             received["path"] = self.path
             received["body"] = self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(429)
+            self.send_header("Retry-After", "12")
             self.end_headers()
             self.wfile.write(b"rate limited")
 
@@ -131,8 +135,35 @@ def test_do_posts_and_surfaces_http_errors():
         with pytest.raises(HTTPError, match="status 429") as caught:
             endpoint.post_json("/chat", {"model": "m"})
         assert caught.value.body == "rate limited"
+        assert caught.value.retry_after() == timedelta(seconds=12)
         assert received == {"path": "/chat", "body": b'{"model":"m"}'}
     finally:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=2)
+
+
+def test_parse_retry_after_matches_seconds_and_http_date_forms():
+    now = datetime(2026, 9, 26, 12, 0, 0, tzinfo=timezone.utc)
+    future = format_datetime(now + timedelta(seconds=90), usegmt=True)
+    past = format_datetime(now - timedelta(minutes=1), usegmt=True)
+
+    cases = [
+        ("", timedelta(0)),
+        ("30", timedelta(seconds=30)),
+        (" 5 ", timedelta(seconds=5)),
+        ("0", timedelta(0)),
+        ("-3", timedelta(0)),
+        (future, timedelta(seconds=90)),
+        (past, timedelta(0)),
+        ("tomorrow", timedelta(0)),
+    ]
+    for value, expected in cases:
+        assert parse_retry_after(value, now=now) == expected
+
+
+def test_http_error_retry_after_reads_header_case_insensitively():
+    assert HTTPError(429, "rate limited", {"retry-after": "12"}).retry_after() == timedelta(
+        seconds=12
+    )
+    assert HTTPError(503, "unavailable", {}).retry_after() == timedelta(0)
