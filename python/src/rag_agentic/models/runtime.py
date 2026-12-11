@@ -35,6 +35,7 @@ from rag_agentic.models.endpoint import (
     Endpoint,
     bearer_auth,
     header_auth,
+    no_auth,
     same_url_origin,
 )
 from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSettings
@@ -380,6 +381,8 @@ class ModelRef:
     truncate_prompt_tokens: int = 0
     max_concurrency: int = 0
     model_type: str = ""
+    app_id: str = field(default="", repr=False)
+    app_secret: str = field(default="", repr=False)
 
 
 @dataclass
@@ -572,9 +575,9 @@ class ModelRuntime:
     def apply_overlay(self, data: str | bytes | Mapping[str, Any]) -> None:
         """Atomically replace the current catalog using a Go-compatible model overlay.
 
-        Python owns model catalogs, endpoint URLs, deployment API keys and
-        overlay headers. Provider auth styles and presentation fields remain
-        on the Go compatibility runtime in this migration unit.
+        Python owns model catalogs, endpoint URLs, deployment credentials,
+        overlay auth styles and model-row endpoint construction. Provider
+        presentation metadata and custom signers remain in later units.
         """
         overlay = self._decode_overlay(data)
         candidate = copy.deepcopy(self._baseline)
@@ -588,7 +591,7 @@ class ModelRuntime:
                 raise ValueError(f"provider {provider_id}: expected an object")
             unknown = set(provider_overlay) - {
                 "base_url", "base_urls", "api_key", "headers", "models",
-                "model_overrides",
+                "model_overrides", "auth", "requires_auth",
             }
             if unknown:
                 raise ValueError(
@@ -633,6 +636,27 @@ class ModelRuntime:
                 options["headers"] = {
                     key: _interpolate_env(value) for key, value in headers.items()
                 }
+            auth_style = provider_overlay.get("auth", "")
+            if auth_style is None:
+                auth_style = ""
+            if not isinstance(auth_style, str):
+                raise ValueError(f"provider {provider_id}: auth must be a string")
+            if auth_style:
+                if auth_style not in {
+                    "bearer", "api-key", "x-api-key", "x-goog-api-key", "none", "signed"
+                }:
+                    raise ValueError(
+                        f"provider {provider_id}: unknown auth style {auth_style!r}"
+                    )
+                options["auth"] = auth_style
+            if "requires_auth" in provider_overlay:
+                requires_auth = provider_overlay["requires_auth"]
+                if requires_auth is not None and not isinstance(requires_auth, bool):
+                    raise ValueError(
+                        f"provider {provider_id}: requires_auth must be a boolean"
+                    )
+                if requires_auth is not None:
+                    options["requires_auth"] = requires_auth
             entries = candidate.setdefault(provider_id, [])
             models = provider_overlay.get("models", [])
             if not isinstance(models, list):
@@ -741,6 +765,53 @@ class ModelRuntime:
             deployment_auth=use_deployment_key,
             deployment_header_keys=deployment_header_keys,
         )
+
+    def _requires_api_key(self, provider: str, default: bool) -> bool:
+        options = self._provider_options.get(provider, {})
+        if options.get("auth") == "signed":
+            return False
+        return options.get("requires_auth", default)
+
+    def _validate_overlay_auth(
+        self,
+        provider: str,
+        model_type: str,
+        ref: ModelRef,
+        connection: _EndpointConnection,
+        protocol: API | None = None,
+    ) -> None:
+        options = self._provider_options.get(provider, {})
+        style = options.get("auth")
+        if provider == "gemini" and protocol == API.OPENAI_COMPLETIONS:
+            style = "bearer"
+        label = "provider" if model_type in ("KnowledgeQA", "VLLM") else model_type.lower()
+        if style == "signed":
+            if not ref.app_id:
+                raise ValueError(f"{provider} {label}: AppID is required")
+            if not ref.app_secret:
+                raise ValueError(f"{provider} {label}: AppSecret is required")
+        elif options.get("requires_auth") is True and not connection.api_key.strip():
+            raise ValueError(f"API key is required for {provider}")
+
+    def _apply_auth_style(
+        self, provider: str, protocol: API | None, default_auth, api_key: str
+    ):
+        """Apply overlay AuthStyle after provider protocol-specific defaults."""
+        style = self._provider_options.get(provider, {}).get("auth")
+        # Gemini's Go definition has AuthByAPI entries, which take precedence
+        # over vendor-wide Auth for its OpenAI facade, even when an overlay
+        # changes Auth. Other protocols use the overlaid vendor-wide style.
+        if not style or (provider == "gemini" and protocol == API.OPENAI_COMPLETIONS):
+            return default_auth
+        if style == "bearer":
+            return bearer_auth(api_key)
+        if style == "api-key":
+            return header_auth("api-key", api_key)
+        if style == "x-api-key":
+            return header_auth("x-api-key", api_key)
+        if style == "x-goog-api-key":
+            return header_auth("x-goog-api-key", api_key)
+        return no_auth()
 
     @classmethod
     def _upsert_overlay_model(
@@ -998,62 +1069,69 @@ class ModelRuntime:
         connection = self._endpoint_connection(
             provider, model_type, base_url, ref.api_key, ref.custom_headers
         )
+        self._validate_overlay_auth(
+            provider, model_type, ref, connection, resolved_protocol
+        )
         auth = None
         if provider == "anthropic":
-            if not connection.api_key.strip() and resolved_protocol == API.ANTHROPIC_MESSAGES:
+            if (
+                self._requires_api_key(provider, True)
+                and not connection.api_key.strip()
+                and resolved_protocol == API.ANTHROPIC_MESSAGES
+            ):
                 raise ValueError("Anthropic provider: API key is required")
             if connection.api_key:
                 auth = header_auth("x-api-key", connection.api_key)
         elif provider == "deepseek":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("DeepSeek provider: API key is required")
             auth = bearer_auth(connection.api_key)
         elif provider == "aliyun":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Alibaba Cloud DashScope")
             auth = bearer_auth(connection.api_key)
         elif provider == "hunyuan":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Tencent Hunyuan")
             auth = bearer_auth(connection.api_key)
         elif provider == "moonshot":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Moonshot AI")
             auth = bearer_auth(connection.api_key)
         elif provider == "lkeap":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Tencent Cloud LKEAP")
             auth = bearer_auth(connection.api_key)
         elif provider == "longcat":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for LongCat AI")
             auth = bearer_auth(connection.api_key)
         elif provider == "minimax":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for MiniMax")
             auth = bearer_auth(connection.api_key)
         elif provider == "nvidia":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for NVIDIA")
             auth = bearer_auth(connection.api_key)
         elif provider == "qianfan":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Baidu Qianfan")
             auth = bearer_auth(connection.api_key)
         elif provider == "qiniu":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Qiniu Cloud")
             auth = bearer_auth(connection.api_key)
         elif provider == "zhipu":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for Zhipu BigModel")
             auth = bearer_auth(connection.api_key)
         elif provider == "modelscope":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for ModelScope")
             auth = bearer_auth(connection.api_key)
         elif provider == "siliconflow":
-            if not connection.api_key.strip():
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for SiliconFlow")
             auth = bearer_auth(connection.api_key)
         elif connection.api_key:
@@ -1062,6 +1140,9 @@ class ModelRuntime:
                 if provider == "gemini" and resolved_protocol == API.GOOGLE_GENERATIVE_AI
                 else bearer_auth(connection.api_key)
             )
+        auth = self._apply_auth_style(
+            provider, resolved_protocol, auth, connection.api_key
+        )
         endpoint = Endpoint(
             base_url=base_url,
             model=model,
@@ -1247,8 +1328,13 @@ class ModelRuntime:
         connection = self._endpoint_connection(
             provider, "Embedding", base_url, ref.api_key, ref.custom_headers
         )
+        self._validate_overlay_auth(provider, "Embedding", ref, connection)
         auth = None
-        if provider in ("zhipu", "siliconflow") and not connection.api_key.strip():
+        if (
+            provider in ("zhipu", "siliconflow")
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
             display_name = "Zhipu BigModel" if provider == "zhipu" else "SiliconFlow"
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
@@ -1257,6 +1343,7 @@ class ModelRuntime:
                 if provider == "gemini"
                 else bearer_auth(connection.api_key)
             )
+        auth = self._apply_auth_style(provider, None, auth, connection.api_key)
         endpoint_url = ""
         if provider == "aliyun":
             root = base_url
@@ -1494,9 +1581,18 @@ class ModelRuntime:
                 else None
             ),
         )
-        if provider == "zhipu" and not connection.api_key.strip():
+        self._validate_overlay_auth(provider, "Rerank", ref, connection)
+        if (
+            provider == "zhipu"
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
             raise ValueError("API key is required for Zhipu BigModel")
-        if provider == "siliconflow" and not connection.api_key.strip():
+        if (
+            provider == "siliconflow"
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
             raise ValueError("API key is required for SiliconFlow")
         endpoint = Endpoint(
             base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
@@ -1514,6 +1610,9 @@ class ModelRuntime:
             deployment_secret_origin=connection.deployment_secret_origin,
             deployment_auth=connection.deployment_auth,
             deployment_header_keys=connection.deployment_header_keys,
+        )
+        endpoint.auth = self._apply_auth_style(
+            provider, None, endpoint.auth, connection.api_key
         )
         return ResolvedRerankModel(
             provider=provider,
@@ -1652,6 +1751,7 @@ class ModelRuntime:
         connection = self._endpoint_connection(
             provider, "ASR", base_url, ref.api_key, ref.custom_headers
         )
+        self._validate_overlay_auth(provider, "ASR", ref, connection)
         endpoint = Endpoint(
             base_url=base_url,
             model=remote_model,
@@ -1661,6 +1761,9 @@ class ModelRuntime:
             deployment_secret_origin=connection.deployment_secret_origin,
             deployment_auth=connection.deployment_auth,
             deployment_header_keys=connection.deployment_header_keys,
+        )
+        endpoint.auth = self._apply_auth_style(
+            provider, None, endpoint.auth, connection.api_key
         )
         return ResolvedTranscriptionModel(
             provider=provider,

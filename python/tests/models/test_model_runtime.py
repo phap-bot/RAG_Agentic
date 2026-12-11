@@ -1473,6 +1473,208 @@ def test_runtime_overlay_credentials_apply_to_each_model_modality(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    ("auth_style", "expected_header", "expected_value"),
+    [
+        ("bearer", "Authorization", "Bearer row-key"),
+        ("api-key", "api-key", "row-key"),
+        ("x-api-key", "x-api-key", "row-key"),
+        ("x-goog-api-key", "x-goog-api-key", "row-key"),
+        ("none", "Authorization", None),
+    ],
+)
+def test_runtime_overlay_auth_styles_select_connection_authentication(
+    auth_style, expected_header, expected_value, monkeypatch
+):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "generic": {
+                    "base_url": "https://gateway.internal/v1",
+                    "auth": auth_style,
+                    "requires_auth": False,
+                }
+            }
+        }
+    )
+
+    resolved = runtime.resolve(
+        ModelRef(provider="generic", model="custom-model", api_key="row-key")
+    )
+    request = resolved.endpoint.new_request(
+        resolved.endpoint.base_url + "/chat/completions", {}
+    )
+
+    assert request.headers.get(expected_header) == expected_value
+    if auth_style != "none":
+        assert "Authorization" not in request.headers or auth_style == "bearer"
+
+
+def test_runtime_overlay_requires_auth_false_suppresses_provider_key_checks(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay({"providers": {"deepseek": {"requires_auth": False}}})
+
+    resolved = runtime.resolve(ModelRef(provider="deepseek", model="deepseek-chat"))
+    request = resolved.endpoint.new_request(
+        resolved.endpoint.base_url + "/chat/completions", {}
+    )
+
+    assert "Authorization" not in request.headers
+
+
+def test_gemini_auth_by_api_remains_more_specific_than_overlay_auth(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay({"providers": {"gemini": {"auth": "api-key"}}})
+
+    native = runtime.resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            api_key="google-key",
+        )
+    )
+    facade = runtime.resolve(
+        ModelRef(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key="google-key",
+        )
+    )
+
+    native_request = native.endpoint.new_request(
+        native.base_url + "/models/gemini-2.5-flash:generateContent", {}
+    )
+    facade_request = facade.endpoint.new_request(
+        facade.base_url + "/chat/completions", {}
+    )
+    assert native_request.headers["api-key"] == "google-key"
+    assert "x-goog-api-key" not in native_request.headers
+    assert facade_request.headers["Authorization"] == "Bearer google-key"
+    assert "api-key" not in facade_request.headers
+
+
+def test_runtime_overlay_signed_auth_requires_credentials_without_api_key(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "generic": {
+                    "base_url": "https://signed.internal/v1",
+                    "auth": "signed",
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="AppID is required"):
+        runtime.resolve(ModelRef(provider="generic", model="signed-model"))
+    with pytest.raises(ValueError, match="AppSecret is required"):
+        runtime.resolve(
+            ModelRef(provider="generic", model="signed-model", app_id="app")
+        )
+
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="generic",
+            model="signed-model",
+            app_id="app",
+            app_secret="secret",
+        )
+    )
+    request = resolved.endpoint.new_request(
+        resolved.endpoint.base_url + "/chat/completions", {}
+    )
+    assert "Authorization" not in request.headers
+
+
+def test_runtime_overlay_auth_style_applies_to_all_model_modalities(monkeypatch):
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "openai": {
+                    "base_url": "https://chat.internal/v1",
+                    "base_urls": {
+                        "Embedding": "https://embed.internal/v1",
+                        "ASR": "https://asr.internal/v1",
+                    },
+                    "auth": "x-api-key",
+                },
+                "cohere": {
+                    "base_urls": {"Rerank": "https://rerank.internal/v2"},
+                    "auth": "api-key",
+                },
+            }
+        }
+    )
+    endpoints = [
+        runtime.resolve(
+            ModelRef(provider="openai", model="gpt-5.6", api_key="secret")
+        ).endpoint,
+        runtime.resolve_embedding(
+            ModelRef(
+                provider="openai",
+                model="text-embedding-3-small",
+                api_key="secret",
+            )
+        ).endpoint,
+        runtime.resolve_rerank(
+            ModelRef(provider="cohere", model="rerank-v3.5", api_key="secret")
+        ).endpoint,
+        runtime.resolve_transcription(
+            ModelRef(provider="openai", model="whisper-1", api_key="secret")
+        ).endpoint,
+    ]
+
+    observed = []
+    for endpoint in endpoints:
+        request = endpoint.new_request(endpoint.base_url + "/request", {})
+        observed.append(
+            (request.headers.get("x-api-key"), request.headers.get("api-key"))
+        )
+    assert observed == [
+        ("secret", None),
+        ("secret", None),
+        (None, "secret"),
+        ("secret", None),
+    ]
+
+
+def test_runtime_overlay_requires_auth_true_requires_api_key():
+    runtime = ModelRuntime()
+    runtime.apply_overlay(
+        {
+            "providers": {
+                "generic": {
+                    "base_url": "https://gateway.internal/v1",
+                    "requires_auth": True,
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="API key is required for generic"):
+        runtime.resolve(ModelRef(provider="generic", model="custom-model"))
+
+
+def test_runtime_overlay_rejects_invalid_auth_style_transactionally():
+    runtime = ModelRuntime()
+    runtime.apply_overlay({"providers": {"generic": {"auth": "x-api-key"}}})
+    before = runtime.snapshot_current()
+
+    with pytest.raises(ValueError, match="unknown auth style"):
+        runtime.reload_overlay({"providers": {"generic": {"auth": "digest"}}})
+
+    assert runtime._provider_options == before.current_options
+
+
 def test_runtime_load_overlay_uses_models_config_and_expands_environment(tmp_path, monkeypatch):
     import json
 
