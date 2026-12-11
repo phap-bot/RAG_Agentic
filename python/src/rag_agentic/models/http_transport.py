@@ -64,9 +64,33 @@ def parse_retry_after(value: str, *, now: datetime | None = None) -> timedelta:
             nanoseconds -= 1 << 64
         return timedelta(microseconds=nanoseconds // 1_000)
 
+    date_patterns = (
+        re.compile(
+            r"^(?P<weekday>[A-Za-z]{3}), \d{2} [A-Za-z]{3} \d{4} "
+            r"\d{2}:\d{2}:\d{2} (?:[A-Za-z]{3,5}|[+-]\d{4})$"
+        ),
+        re.compile(
+            r"^(?P<weekday>[A-Za-z]+), \d{2}-[A-Za-z]{3}-\d{2} "
+            r"\d{2}:\d{2}:\d{2} (?:[A-Za-z]{3,5}|[+-]\d{4})$"
+        ),
+        re.compile(
+            r"^(?P<weekday>[A-Za-z]{3}) [A-Za-z]{3} +\d{1,2} "
+            r"\d{2}:\d{2}:\d{2} \d{4}$"
+        ),
+    )
+    date_match = None
+    for pattern in date_patterns:
+        date_match = pattern.fullmatch(value)
+        if date_match is not None:
+            break
+    if date_match is None:
+        return timedelta(0)
     try:
         retry_at = parsedate_to_datetime(value)
     except (TypeError, ValueError, OverflowError):
+        return timedelta(0)
+    weekday = date_match.group("weekday")
+    if retry_at.strftime("%a").casefold() != weekday[:3].casefold():
         return timedelta(0)
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=timezone.utc)

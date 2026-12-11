@@ -145,7 +145,13 @@ def test_do_posts_and_surfaces_http_errors():
 
 def test_parse_retry_after_matches_seconds_and_http_date_forms():
     now = datetime(2026, 9, 26, 12, 0, 0, tzinfo=timezone.utc)
-    future = format_datetime(now + timedelta(seconds=90), usegmt=True)
+    future_at = now + timedelta(seconds=90)
+    future = format_datetime(future_at, usegmt=True)
+    future_rfc850 = future_at.strftime("%A, %d-%b-%y %H:%M:%S GMT")
+    future_ansi = (
+        f"{future_at.strftime('%a %b')} {future_at.day:2d} "
+        f"{future_at.strftime('%H:%M:%S %Y')}"
+    )
     past = format_datetime(now - timedelta(minutes=1), usegmt=True)
 
     cases = [
@@ -155,7 +161,11 @@ def test_parse_retry_after_matches_seconds_and_http_date_forms():
         ("0", timedelta(0)),
         ("-3", timedelta(0)),
         (future, timedelta(seconds=90)),
+        (future_rfc850, timedelta(seconds=90)),
+        (future_ansi, timedelta(seconds=90)),
         (past, timedelta(0)),
+        ("Sun, 26 Sep 2026 12:01:30 GMT", timedelta(0)),
+        ("Sat, 26 Sep 2026 12:01:30", timedelta(0)),
         ("tomorrow", timedelta(0)),
     ]
     for value, expected in cases:
