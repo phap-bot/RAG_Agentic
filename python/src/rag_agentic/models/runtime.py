@@ -159,6 +159,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "openrouter": OPENROUTER_BASE_URL,
     "requesty": REQUESTY_BASE_URL,
     "runcrate": RUNCRATE_BASE_URL,
+    "hunyuan": HUNYUAN_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1247,8 +1248,8 @@ class ModelRuntime:
 
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
-        Volcengine, Gemini, Novita, Requesty, Runcrate, Zhipu, SiliconFlow,
-        and generic endpoints.
+        Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Zhipu,
+        SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1265,6 +1266,7 @@ class ModelRuntime:
                 "novita",
                 "requesty",
                 "runcrate",
+                "hunyuan",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1285,6 +1287,7 @@ class ModelRuntime:
                 "novita",
                 "requesty",
                 "runcrate",
+                "hunyuan",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1311,6 +1314,8 @@ class ModelRuntime:
                 base_url = REQUESTY_BASE_URL
             elif provider == "runcrate":
                 base_url = RUNCRATE_BASE_URL
+            elif provider == "hunyuan":
+                base_url = HUNYUAN_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1360,6 +1365,9 @@ class ModelRuntime:
                 settings.max_batch_size = 32
         elif provider == "novita":
             settings.send_encoding_format = True
+        elif provider == "hunyuan":
+            settings.send_encoding_format = False
+            settings.dimensions_field = ""
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1433,7 +1441,7 @@ class ModelRuntime:
         self._validate_overlay_auth(provider, "Embedding", ref, connection)
         auth = None
         if (
-            provider in ("zhipu", "siliconflow", "runcrate")
+            provider in ("zhipu", "siliconflow", "runcrate", "hunyuan")
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
         ):
@@ -1441,6 +1449,7 @@ class ModelRuntime:
                 "zhipu": "Zhipu BigModel",
                 "siliconflow": "SiliconFlow",
                 "runcrate": "runcrate",
+                "hunyuan": "Tencent Hunyuan",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:

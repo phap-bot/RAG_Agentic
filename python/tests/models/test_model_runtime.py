@@ -175,6 +175,42 @@ def test_runcrate_embedding_resolves_encoding_dimensions_and_auth():
         )
 
 
+def test_hunyuan_embedding_uses_fixed_dimension_openai_contract():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="hunyuan",
+            model="hunyuan-embedding",
+            api_key="hunyuan-secret",
+        )
+    )
+
+    assert resolved.provider == "hunyuan"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://api.hunyuan.cloud.tencent.com/v1"
+    assert resolved.cataloged
+    assert not resolved.settings.send_encoding_format
+    assert not resolved.settings.dimensions_field
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer hunyuan-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="hunyuan-embedding",
+            base_url="https://api.hunyuan.cloud.tencent.com/v1",
+            api_key="hunyuan-secret",
+        )
+    )
+    assert detected.provider == "hunyuan"
+
+    with pytest.raises(ValueError, match="API key is required for Tencent Hunyuan"):
+        runtime.resolve_embedding(
+            ModelRef(provider="hunyuan", model="hunyuan-embedding")
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

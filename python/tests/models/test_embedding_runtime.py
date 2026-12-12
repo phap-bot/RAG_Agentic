@@ -264,6 +264,36 @@ def test_remote_runcrate_embedding_sends_encoding_format_and_dimensions(monkeypa
     )
 
 
+def test_remote_hunyuan_embedding_sends_only_model_and_input(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="hunyuan",
+            model_name="hunyuan-embedding",
+            api_key="hunyuan-secret",
+            dimensions=1024,
+            supports_dimension_override=True,
+            truncate_prompt_tokens=300,
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body(["hello"], "document")
+    )
+
+    assert request.url == "https://api.hunyuan.cloud.tencent.com/v1/embeddings"
+    assert request.headers["Authorization"] == "Bearer hunyuan-secret"
+    assert request.body == (
+        b'{"model":"hunyuan-embedding","input":["hello"]}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):
