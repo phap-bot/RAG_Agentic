@@ -102,7 +102,7 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
         "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
-        "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
+        "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack", "generic",
     }
 )
 _TRANSCRIPTION_PROVIDERS = frozenset(
@@ -979,6 +979,8 @@ class ModelRuntime:
                 base_url = REQUESTY_BASE_URL
             elif provider == "runcrate":
                 base_url = RUNCRATE_BASE_URL
+            elif provider == "gpustack":
+                raise ValueError("base URL is required for GPUStack provider")
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1182,6 +1184,10 @@ class ModelRuntime:
         elif provider == "siliconflow":
             if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for SiliconFlow")
+            auth = bearer_auth(connection.api_key)
+        elif provider == "gpustack":
+            if not connection.api_key.strip():
+                raise ValueError("API key is required for GPUStack provider")
             auth = bearer_auth(connection.api_key)
         elif provider == "runcrate":
             if self._requires_api_key(provider, True) and not connection.api_key.strip():
@@ -2308,7 +2314,7 @@ def _default_openai_settings(
         thinking.thinking_budget_field = "thinking_budget"
         thinking.supports_reasoning_effort = True
         response.prompt_cache_accounting = True
-    elif provider == "nvidia":
+    elif provider in {"nvidia", "gpustack"}:
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
     elif provider == "minimax":

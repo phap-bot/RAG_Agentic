@@ -1117,6 +1117,58 @@ def test_runtime_detects_nvidia_host_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_gpustack_chat_completion_compat():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="gpustack",
+            model="Qwen3-32B",
+            base_url="https://gpustack.example/v1",
+            api_key="gpustack-secret",
+        )
+    )
+
+    assert resolved.provider == "gpustack"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert not resolved.cataloged
+    assert resolved.base_url == "https://gpustack.example/v1"
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.thinking_settings.format == "chat-template-kwargs"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer gpustack-secret"
+
+    client = resolved.create_client()
+    body = client.build_request_body(
+        [], Options(max_tokens=512, reasoning_effort="high"), stream=False
+    )
+    assert body["max_tokens"] == 512
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "reasoning_effort" not in body
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="custom-deployed-model",
+            base_url="https://my-gpustack.example/v1",
+            api_key="gpustack-secret",
+        )
+    )
+    assert detected.provider == "gpustack"
+
+    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
+        runtime.resolve(
+            ModelRef(provider="gpustack", model="Qwen3-32B", api_key="secret")
+        )
+    with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
+        runtime.resolve(
+            ModelRef(
+                provider="gpustack",
+                model="Qwen3-32B",
+                base_url="https://gpustack.example/v1",
+            )
+        )
+
+
 def test_runtime_resolves_qianfan_default_and_model_thinking_overrides():
     runtime = ModelRuntime()
     ernie = runtime.resolve(
