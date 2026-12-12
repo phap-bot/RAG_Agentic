@@ -105,6 +105,38 @@ def test_novita_embedding_uses_only_its_documented_compatibility_defaults():
     assert detected.provider == "novita"
 
 
+def test_requesty_embedding_uses_openai_gateway_dimensions_and_encoding():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="requesty",
+            model="openai/text-embedding-3-small",
+            api_key="requesty-secret",
+        )
+    )
+
+    assert resolved.provider == "requesty"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://router.requesty.ai/v1"
+    assert not resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.max_batch_size == 0
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer requesty-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="openai/text-embedding-3-small",
+            base_url="https://router.requesty.ai/v1",
+            api_key="requesty-secret",
+        )
+    )
+    assert detected.provider == "requesty"
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

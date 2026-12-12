@@ -204,6 +204,36 @@ def test_remote_novita_embedding_sends_encoding_format_without_dimensions(monkey
     )
 
 
+def test_remote_requesty_embedding_sends_dimensions_and_encoding_format(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="requesty",
+            model_name="openai/text-embedding-3-small",
+            api_key="requesty-secret",
+            dimensions=256,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body(["hello"], "document")
+    )
+
+    assert request.url == "https://router.requesty.ai/v1/embeddings"
+    assert request.headers["Authorization"] == "Bearer requesty-secret"
+    assert request.body == (
+        b'{"model":"openai/text-embedding-3-small","input":["hello"],'
+        b'"encoding_format":"float","dimensions":256}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

@@ -156,6 +156,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
     "azure_openai": AZURE_OPENAI_BASE_URL,
     "openrouter": OPENROUTER_BASE_URL,
+    "requesty": REQUESTY_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1236,7 +1237,8 @@ class ModelRuntime:
 
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
-        Volcengine, Gemini, Novita, Zhipu, SiliconFlow, and generic endpoints.
+        Volcengine, Gemini, Novita, Requesty, Zhipu, SiliconFlow, and generic
+        endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1251,6 +1253,7 @@ class ModelRuntime:
                 "azure_openai",
                 "openrouter",
                 "novita",
+                "requesty",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1269,6 +1272,7 @@ class ModelRuntime:
                 "azure_openai",
                 "openrouter",
                 "novita",
+                "requesty",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1291,6 +1295,8 @@ class ModelRuntime:
                 base_url = OPENROUTER_BASE_URL
             elif provider == "novita":
                 base_url = NOVITA_BASE_URL
+            elif provider == "requesty":
+                base_url = REQUESTY_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1321,7 +1327,13 @@ class ModelRuntime:
 
         settings = EmbeddingsSettings.default()
         if provider in (
-            "openai", "azure_openai", "openrouter", "aliyun", "volcengine", "siliconflow"
+            "openai",
+            "azure_openai",
+            "openrouter",
+            "requesty",
+            "aliyun",
+            "volcengine",
+            "siliconflow",
         ):
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
