@@ -76,6 +76,7 @@ SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 NOVITA_BASE_URL = "https://api.novita.ai/openai/v1"
 REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
+RUNCRATE_BASE_URL = "https://api.runcrate.ai/v1"
 MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
 GPUSTACK_BASE_URL = "http://your_gpustack_server_url/v1"
 LITELLM_BASE_URL = "http://your_litellm_proxy/v1"
@@ -99,7 +100,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
-        "openrouter", "novita", "requesty", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
+        "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
@@ -969,6 +970,8 @@ class ModelRuntime:
                 base_url = NOVITA_BASE_URL
             elif provider == "requesty":
                 base_url = REQUESTY_BASE_URL
+            elif provider == "runcrate":
+                base_url = RUNCRATE_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1023,6 +1026,8 @@ class ModelRuntime:
                 "xhigh": "xhigh",
                 "max": "max",
             })
+        elif provider == "runcrate":
+            levels.update({"off": "none", "xhigh": "xhigh", "max": "max"})
         elif provider == "openrouter":
             levels.update({"xhigh": "xhigh", "max": "max"})
         elif provider == "zhipu":
@@ -2243,6 +2248,10 @@ def _default_openai_settings(
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
     elif provider == "requesty":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_OPENAI
+        thinking.supports_reasoning_effort = True
+    elif provider == "runcrate":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_OPENAI
         thinking.supports_reasoning_effort = True

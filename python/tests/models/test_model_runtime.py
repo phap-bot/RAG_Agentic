@@ -461,6 +461,63 @@ def test_requesty_chat_resolves_effort_mapping_and_catalog_overrides():
     assert detected.provider == "requesty"
 
 
+def test_runcrate_chat_uses_openai_reasoning_and_model_off_overrides():
+    runtime = ModelRuntime()
+    deepseek = runtime.resolve(
+        ModelRef(
+            provider="runcrate",
+            model="deepseek-ai/DeepSeek-V4.1-Flash",
+            api_key="runcrate-secret",
+        )
+    )
+
+    assert deepseek.provider == "runcrate"
+    assert deepseek.protocol == API.OPENAI_COMPLETIONS
+    assert deepseek.base_url == "https://api.runcrate.ai/v1"
+    assert deepseek.endpoint.resolve("/chat/completions") == (
+        "https://api.runcrate.ai/v1/chat/completions"
+    )
+    assert deepseek.cataloged
+    assert deepseek.request_settings.max_tokens_field == "max_tokens"
+    assert deepseek.thinking_settings.format == "openai"
+    assert deepseek.thinking_settings.supports_reasoning_effort
+    assert deepseek.thinking_levels.value("off") == "none"
+    assert deepseek.thinking_levels.value("max") == "max"
+    headers = {}
+    deepseek.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer runcrate-secret"
+
+    client = deepseek.create_client()
+    body = client.build_request_body(
+        [], Options(max_tokens=100, reasoning_effort="max"), stream=False
+    )
+    assert body["max_tokens"] == 100
+    assert "max_completion_tokens" not in body
+    assert body["reasoning_effort"] == "max"
+
+    off = client.build_request_body(
+        [], Options(max_tokens=100, thinking=False), stream=False
+    )
+    assert off["reasoning_effort"] == "none"
+
+    always_on = runtime.resolve(
+        ModelRef(provider="runcrate", model="zai-org/GLM-5.3")
+    )
+    assert not always_on.thinking_levels.supports("off")
+    assert "reasoning_effort" not in always_on.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="deepseek-ai/DeepSeek-V4.1-Flash",
+            base_url="https://api.runcrate.ai/v1",
+            api_key="runcrate-secret",
+        )
+    )
+    assert detected.provider == "runcrate"
+
+
 def test_runtime_resolves_aliyun_chat_vendor_and_hybrid_thinking_defaults():
     resolved = ModelRuntime().resolve(
         ModelRef(provider="aliyun", model="qwen3.8-max", api_key="secret")
