@@ -174,6 +174,36 @@ def test_remote_openrouter_embedding_builds_compatible_request(monkeypatch):
     )
 
 
+def test_remote_novita_embedding_sends_encoding_format_without_dimensions(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="novita",
+            model_name="baai/bge-m3",
+            api_key="novita-secret",
+            dimensions=256,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body(["hello"], "document")
+    )
+
+    assert request.url == "https://api.novita.ai/openai/v1/embeddings"
+    assert request.headers["Authorization"] == "Bearer novita-secret"
+    assert request.body == (
+        b'{"model":"baai/bge-m3","input":["hello"],'
+        b'"encoding_format":"float"}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

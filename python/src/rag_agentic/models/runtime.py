@@ -1226,7 +1226,7 @@ class ModelRuntime:
 
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
-        Volcengine, Gemini, Zhipu, SiliconFlow, and generic endpoints.
+        Volcengine, Gemini, Novita, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1240,6 +1240,7 @@ class ModelRuntime:
                 "openai",
                 "azure_openai",
                 "openrouter",
+                "novita",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1257,6 +1258,7 @@ class ModelRuntime:
                 "openai",
                 "azure_openai",
                 "openrouter",
+                "novita",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1277,6 +1279,8 @@ class ModelRuntime:
                 base_url = AZURE_OPENAI_BASE_URL
             elif provider == "openrouter":
                 base_url = OPENROUTER_BASE_URL
+            elif provider == "novita":
+                base_url = NOVITA_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1317,6 +1321,8 @@ class ModelRuntime:
                 settings.max_batch_size = 1
             elif provider == "siliconflow":
                 settings.max_batch_size = 32
+        elif provider == "novita":
+            settings.send_encoding_format = True
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:

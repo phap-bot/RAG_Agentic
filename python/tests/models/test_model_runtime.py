@@ -74,6 +74,37 @@ def test_openrouter_embedding_uses_provider_url_and_compatibility_defaults():
     assert detected.provider == "openrouter"
 
 
+def test_novita_embedding_uses_only_its_documented_compatibility_defaults():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="novita",
+            model="qwen/qwen3-embedding-0.6b",
+            api_key="novita-secret",
+        )
+    )
+
+    assert resolved.provider == "novita"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://api.novita.ai/openai/v1"
+    assert resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == ""
+    assert resolved.settings.max_batch_size == 0
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer novita-secret"
+
+    detected = ModelRuntime().resolve_embedding(
+        ModelRef(
+            model="qwen/qwen3-embedding-0.6b",
+            base_url="https://api.novita.ai/openai/v1",
+            api_key="novita-secret",
+        )
+    )
+    assert detected.provider == "novita"
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(
