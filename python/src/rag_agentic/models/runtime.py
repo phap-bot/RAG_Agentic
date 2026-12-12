@@ -101,7 +101,7 @@ VOLCENGINE_RERANK_BASE_URL = (
 LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
-        "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
+        "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun", "mimo",
         "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack",
         "volcengine", "generic",
@@ -146,6 +146,7 @@ _CHAT_DEFAULT_BASE_URLS = {
     "lkeap": LKEAP_BASE_URL,
     "longcat": LONGCAT_BASE_URL,
     "minimax": MINIMAX_BASE_URL,
+    "mimo": MIMO_BASE_URL,
     "nvidia": NVIDIA_BASE_URL,
     "volcengine": VOLCENGINE_BASE_URL,
     "qianfan": QIANFAN_BASE_URL,
@@ -982,6 +983,8 @@ class ModelRuntime:
                 base_url = REQUESTY_BASE_URL
             elif provider == "runcrate":
                 base_url = RUNCRATE_BASE_URL
+            elif provider == "mimo":
+                base_url = MIMO_BASE_URL
             elif provider == "volcengine":
                 base_url = VOLCENGINE_BASE_URL
             elif provider == "gpustack":
@@ -1202,6 +1205,10 @@ class ModelRuntime:
         elif provider == "volcengine":
             if not connection.api_key.strip():
                 raise ValueError("API key is required for Volcengine Ark")
+            auth = bearer_auth(connection.api_key)
+        elif provider == "mimo":
+            if not connection.api_key.strip():
+                raise ValueError("API key is required for Xiaomi MiMo")
             auth = bearer_auth(connection.api_key)
         elif provider == "gpustack":
             if not connection.api_key.strip():
@@ -2335,6 +2342,10 @@ def _default_openai_settings(
     elif provider == "volcengine":
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
+    elif provider == "mimo":
+        request.tool_choice_modes = ("auto",)
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
         response.prompt_cache_accounting = True
     elif provider in {"nvidia", "gpustack"}:
         request.max_tokens_field = "max_tokens"

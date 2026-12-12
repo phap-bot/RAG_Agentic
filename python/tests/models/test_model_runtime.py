@@ -3,7 +3,7 @@ import importlib
 import os
 
 import rag_agentic.models.endpoint as endpoint_module
-from rag_agentic.models.api import API, Options
+from rag_agentic.models.api import API, FunctionDef, Options, Tool
 from rag_agentic.models.embedding_contracts import EmbeddingAPI
 from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
@@ -1180,6 +1180,61 @@ def test_runtime_resolves_volcengine_ark_chat_and_reasoning_contract():
                 model="doubao-seed-2-1-pro-260628",
             )
         )
+
+
+def test_runtime_resolves_mimo_chat_thinking_cache_and_tool_contract():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(provider="mimo", model="mimo-v2.5", api_key="mimo-secret")
+    )
+
+    assert resolved.provider == "mimo"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.base_url == "https://api.xiaomimimo.com/v1"
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.request_settings.tool_choice_modes == ("auto",)
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert not resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.message_settings.replay_reasoning_content
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer mimo-secret"
+
+    client = resolved.create_client()
+    default_body = client.build_request_body([], Options(max_tokens=2048), stream=False)
+    assert default_body["max_completion_tokens"] == 2048
+    assert "thinking" not in default_body
+    assert "max_tokens" not in default_body
+
+    enabled = client.build_request_body(
+        [], Options(thinking=True, reasoning_effort="high"), stream=False
+    )
+    assert enabled["thinking"] == {"type": "enabled"}
+    assert "reasoning_effort" not in enabled
+
+    tools = [Tool(function=FunctionDef(name="lookup", description="Lookup"))]
+    required_choice = client.build_request_body(
+        [], Options(tools=tools, tool_choice="required"), stream=False
+    )
+    auto_choice = client.build_request_body(
+        [], Options(tools=tools, tool_choice="auto"), stream=False
+    )
+    assert "tool_choice" not in required_choice
+    assert auto_choice["tool_choice"] == "auto"
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="mimo-v2.5-pro",
+            base_url="https://api.xiaomimimo.com/v1",
+            api_key="mimo-secret",
+        )
+    )
+    assert detected.provider == "mimo"
+
+    with pytest.raises(ValueError, match="API key is required for Xiaomi MiMo"):
+        runtime.resolve(ModelRef(provider="mimo", model="mimo-v2.5"))
 
 
 def test_runtime_resolves_gpustack_chat_completion_compat():
