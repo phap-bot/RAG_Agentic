@@ -74,6 +74,7 @@ ZHIPU_RERANK_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/rerank"
 MODELSCOPE_BASE_URL = "https://api-inference.modelscope.cn/v1"
 SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+NOVITA_BASE_URL = "https://api.novita.ai/openai/v1"
 REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
 MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
 GPUSTACK_BASE_URL = "http://your_gpustack_server_url/v1"
@@ -162,6 +163,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
 _RERANK_DEFAULT_BASE_URLS = {
     "cohere": COHERE_BASE_URL,
     "openrouter": OPENROUTER_BASE_URL,
+    "novita": NOVITA_BASE_URL,
     "aliyun": ALIYUN_RERANK_BASE_URL,
     "nvidia": NVIDIA_RERANK_BASE_URL,
     "volcengine": VOLCENGINE_RERANK_BASE_URL,
@@ -1465,6 +1467,8 @@ class ModelRuntime:
                 requested_provider = "cohere"
             elif "openrouter.ai" in host:
                 requested_provider = "openrouter"
+            elif "novita.ai" in host:
+                requested_provider = "novita"
             elif "dashscope.aliyuncs.com" in host:
                 requested_provider = "aliyun"
             elif "nvidia.com" in host:
@@ -1491,6 +1495,7 @@ class ModelRuntime:
         supported_providers = (
             "cohere",
             "openrouter",
+            "novita",
             "generic",
             "aliyun",
             "nvidia",
@@ -1519,6 +1524,8 @@ class ModelRuntime:
                 base_url = COHERE_BASE_URL
             elif provider == "openrouter":
                 base_url = OPENROUTER_BASE_URL
+            elif provider == "novita":
+                base_url = NOVITA_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_RERANK_BASE_URL
             elif provider == "nvidia":

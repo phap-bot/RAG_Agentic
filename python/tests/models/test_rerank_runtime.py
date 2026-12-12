@@ -100,6 +100,59 @@ def test_openrouter_rerank_uses_cohere_wire_and_gateway_endpoint(monkeypatch):
     assert detected.provider == "openrouter"
 
 
+def test_novita_rerank_uses_cohere_wire_and_openai_v1_gateway(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    checked = []
+    monkeypatch.setattr(
+        rerank_runtime, "validate_url_for_ssrf", lambda url: checked.append(url)
+    )
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="novita",
+            model="baai/bge-reranker-v2-m3",
+            api_key="novita-secret",
+        )
+    )
+
+    assert resolved.provider == "novita"
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.base_url == "https://api.novita.ai/openai/v1"
+    assert not resolved.cataloged
+    assert resolved.settings.max_documents == 0
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="novita",
+            model_name="baai/bge-reranker-v2-m3",
+            api_key="novita-secret",
+        ),
+        runtime=runtime,
+    )
+    client = reranker.inner
+    body = client.build_request_body("question", ["one", "two"])
+    request = client.endpoint.new_request(client.url(), body)
+
+    assert client.url() == "https://api.novita.ai/openai/v1/rerank"
+    assert request.headers["Authorization"] == "Bearer novita-secret"
+    assert request.body == (
+        b'{"model":"baai/bge-reranker-v2-m3","query":"question",'
+        b'"documents":["one","two"]}'
+    )
+    assert checked == ["https://api.novita.ai/openai/v1"]
+
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="baai/bge-reranker-v2-m3",
+            base_url="https://api.novita.ai/openai/v1",
+            api_key="novita-secret",
+        )
+    )
+    assert detected.provider == "novita"
+
+
 def test_reranker_splits_batches_and_returns_globally_ranked_results(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
