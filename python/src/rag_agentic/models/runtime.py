@@ -1604,6 +1604,8 @@ class ModelRuntime:
                 requested_provider = "zhipu"
             elif "siliconflow.cn" in host:
                 requested_provider = "siliconflow"
+            elif "gpustack" in host:
+                requested_provider = "gpustack"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -1620,6 +1622,7 @@ class ModelRuntime:
             "pinecone",
             "zhipu",
             "siliconflow",
+            "gpustack",
         )
         if (
             requested_provider not in supported_providers
@@ -1659,6 +1662,8 @@ class ModelRuntime:
                 base_url = ZHIPU_RERANK_BASE_URL
             elif provider == "siliconflow":
                 base_url = SILICONFLOW_BASE_URL
+            elif provider == "gpustack":
+                raise ValueError("base URL is required for GPUStack provider")
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1698,7 +1703,7 @@ class ModelRuntime:
                 1 if provider == "lkeap" else 4 if provider == "volcengine" else 0
             ),
             request_timeout_seconds=30 if provider == "volcengine" else 60,
-            score_scale="logit" if provider == "nvidia" else "probability",
+            score_scale="logit" if provider in ("nvidia", "gpustack") else "probability",
             truncate="END" if provider == "nvidia" else "",
             max_image_batch_size=512 if provider == "nvidia" else 0,
             image_mime_types=(
@@ -1713,7 +1718,7 @@ class ModelRuntime:
                 if provider == "nvidia"
                 else []
             ),
-            accepts_truncate_prompt_tokens=provider == "generic",
+            accepts_truncate_prompt_tokens=provider in ("generic", "gpustack"),
             image_field="image" if provider == "jina" else "",
         )
         self._apply_rerank_compat(settings, spec.get("compat") or {})
@@ -1794,6 +1799,12 @@ class ModelRuntime:
             and not connection.api_key.strip()
         ):
             raise ValueError("API key is required for SiliconFlow")
+        if (
+            provider == "gpustack"
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
+            raise ValueError("API key is required for GPUStack provider")
         if (
             provider == "jina"
             and self._requires_api_key(provider, True)

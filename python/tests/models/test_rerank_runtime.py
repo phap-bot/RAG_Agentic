@@ -493,6 +493,96 @@ def test_nim_rerank_logits_are_normalized_after_global_sort(monkeypatch):
     assert [len(body["passages"]) for _, body in requests] == [2, 1]
 
 
+def test_gpustack_rerank_sends_truncation_budget_and_normalizes_logits(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="gpustack",
+            model="bge-reranker-v2-m3",
+            base_url="https://gpustack.example/v1",
+            api_key="gpustack-secret",
+            extra={"truncate_prompt_tokens": "256"},
+        )
+    )
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.settings.score_scale == "logit"
+    assert resolved.settings.accepts_truncate_prompt_tokens
+    assert resolved.settings.truncate_prompt_tokens == 256
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="bge-reranker-v2-m3",
+            base_url="https://my-gpustack.example/v1",
+            api_key="gpustack-secret",
+            extra={"score_scale": "probability"},
+        )
+    )
+    assert detected.provider == "gpustack"
+    assert detected.settings.score_scale == "probability"
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="gpustack",
+            model_name="bge-reranker-v2-m3",
+            base_url="https://gpustack.example/v1",
+            api_key="gpustack-secret",
+            extra_config={"truncate_prompt_tokens": "256"},
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "results": [
+                {"index": 0, "relevance_score": 0.0},
+                {"index": 1, "relevance_score": 2.0},
+            ]
+        }
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("query", ["first", "second"])
+
+    assert [result.index for result in results] == [1, 0]
+    assert [result.relevance_score for result in results] == pytest.approx(
+        [1 / (1 + math.exp(-2)), 0.5]
+    )
+    assert requests == [
+        (
+            "https://gpustack.example/v1/rerank",
+            {
+                "model": "bge-reranker-v2-m3",
+                "query": "query",
+                "documents": ["first", "second"],
+                "truncate_prompt_tokens": 256,
+            },
+        )
+    ]
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer gpustack-secret"
+
+
+def test_gpustack_rerank_requires_deployment_url_and_api_key():
+    runtime = ModelRuntime()
+    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
+        runtime.resolve_rerank(
+            ModelRef(provider="gpustack", model="bge-reranker-v2-m3", api_key="k")
+        )
+    with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
+        runtime.resolve_rerank(
+            ModelRef(
+                provider="gpustack",
+                model="bge-reranker-v2-m3",
+                base_url="https://gpustack.example/v1",
+            )
+        )
+
+
 def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
