@@ -158,6 +158,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "azure_openai": AZURE_OPENAI_BASE_URL,
     "openrouter": OPENROUTER_BASE_URL,
     "requesty": REQUESTY_BASE_URL,
+    "runcrate": RUNCRATE_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1246,8 +1247,8 @@ class ModelRuntime:
 
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
-        Volcengine, Gemini, Novita, Requesty, Zhipu, SiliconFlow, and generic
-        endpoints.
+        Volcengine, Gemini, Novita, Requesty, Runcrate, Zhipu, SiliconFlow,
+        and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1263,6 +1264,7 @@ class ModelRuntime:
                 "openrouter",
                 "novita",
                 "requesty",
+                "runcrate",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1282,6 +1284,7 @@ class ModelRuntime:
                 "openrouter",
                 "novita",
                 "requesty",
+                "runcrate",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1306,6 +1309,8 @@ class ModelRuntime:
                 base_url = NOVITA_BASE_URL
             elif provider == "requesty":
                 base_url = REQUESTY_BASE_URL
+            elif provider == "runcrate":
+                base_url = RUNCRATE_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1340,6 +1345,7 @@ class ModelRuntime:
             "azure_openai",
             "openrouter",
             "requesty",
+            "runcrate",
             "aliyun",
             "volcengine",
             "siliconflow",
@@ -1427,11 +1433,15 @@ class ModelRuntime:
         self._validate_overlay_auth(provider, "Embedding", ref, connection)
         auth = None
         if (
-            provider in ("zhipu", "siliconflow")
+            provider in ("zhipu", "siliconflow", "runcrate")
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
         ):
-            display_name = "Zhipu BigModel" if provider == "zhipu" else "SiliconFlow"
+            display_name = {
+                "zhipu": "Zhipu BigModel",
+                "siliconflow": "SiliconFlow",
+                "runcrate": "runcrate",
+            }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
             auth = (

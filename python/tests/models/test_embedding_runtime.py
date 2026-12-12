@@ -234,6 +234,36 @@ def test_remote_requesty_embedding_sends_dimensions_and_encoding_format(monkeypa
     )
 
 
+def test_remote_runcrate_embedding_sends_encoding_format_and_dimensions(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="runcrate",
+            model_name="Qwen/Qwen3-Embedding-8B",
+            api_key="runcrate-secret",
+            dimensions=512,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+
+    client = embedder.inner.client
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body(["hello"], "document")
+    )
+
+    assert request.url == "https://api.runcrate.ai/v1/embeddings"
+    assert request.headers["Authorization"] == "Bearer runcrate-secret"
+    assert request.body == (
+        b'{"model":"Qwen/Qwen3-Embedding-8B","input":["hello"],'
+        b'"encoding_format":"float","dimensions":512}'
+    )
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

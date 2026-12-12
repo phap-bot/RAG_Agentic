@@ -137,6 +137,44 @@ def test_requesty_embedding_uses_openai_gateway_dimensions_and_encoding():
     assert detected.provider == "requesty"
 
 
+def test_runcrate_embedding_resolves_encoding_dimensions_and_auth():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="runcrate",
+            model="Qwen/Qwen3-Embedding-8B",
+            api_key="runcrate-secret",
+        )
+    )
+
+    assert resolved.provider == "runcrate"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://api.runcrate.ai/v1"
+    assert resolved.endpoint.resolve("/embeddings") == (
+        "https://api.runcrate.ai/v1/embeddings"
+    )
+    assert resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer runcrate-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="BAAI/bge-m3",
+            base_url="https://api.runcrate.ai/v1",
+            api_key="runcrate-secret",
+        )
+    )
+    assert detected.provider == "runcrate"
+
+    with pytest.raises(ValueError, match="API key is required for runcrate"):
+        runtime.resolve_embedding(
+            ModelRef(provider="runcrate", model="Qwen/Qwen3-Embedding-8B")
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(
