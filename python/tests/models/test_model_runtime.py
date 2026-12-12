@@ -74,6 +74,67 @@ def test_openrouter_embedding_uses_provider_url_and_compatibility_defaults():
     assert detected.provider == "openrouter"
 
 
+def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="openrouter",
+            model="openai/gpt-5.5",
+            api_key="openrouter-secret",
+        )
+    )
+
+    assert resolved.provider == "openrouter"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://openrouter.ai/api/v1"
+    assert resolved.endpoint.resolve("/chat/completions") == (
+        "https://openrouter.ai/api/v1/chat/completions"
+    )
+    assert resolved.cataloged
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.request_settings.prompt_cache_key
+    assert not resolved.request_settings.supports_temperature
+    assert resolved.thinking_settings.format == "openrouter"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.thinking_levels.value("max") == "xhigh"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer openrouter-secret"
+
+    body = resolved.create_client().build_request_body(
+        [],
+        Options(reasoning_effort="max", prompt_cache_key="conversation-1"),
+        stream=False,
+    )
+    assert body["reasoning"] == {"effort": "xhigh"}
+    assert body["prompt_cache_key"] == "conversation-1"
+    off_body = resolved.create_client().build_request_body(
+        [], Options(reasoning_effort="off"), stream=False
+    )
+    assert off_body["reasoning"] == {"enabled": False}
+
+    anthropic = ModelRuntime().resolve(
+        ModelRef(provider="openrouter", model="anthropic/claude-haiku-5.5")
+    )
+    assert anthropic.request_settings.cache_control_format == "anthropic"
+    assert anthropic.thinking_levels.supports("off")
+
+    uncataloged = ModelRuntime().resolve(
+        ModelRef(provider="openrouter", model="custom/reasoning-model")
+    )
+    assert uncataloged.thinking_levels.value("xhigh") == "xhigh"
+    assert uncataloged.thinking_levels.value("max") == "max"
+
+    detected = ModelRuntime().resolve(
+        ModelRef(
+            model="openai/gpt-5.5",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="openrouter-secret",
+        )
+    )
+    assert detected.provider == "openrouter"
+
+
 def test_azure_openai_embedding_uses_v1_endpoint_and_provider_defaults():
     resolved = ModelRuntime().resolve_embedding(
         ModelRef(

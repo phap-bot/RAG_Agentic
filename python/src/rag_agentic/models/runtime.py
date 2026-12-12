@@ -51,6 +51,7 @@ from rag_agentic.models.protocols.openai_completions import (
     THINKING_FORMAT_CHAT_TEMPLATE_KWARGS,
     THINKING_FORMAT_ENABLE_THINKING,
     THINKING_FORMAT_OPENAI,
+    THINKING_FORMAT_OPENROUTER,
     THINKING_FORMAT_THINKING_TYPE,
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
@@ -97,7 +98,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
-        "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
+        "openrouter", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
@@ -956,6 +957,8 @@ class ModelRuntime:
                 base_url = MODELSCOPE_BASE_URL
             elif provider == "siliconflow":
                 base_url = SILICONFLOW_BASE_URL
+            elif provider == "openrouter":
+                base_url = OPENROUTER_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1003,6 +1006,8 @@ class ModelRuntime:
                 "xhigh": "max",
                 "max": "max",
             })
+        elif provider == "openrouter":
+            levels.update({"xhigh": "xhigh", "max": "max"})
         elif provider == "zhipu":
             levels.update({
                 "off": "none",
@@ -2188,6 +2193,11 @@ def _default_openai_settings(
         request.supports_store = False
         request.tool_choice_modes = ("none", "auto")
         thinking.format = THINKING_FORMAT_THINKING_TYPE
+        thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
+    elif provider == "openrouter":
+        request.prompt_cache_key = True
+        thinking.format = THINKING_FORMAT_OPENROUTER
         thinking.supports_reasoning_effort = True
         response.prompt_cache_accounting = True
     elif provider in {"openai", "azure_openai"}:
