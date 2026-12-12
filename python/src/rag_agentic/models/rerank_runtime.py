@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 import math
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -129,6 +129,8 @@ class ProtocolReranker:
         concurrency = self.settings.max_concurrency or 4
         scored: dict[int, list[ProtocolRerankResult]] = {}
         canceled = Event()
+        failure_lock = Lock()
+        first_batch_failure: BaseException | None = None
         stop_watcher = Event()
         watcher = None
         if cancellation_event is not None:
@@ -140,14 +142,18 @@ class ProtocolReranker:
             watcher.start()
 
         def rerank_batch(batch):
+            nonlocal first_batch_failure
             if canceled.is_set():
                 raise RerankCancelledError("rerank canceled")
             try:
                 return self.inner.rerank(
                     query, batch.items, cancellation_event=canceled
                 )
-            except BaseException:
-                canceled.set()
+            except BaseException as exc:
+                with failure_lock:
+                    if first_batch_failure is None:
+                        first_batch_failure = exc
+                    canceled.set()
                 raise
 
         futures = {}
@@ -163,11 +169,13 @@ class ProtocolReranker:
                     try:
                         results = future.result()
                     except BaseException as exc:
+                        with failure_lock:
+                            failure = first_batch_failure or exc
                         first_error = (
                             RerankCancelledError("rerank canceled")
                             if cancellation_event is not None
                             and cancellation_event.is_set()
-                            else exc
+                            else failure
                         )
                         canceled.set()
                         for sibling in futures:
