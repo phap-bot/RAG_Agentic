@@ -161,6 +161,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
 }
 _RERANK_DEFAULT_BASE_URLS = {
     "cohere": COHERE_BASE_URL,
+    "openrouter": OPENROUTER_BASE_URL,
     "aliyun": ALIYUN_RERANK_BASE_URL,
     "nvidia": NVIDIA_RERANK_BASE_URL,
     "volcengine": VOLCENGINE_RERANK_BASE_URL,
@@ -1462,6 +1463,8 @@ class ModelRuntime:
             host = base_url.lower()
             if "api.cohere.com" in host:
                 requested_provider = "cohere"
+            elif "openrouter.ai" in host:
+                requested_provider = "openrouter"
             elif "dashscope.aliyuncs.com" in host:
                 requested_provider = "aliyun"
             elif "nvidia.com" in host:
@@ -1487,6 +1490,7 @@ class ModelRuntime:
                 requested_provider = "generic"
         supported_providers = (
             "cohere",
+            "openrouter",
             "generic",
             "aliyun",
             "nvidia",
@@ -1513,6 +1517,8 @@ class ModelRuntime:
         if not base_url and configured_base_url is None:
             if provider == "cohere":
                 base_url = COHERE_BASE_URL
+            elif provider == "openrouter":
+                base_url = OPENROUTER_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_RERANK_BASE_URL
             elif provider == "nvidia":

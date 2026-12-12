@@ -47,6 +47,59 @@ def test_cohere_catalog_default_and_factory_build_authenticated_reranker(monkeyp
     assert headers == {"Authorization": "Bearer secret"}
 
 
+def test_openrouter_rerank_uses_cohere_wire_and_gateway_endpoint(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    checked = []
+    monkeypatch.setattr(
+        rerank_runtime, "validate_url_for_ssrf", lambda url: checked.append(url)
+    )
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="openrouter",
+            model="cohere/rerank-v3.5",
+            api_key="openrouter-secret",
+        )
+    )
+
+    assert resolved.provider == "openrouter"
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.base_url == "https://openrouter.ai/api/v1"
+    assert resolved.cataloged
+    assert resolved.settings.max_documents == 0
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="openrouter",
+            model_name="cohere/rerank-v3.5",
+            api_key="openrouter-secret",
+        ),
+        runtime=runtime,
+    )
+    client = reranker.inner
+    body = client.build_request_body("question", ["one", "two"])
+    request = client.endpoint.new_request(client.url(), body)
+
+    assert client.url() == "https://openrouter.ai/api/v1/rerank"
+    assert request.headers["Authorization"] == "Bearer openrouter-secret"
+    assert request.body == (
+        b'{"model":"cohere/rerank-v3.5","query":"question",'
+        b'"documents":["one","two"]}'
+    )
+    assert checked == ["https://openrouter.ai/api/v1"]
+
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="cohere/rerank-v3.5",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="openrouter-secret",
+        )
+    )
+    assert detected.provider == "openrouter"
+
+
 def test_reranker_splits_batches_and_returns_globally_ranked_results(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
