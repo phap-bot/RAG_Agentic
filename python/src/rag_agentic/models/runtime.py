@@ -1310,7 +1310,7 @@ class ModelRuntime:
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
         Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Qianfan,
-        Jina, NVIDIA, GPUStack, Zhipu, SiliconFlow, and generic endpoints.
+        Jina, NVIDIA, GPUStack, WeKnora Cloud, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1332,6 +1332,7 @@ class ModelRuntime:
                 "jina",
                 "nvidia",
                 "gpustack",
+                "weknoracloud",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1357,6 +1358,7 @@ class ModelRuntime:
                 "jina",
                 "nvidia",
                 "gpustack",
+                "weknoracloud",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1393,6 +1395,8 @@ class ModelRuntime:
                 base_url = NVIDIA_BASE_URL
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
+            elif provider == "weknoracloud":
+                base_url = WEKNORA_CLOUD_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1464,6 +1468,9 @@ class ModelRuntime:
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"
             settings.accepts_truncate_prompt_tokens = True
+        elif provider == "weknoracloud":
+            settings.dimensions_field = "dimensions"
+            settings.path = "/api/v1/embeddings"
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1535,6 +1542,11 @@ class ModelRuntime:
             provider, "Embedding", base_url, ref.api_key, ref.custom_headers
         )
         self._validate_overlay_auth(provider, "Embedding", ref, connection)
+        if provider == "weknoracloud":
+            if not ref.app_id:
+                raise ValueError("weknoracloud embedding: AppID is required")
+            if not ref.app_secret:
+                raise ValueError("weknoracloud embedding: AppSecret is required")
         auth = None
         if (
             provider in (
@@ -1570,6 +1582,8 @@ class ModelRuntime:
                 else bearer_auth(connection.api_key)
             )
         auth = self._apply_auth_style(provider, None, auth, connection.api_key)
+        if provider == "weknoracloud":
+            auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
         endpoint_url = ""
         endpoint_query: dict[str, str] = {}
         if provider == "aliyun":
@@ -1602,6 +1616,8 @@ class ModelRuntime:
                 endpoint_url = root + "/embeddings"
             else:
                 endpoint_url = root + "/openai/v1/embeddings"
+        elif provider == "weknoracloud":
+            endpoint_url = base_url.rstrip("/") + "/api/v1/embeddings"
         endpoint = Endpoint(
             base_url="" if endpoint_url else base_url,
             url=endpoint_url,

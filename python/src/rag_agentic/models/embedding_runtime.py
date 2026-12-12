@@ -338,6 +338,8 @@ def create_remote_embedder(
             custom_headers=config.custom_headers,
             override=config.spec,
             truncate_prompt_tokens=config.truncate_prompt_tokens,
+            app_id=config.app_id,
+            app_secret=config.app_secret,
         )
     )
     if resolved.protocol not in (

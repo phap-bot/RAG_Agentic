@@ -2868,3 +2868,45 @@ def test_runtime_url_detection_breaks_equal_matches_by_go_provider_order_and_id(
         )
         == "deepseek"
     )
+
+
+def test_weknora_cloud_embedding_resolves_signed_openai_endpoint():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="weknoracloud",
+            model="cloud-embedding",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+
+    assert resolved.provider == "weknoracloud"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://weknora.weixin.qq.com"
+    assert resolved.endpoint.resolve("") == (
+        "https://weknora.weixin.qq.com/api/v1/embeddings"
+    )
+    assert not resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.request_timeout_seconds == 60
+    headers = {}
+    resolved.endpoint.auth(headers, b'{"model":"cloud-embedding"}')
+    assert headers["X-APPID"] == "tenant-app"
+    assert headers["X-API-Key"] == "tenant-secret"
+    assert headers["X-Signature"]
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="cloud-embedding",
+            base_url="https://weknora.weixin.qq.com",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+    assert detected.provider == "weknoracloud"
+
+    with pytest.raises(ValueError, match="AppID is required"):
+        runtime.resolve_embedding(
+            ModelRef(provider="weknoracloud", model="cloud-embedding", app_secret="s")
+        )

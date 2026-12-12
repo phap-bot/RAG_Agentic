@@ -968,6 +968,49 @@ def test_config_from_model_maps_go_model_fields_and_cloud_credentials():
     assert "X-Trace" not in repr(config)
 
 
+def test_remote_weknora_cloud_embedding_uses_signed_endpoint_and_native_body(
+    monkeypatch,
+):
+    _allow_test_base_url(monkeypatch)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="weknoracloud",
+            model_name="cloud-embedding",
+            dimensions=256,
+            supports_dimension_override=True,
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.25]}]}
+
+    monkeypatch.setattr(
+        embedder.inner.client.endpoint, "post_json_with_retry", send
+    )
+    assert embedder.batch_embed(["one document"])[0] == pytest.approx([0.25])
+    assert requests == [
+        (
+            "https://weknora.weixin.qq.com/api/v1/embeddings",
+            {
+                "model": "cloud-embedding",
+                "input": ["one document"],
+                "dimensions": 256,
+            },
+        )
+    ]
+    headers = {}
+    embedder.inner.client.endpoint.auth(
+        headers, b'{"model":"cloud-embedding","input":["one document"]}'
+    )
+    assert headers["X-APPID"] == "tenant-app"
+    assert headers["X-API-Key"] == "tenant-secret"
+
+
 def test_config_from_none_matches_zero_value_go_config():
     assert config_from_model(None) == EmbeddingConfig()
 
