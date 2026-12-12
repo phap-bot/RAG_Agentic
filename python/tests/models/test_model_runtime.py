@@ -211,6 +211,44 @@ def test_hunyuan_embedding_uses_fixed_dimension_openai_contract():
         )
 
 
+def test_qianfan_embedding_resolves_batch_limits_and_encoding_contract():
+    runtime = ModelRuntime()
+    embedding = runtime.resolve_embedding(
+        ModelRef(provider="qianfan", model="embedding-v1", api_key="qianfan-secret")
+    )
+
+    assert embedding.provider == "qianfan"
+    assert embedding.protocol == EmbeddingAPI.OPENAI
+    assert embedding.base_url == "https://qianfan.baidubce.com/v2"
+    assert embedding.cataloged
+    assert embedding.settings.send_encoding_format
+    assert not embedding.settings.dimensions_field
+    assert embedding.settings.max_batch_size == 16
+    headers = {}
+    embedding.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer qianfan-secret"
+
+    tao = runtime.resolve_embedding(
+        ModelRef(provider="qianfan", model="tao-8k", api_key="qianfan-secret")
+    )
+    assert tao.cataloged
+    assert tao.settings.max_batch_size == 1
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="embedding-v1",
+            base_url="https://qianfan.baidubce.com/v2",
+            api_key="qianfan-secret",
+        )
+    )
+    assert detected.provider == "qianfan"
+
+    with pytest.raises(ValueError, match="API key is required for Baidu Qianfan"):
+        runtime.resolve_embedding(
+            ModelRef(provider="qianfan", model="embedding-v1")
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

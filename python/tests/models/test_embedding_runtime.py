@@ -294,6 +294,66 @@ def test_remote_hunyuan_embedding_sends_only_model_and_input(monkeypatch):
     )
 
 
+def test_remote_qianfan_embedding_splits_at_provider_and_model_batch_limits(
+    monkeypatch,
+):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="qianfan",
+            model_name="embedding-v1",
+            api_key="qianfan-secret",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [float(len(text))]}
+                for index, text in enumerate(body["input"])
+            ]
+        }
+
+    monkeypatch.setattr(
+        embedder.inner.client.endpoint, "post_json_with_retry", send
+    )
+    texts = [f"item-{index}" for index in range(17)]
+    vectors = embedder.batch_embed(texts)
+
+    assert vectors == [[float(len(text))] for text in texts]
+    assert len(requests) == 2
+    assert [len(body["input"]) for _, body in requests] == [16, 1]
+    assert all(
+        url == "https://qianfan.baidubce.com/v2/embeddings" for url, _ in requests
+    )
+    assert all(body["model"] == "embedding-v1" for _, body in requests)
+    assert all(body["encoding_format"] == "float" for _, body in requests)
+    assert all("dimensions" not in body for _, body in requests)
+
+    tao = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="qianfan",
+            model_name="tao-8k",
+            api_key="qianfan-secret",
+        ),
+        runtime=runtime,
+    )
+    requests.clear()
+    monkeypatch.setattr(tao.inner.client.endpoint, "post_json_with_retry", send)
+    assert len(tao.batch_embed(["a", "bb", "ccc"])) == 3
+    assert [len(body["input"]) for _, body in requests] == [1, 1, 1]
+    assert all(body["model"] == "tao-8k" for _, body in requests)
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):
