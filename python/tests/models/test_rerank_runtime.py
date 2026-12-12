@@ -583,6 +583,76 @@ def test_gpustack_rerank_requires_deployment_url_and_api_key():
         )
 
 
+def test_weknora_cloud_rerank_uses_signed_cohere_path_and_app_credentials(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="weknoracloud",
+            model="rerank",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.settings.path == "/api/v1/rerank"
+    assert resolved.settings.request_timeout_seconds == 60
+    assert resolved.endpoint.resolve(resolved.settings.path) == (
+        "https://weknora.weixin.qq.com/api/v1/rerank"
+    )
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="weknoracloud",
+            model_name="rerank",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"results": [{"index": 0, "relevance_score": 0.75}]}
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("question", ["document"])
+    assert results[0].relevance_score == pytest.approx(0.75)
+    assert requests == [
+        (
+            "https://weknora.weixin.qq.com/api/v1/rerank",
+            {"model": "rerank", "query": "question", "documents": ["document"]},
+        )
+    ]
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b'{"model":"rerank"}')
+    assert headers["X-APPID"] == "tenant-app"
+    assert headers["X-API-Key"] == "tenant-secret"
+
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="rerank",
+            base_url="https://weknora.weixin.qq.com",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+    assert detected.provider == "weknoracloud"
+
+    with pytest.raises(ValueError, match="AppID is required"):
+        runtime.resolve_rerank(
+            ModelRef(provider="weknoracloud", model="rerank", app_secret="secret")
+        )
+    with pytest.raises(ValueError, match="AppSecret is required"):
+        runtime.resolve_rerank(
+            ModelRef(provider="weknoracloud", model="rerank", app_id="app")
+        )
+
+
 def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 

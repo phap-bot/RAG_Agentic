@@ -1678,6 +1678,8 @@ class ModelRuntime:
                 requested_provider = "siliconflow"
             elif "gpustack" in host:
                 requested_provider = "gpustack"
+            elif "weknora.weixin.qq.com" in host:
+                requested_provider = "weknoracloud"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -1695,6 +1697,7 @@ class ModelRuntime:
             "zhipu",
             "siliconflow",
             "gpustack",
+            "weknoracloud",
         )
         if (
             requested_provider not in supported_providers
@@ -1736,6 +1739,8 @@ class ModelRuntime:
                 base_url = SILICONFLOW_BASE_URL
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
+            elif provider == "weknoracloud":
+                base_url = WEKNORA_CLOUD_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1793,6 +1798,9 @@ class ModelRuntime:
             accepts_truncate_prompt_tokens=provider in ("generic", "gpustack"),
             image_field="image" if provider == "jina" else "",
         )
+        if provider == "weknoracloud":
+            settings.path = "/api/v1/rerank"
+            settings.request_timeout_seconds = 60
         self._apply_rerank_compat(settings, spec.get("compat") or {})
         override = ref.override or {}
         if not isinstance(override, Mapping):
@@ -1859,6 +1867,11 @@ class ModelRuntime:
             ),
         )
         self._validate_overlay_auth(provider, "Rerank", ref, connection)
+        if provider == "weknoracloud":
+            if not ref.app_id:
+                raise ValueError("weknoracloud rerank: AppID is required")
+            if not ref.app_secret:
+                raise ValueError("weknoracloud rerank: AppSecret is required")
         if (
             provider == "zhipu"
             and self._requires_api_key(provider, True)
@@ -1903,6 +1916,8 @@ class ModelRuntime:
         endpoint.auth = self._apply_auth_style(
             provider, None, endpoint.auth, connection.api_key
         )
+        if provider == "weknoracloud":
+            endpoint.auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
         return ResolvedRerankModel(
             provider=provider,
             protocol=(

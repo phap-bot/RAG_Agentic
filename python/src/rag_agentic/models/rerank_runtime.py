@@ -53,6 +53,7 @@ class RerankConfig:
     spec: Mapping[str, Any] | None = None
     extra_config: Mapping[str, str] = field(default_factory=dict)
     custom_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    app_id: str = ""
     app_secret: str = field(default="", repr=False)
 
 
@@ -333,6 +334,8 @@ def create_remote_reranker(
             extra=config.extra_config,
             custom_headers=config.custom_headers,
             override=config.spec,
+            app_id=config.app_id,
+            app_secret=config.app_secret,
         )
     )
     if resolved.protocol not in (
