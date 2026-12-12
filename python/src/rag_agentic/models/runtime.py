@@ -1689,6 +1689,8 @@ class ModelRuntime:
                 requested_provider = "gpustack"
             elif "weknora.weixin.qq.com" in host:
                 requested_provider = "weknoracloud"
+            elif "litellm" in host:
+                requested_provider = "litellm"
             else:
                 requested_provider = "generic"
         supported_providers = (
@@ -1707,6 +1709,7 @@ class ModelRuntime:
             "siliconflow",
             "gpustack",
             "weknoracloud",
+            "litellm",
         )
         if (
             requested_provider not in supported_providers
@@ -1750,6 +1753,8 @@ class ModelRuntime:
                 raise ValueError("base URL is required for GPUStack provider")
             elif provider == "weknoracloud":
                 base_url = WEKNORA_CLOUD_BASE_URL
+            elif provider == "litellm":
+                raise ValueError("base URL is required for LiteLLM provider")
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1810,6 +1815,8 @@ class ModelRuntime:
         if provider == "weknoracloud":
             settings.path = "/api/v1/rerank"
             settings.request_timeout_seconds = 60
+        elif provider == "litellm":
+            settings.path = "/rerank"
         self._apply_rerank_compat(settings, spec.get("compat") or {})
         override = ref.override or {}
         if not isinstance(override, Mapping):
@@ -1881,6 +1888,8 @@ class ModelRuntime:
                 raise ValueError("weknoracloud rerank: AppID is required")
             if not ref.app_secret:
                 raise ValueError("weknoracloud rerank: AppSecret is required")
+        elif provider == "litellm" and not connection.api_key.strip():
+            raise ValueError("API key is required for LiteLLM")
         if (
             provider == "zhipu"
             and self._requires_api_key(provider, True)

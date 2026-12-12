@@ -653,6 +653,93 @@ def test_weknora_cloud_rerank_uses_signed_cohere_path_and_app_credentials(monkey
         )
 
 
+def test_litellm_rerank_uses_proxy_root_cohere_wire_and_score_scale(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="litellm",
+            model="cohere/rerank-v3.5",
+            base_url="https://llm-proxy.example",
+            api_key="proxy-secret",
+            extra={"score_scale": "logit"},
+        )
+    )
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.settings.path == "/rerank"
+    assert resolved.settings.score_scale == "logit"
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    assert resolved.endpoint.resolve(resolved.settings.path) == (
+        "https://llm-proxy.example/rerank"
+    )
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="litellm",
+            base_url="https://llm-proxy.example",
+            model_name="cohere/rerank-v3.5",
+            api_key="proxy-secret",
+            extra_config={"score_scale": "logit"},
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"results": [{"index": 0, "relevance_score": 0.0}]}
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    results = reranker.rerank("question", ["document"])
+    assert results[0].relevance_score == pytest.approx(0.5)
+    assert requests == [
+        (
+            "https://llm-proxy.example/rerank",
+            {
+                "model": "cohere/rerank-v3.5",
+                "query": "question",
+                "documents": ["document"],
+            },
+        )
+    ]
+    headers = {}
+    reranker.inner.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer proxy-secret"
+
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="custom-rerank",
+            base_url="https://litellm.internal",
+            api_key="proxy-secret",
+        )
+    )
+    assert detected.provider == "litellm"
+
+    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
+        runtime.resolve_rerank(ModelRef(provider="litellm", model="rerank", api_key="k"))
+    with pytest.raises(ValueError, match="API key is required for LiteLLM"):
+        runtime.resolve_rerank(
+            ModelRef(
+                provider="litellm",
+                model="rerank",
+                base_url="https://llm-proxy.example",
+            )
+        )
+    with pytest.raises(ValueError, match="does not implement it"):
+        runtime.resolve_rerank(
+            ModelRef(
+                provider="litellm",
+                model="rerank",
+                base_url="https://llm-proxy.example",
+                api_key="key",
+                extra={"truncate_prompt_tokens": "256"},
+            )
+        )
+
+
 def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
