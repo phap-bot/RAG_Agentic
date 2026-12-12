@@ -47,6 +47,95 @@ def test_cohere_catalog_default_and_factory_build_authenticated_reranker(monkeyp
     assert headers == {"Authorization": "Bearer secret"}
 
 
+def test_jina_rerank_uses_cohere_contract_and_requires_api_key(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(provider="jina", model="jina-reranker-v3", api_key="jina-secret")
+    )
+
+    assert resolved.provider == "jina"
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.base_url == "https://api.jina.ai/v1"
+    assert resolved.cataloged
+    assert resolved.settings.send_return_documents
+    assert not resolved.accepts_images
+
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="jina",
+            model_name="jina-reranker-v3",
+            api_key="jina-secret",
+        ),
+        runtime=runtime,
+    )
+    client = reranker.inner
+    request = client.endpoint.new_request(
+        client.url(), client.build_request_body("question", ["one", "two"])
+    )
+    assert request.url == "https://api.jina.ai/v1/rerank"
+    assert request.headers["Authorization"] == "Bearer jina-secret"
+    assert request.body == (
+        b'{"model":"jina-reranker-v3","query":"question",'
+        b'"documents":["one","two"],"return_documents":true}'
+    )
+
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="jina-reranker-v3",
+            base_url="https://api.jina.ai/v1",
+            api_key="jina-secret",
+        )
+    )
+    assert detected.provider == "jina"
+
+    with pytest.raises(ValueError, match="API key is required for Jina AI"):
+        runtime.resolve_rerank(ModelRef(provider="jina", model="jina-reranker-v3"))
+
+
+def test_jina_multimodal_rerank_sends_images_one_at_a_time(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="jina",
+            model_name="jina-reranker-m0",
+            api_key="jina-secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+    assert reranker.accepts_images()
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        score = (0.3, 0.9, 0.6)[len(requests) - 1]
+        return {"results": [{"index": 0, "relevance_score": score}]}
+
+    monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
+    images = [
+        EmbeddingImage(b"one", "image/png"),
+        EmbeddingImage(b"two", "image/png"),
+        EmbeddingImage(b"three", "image/png"),
+    ]
+    results = reranker.rerank_images("which image?", images)
+
+    assert len(requests) == 3
+    for (_, body), image in zip(requests, images, strict=True):
+        assert body == {
+            "model": "jina-reranker-m0",
+            "query": "which image?",
+            "documents": [{"image": image.data_uri()}],
+            "return_documents": False,
+        }
+    assert [result.index for result in results] == [1, 2, 0]
+
+
 def test_openrouter_rerank_uses_cohere_wire_and_gateway_endpoint(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 

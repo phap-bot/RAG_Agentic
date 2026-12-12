@@ -1,5 +1,6 @@
 import pytest
 
+from rag_agentic.models.embedding_contracts import EmbeddingImage
 from rag_agentic.models.endpoint import Endpoint
 from rag_agentic.models.rerank_contracts import RerankSettings
 from rag_agentic.models.protocols.cohere_rerank_client import CohereRerankClient
@@ -41,6 +42,34 @@ def test_request_body_includes_explicit_optional_settings():
         "truncate_prompt_tokens": 512,
         "priority": "low",
     }
+
+
+def test_image_rerank_uses_vendor_field_and_suppresses_document_echo(monkeypatch):
+    client = CohereRerankClient(
+        Endpoint(base_url="https://api.jina.ai/v1", model="jina-reranker-m0"),
+        RerankSettings(send_return_documents=True, image_field="image"),
+    )
+    image = EmbeddingImage(b"image", "image/png")
+
+    assert client.accepts_images()
+    assert client.build_image_request_body("query", [image]) == {
+        "model": "jina-reranker-m0",
+        "query": "query",
+        "documents": [{"image": image.data_uri()}],
+        "return_documents": False,
+    }
+
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "results": [{"index": 0, "relevance_score": 0.75}]
+        },
+    )
+    output = client.rerank_images("query", [image])
+    assert [(result.index, result.score, result.text) for result in output] == [
+        (0, 0.75, "")
+    ]
 
 
 @pytest.mark.parametrize(

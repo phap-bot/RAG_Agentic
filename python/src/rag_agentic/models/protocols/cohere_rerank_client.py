@@ -10,6 +10,7 @@ import math
 from threading import Event
 from typing import Any, Sequence
 
+from rag_agentic.models.embedding_contracts import EmbeddingImage, ImageInputLimits
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
 from rag_agentic.models.rerank_contracts import ProtocolRerankResult, RerankSettings
 
@@ -57,6 +58,30 @@ class CohereRerankClient:
             body.setdefault(key, value)
         return body
 
+    def build_image_request_body(
+        self, query: str, images: Sequence[EmbeddingImage]
+    ) -> dict[str, Any]:
+        if not self.settings.image_field:
+            raise ValueError("this rerank endpoint declares no image documents")
+        body = self.build_request_body(query, [])
+        body["documents"] = [
+            {self.settings.image_field: image.data_uri()} for image in images
+        ]
+        if self.settings.send_top_n:
+            body["top_n"] = len(images)
+        if self.settings.send_return_documents:
+            body["return_documents"] = False
+        return body
+
+    def accepts_images(self) -> bool:
+        return bool(self.settings.image_field)
+
+    def image_limits(self) -> ImageInputLimits:
+        return ImageInputLimits(
+            max_bytes=self.settings.max_image_bytes,
+            mime_types=tuple(self.settings.image_mime_types),
+        )
+
     def rerank(
         self,
         query: str,
@@ -65,6 +90,24 @@ class CohereRerankClient:
         cancellation_event: Event | None = None,
     ) -> list[ProtocolRerankResult]:
         body = self.build_request_body(query, documents)
+        return self._post(body, len(documents), cancellation_event)
+
+    def rerank_images(
+        self,
+        query: str,
+        images: Sequence[EmbeddingImage],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[ProtocolRerankResult]:
+        body = self.build_image_request_body(query, images)
+        return self._post(body, len(images), cancellation_event)
+
+    def _post(
+        self,
+        body: dict[str, Any],
+        count: int,
+        cancellation_event: Event | None,
+    ) -> list[ProtocolRerankResult]:
         decoded = self.endpoint.post_json_with_retry(
             self.url(),
             body,
@@ -88,9 +131,9 @@ class CohereRerankClient:
             index = item.get("index")
             if type(index) is not int:
                 raise ValueError("rerank result is missing index")
-            if index < 0 or index >= len(documents):
+            if index < 0 or index >= count:
                 raise ValueError(
-                    f"rerank index {index} out of range for {len(documents)} documents"
+                    f"rerank index {index} out of range for {count} documents"
                 )
             if index in seen:
                 raise ValueError(f"rerank returned duplicate index {index}")

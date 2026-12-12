@@ -171,6 +171,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
 }
 _RERANK_DEFAULT_BASE_URLS = {
     "cohere": COHERE_BASE_URL,
+    "jina": JINA_BASE_URL,
     "openrouter": OPENROUTER_BASE_URL,
     "novita": NOVITA_BASE_URL,
     "aliyun": ALIYUN_RERANK_BASE_URL,
@@ -1553,6 +1554,8 @@ class ModelRuntime:
             host = base_url.lower()
             if "api.cohere.com" in host:
                 requested_provider = "cohere"
+            elif "api.jina.ai" in host:
+                requested_provider = "jina"
             elif "openrouter.ai" in host:
                 requested_provider = "openrouter"
             elif "novita.ai" in host:
@@ -1582,6 +1585,7 @@ class ModelRuntime:
                 requested_provider = "generic"
         supported_providers = (
             "cohere",
+            "jina",
             "openrouter",
             "novita",
             "generic",
@@ -1610,6 +1614,8 @@ class ModelRuntime:
         if not base_url and configured_base_url is None:
             if provider == "cohere":
                 base_url = COHERE_BASE_URL
+            elif provider == "jina":
+                base_url = JINA_BASE_URL
             elif provider == "openrouter":
                 base_url = OPENROUTER_BASE_URL
             elif provider == "novita":
@@ -1663,7 +1669,7 @@ class ModelRuntime:
             ),
             max_query_chars=4096 if provider == "zhipu" else 0,
             max_document_chars=4096 if provider == "zhipu" else 0,
-            send_return_documents=provider == "zhipu",
+            send_return_documents=provider in ("zhipu", "jina"),
             max_request_chars=2000 if provider == "lkeap" else 0,
             max_concurrency=(
                 1 if provider == "lkeap" else 4 if provider == "volcengine" else 0
@@ -1685,6 +1691,7 @@ class ModelRuntime:
                 else []
             ),
             accepts_truncate_prompt_tokens=provider == "generic",
+            image_field="image" if provider == "jina" else "",
         )
         self._apply_rerank_compat(settings, spec.get("compat") or {})
         override = ref.override or {}
@@ -1764,6 +1771,12 @@ class ModelRuntime:
             and not connection.api_key.strip()
         ):
             raise ValueError("API key is required for SiliconFlow")
+        if (
+            provider == "jina"
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
+            raise ValueError("API key is required for Jina AI")
         endpoint = Endpoint(
             base_url="" if provider in ("aliyun", "nvidia", "lkeap") else base_url,
             url=base_url if provider in ("aliyun", "nvidia", "lkeap") else "",
