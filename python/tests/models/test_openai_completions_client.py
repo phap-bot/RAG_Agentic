@@ -11,6 +11,7 @@ from rag_agentic.models.protocols.openai_completions import RequestSettings
 from rag_agentic.models.protocols.openai_completions_client import OpenAICompletionsClient
 from rag_agentic.models.stream import ResponseType
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
+from rag_agentic.models.runtime import ModelRef, ModelRuntime
 
 
 class LocalAPI:
@@ -65,6 +66,61 @@ def test_chat_sends_body_auth_and_session_cache_affinity(caplog):
         assert captured["body"]["prompt_cache_key"] == "business-session"
         assert captured["body"]["model"] == "wire-model"
         assert "[LLM Usage] model=wire-model" in caplog.text
+    finally:
+        api.close()
+
+
+def test_weknora_cloud_chat_uses_signed_custom_path_and_fresh_request_ids():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(
+                {
+                    "path": self.path,
+                    "headers": {key.lower(): value for key, value in self.headers.items()},
+                    "body": json.loads(body),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+            )
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        resolved = ModelRuntime().resolve(
+            ModelRef(
+                provider="weknoracloud",
+                model="chat",
+                base_url=api.url,
+                app_id="tenant-app",
+                app_secret="tenant-secret",
+            )
+        )
+        client = resolved.create_protocol_client()
+        assert client.chat([Message(role="user", content="hello")]).content == "ok"
+        assert client.chat([Message(role="user", content="again")]).content == "ok"
+
+        assert [request["path"] for request in requests] == [
+            "/api/v1/chat/completions",
+            "/api/v1/chat/completions",
+        ]
+        headers = [request["headers"] for request in requests]
+        assert all(item["x-appid"] == "tenant-app" for item in headers)
+        assert all(item["x-api-key"] == "tenant-secret" for item in headers)
+        assert len({item["x-request-id"] for item in headers}) == 2
+        assert all(len(item["x-signature"]) == 32 for item in headers)
+        assert [request["body"]["messages"][0]["content"] for request in requests] == [
+            "hello",
+            "again",
+        ]
     finally:
         api.close()
 

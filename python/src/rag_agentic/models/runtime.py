@@ -55,6 +55,7 @@ from rag_agentic.models.protocols.openai_completions import (
     THINKING_FORMAT_THINKING_TYPE,
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
+from rag_agentic.models.weknora_cloud_signing import WeKnoraCloudSigner
 
 
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
@@ -102,7 +103,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun", "mimo",
-        "litellm",
+        "litellm", "weknoracloud",
         "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack",
         "volcengine", "generic",
@@ -990,6 +991,8 @@ class ModelRuntime:
                 base_url = VOLCENGINE_BASE_URL
             elif provider == "litellm":
                 raise ValueError("base URL is required for LiteLLM provider")
+            elif provider == "weknoracloud":
+                base_url = WEKNORA_CLOUD_BASE_URL
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
             else:
@@ -1146,6 +1149,11 @@ class ModelRuntime:
         self._validate_overlay_auth(
             provider, model_type, ref, connection, resolved_protocol
         )
+        if provider == "weknoracloud":
+            if not ref.app_id:
+                raise ValueError("weknoracloud provider: AppID is required")
+            if not ref.app_secret:
+                raise ValueError("weknoracloud provider: AppSecret is required")
         auth = None
         if provider == "azure_openai":
             if connection.api_key:
@@ -1240,9 +1248,13 @@ class ModelRuntime:
         auth = self._apply_auth_style(
             provider, resolved_protocol, auth, connection.api_key
         )
+        if provider == "weknoracloud":
+            auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
         endpoint_url = ""
         endpoint_query: dict[str, str] = {}
-        if provider == "azure_openai":
+        if provider == "weknoracloud":
+            endpoint_url = base_url.rstrip("/") + "/api/v1/chat/completions"
+        elif provider == "azure_openai":
             path = (
                 "/responses"
                 if resolved_protocol == API.OPENAI_RESPONSES
@@ -2363,6 +2375,8 @@ def _default_openai_settings(
     elif provider == "litellm":
         thinking.format = THINKING_FORMAT_OPENAI
         thinking.supports_reasoning_effort = True
+    elif provider == "weknoracloud":
+        message.supports_multi_content = False
     elif provider in {"nvidia", "gpustack"}:
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS

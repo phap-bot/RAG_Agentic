@@ -1292,6 +1292,56 @@ def test_runtime_resolves_litellm_proxy_reasoning_and_requires_deployment():
         )
 
 
+def test_runtime_resolves_weknora_cloud_chat_path_and_signed_credentials():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="weknoracloud",
+            model="chat",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+
+    assert resolved.provider == "weknoracloud"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://weknora.weixin.qq.com"
+    assert resolved.endpoint.resolve("") == (
+        "https://weknora.weixin.qq.com/api/v1/chat/completions"
+    )
+    assert not resolved.message_settings.supports_multi_content
+    assert not resolved.response_settings.prompt_cache_accounting
+
+    headers = {}
+    resolved.endpoint.auth(headers, b'{"model":"chat"}')
+    assert headers["X-APPID"] == "tenant-app"
+    assert headers["X-API-Key"] == "tenant-secret"
+    assert headers["X-Request-ID"]
+    assert headers["X-Timestamp"].isdigit()
+    assert len(headers["X-Nonce"]) == 16
+    assert len(headers["X-Signature"]) == 32
+    assert "Authorization" not in headers
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="chat",
+            base_url="https://weknora.weixin.qq.com",
+            app_id="tenant-app",
+            app_secret="tenant-secret",
+        )
+    )
+    assert detected.provider == "weknoracloud"
+
+    with pytest.raises(ValueError, match="AppID is required"):
+        runtime.resolve(
+            ModelRef(provider="weknoracloud", model="chat", app_secret="secret")
+        )
+    with pytest.raises(ValueError, match="AppSecret is required"):
+        runtime.resolve(
+            ModelRef(provider="weknoracloud", model="chat", app_id="app")
+        )
+
+
 def test_runtime_resolves_gpustack_chat_completion_compat():
     runtime = ModelRuntime()
     resolved = runtime.resolve(
