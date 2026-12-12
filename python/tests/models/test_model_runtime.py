@@ -297,6 +297,48 @@ def test_jina_embedding_resolves_text_and_image_contracts():
         )
 
 
+def test_nvidia_embedding_resolves_input_type_and_truncation_contract():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="nvidia",
+            model="nvidia/nemotron-3-embed-1b",
+            api_key="nvidia-secret",
+        )
+    )
+
+    assert resolved.provider == "nvidia"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://integrate.api.nvidia.com/v1"
+    assert resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.input_type_field == "input_type"
+    assert resolved.settings.input_type_values == {
+        "document": "passage",
+        "query": "query",
+    }
+    assert resolved.settings.truncate_field == "truncate"
+    assert resolved.settings.truncate_value == "END"
+    assert not resolved.settings.dimensions_field
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer nvidia-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="nvidia/nemotron-3-embed-1b",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="nvidia-secret",
+        )
+    )
+    assert detected.provider == "nvidia"
+
+    with pytest.raises(ValueError, match="API key is required for NVIDIA"):
+        runtime.resolve_embedding(
+            ModelRef(provider="nvidia", model="nvidia/nemotron-3-embed-1b")
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

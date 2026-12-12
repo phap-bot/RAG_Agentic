@@ -163,6 +163,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "hunyuan": HUNYUAN_BASE_URL,
     "qianfan": QIANFAN_BASE_URL,
     "jina": JINA_BASE_URL,
+    "nvidia": NVIDIA_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1253,7 +1254,7 @@ class ModelRuntime:
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
         Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Qianfan,
-        Jina, Zhipu, SiliconFlow, and generic endpoints.
+        Jina, NVIDIA, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1273,6 +1274,7 @@ class ModelRuntime:
                 "hunyuan",
                 "qianfan",
                 "jina",
+                "nvidia",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1296,6 +1298,7 @@ class ModelRuntime:
                 "hunyuan",
                 "qianfan",
                 "jina",
+                "nvidia",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1328,6 +1331,8 @@ class ModelRuntime:
                 base_url = QIANFAN_BASE_URL
             elif provider == "jina":
                 base_url = JINA_BASE_URL
+            elif provider == "nvidia":
+                base_url = NVIDIA_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1389,6 +1394,12 @@ class ModelRuntime:
             settings.truncate_value = "true"
             settings.image_field = "image"
             settings.max_image_bytes = 5_000_000
+        elif provider == "nvidia":
+            settings.send_encoding_format = True
+            settings.input_type_field = "input_type"
+            settings.input_type_values = {"document": "passage", "query": "query"}
+            settings.truncate_field = "truncate"
+            settings.truncate_value = "END"
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1469,6 +1480,7 @@ class ModelRuntime:
                 "hunyuan",
                 "qianfan",
                 "jina",
+                "nvidia",
             )
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
@@ -1480,6 +1492,7 @@ class ModelRuntime:
                 "hunyuan": "Tencent Hunyuan",
                 "qianfan": "Baidu Qianfan",
                 "jina": "Jina AI",
+                "nvidia": "NVIDIA",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:

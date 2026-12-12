@@ -439,6 +439,63 @@ def test_remote_jina_image_embedding_sends_one_image_per_request_and_validates_b
     assert not requests
 
 
+def test_remote_nvidia_embedding_maps_document_and_query_input_types(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="nvidia",
+            model_name="nvidia/nemotron-3-embed-1b",
+            api_key="nvidia-secret",
+            dimensions=1024,
+            supports_dimension_override=True,
+            truncate_prompt_tokens=512,
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [0.25]}
+                for index, _text in enumerate(body["input"])
+            ]
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["document"])[0] == pytest.approx([0.25])
+    with using_embed_input_type(EmbedInputType.QUERY):
+        assert embedder.batch_embed(["question"])[0] == pytest.approx([0.25])
+
+    assert requests == [
+        (
+            "https://integrate.api.nvidia.com/v1/embeddings",
+            {
+                "model": "nvidia/nemotron-3-embed-1b",
+                "input": ["document"],
+                "encoding_format": "float",
+                "input_type": "passage",
+                "truncate": "END",
+            },
+        ),
+        (
+            "https://integrate.api.nvidia.com/v1/embeddings",
+            {
+                "model": "nvidia/nemotron-3-embed-1b",
+                "input": ["question"],
+                "encoding_format": "float",
+                "input_type": "query",
+                "truncate": "END",
+            },
+        ),
+    ]
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):
