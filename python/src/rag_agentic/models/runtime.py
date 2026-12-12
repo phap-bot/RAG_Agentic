@@ -1176,6 +1176,10 @@ class ModelRuntime:
             if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for SiliconFlow")
             auth = bearer_auth(connection.api_key)
+        elif provider == "runcrate":
+            if self._requires_api_key(provider, True) and not connection.api_key.strip():
+                raise ValueError("API key is required for runcrate")
+            auth = bearer_auth(connection.api_key)
         elif connection.api_key:
             auth = (
                 header_auth("x-goog-api-key", connection.api_key)

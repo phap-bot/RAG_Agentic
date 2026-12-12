@@ -501,7 +501,11 @@ def test_runcrate_chat_uses_openai_reasoning_and_model_off_overrides():
     assert off["reasoning_effort"] == "none"
 
     always_on = runtime.resolve(
-        ModelRef(provider="runcrate", model="zai-org/GLM-5.3")
+        ModelRef(
+            provider="runcrate",
+            model="zai-org/GLM-5.3",
+            api_key="runcrate-secret",
+        )
     )
     assert not always_on.thinking_levels.supports("off")
     assert "reasoning_effort" not in always_on.create_client().build_request_body(
@@ -516,6 +520,9 @@ def test_runcrate_chat_uses_openai_reasoning_and_model_off_overrides():
         )
     )
     assert detected.provider == "runcrate"
+
+    with pytest.raises(ValueError, match="API key is required for runcrate"):
+        runtime.resolve(ModelRef(provider="runcrate", model="deepseek-ai/DeepSeek-V4.1-Flash"))
 
 
 def test_runtime_resolves_aliyun_chat_vendor_and_hybrid_thinking_defaults():
