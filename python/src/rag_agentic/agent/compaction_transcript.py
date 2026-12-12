@@ -14,6 +14,10 @@ TOOL_ARGS_MAX_CHARS = 400
 ARCHIVE_TEXT_MAX_CHARS = 500
 
 
+def join_non_empty(*parts: str) -> str:
+    return "\n\n".join(part for part in parts if part.strip())
+
+
 def serialize_conversation(messages: list[Message]) -> str:
     """Render conversation turns as a transcript for summarizer input."""
     parts: list[str] = []
