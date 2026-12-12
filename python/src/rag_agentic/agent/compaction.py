@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from rag_agentic.agent.compaction_prompts import (
+    INITIAL_SUMMARIZATION_INSTRUCTIONS,
+    SUMMARIZATION_SYSTEM_PROMPT,
+    TURN_PREFIX_INSTRUCTIONS,
+    UPDATE_SUMMARIZATION_INSTRUCTIONS,
+)
 from rag_agentic.agent.token import Estimator
 from rag_agentic.models.api import Message
 
@@ -64,6 +70,18 @@ class CompactionSettings:
 
     def turn_prefix_budget(self) -> int:
         return max(self.summary_budget() // 2, 512)
+
+    def summarizer_input_budget(
+        self, estimator: Estimator, previous_summary: str, max_tokens: int
+    ) -> int:
+        if self.max_context_tokens <= 0:
+            return 0
+        fixed = (
+            max_tokens
+            + summarizer_prompt_tokens(estimator)
+            + estimator.estimate_string(previous_summary)
+        )
+        return max((self.max_context_tokens - fixed) * 9 // 10, 1)
 
     def summarization_stall_timeout(self) -> float:
         if self.stall_timeout_seconds > 0:
@@ -129,3 +147,13 @@ def _find_turn_start(messages: list[Message], entry_idx: int, start: int) -> int
         if messages[index].role == "user":
             return index
     return -1
+
+
+def summarizer_prompt_tokens(estimator: Estimator) -> int:
+    """Estimate fixed prompt text plus a margin for transcript wrapper tags."""
+    instructions = max(
+        estimator.estimate_string(INITIAL_SUMMARIZATION_INSTRUCTIONS),
+        estimator.estimate_string(UPDATE_SUMMARIZATION_INSTRUCTIONS),
+        estimator.estimate_string(TURN_PREFIX_INSTRUCTIONS),
+    )
+    return estimator.estimate_string(SUMMARIZATION_SYSTEM_PROMPT) + instructions + 256
