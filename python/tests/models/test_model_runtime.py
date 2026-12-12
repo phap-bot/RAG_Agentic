@@ -362,6 +362,73 @@ def test_novita_chat_uses_max_tokens_and_top_level_thinking_switch():
     assert detected.provider == "novita"
 
 
+def test_requesty_chat_resolves_effort_mapping_and_catalog_overrides():
+    runtime = ModelRuntime()
+    openai = runtime.resolve(
+        ModelRef(
+            provider="requesty",
+            model="openai/gpt-5.5",
+            api_key="requesty-secret",
+        )
+    )
+
+    assert openai.provider == "requesty"
+    assert openai.protocol == API.OPENAI_COMPLETIONS
+    assert openai.base_url == "https://router.requesty.ai/v1"
+    assert openai.endpoint.resolve("/chat/completions") == (
+        "https://router.requesty.ai/v1/chat/completions"
+    )
+    assert openai.cataloged
+    assert openai.request_settings.max_tokens_field == "max_tokens"
+    assert openai.thinking_settings.format == "openai"
+    assert openai.thinking_settings.supports_reasoning_effort
+    assert openai.thinking_levels.value("minimal") == "min"
+    assert openai.thinking_levels.value("max") == "xhigh"
+    headers = {}
+    openai.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer requesty-secret"
+
+    client = openai.create_client()
+    body = client.build_request_body(
+        [], Options(max_tokens=100, reasoning_effort="max"), stream=False
+    )
+    assert body["max_tokens"] == 100
+    assert "max_completion_tokens" not in body
+    assert body["reasoning_effort"] == "xhigh"
+
+    off = client.build_request_body(
+        [], Options(max_tokens=100, thinking=False), stream=False
+    )
+    assert off["reasoning_effort"] == "none"
+
+    anthropic = runtime.resolve(
+        ModelRef(provider="requesty", model="anthropic/claude-opus-5")
+    )
+    assert not anthropic.thinking_levels.supports("off")
+    assert anthropic.thinking_levels.value("max") == "max"
+    assert "reasoning_effort" not in anthropic.create_client().build_request_body(
+        [], Options(thinking=False), stream=False
+    )
+
+    uncataloged = runtime.resolve(
+        ModelRef(provider="requesty", model="acme/custom-model")
+    )
+    assert not uncataloged.cataloged
+    assert uncataloged.thinking_levels.value("off") == "none"
+    assert uncataloged.thinking_levels.value("minimal") == "min"
+    assert uncataloged.thinking_levels.value("xhigh") == "xhigh"
+    assert uncataloged.thinking_levels.value("max") == "max"
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="openai/gpt-5.5",
+            base_url="https://router.requesty.ai/v1",
+            api_key="requesty-secret",
+        )
+    )
+    assert detected.provider == "requesty"
+
+
 def test_runtime_resolves_aliyun_chat_vendor_and_hybrid_thinking_defaults():
     resolved = ModelRuntime().resolve(
         ModelRef(provider="aliyun", model="qwen3.8-max", api_key="secret")

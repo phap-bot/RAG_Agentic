@@ -99,7 +99,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
-        "openrouter", "novita", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
+        "openrouter", "novita", "requesty", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
@@ -150,6 +150,7 @@ _CHAT_DEFAULT_BASE_URLS = {
     "siliconflow": SILICONFLOW_BASE_URL,
     "weknoracloud": WEKNORA_CLOUD_BASE_URL,
     "novita": NOVITA_BASE_URL,
+    "requesty": REQUESTY_BASE_URL,
 }
 _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
@@ -965,6 +966,8 @@ class ModelRuntime:
                 base_url = OPENROUTER_BASE_URL
             elif provider == "novita":
                 base_url = NOVITA_BASE_URL
+            elif provider == "requesty":
+                base_url = REQUESTY_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -1010,6 +1013,13 @@ class ModelRuntime:
                 "medium": "high",
                 "high": "high",
                 "xhigh": "max",
+                "max": "max",
+            })
+        elif provider == "requesty":
+            levels.update({
+                "off": "none",
+                "minimal": "min",
+                "xhigh": "xhigh",
                 "max": "max",
             })
         elif provider == "openrouter":
@@ -2220,6 +2230,10 @@ def _default_openai_settings(
     elif provider == "novita":
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
+    elif provider == "requesty":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_OPENAI
+        thinking.supports_reasoning_effort = True
     elif provider == "openrouter":
         request.prompt_cache_key = True
         thinking.format = THINKING_FORMAT_OPENROUTER
