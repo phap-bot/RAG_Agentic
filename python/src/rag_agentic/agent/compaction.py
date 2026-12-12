@@ -8,6 +8,69 @@ from rag_agentic.agent.token import Estimator
 from rag_agentic.models.api import Message
 
 
+DEFAULT_RESERVE_TOKENS = 16_384
+DEFAULT_KEEP_RECENT_TOKENS = 20_000
+DEFAULT_SUMMARIZATION_STALL_TIMEOUT_SECONDS = 120.0
+
+
+@dataclass(frozen=True)
+class CompactionSettings:
+    """Context window and token budgets that control automatic compaction."""
+
+    enabled: bool = False
+    max_context_tokens: int = 0
+    reserve_tokens: int = 0
+    keep_recent_tokens: int = 0
+    max_summary_tokens: int = 0
+    stall_timeout_seconds: float = 0.0
+
+    def normalize(self) -> CompactionSettings:
+        reserve = self.reserve_tokens if self.reserve_tokens > 0 else DEFAULT_RESERVE_TOKENS
+        keep_recent = (
+            self.keep_recent_tokens
+            if self.keep_recent_tokens > 0
+            else DEFAULT_KEEP_RECENT_TOKENS
+        )
+        if self.max_context_tokens > 0:
+            usable = self.max_context_tokens - reserve
+            quarter = usable // 4
+            if quarter > 0 and keep_recent > quarter:
+                keep_recent = quarter
+        return CompactionSettings(
+            enabled=self.enabled,
+            max_context_tokens=self.max_context_tokens,
+            reserve_tokens=reserve,
+            keep_recent_tokens=keep_recent,
+            max_summary_tokens=self.max_summary_tokens,
+            stall_timeout_seconds=self.stall_timeout_seconds,
+        )
+
+    def threshold(self) -> int:
+        if self.max_context_tokens <= 0:
+            return 0
+        return max(self.max_context_tokens - self.reserve_tokens, 1)
+
+    def should_compact(self, context_tokens: int) -> bool:
+        threshold = self.threshold()
+        return self.enabled and threshold > 0 and context_tokens > threshold
+
+    def summary_budget(self) -> int:
+        budget = self.reserve_tokens * 4 // 5
+        if 0 < self.max_summary_tokens < budget:
+            budget = self.max_summary_tokens
+        if 0 < self.keep_recent_tokens < budget:
+            budget = self.keep_recent_tokens
+        return max(budget, 1024)
+
+    def turn_prefix_budget(self) -> int:
+        return max(self.summary_budget() // 2, 512)
+
+    def summarization_stall_timeout(self) -> float:
+        if self.stall_timeout_seconds > 0:
+            return self.stall_timeout_seconds
+        return DEFAULT_SUMMARIZATION_STALL_TIMEOUT_SECONDS
+
+
 @dataclass(frozen=True)
 class CutPoint:
     """Boundary between summarized history and the verbatim recent suffix."""
