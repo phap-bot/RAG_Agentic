@@ -354,6 +354,91 @@ def test_remote_qianfan_embedding_splits_at_provider_and_model_batch_limits(
     assert all(body["model"] == "tao-8k" for _, body in requests)
 
 
+def test_remote_jina_embedding_sends_dimensions_and_fixed_truncation(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="jina",
+            model_name="jina-embeddings-v3",
+            api_key="jina-secret",
+            dimensions=256,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [0.1]}
+                for index, _text in enumerate(body["input"])
+            ]
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["hello"])[0] == pytest.approx([0.1])
+
+    assert requests == [
+        (
+            "https://api.jina.ai/v1/embeddings",
+            {
+                "model": "jina-embeddings-v3",
+                "input": ["hello"],
+                "dimensions": 256,
+                "truncate": True,
+            },
+        )
+    ]
+
+
+def test_remote_jina_image_embedding_sends_one_image_per_request_and_validates_batch(
+    monkeypatch,
+):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="jina",
+            model_name="jina-embeddings-v5-omni-small",
+            api_key="jina-secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.1]}]}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    images = [EmbeddingImage(b"one", "image/png"), EmbeddingImage(b"two", "image/png")]
+    vectors = embedder.batch_embed_images(images)
+    assert [vector[0] for vector in vectors] == pytest.approx([0.1, 0.1])
+
+    assert len(requests) == 2
+    for (_, body), image in zip(requests, images, strict=True):
+        assert body == {
+            "model": "jina-embeddings-v5-omni-small",
+            "input": [{"image": image.data_uri()}],
+            "truncate": True,
+        }
+
+    requests.clear()
+    oversized = EmbeddingImage(b"x" * 5_000_001, "image/png")
+    with pytest.raises(ValueError, match="image 1.*limit"):
+        embedder.batch_embed_images([images[0], oversized])
+    assert not requests
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

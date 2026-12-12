@@ -249,6 +249,54 @@ def test_qianfan_embedding_resolves_batch_limits_and_encoding_contract():
         )
 
 
+def test_jina_embedding_resolves_text_and_image_contracts():
+    runtime = ModelRuntime()
+    text_model = runtime.resolve_embedding(
+        ModelRef(
+            provider="jina",
+            model="jina-embeddings-v3",
+            api_key="jina-secret",
+        )
+    )
+
+    assert text_model.provider == "jina"
+    assert text_model.protocol == EmbeddingAPI.OPENAI
+    assert text_model.base_url == "https://api.jina.ai/v1"
+    assert text_model.cataloged
+    assert not text_model.settings.send_encoding_format
+    assert text_model.settings.dimensions_field == "dimensions"
+    assert text_model.settings.truncate_field == "truncate"
+    assert text_model.settings.truncate_value == "true"
+    headers = {}
+    text_model.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer jina-secret"
+
+    image_model = runtime.resolve_embedding(
+        ModelRef(
+            provider="jina",
+            model="jina-embeddings-v5-omni-small",
+            api_key="jina-secret",
+        )
+    )
+    assert image_model.accepts_images
+    assert image_model.settings.image_field == "image"
+    assert image_model.settings.max_image_bytes == 5_000_000
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="jina-embeddings-v3",
+            base_url="https://api.jina.ai/v1",
+            api_key="jina-secret",
+        )
+    )
+    assert detected.provider == "jina"
+
+    with pytest.raises(ValueError, match="API key is required for Jina AI"):
+        runtime.resolve_embedding(
+            ModelRef(provider="jina", model="jina-embeddings-v3")
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

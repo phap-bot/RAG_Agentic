@@ -68,6 +68,7 @@ LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
 MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 QIANFAN_BASE_URL = "https://qianfan.baidubce.com/v2"
+JINA_BASE_URL = "https://api.jina.ai/v1"
 QINIU_BASE_URL = "https://api.qnaigc.com/v1"
 ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 ZHIPU_RERANK_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/rerank"
@@ -161,6 +162,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "runcrate": RUNCRATE_BASE_URL,
     "hunyuan": HUNYUAN_BASE_URL,
     "qianfan": QIANFAN_BASE_URL,
+    "jina": JINA_BASE_URL,
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
@@ -1250,7 +1252,7 @@ class ModelRuntime:
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
         Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Qianfan,
-        Zhipu, SiliconFlow, and generic endpoints.
+        Jina, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1269,6 +1271,7 @@ class ModelRuntime:
                 "runcrate",
                 "hunyuan",
                 "qianfan",
+                "jina",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1291,6 +1294,7 @@ class ModelRuntime:
                 "runcrate",
                 "hunyuan",
                 "qianfan",
+                "jina",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1321,6 +1325,8 @@ class ModelRuntime:
                 base_url = HUNYUAN_BASE_URL
             elif provider == "qianfan":
                 base_url = QIANFAN_BASE_URL
+            elif provider == "jina":
+                base_url = JINA_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1376,6 +1382,12 @@ class ModelRuntime:
         elif provider == "qianfan":
             settings.send_encoding_format = True
             settings.max_batch_size = 16
+        elif provider == "jina":
+            settings.dimensions_field = "dimensions"
+            settings.truncate_field = "truncate"
+            settings.truncate_value = "true"
+            settings.image_field = "image"
+            settings.max_image_bytes = 5_000_000
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1455,6 +1467,7 @@ class ModelRuntime:
                 "runcrate",
                 "hunyuan",
                 "qianfan",
+                "jina",
             )
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
@@ -1465,6 +1478,7 @@ class ModelRuntime:
                 "runcrate": "runcrate",
                 "hunyuan": "Tencent Hunyuan",
                 "qianfan": "Baidu Qianfan",
+                "jina": "Jina AI",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
