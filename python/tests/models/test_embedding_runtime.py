@@ -496,6 +496,47 @@ def test_remote_nvidia_embedding_maps_document_and_query_input_types(monkeypatch
     ]
 
 
+def test_remote_gpustack_embedding_sends_vllm_compat_fields(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    import rag_agentic.models.endpoint as endpoint_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="gpustack",
+            base_url="https://gpustack.example/v1",
+            model_name="bge-m3",
+            api_key="gpustack-secret",
+            dimensions=768,
+            supports_dimension_override=True,
+            truncate_prompt_tokens=256,
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.5]}]}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["document"])[0] == pytest.approx([0.5])
+
+    assert requests == [
+        (
+            "https://gpustack.example/v1/embeddings",
+            {
+                "model": "bge-m3",
+                "input": ["document"],
+                "encoding_format": "float",
+                "dimensions": 768,
+                "truncate_prompt_tokens": 256,
+            },
+        )
+    ]
+
+
 def test_remote_aliyun_multimodal_embedding_uses_catalog_native_protocol(
     tmp_path, monkeypatch
 ):

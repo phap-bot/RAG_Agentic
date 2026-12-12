@@ -339,6 +339,52 @@ def test_nvidia_embedding_resolves_input_type_and_truncation_contract():
         )
 
 
+def test_gpustack_embedding_requires_deployment_url_and_api_key():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="gpustack",
+            model="bge-m3",
+            base_url="https://gpustack.example/v1",
+            api_key="gpustack-secret",
+        )
+    )
+
+    assert resolved.provider == "gpustack"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://gpustack.example/v1"
+    assert not resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert resolved.settings.accepts_truncate_prompt_tokens
+    assert resolved.settings.truncate_prompt_tokens == 511
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer gpustack-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="bge-m3",
+            base_url="https://my-gpustack.example/v1",
+            api_key="gpustack-secret",
+        )
+    )
+    assert detected.provider == "gpustack"
+
+    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
+        runtime.resolve_embedding(
+            ModelRef(provider="gpustack", model="bge-m3", api_key="secret")
+        )
+    with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
+        runtime.resolve_embedding(
+            ModelRef(
+                provider="gpustack",
+                model="bge-m3",
+                base_url="https://gpustack.example/v1",
+            )
+        )
+
+
 def test_openrouter_chat_uses_vendor_reasoning_cache_and_catalog_overrides():
     resolved = ModelRuntime().resolve(
         ModelRef(

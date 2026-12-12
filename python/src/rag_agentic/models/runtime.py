@@ -1254,7 +1254,7 @@ class ModelRuntime:
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
         Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Qianfan,
-        Jina, NVIDIA, Zhipu, SiliconFlow, and generic endpoints.
+        Jina, NVIDIA, GPUStack, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1275,6 +1275,7 @@ class ModelRuntime:
                 "qianfan",
                 "jina",
                 "nvidia",
+                "gpustack",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1299,6 +1300,7 @@ class ModelRuntime:
                 "qianfan",
                 "jina",
                 "nvidia",
+                "gpustack",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1333,6 +1335,8 @@ class ModelRuntime:
                 base_url = JINA_BASE_URL
             elif provider == "nvidia":
                 base_url = NVIDIA_BASE_URL
+            elif provider == "gpustack":
+                raise ValueError("base URL is required for GPUStack provider")
             elif provider == "aliyun":
                 base_url = ALIYUN_BASE_URL
             elif provider == "volcengine":
@@ -1400,6 +1404,10 @@ class ModelRuntime:
             settings.input_type_values = {"document": "passage", "query": "query"}
             settings.truncate_field = "truncate"
             settings.truncate_value = "END"
+        elif provider == "gpustack":
+            settings.send_encoding_format = True
+            settings.dimensions_field = "dimensions"
+            settings.accepts_truncate_prompt_tokens = True
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1481,6 +1489,7 @@ class ModelRuntime:
                 "qianfan",
                 "jina",
                 "nvidia",
+                "gpustack",
             )
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
@@ -1493,6 +1502,7 @@ class ModelRuntime:
                 "qianfan": "Baidu Qianfan",
                 "jina": "Jina AI",
                 "nvidia": "NVIDIA",
+                "gpustack": "GPUStack provider",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
