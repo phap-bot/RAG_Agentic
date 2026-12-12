@@ -1011,6 +1011,45 @@ def test_remote_weknora_cloud_embedding_uses_signed_endpoint_and_native_body(
     assert headers["X-API-Key"] == "tenant-secret"
 
 
+def test_remote_litellm_embedding_forwards_openai_dimensions_fields(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="litellm",
+            base_url="https://llm-proxy.example/v1",
+            model_name="text-embedding-3-small",
+            api_key="proxy-secret",
+            dimensions=768,
+            supports_dimension_override=True,
+        )
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [0.5]}]}
+
+    monkeypatch.setattr(
+        embedder.inner.client.endpoint, "post_json_with_retry", send
+    )
+    assert embedder.batch_embed(["text"])[0] == pytest.approx([0.5])
+    assert requests == [
+        (
+            "https://llm-proxy.example/v1/embeddings",
+            {
+                "model": "text-embedding-3-small",
+                "input": ["text"],
+                "encoding_format": "float",
+                "dimensions": 768,
+            },
+        )
+    ]
+    headers = {}
+    embedder.inner.client.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer proxy-secret"
+
+
 def test_config_from_none_matches_zero_value_go_config():
     assert config_from_model(None) == EmbeddingConfig()
 

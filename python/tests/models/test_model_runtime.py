@@ -2910,3 +2910,48 @@ def test_weknora_cloud_embedding_resolves_signed_openai_endpoint():
         runtime.resolve_embedding(
             ModelRef(provider="weknoracloud", model="cloud-embedding", app_secret="s")
         )
+
+
+def test_litellm_embedding_requires_proxy_and_uses_openai_dimensions_contract():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_embedding(
+        ModelRef(
+            provider="litellm",
+            model="text-embedding-3-small",
+            base_url="https://llm-proxy.example/v1",
+            api_key="proxy-secret",
+        )
+    )
+
+    assert resolved.provider == "litellm"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://llm-proxy.example/v1"
+    assert not resolved.cataloged
+    assert resolved.settings.send_encoding_format
+    assert resolved.settings.dimensions_field == "dimensions"
+    assert not resolved.settings.accepts_truncate_prompt_tokens
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer proxy-secret"
+
+    detected = runtime.resolve_embedding(
+        ModelRef(
+            model="custom-embedding",
+            base_url="https://litellm.internal/v1",
+            api_key="proxy-secret",
+        )
+    )
+    assert detected.provider == "litellm"
+
+    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
+        runtime.resolve_embedding(
+            ModelRef(provider="litellm", model="embed", api_key="key")
+        )
+    with pytest.raises(ValueError, match="API key is required for LiteLLM"):
+        runtime.resolve_embedding(
+            ModelRef(
+                provider="litellm",
+                model="embed",
+                base_url="https://llm-proxy.example/v1",
+            )
+        )

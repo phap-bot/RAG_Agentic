@@ -1310,7 +1310,7 @@ class ModelRuntime:
         The catalog supplies model compat; vendor defaults mirror the Go
         provider definitions for OpenAI, Azure OpenAI, Alibaba Cloud,
         Volcengine, Gemini, Novita, Requesty, Runcrate, Hunyuan, Qianfan,
-        Jina, NVIDIA, GPUStack, WeKnora Cloud, Zhipu, SiliconFlow, and generic endpoints.
+        Jina, NVIDIA, GPUStack, LiteLLM, WeKnora Cloud, Zhipu, SiliconFlow, and generic endpoints.
         Other known providers remain on the Go compatibility path until their
         provider contracts are migrated.
         """
@@ -1333,6 +1333,7 @@ class ModelRuntime:
                 "nvidia",
                 "gpustack",
                 "weknoracloud",
+                "litellm",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1359,6 +1360,7 @@ class ModelRuntime:
                 "nvidia",
                 "gpustack",
                 "weknoracloud",
+                "litellm",
                 "generic",
                 "aliyun",
                 "volcengine",
@@ -1395,6 +1397,8 @@ class ModelRuntime:
                 base_url = NVIDIA_BASE_URL
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
+            elif provider == "litellm":
+                raise ValueError("base URL is required for LiteLLM provider")
             elif provider == "weknoracloud":
                 base_url = WEKNORA_CLOUD_BASE_URL
             elif provider == "aliyun":
@@ -1471,6 +1475,9 @@ class ModelRuntime:
         elif provider == "weknoracloud":
             settings.dimensions_field = "dimensions"
             settings.path = "/api/v1/embeddings"
+        elif provider == "litellm":
+            settings.send_encoding_format = True
+            settings.dimensions_field = "dimensions"
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
         else:
@@ -1558,6 +1565,7 @@ class ModelRuntime:
                 "jina",
                 "nvidia",
                 "gpustack",
+                "litellm",
             )
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
@@ -1571,6 +1579,7 @@ class ModelRuntime:
                 "jina": "Jina AI",
                 "nvidia": "NVIDIA",
                 "gpustack": "GPUStack provider",
+                "litellm": "LiteLLM",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
