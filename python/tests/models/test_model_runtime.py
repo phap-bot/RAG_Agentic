@@ -1117,6 +1117,71 @@ def test_runtime_detects_nvidia_host_and_requires_api_key():
         )
 
 
+def test_runtime_resolves_volcengine_ark_chat_and_reasoning_contract():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="volcengine",
+            model="doubao-seed-2-1-pro-260628",
+            api_key="ark-secret",
+        )
+    )
+
+    assert resolved.provider == "volcengine"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.cataloged
+    assert resolved.base_url == "https://ark.cn-beijing.volces.com/api/v3"
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.thinking_settings.format == "thinking-type"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.thinking_levels.value("minimal") == "minimal"
+    assert resolved.thinking_levels.value("xhigh") == "xhigh"
+    assert resolved.thinking_levels.value("max") == "max"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer ark-secret"
+
+    client = resolved.create_client()
+    body = client.build_request_body(
+        [], Options(max_completion_tokens=4096, reasoning_effort="xhigh"), stream=True
+    )
+    assert body["max_completion_tokens"] == 4096
+    assert "max_tokens" not in body
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["reasoning_effort"] == "xhigh"
+
+    fixed_temperature = runtime.resolve(
+        ModelRef(
+            provider="volcengine",
+            model="doubao-seed-2-0-pro-260215",
+            api_key="ark-secret",
+        )
+    )
+    fixed_body = fixed_temperature.create_client().build_request_body(
+        [], Options(temperature=0.2, top_p=0.8), stream=False
+    )
+    assert fixed_body["temperature"] == 1
+    assert "top_p" not in fixed_body
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="doubao-seed-2-1-pro-260628",
+            base_url="https://ark.cn-beijing.volces.com/api/v3",
+            api_key="ark-secret",
+        )
+    )
+    assert detected.provider == "volcengine"
+
+    with pytest.raises(ValueError, match="API key is required for Volcengine Ark"):
+        runtime.resolve(
+            ModelRef(
+                provider="volcengine",
+                model="doubao-seed-2-1-pro-260628",
+            )
+        )
+
+
 def test_runtime_resolves_gpustack_chat_completion_compat():
     runtime = ModelRuntime()
     resolved = runtime.resolve(

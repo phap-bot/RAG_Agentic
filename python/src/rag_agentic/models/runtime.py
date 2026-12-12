@@ -67,6 +67,7 @@ MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
 LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
 MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+VOLCENGINE_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 QIANFAN_BASE_URL = "https://qianfan.baidubce.com/v2"
 JINA_BASE_URL = "https://api.jina.ai/v1"
 QINIU_BASE_URL = "https://api.qnaigc.com/v1"
@@ -102,7 +103,8 @@ _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
         "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
-        "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack", "generic",
+        "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack",
+        "volcengine", "generic",
     }
 )
 _TRANSCRIPTION_PROVIDERS = frozenset(
@@ -145,6 +147,7 @@ _CHAT_DEFAULT_BASE_URLS = {
     "longcat": LONGCAT_BASE_URL,
     "minimax": MINIMAX_BASE_URL,
     "nvidia": NVIDIA_BASE_URL,
+    "volcengine": VOLCENGINE_BASE_URL,
     "qianfan": QIANFAN_BASE_URL,
     "qiniu": QINIU_BASE_URL,
     "zhipu": ZHIPU_BASE_URL,
@@ -979,6 +982,8 @@ class ModelRuntime:
                 base_url = REQUESTY_BASE_URL
             elif provider == "runcrate":
                 base_url = RUNCRATE_BASE_URL
+            elif provider == "volcengine":
+                base_url = VOLCENGINE_BASE_URL
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
             else:
@@ -1039,6 +1044,15 @@ class ModelRuntime:
             levels.update({"off": "none", "xhigh": "xhigh", "max": "max"})
         elif provider == "openrouter":
             levels.update({"xhigh": "xhigh", "max": "max"})
+        elif provider == "volcengine":
+            levels.update({
+                "minimal": "minimal",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            })
         elif provider == "zhipu":
             levels.update({
                 "off": "none",
@@ -1184,6 +1198,10 @@ class ModelRuntime:
         elif provider == "siliconflow":
             if self._requires_api_key(provider, True) and not connection.api_key.strip():
                 raise ValueError("API key is required for SiliconFlow")
+            auth = bearer_auth(connection.api_key)
+        elif provider == "volcengine":
+            if not connection.api_key.strip():
+                raise ValueError("API key is required for Volcengine Ark")
             auth = bearer_auth(connection.api_key)
         elif provider == "gpustack":
             if not connection.api_key.strip():
@@ -2312,6 +2330,10 @@ def _default_openai_settings(
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_ENABLE_THINKING
         thinking.thinking_budget_field = "thinking_budget"
+        thinking.supports_reasoning_effort = True
+        response.prompt_cache_accounting = True
+    elif provider == "volcengine":
+        thinking.format = THINKING_FORMAT_THINKING_TYPE
         thinking.supports_reasoning_effort = True
         response.prompt_cache_accounting = True
     elif provider in {"nvidia", "gpustack"}:
