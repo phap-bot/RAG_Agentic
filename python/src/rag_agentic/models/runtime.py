@@ -102,6 +102,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun", "mimo",
+        "litellm",
         "openrouter", "novita", "requesty", "runcrate", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "gpustack",
         "volcengine", "generic",
@@ -987,6 +988,8 @@ class ModelRuntime:
                 base_url = MIMO_BASE_URL
             elif provider == "volcengine":
                 base_url = VOLCENGINE_BASE_URL
+            elif provider == "litellm":
+                raise ValueError("base URL is required for LiteLLM provider")
             elif provider == "gpustack":
                 raise ValueError("base URL is required for GPUStack provider")
             else:
@@ -1053,6 +1056,12 @@ class ModelRuntime:
                 "low": "low",
                 "medium": "medium",
                 "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            })
+        elif provider == "litellm":
+            levels.update({
+                "off": "none",
                 "xhigh": "xhigh",
                 "max": "max",
             })
@@ -1209,6 +1218,10 @@ class ModelRuntime:
         elif provider == "mimo":
             if not connection.api_key.strip():
                 raise ValueError("API key is required for Xiaomi MiMo")
+            auth = bearer_auth(connection.api_key)
+        elif provider == "litellm":
+            if not connection.api_key.strip():
+                raise ValueError("API key is required for LiteLLM")
             auth = bearer_auth(connection.api_key)
         elif provider == "gpustack":
             if not connection.api_key.strip():
@@ -2347,6 +2360,9 @@ def _default_openai_settings(
         request.tool_choice_modes = ("auto",)
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         response.prompt_cache_accounting = True
+    elif provider == "litellm":
+        thinking.format = THINKING_FORMAT_OPENAI
+        thinking.supports_reasoning_effort = True
     elif provider in {"nvidia", "gpustack"}:
         request.max_tokens_field = "max_tokens"
         thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS

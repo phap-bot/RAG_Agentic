@@ -1237,6 +1237,61 @@ def test_runtime_resolves_mimo_chat_thinking_cache_and_tool_contract():
         runtime.resolve(ModelRef(provider="mimo", model="mimo-v2.5"))
 
 
+def test_runtime_resolves_litellm_proxy_reasoning_and_requires_deployment():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve(
+        ModelRef(
+            provider="litellm",
+            model="openai/gpt-4.1",
+            base_url="https://llm-proxy.example/v1",
+            api_key="proxy-secret",
+        )
+    )
+
+    assert resolved.provider == "litellm"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert not resolved.cataloged
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.thinking_settings.format == "openai"
+    assert resolved.thinking_settings.supports_reasoning_effort
+    assert resolved.thinking_levels.value("off") == "none"
+    assert resolved.thinking_levels.value("xhigh") == "xhigh"
+    assert resolved.thinking_levels.value("max") == "max"
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer proxy-secret"
+
+    client = resolved.create_client()
+    enabled = client.build_request_body(
+        [], Options(reasoning_effort="xhigh"), stream=False
+    )
+    disabled = client.build_request_body(
+        [], Options(reasoning_effort="off"), stream=False
+    )
+    assert enabled["reasoning_effort"] == "xhigh"
+    assert disabled["reasoning_effort"] == "none"
+
+    detected = runtime.resolve(
+        ModelRef(
+            model="custom-route",
+            base_url="https://litellm.internal/v1",
+            api_key="proxy-secret",
+        )
+    )
+    assert detected.provider == "litellm"
+
+    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
+        runtime.resolve(ModelRef(provider="litellm", model="custom-route", api_key="key"))
+    with pytest.raises(ValueError, match="API key is required for LiteLLM"):
+        runtime.resolve(
+            ModelRef(
+                provider="litellm",
+                model="custom-route",
+                base_url="https://llm-proxy.example/v1",
+            )
+        )
+
+
 def test_runtime_resolves_gpustack_chat_completion_compat():
     runtime = ModelRuntime()
     resolved = runtime.resolve(
