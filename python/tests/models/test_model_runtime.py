@@ -272,6 +272,65 @@ def test_runtime_detects_deepseek_by_url_and_requires_native_api_key():
         )
 
 
+def test_novita_chat_uses_max_tokens_and_top_level_thinking_switch():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="novita",
+            model="moonshotai/kimi-k3",
+            api_key="novita-secret",
+        )
+    )
+
+    assert resolved.provider == "novita"
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.base_url == "https://api.novita.ai/openai/v1"
+    assert resolved.endpoint.resolve("/chat/completions") == (
+        "https://api.novita.ai/openai/v1/chat/completions"
+    )
+    assert resolved.cataloged
+    assert resolved.reasoning
+    assert resolved.request_settings.max_tokens_field == "max_tokens"
+    assert resolved.thinking_settings.format == "enable-thinking"
+    assert not resolved.thinking_settings.supports_reasoning_effort
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer novita-secret"
+
+    client = resolved.create_client()
+    default_body = client.build_request_body(
+        [], Options(max_tokens=100), stream=False
+    )
+    assert default_body["max_tokens"] == 100
+    assert "max_completion_tokens" not in default_body
+    assert "enable_thinking" not in default_body
+
+    enabled = client.build_request_body(
+        [], Options(max_tokens=100, thinking=True), stream=False
+    )
+    assert enabled["enable_thinking"] is True
+    assert "reasoning_effort" not in enabled
+
+    graded = client.build_request_body(
+        [], Options(max_tokens=100, reasoning_effort="high"), stream=False
+    )
+    assert graded["enable_thinking"] is True
+    assert "reasoning_effort" not in graded
+
+    disabled = client.build_request_body(
+        [], Options(max_tokens=100, thinking=False), stream=False
+    )
+    assert disabled["enable_thinking"] is False
+
+    detected = ModelRuntime().resolve(
+        ModelRef(
+            model="moonshotai/kimi-k3",
+            base_url="https://api.novita.ai/openai/v1",
+            api_key="novita-secret",
+        )
+    )
+    assert detected.provider == "novita"
+
+
 def test_runtime_resolves_aliyun_chat_vendor_and_hybrid_thinking_defaults():
     resolved = ModelRuntime().resolve(
         ModelRef(provider="aliyun", model="qwen3.8-max", api_key="secret")

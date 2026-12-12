@@ -99,7 +99,7 @@ LKEAP_RERANK_BASE_URL = "https://lkeap.tencentcloudapi.com"
 _PYTHON_CHAT_PROVIDERS = frozenset(
     {
         "anthropic", "openai", "azure_openai", "gemini", "deepseek", "aliyun",
-        "openrouter", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
+        "openrouter", "novita", "hunyuan", "moonshot", "lkeap", "longcat", "minimax", "nvidia",
         "qianfan", "qiniu", "zhipu", "modelscope", "siliconflow", "generic",
     }
 )
@@ -149,6 +149,7 @@ _CHAT_DEFAULT_BASE_URLS = {
     "modelscope": MODELSCOPE_BASE_URL,
     "siliconflow": SILICONFLOW_BASE_URL,
     "weknoracloud": WEKNORA_CLOUD_BASE_URL,
+    "novita": NOVITA_BASE_URL,
 }
 _EMBEDDING_DEFAULT_BASE_URLS = {
     "openai": OPENAI_BASE_URL,
@@ -962,6 +963,8 @@ class ModelRuntime:
                 base_url = SILICONFLOW_BASE_URL
             elif provider == "openrouter":
                 base_url = OPENROUTER_BASE_URL
+            elif provider == "novita":
+                base_url = NOVITA_BASE_URL
             else:
                 raise ValueError("base URL is required for generic provider")
 
@@ -2208,6 +2211,9 @@ def _default_openai_settings(
         thinking.format = THINKING_FORMAT_THINKING_TYPE
         thinking.supports_reasoning_effort = True
         response.prompt_cache_accounting = True
+    elif provider == "novita":
+        request.max_tokens_field = "max_tokens"
+        thinking.format = THINKING_FORMAT_ENABLE_THINKING
     elif provider == "openrouter":
         request.prompt_cache_key = True
         thinking.format = THINKING_FORMAT_OPENROUTER
