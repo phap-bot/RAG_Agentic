@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import unittest
 
+from rag_agentic.models.api import FunctionCall, LLMToolCall
 from rag_agentic.models.model_context import (
     BidirectionalHandleTable,
     ChunkReference,
@@ -318,6 +319,79 @@ class ModelContextHandleTests(unittest.TestCase):
         actual = decoder.feed("known i1 unknown i99 invalid iabc") + decoder.flush()
 
         self.assertEqual("known issue-id unknown i99 invalid iabc", actual)
+
+    def test_tool_argument_codec_obeys_source_key_and_bare_text_policies(self):
+        registry = SourceRegistry(citations_enabled=False)
+        registry.register_knowledge_base("kb-durable")
+        registry.register_document("doc-durable")
+        call = LLMToolCall(
+            function=FunctionCall(
+                name="database_query",
+                arguments=json.dumps(
+                    {
+                        "knowledge_base_ids": ["kb://1", "kb://99"],
+                        "sql": "select 'doc://1', 'url://1'",
+                        "opaque": {"knowledge_id": "doc://1", "text": "url://1"},
+                    }
+                ),
+            )
+        )
+
+        registry.decode_tool_calls_with_policy(
+            [call],
+            lambda tool, key: tool == "database_query" and key == "knowledge_base_ids",
+            lambda tool, key: tool == "database_query" and key == "sql",
+        )
+        decoded = json.loads(call.function.arguments)
+
+        self.assertEqual(["kb-durable", "kb://99"], decoded["knowledge_base_ids"])
+        self.assertEqual("select 'doc-durable', 'url://1'", decoded["sql"])
+        self.assertEqual("weknora://doc/doc-durable", decoded["opaque"]["knowledge_id"])
+        self.assertEqual("url://1", decoded["opaque"]["text"])
+
+    def test_tool_argument_encoder_compacts_only_known_ids_and_durable_uris(self):
+        registry = SourceRegistry(citations_enabled=False)
+        registry.register_knowledge_base("kb-durable")
+        call = LLMToolCall(
+            function=FunctionCall(
+                name="dynamic_tool",
+                arguments=(
+                    '{"knowledge_base_ids":["kb-durable"],'
+                    '"untrusted":"kb-durable",'
+                    '"durable":"weknora://kb/kb-from-uri"}'
+                ),
+            )
+        )
+
+        registry.encode_tool_calls_with_policy(
+            [call],
+            lambda tool, key: tool == "dynamic_tool" and key == "knowledge_base_ids",
+        )
+        encoded = json.loads(call.function.arguments)
+
+        self.assertEqual(["kb://1"], encoded["knowledge_base_ids"])
+        self.assertEqual("kb-durable", encoded["untrusted"])
+        self.assertEqual("kb://2", encoded["durable"])
+
+    def test_unresolved_tool_handles_include_scheme_and_legacy_id_fields(self):
+        registry = SourceRegistry(citations_enabled=False)
+        registry.register_knowledge_base("kb-durable")
+        raw = json.dumps(
+            {
+                "knowledge_base_ids": ["kb://1", "kb://99"],
+                "knowledge_id": "d9",
+                "opaque": "chunk://88",
+                "plain_text": "d10",
+            }
+        )
+
+        unresolved = registry.unresolved_tool_handles_with_policy(
+            "read_document",
+            raw,
+            lambda _tool, key: key in {"knowledge_base_ids", "knowledge_id"},
+        )
+
+        self.assertEqual(["chunk://88", "doc://9", "kb://99"], unresolved)
 
 
 if __name__ == "__main__":

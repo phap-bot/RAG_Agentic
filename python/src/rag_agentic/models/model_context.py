@@ -10,9 +10,11 @@ from html import escape as html_escape
 import json
 import re
 from threading import RLock
-from typing import Callable, Generic, TypeVar
+from typing import Callable, Generic, Sequence, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
+from rag_agentic.models.api import LLMToolCall
+from rag_agentic.models.tool_policy import SOURCE_KEY_SPACES
 
 Metadata = TypeVar("Metadata")
 MergeMetadata = Callable[[Metadata, Metadata], Metadata | None]
@@ -171,6 +173,9 @@ _SOURCE_HANDLE_TOKEN = re.compile(r"\b(?:chunk|doc|kb|url)://[0-9A-Za-z_\-]*", r
 _DURABLE_URI_TOKEN = re.compile(
     r"weknora://(kb|doc|chunk)/([0-9A-Za-z][0-9A-Za-z_\-]*)", re.IGNORECASE
 )
+_DURABLE_URI = re.compile(
+    r"weknora://(kb|doc|chunk)/([0-9A-Za-z][0-9A-Za-z_\-]*)", re.IGNORECASE
+)
 _PUBLIC_KB_TAG = re.compile(r"<kb\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _PUBLIC_WEB_TAG = re.compile(r"<web\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _REF_CANDIDATE = re.compile(r"<ref(?:\s|$)[^>]*(?:>|$)", re.IGNORECASE | re.DOTALL)
@@ -193,6 +198,38 @@ def canonical_source_handle(value: str) -> str:
         ]
         return prefix + match.group(2)
     return ""
+
+
+def _parse_durable_uri(value: str) -> tuple[str, str] | None:
+    match = _DURABLE_URI.fullmatch(value.strip())
+    if match is None:
+        return None
+    return match.group(1).lower(), match.group(2)
+
+
+def _rewrite_json_string_values(raw: str, rewrite: Callable[[str, str], str]) -> str:
+    if not raw.strip():
+        return raw
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+
+    def visit(key: str, item: object) -> object:
+        if isinstance(item, str):
+            return rewrite(key.lower(), item)
+        if isinstance(item, list):
+            return [visit(key, child) for child in item]
+        if isinstance(item, dict):
+            return {child_key: visit(child_key, child) for child_key, child in item.items()}
+        return item
+
+    try:
+        rewritten = visit("", value)
+        encoded = json.dumps(rewritten, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return raw
+    return encoded.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
 
 
 def _merge_chunk_reference(dst: ChunkReference, src: ChunkReference) -> ChunkReference:
@@ -360,6 +397,97 @@ class SourceRegistry:
             if pair.value:
                 text = text.replace(pair.value, pair.handle)
         return text
+
+    def encode_tool_calls_with_policy(
+        self,
+        tool_calls: Sequence[LLMToolCall],
+        argument_allowed: Callable[[str, str], bool] | None,
+    ) -> None:
+        """Compact registered source IDs in explicitly permitted JSON fields."""
+        for call in tool_calls:
+            tool_name = call.function.name
+
+            def encode(key: str, value: str) -> str:
+                lower_key = key.lower()
+                allowed = argument_allowed is None or argument_allowed(tool_name, lower_key)
+                if allowed:
+                    handle, found = self.handle_for_durable(value)
+                    if found:
+                        return handle
+                return self.encode_durable_uris(value)
+
+            call.function.arguments = _rewrite_json_string_values(
+                call.function.arguments, encode
+            )
+
+    def decode_tool_calls_with_policy(
+        self,
+        tool_calls: Sequence[LLMToolCall],
+        argument_allowed: Callable[[str, str], bool] | None,
+        bare_text_allowed: Callable[[str, str], bool] | None = None,
+    ) -> None:
+        """Restore durable IDs in tool JSON, respecting per-tool key semantics."""
+        for call in tool_calls:
+            tool_name = call.function.name
+
+            def decode(key: str, value: str) -> str:
+                lower_key = key.lower()
+                id_field = (
+                    lower_key in SOURCE_KEY_SPACES
+                    and (argument_allowed is None or argument_allowed(tool_name, lower_key))
+                )
+                if id_field:
+                    identifier = value.strip()
+                    handle = canonical_source_handle(identifier)
+                    if handle:
+                        return self._durable_id(handle) or value
+                    durable = _parse_durable_uri(identifier)
+                    if durable is not None:
+                        return durable[1]
+                if bare_text_allowed is not None and bare_text_allowed(tool_name, lower_key):
+                    return self.decode_bare_text(value)
+                return self.decode_durable_text(value)
+
+            call.function.arguments = _rewrite_json_string_values(
+                call.function.arguments, decode
+            )
+
+    def unresolved_tool_handles_with_policy(
+        self,
+        tool_name: str,
+        raw_arguments: str,
+        argument_allowed: Callable[[str, str], bool] | None,
+    ) -> list[str]:
+        """Find unresolved scheme handles and legacy ID handles in tool JSON."""
+        if not raw_arguments.strip():
+            return []
+        try:
+            value = json.loads(raw_arguments)
+        except (json.JSONDecodeError, TypeError):
+            return []
+        unresolved: set[str] = set()
+
+        def collect(key: str, item: object) -> None:
+            if isinstance(item, str):
+                unresolved.update(self.unresolved_text_handles(item))
+                lower_key = key.lower()
+                if lower_key not in SOURCE_KEY_SPACES or (
+                    argument_allowed is not None
+                    and not argument_allowed(tool_name, lower_key)
+                ):
+                    return
+                handle = canonical_source_handle(item.strip())
+                if handle and not self._durable_id(handle):
+                    unresolved.add(handle)
+            elif isinstance(item, list):
+                for child in item:
+                    collect(key, child)
+            elif isinstance(item, dict):
+                for child_key, child in item.items():
+                    collect(child_key, child)
+
+        collect("", value)
+        return sorted(unresolved)
 
     def expand_handle_text(self, text: str) -> str:
         """Expand model handles for user text, dropping unbacked handles."""
