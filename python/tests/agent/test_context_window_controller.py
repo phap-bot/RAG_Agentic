@@ -1,11 +1,12 @@
 import unittest
+from threading import Event
 
 from rag_agentic.agent.compaction import CompactionSettings
 from rag_agentic.agent.compaction_prepare import Checkpoint
-from rag_agentic.agent.compactor import CompactionReason, CompactionResult
+from rag_agentic.agent.compactor import CompactionCancelled, CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.token import Estimator
-from rag_agentic.models.api import Message
+from rag_agentic.models.api import Message, TokenUsage
 
 
 class StubCompactor:
@@ -14,8 +15,9 @@ class StubCompactor:
         self.results = list(results)
         self.calls = []
 
-    def compact(self, messages, reason):
+    def compact(self, messages, reason, *, cancellation_event=None):
         self.calls.append((messages, reason))
+        self.last_cancellation_event = cancellation_event
         value = self.results.pop(0)
         if isinstance(value, Exception):
             raise value
@@ -153,6 +155,36 @@ class ContextWindowControllerTests(unittest.TestCase):
                 )
             )
         )
+
+    def test_current_token_estimate_uses_usage_then_only_new_message_delta(self):
+        controller = ContextWindowController(None, self.estimator)
+        messages = [
+            Message(role="system", content="system prompt"),
+            Message(role="user", content="question"),
+            Message(role="assistant", content="answer already in usage"),
+            Message(role="tool", content="new result"),
+        ]
+        controller.record_usage(TokenUsage(prompt_tokens=900, completion_tokens=100, total_tokens=1_000), 2)
+        expected = 1_000 + self.estimator.estimate_messages(messages[3:])
+        self.assertEqual(expected, controller.estimate_current_tokens(messages))
+
+    def test_current_token_estimate_falls_back_to_full_message_estimate(self):
+        controller = ContextWindowController(None, self.estimator)
+        messages = [Message(role="user", content="question")]
+        self.assertEqual(self.estimator.estimate_messages(messages), controller.estimate_current_tokens(messages))
+
+    def test_compaction_receives_cancellation_and_propagates_cancelled_state(self):
+        cancellation = Event()
+        messages = [Message(role="user", content="large enough history")]
+        compactor = StubCompactor(self.settings, [CompactionCancelled("cancelled")])
+        controller = ContextWindowController(compactor, self.estimator)
+        with self.assertRaises(CompactionCancelled):
+            controller.run_compaction(
+                messages,
+                CompactionReason.THRESHOLD,
+                cancellation_event=cancellation,
+            )
+        self.assertIs(cancellation, compactor.last_cancellation_event)
 
 
 if __name__ == "__main__":

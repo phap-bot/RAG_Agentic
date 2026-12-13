@@ -25,6 +25,8 @@ from uuid import uuid4
 from rag_agentic.agent.empty_response_retry import (
     EmptyResponseRetryPolicy,
 )
+from rag_agentic.agent.compaction_overflow import is_overflow_error
+from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
 from rag_agentic.agent.response_policy import (
@@ -138,6 +140,7 @@ class AgentRoundRunner:
         max_consecutive_length_rounds: int = 3,
         max_empty_response_retries: int = 2,
         max_consecutive_failed_tool_calls: int = 3,
+        context_controller: ContextWindowController | None = None,
     ) -> None:
         self.chat = chat
         self.tool_handlers = dict(tool_handlers)
@@ -147,6 +150,7 @@ class AgentRoundRunner:
         )
         self.empty_retry = EmptyResponseRetryPolicy(max_retries=max_empty_response_retries)
         self.tool_failure_guard = FailedToolCallGuard(limit=max_consecutive_failed_tool_calls)
+        self.context_controller = context_controller
 
     def run_round(
         self,
@@ -250,13 +254,24 @@ class AgentRoundRunner:
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
     ) -> ChatResponse:
-        for retry in range(MAX_LLM_RETRIES + 1):
+        if self.context_controller is not None:
+            current_tokens = self.context_controller.estimate_current_tokens(messages)
+            managed, changed = self.context_controller.manage_context_window(
+                messages,
+                current_tokens,
+                cancellation_event=cancellation_event,
+            )
+            if changed:
+                messages[:] = managed
+
+        transient_retries = 0
+        while True:
             attempt_state: dict[str, Any] = {
                 "answer_emitted": False,
                 "answer_event_id": "answer-" + uuid4().hex,
             }
             try:
-                return self._collect_response_once(
+                response = self._collect_response_once(
                     messages,
                     options,
                     iteration=iteration,
@@ -265,29 +280,71 @@ class AgentRoundRunner:
                     attempt_state=attempt_state,
                 )
             except Exception as exc:
-                if (
-                    retry >= MAX_LLM_RETRIES
-                    or isinstance(exc, StreamEventSinkError)
-                    or cancellation_event is not None and cancellation_event.is_set()
-                    or not is_transient_llm_error(exc)
+                if isinstance(exc, StreamEventSinkError) or (
+                    cancellation_event is not None and cancellation_event.is_set()
                 ):
                     raise
-                if attempt_state["answer_emitted"] and on_event is not None:
-                    try:
-                        on_event(
-                            AgentStreamEvent(
-                                kind="answer_reset",
-                                iteration=iteration,
-                                event_id=attempt_state["answer_event_id"],
-                                reset_answer=True,
-                            )
-                        )
-                    except Exception as sink_error:
-                        raise StreamEventSinkError("stream event callback failed") from sink_error
-                delay = llm_retry_delay(exc, retry + 1).total_seconds()
+                if (
+                    self.context_controller is not None
+                    and not self.context_controller.overflow_recovered
+                    and is_overflow_error(exc)
+                ):
+                    recovered, changed = self.context_controller.recover_overflow(
+                        messages,
+                        cancellation_event=cancellation_event,
+                    )
+                    if changed:
+                        messages[:] = recovered
+                        self._reset_attempt_answer(attempt_state, iteration, on_event)
+                        continue
+
+                if transient_retries >= MAX_LLM_RETRIES or not is_transient_llm_error(exc):
+                    raise
+                self._reset_attempt_answer(attempt_state, iteration, on_event)
+                transient_retries += 1
+                delay = llm_retry_delay(exc, transient_retries).total_seconds()
                 if self._wait_for_retry(delay, cancellation_event):
                     raise InterruptedError("LLM retry cancelled") from exc
-        raise AssertionError("unreachable retry loop exit")
+                continue
+
+            if (
+                self.context_controller is not None
+                and not self.context_controller.overflow_recovered
+                and self.context_controller.response_hit_context_limit(response)
+            ):
+                recovered, changed = self.context_controller.recover_overflow(
+                    messages,
+                    cancellation_event=cancellation_event,
+                )
+                if changed:
+                    messages[:] = recovered
+                    self._reset_attempt_answer(attempt_state, iteration, on_event)
+                    continue
+
+            if self.context_controller is not None:
+                self.context_controller.record_usage(response.usage, len(messages))
+            return response
+
+    @staticmethod
+    def _reset_attempt_answer(
+        attempt_state: dict[str, Any],
+        iteration: int,
+        on_event: Callable[[AgentStreamEvent], None] | None,
+    ) -> None:
+        if not attempt_state["answer_emitted"] or on_event is None:
+            return
+        try:
+            on_event(
+                AgentStreamEvent(
+                    kind="answer_reset",
+                    iteration=iteration,
+                    event_id=attempt_state["answer_event_id"],
+                    reset_answer=True,
+                )
+            )
+            attempt_state["answer_emitted"] = False
+        except Exception as sink_error:
+            raise StreamEventSinkError("stream event callback failed") from sink_error
 
     def _wait_for_retry(self, delay_seconds: float, cancellation_event: Event | None) -> bool:
         """Wait for retry delay; return true if caller cancellation interrupted it."""

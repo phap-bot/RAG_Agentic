@@ -8,9 +8,14 @@ from rag_agentic.agent.round_runner import (
     TRUNCATED_ANSWER_FALLBACK,
     normalize_tool_call_id,
 )
+from rag_agentic.agent.compaction import CompactionSettings
+from rag_agentic.agent.compaction_overflow import is_overflow_error
+from rag_agentic.agent.compactor import CompactionReason, CompactionResult
+from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE, STALLED_ANSWER_FALLBACK
+from rag_agentic.agent.token import Estimator
 from rag_agentic.models.agent import AgentState, ToolResult
-from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -30,6 +35,32 @@ class FakeChat:
 class NoWaitRoundRunner(AgentRoundRunner):
     def _wait_for_retry(self, delay_seconds, cancellation_event):
         return cancellation_event is not None and cancellation_event.is_set()
+
+
+class StubCompactor:
+    def __init__(self, settings, results):
+        self.settings = settings
+        self.results = list(results)
+        self.calls = []
+
+    def compact(self, messages, reason, *, cancellation_event=None):
+        self.calls.append((messages, reason, cancellation_event))
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def compaction_result(messages, before=12_000, after=5_000):
+    return CompactionResult(
+        messages=messages,
+        summary="short summary",
+        reason=CompactionReason.THRESHOLD,
+        tokens_before=before,
+        tokens_after=after,
+        messages_before=3,
+        messages_after=len(messages),
+    )
 
 
 def answer(content="", *, finish="stop", calls=None, usage=None):
@@ -295,6 +326,81 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(normalize_tool_call_id("", "search", 0), normalize_tool_call_id("", "search", 0))
         self.assertNotEqual(normalize_tool_call_id("bad/id", "search", 0), "bad/id")
         self.assertLessEqual(len(normalize_tool_call_id("x" * 200, "search", 0)), 64)
+
+    def test_context_threshold_compacts_before_sending_round(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=10_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compacted = [Message(role="system", content="system"), Message(role="user", content="summary")]
+        compactor = StubCompactor(settings, [compaction_result(compacted, 13_000, 6_000)])
+        controller = ContextWindowController(compactor, Estimator())
+        chat = FakeChat([[answer("done", usage=TokenUsage(total_tokens=100))]])
+        state = AgentState()
+        original = [Message(role="system", content="system"), Message(role="user", content="old " * 25_000)]
+
+        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(original, state)
+
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual(CompactionReason.THRESHOLD, compactor.calls[0][1])
+        self.assertEqual("summary", chat.calls[0][0][1].content)
+        self.assertEqual(2, controller.last_sent_count)
+        self.assertEqual(100, controller.last_usage.total_tokens)
+
+    def test_provider_overflow_compacts_and_retries_once(self):
+        settings = CompactionSettings(
+            enabled=False,
+            max_context_tokens=10_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compacted = [Message(role="system", content="system"), Message(role="user", content="compressed")]
+        compactor = StubCompactor(settings, [compaction_result(compacted)])
+        controller = ContextWindowController(compactor, Estimator(), settings=settings)
+        chat = FakeChat([RuntimeError("prompt is too long for this model"), [answer("recovered")]])
+        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
+            [Message(role="system", content="system"), Message(role="user", content="question")],
+            AgentState(),
+        )
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertTrue(controller.overflow_recovered)
+        self.assertEqual(CompactionReason.OVERFLOW, compactor.calls[0][1])
+        self.assertEqual("compressed", chat.calls[1][0][1].content)
+        self.assertFalse(is_overflow_error("service unavailable due to rate limit"))
+
+    def test_successful_context_window_rejection_compacts_before_accepting_truncated_answer(self):
+        settings = CompactionSettings(
+            enabled=False,
+            max_context_tokens=10_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compacted = [Message(role="system", content="system"), Message(role="user", content="compressed")]
+        compactor = StubCompactor(settings, [compaction_result(compacted)])
+        controller = ContextWindowController(
+            compactor,
+            Estimator(),
+            settings=settings,
+            completion_budget=8_000,
+        )
+        first = answer(
+            "discarded partial",
+            finish="length",
+            usage=TokenUsage(prompt_tokens=9_900, total_tokens=9_900),
+        )
+        chat = FakeChat([[first], [answer("complete after compaction")]])
+        events = []
+        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
+            [Message(role="system", content="system"), Message(role="user", content="question")],
+            AgentState(),
+            on_event=events.append,
+        )
+        self.assertEqual("complete after compaction", outcome.state.final_answer)
+        self.assertTrue(controller.overflow_recovered)
+        self.assertTrue(any(event.reset_answer for event in events))
+        self.assertEqual("compressed", chat.calls[1][0][1].content)
 
 
 if __name__ == "__main__":
