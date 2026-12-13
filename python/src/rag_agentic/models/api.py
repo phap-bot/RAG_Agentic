@@ -276,6 +276,39 @@ class TokenUsage:
         self.set_prompt_cache_usage(0, 0, 0, False)
         self.cache_status = "unsupported"
 
+    def accumulate(self, other: TokenUsage) -> None:
+        """Add one call's usage while keeping cache counts as prompt subsets."""
+        self.prompt_tokens += other.prompt_tokens
+        self.completion_tokens += other.completion_tokens
+        self.total_tokens += other.total_tokens
+        self.cached_tokens += other.cached_tokens
+        self.cache_read_tokens += other.cache_read_tokens
+        self.cache_write_tokens += other.cache_write_tokens
+        self.cache_miss_tokens += other.cache_miss_tokens
+        self.cache_reported = self.cache_reported or other.cache_reported
+
+        # Scale is a ratio, not a count; keep the newest actual measurement.
+        if other.context_token_scale > 0:
+            self.context_token_scale = other.context_token_scale
+
+        if not self.cache_reported:
+            if not self.cache_status:
+                self.cache_status = other.cache_status or "unreported"
+            elif not (
+                self.cache_status == "unsupported" and other.cache_status == "unsupported"
+            ):
+                self.cache_status = "unreported"
+        elif self.cache_read_tokens > 0:
+            self.cache_status = "hit"
+        else:
+            self.cache_status = "miss"
+
+    def prompt_cache_hit_rate(self) -> float:
+        """Return cache-read tokens as a percentage of provider prompt tokens."""
+        if self.prompt_tokens <= 0:
+            return 0.0
+        return self.cache_read_tokens / self.prompt_tokens * 100.0
+
 
 @dataclass
 class ChatResponse:

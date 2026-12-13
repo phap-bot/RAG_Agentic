@@ -16,6 +16,58 @@ from rag_agentic.models.api import TokenUsage
 
 
 class AgentContractTests(unittest.TestCase):
+    def test_token_usage_accumulates_counts_and_updates_calibration(self):
+        total = TokenUsage(
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+            cached_tokens=10,
+            cache_read_tokens=10,
+            cache_write_tokens=3,
+            cache_miss_tokens=5,
+            cache_reported=True,
+            context_token_scale=1.1,
+        )
+        total.accumulate(
+            TokenUsage(
+                prompt_tokens=80,
+                completion_tokens=40,
+                total_tokens=120,
+                cached_tokens=4,
+                cache_read_tokens=4,
+                cache_write_tokens=2,
+                cache_miss_tokens=7,
+                cache_reported=True,
+                context_token_scale=1.25,
+            )
+        )
+        self.assertEqual((180, 60, 240), (total.prompt_tokens, total.completion_tokens, total.total_tokens))
+        self.assertEqual((14, 14, 5, 12), (
+            total.cached_tokens,
+            total.cache_read_tokens,
+            total.cache_write_tokens,
+            total.cache_miss_tokens,
+        ))
+        self.assertEqual("hit", total.cache_status)
+        self.assertEqual(1.25, total.context_token_scale)
+        self.assertAlmostEqual(14 / 180 * 100, total.prompt_cache_hit_rate())
+
+    def test_token_usage_cache_status_merges_unreported_capabilities(self):
+        unsupported = TokenUsage()
+        unsupported.mark_prompt_cache_unsupported()
+        all_unsupported = TokenUsage()
+        all_unsupported.mark_prompt_cache_unsupported()
+        unsupported.accumulate(all_unsupported)
+        self.assertEqual("unsupported", unsupported.cache_status)
+
+        unsupported.accumulate(TokenUsage(cache_status="unreported"))
+        self.assertEqual("unreported", unsupported.cache_status)
+        self.assertFalse(unsupported.cache_reported)
+
+        miss = TokenUsage(cache_reported=True)
+        miss.accumulate(TokenUsage(cache_reported=True))
+        self.assertEqual("miss", miss.cache_status)
+
     def test_agent_step_preserves_go_wire_names_and_omitempty(self):
         step = AgentStep(
             iteration=2,
