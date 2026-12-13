@@ -51,7 +51,7 @@ def _timestamp_to_wire(value: datetime) -> str:
 
 def _timestamp_from_wire(value: Any) -> datetime | None:
     if isinstance(value, datetime):
-        return value
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     if value is None or value == "":
         return None
     if not isinstance(value, str):
