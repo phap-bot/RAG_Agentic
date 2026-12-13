@@ -30,7 +30,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.types import JSON
 
 from rag_agentic.models.agent_prompt import (
@@ -97,18 +97,18 @@ class AgentPromptRepositoryError(RuntimeError):
 
 
 class SQLAgentPromptRepository:
-    """Async, dialect-portable implementation of the Go prompt repository."""
+    """Synchronous, dialect-portable implementation of the Go prompt repository."""
 
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        sessions: sessionmaker[Session],
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._sessions = sessions
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def create(self, row: AgentPrompt | None) -> None:
+    def create(self, row: AgentPrompt | None) -> None:
         if row is None:
             raise ValueError("agent prompt row is nil")
         row.assign_id()
@@ -117,15 +117,15 @@ class SQLAgentPromptRepository:
             row.created_at = now
         row.updated_at = now
         try:
-            async with self._sessions() as session, session.begin():
-                await session.execute(insert(agent_prompts).values(**_prompt_values(row)))
+            with self._sessions() as session, session.begin():
+                session.execute(insert(agent_prompts).values(**_prompt_values(row)))
         except Exception as exc:
             raise AgentPromptRepositoryError("create agent prompt") from exc
 
-    async def get(self, prompt_id: str) -> AgentPrompt | None:
+    def get(self, prompt_id: str) -> AgentPrompt | None:
         try:
-            async with self._sessions() as session:
-                result = await session.execute(
+            with self._sessions() as session:
+                result = session.execute(
                     select(agent_prompts).where(agent_prompts.c.id == prompt_id)
                 )
                 row = result.mappings().first()
@@ -133,7 +133,7 @@ class SQLAgentPromptRepository:
             raise AgentPromptRepositoryError("get agent prompt") from exc
         return AgentPrompt.from_wire(dict(row)) if row is not None else None
 
-    async def transition(
+    def transition(
         self, prompt_id: str, transition: AgentPromptTransition
     ) -> bool:
         transition.validate()
@@ -168,18 +168,18 @@ class SQLAgentPromptRepository:
         if transition.lease_before is not None:
             conditions.append(agent_prompts.c.lease_until < transition.lease_before)
         try:
-            async with self._sessions() as session, session.begin():
-                result = await session.execute(
+            with self._sessions() as session, session.begin():
+                result = session.execute(
                     update(agent_prompts).where(and_(*conditions)).values(**updates)
                 )
                 return result.rowcount == 1
         except Exception as exc:
             raise AgentPromptRepositoryError("transition agent prompt") from exc
 
-    async def renew_lease(self, prompt_id: str, owner: str, until: datetime) -> bool:
+    def renew_lease(self, prompt_id: str, owner: str, until: datetime) -> bool:
         try:
-            async with self._sessions() as session, session.begin():
-                result = await session.execute(
+            with self._sessions() as session, session.begin():
+                result = session.execute(
                     update(agent_prompts)
                     .where(
                         agent_prompts.c.id == prompt_id,
@@ -192,7 +192,7 @@ class SQLAgentPromptRepository:
         except Exception as exc:
             raise AgentPromptRepositoryError("renew agent prompt lease") from exc
 
-    async def list_stale_leases(
+    def list_stale_leases(
         self, statuses: Sequence[str], before: datetime, limit: int
     ) -> list[AgentPrompt]:
         statement = (
@@ -201,26 +201,26 @@ class SQLAgentPromptRepository:
             .order_by(agent_prompts.c.lease_until)
             .limit(limit)
         )
-        return await self._list(statement, "list stale agent prompts")
+        return self._list(statement, "list stale agent prompts")
 
-    async def list_expired(self, before: datetime, limit: int) -> list[AgentPrompt]:
+    def list_expired(self, before: datetime, limit: int) -> list[AgentPrompt]:
         statement = (
             select(agent_prompts)
             .where(agent_prompts.c.status == PROMPT_SUSPENDED, agent_prompts.c.expires_at < before)
             .order_by(agent_prompts.c.expires_at)
             .limit(limit)
         )
-        return await self._list(statement, "list expired agent prompts")
+        return self._list(statement, "list expired agent prompts")
 
-    async def list_by_session(self, session_id: str, statuses: Sequence[str]) -> list[AgentPrompt]:
+    def list_by_session(self, session_id: str, statuses: Sequence[str]) -> list[AgentPrompt]:
         statement = (
             select(agent_prompts)
             .where(agent_prompts.c.session_id == session_id, agent_prompts.c.status.in_(list(statuses)))
             .order_by(agent_prompts.c.created_at)
         )
-        return await self._list(statement, "list session agent prompts")
+        return self._list(statement, "list session agent prompts")
 
-    async def list_by_messages(
+    def list_by_messages(
         self, session_id: str, message_ids: Sequence[str], statuses: Sequence[str]
     ) -> list[AgentPrompt]:
         if not message_ids:
@@ -234,12 +234,12 @@ class SQLAgentPromptRepository:
             )
             .order_by(agent_prompts.c.created_at)
         )
-        return await self._list(statement, "list message agent prompts")
+        return self._list(statement, "list message agent prompts")
 
-    async def _list(self, statement, operation: str) -> list[AgentPrompt]:
+    def _list(self, statement, operation: str) -> list[AgentPrompt]:
         try:
-            async with self._sessions() as session:
-                result = await session.execute(statement)
+            with self._sessions() as session:
+                result = session.execute(statement)
                 rows = result.mappings().all()
         except Exception as exc:
             raise AgentPromptRepositoryError(operation) from exc
@@ -247,18 +247,18 @@ class SQLAgentPromptRepository:
 
 
 class SQLAgentRunSuspensionRepository:
-    """Async implementation of the conditional run-snapshot repository."""
+    """Implementation of the conditional run-snapshot repository."""
 
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        sessions: sessionmaker[Session],
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._sessions = sessions
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def save(self, row: AgentRunSuspension | None) -> None:
+    def save(self, row: AgentRunSuspension | None) -> None:
         if row is None or row.assistant_message_id == "":
             raise ValueError("agent run suspension requires an assistant message id")
         now = self._clock()
@@ -267,7 +267,7 @@ class SQLAgentRunSuspensionRepository:
         row.updated_at = now
         values = _suspension_values(row)
         try:
-            async with self._sessions() as session, session.begin():
+            with self._sessions() as session, session.begin():
                 dialect = session.bind.dialect.name if session.bind is not None else ""
                 if dialect == "postgresql":
                     statement = postgres_insert(agent_run_suspensions).values(**values)
@@ -303,16 +303,16 @@ class SQLAgentRunSuspensionRepository:
                     )
                 else:
                     raise ValueError(f"unsupported SQL dialect for suspension upsert: {dialect}")
-                await session.execute(statement)
+                session.execute(statement)
         except Exception as exc:
             if isinstance(exc, ValueError):
                 raise
             raise AgentPromptRepositoryError("save agent run suspension") from exc
 
-    async def get(self, assistant_message_id: str) -> AgentRunSuspension | None:
+    def get(self, assistant_message_id: str) -> AgentRunSuspension | None:
         try:
-            async with self._sessions() as session:
-                result = await session.execute(
+            with self._sessions() as session:
+                result = session.execute(
                     select(agent_run_suspensions).where(
                         agent_run_suspensions.c.assistant_message_id == assistant_message_id
                     )
@@ -322,10 +322,10 @@ class SQLAgentRunSuspensionRepository:
             raise AgentPromptRepositoryError("get agent run suspension") from exc
         return AgentRunSuspension.from_wire(dict(row)) if row is not None else None
 
-    async def delete(self, assistant_message_id: str, prompt_id: str) -> None:
+    def delete(self, assistant_message_id: str, prompt_id: str) -> None:
         try:
-            async with self._sessions() as session, session.begin():
-                await session.execute(
+            with self._sessions() as session, session.begin():
+                session.execute(
                     delete(agent_run_suspensions).where(
                         agent_run_suspensions.c.assistant_message_id == assistant_message_id,
                         agent_run_suspensions.c.prompt_id == prompt_id,
