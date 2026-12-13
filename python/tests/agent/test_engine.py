@@ -4,6 +4,7 @@ from threading import Event
 from rag_agentic.agent.compaction import CompactionSettings
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
+from rag_agentic.agent.background import BackgroundDelivery
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
@@ -26,6 +27,28 @@ class FakeChat:
     def chat_stream(self, messages, options=None, *, cancellation_event=None):
         self.calls.append((list(messages), options, cancellation_event))
         yield from self.responses.pop(0)
+
+
+class FakeBackgroundRun:
+    def __init__(self, *, round_start=(), before_final=(), seen_batches=()):
+        self.round_start_deliveries = list(round_start)
+        self.before_final_deliveries = list(before_final)
+        self.seen_batches = list(seen_batches)
+
+    def round_start(self, *, cancellation_event=None):
+        if self.round_start_deliveries:
+            return self.round_start_deliveries.pop(0)
+        return BackgroundDelivery()
+
+    def before_final(self, *, cancellation_event=None):
+        if self.before_final_deliveries:
+            return self.before_final_deliveries.pop(0)
+        return BackgroundDelivery()
+
+    def take_seen(self):
+        if self.seen_batches:
+            return self.seen_batches.pop(0)
+        return []
 
 
 class StubCompactor:
@@ -463,6 +486,102 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
         self.assertEqual(2, len(chat.calls))
         self.assertEqual(1, len(compactor.calls))
+
+    def test_round_start_background_notice_is_replayed_with_ack_ids(self):
+        notice = BackgroundDelivery(
+            text="  build (sj_1) succeeded.  ",
+            ack_ids=["sj_1"],
+        )
+        chat = FakeChat([[answer("Done")]])
+        state = AgentState()
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            background_run=FakeBackgroundRun(round_start=[notice]),
+        )
+
+        injected = next(
+            message
+            for message in chat.calls[0][0]
+            if "<background_notices>" in message.content
+        )
+        self.assertIn(
+            "<background_notices>\nbuild (sj_1) succeeded.\n</background_notices>",
+            injected.content,
+        )
+        self.assertEqual(
+            [{
+                "content": "<background_notices>\nbuild (sj_1) succeeded.\n</background_notices>",
+                "ack_ids": ["sj_1"],
+            }],
+            state.round_steps[0].to_wire()["background_injections"],
+        )
+        self.assertEqual([], state.pending_background)
+
+    def test_before_final_background_reminder_continues_the_turn(self):
+        notice = BackgroundDelivery(
+            text="Background work is still running: build (sj_2).",
+            ack_ids=["sj_2"],
+        )
+        chat = FakeChat([[answer("First")], [answer("Second")]])
+        state = AgentState()
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            background_run=FakeBackgroundRun(before_final=[notice]),
+        )
+
+        self.assertEqual(2, len(chat.calls))
+        self.assertIn("First", chat.calls[1][0][-2].content)
+        self.assertIn("Background work is still running", chat.calls[1][0][-1].content)
+        self.assertTrue(state.round_steps[0].intermediate_answer)
+        self.assertEqual(
+            [{"content": chat.calls[1][0][-1].content, "ack_ids": ["sj_2"]}],
+            state.round_steps[1].to_wire()["background_injections"],
+        )
+        self.assertEqual("Second", state.final_answer)
+
+    def test_background_seen_ids_are_attached_to_the_tool_step(self):
+        chat = FakeChat(
+            [
+                [answer("", calls=[llm_call()])],
+                [answer("Done")],
+            ]
+        )
+        state = AgentState()
+        background = FakeBackgroundRun(seen_batches=[["sj_9"]])
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _: ToolResult(success=True, output="found")},
+        )
+
+        AgentLoop(runner, max_iterations=3).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            background_run=background,
+        )
+
+        self.assertEqual(["sj_9"], state.round_steps[0].background_seen_ids)
+        self.assertEqual([], state.round_steps[1].background_seen_ids)
+
+    def test_empty_answer_retry_preserves_pending_background_acknowledgements(self):
+        chat = FakeChat([[answer()], [answer("Recovered")]])
+        background = FakeBackgroundRun(
+            round_start=[BackgroundDelivery(text="build complete", ack_ids=["sj_3"])],
+        )
+        state = AgentState()
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            background_run=background,
+        )
+
+        self.assertEqual("Recovered", state.final_answer)
+        self.assertEqual(1, len(state.round_steps))
+        self.assertEqual(["sj_3"], state.round_steps[0].background_injections[0].ack_ids)
 
 
 if __name__ == "__main__":

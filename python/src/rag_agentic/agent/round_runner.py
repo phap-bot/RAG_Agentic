@@ -27,6 +27,7 @@ from rag_agentic.agent.empty_response_retry import (
     EmptyResponseRetryPolicy,
 )
 from rag_agentic.agent.compaction_overflow import is_overflow_error
+from rag_agentic.agent.background import BackgroundRun
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
@@ -44,7 +45,13 @@ from rag_agentic.agent.think_stream import ThinkStreamSplitter
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
-from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
+from rag_agentic.models.agent import (
+    AgentState,
+    AgentStep,
+    AgentToolCall,
+    BackgroundInjection,
+    ToolResult,
+)
 from rag_agentic.models.api import (
     ChatResponse,
     FunctionCall,
@@ -202,6 +209,7 @@ class AgentRoundRunner:
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
         before_model_request: Callable[[list[Message]], None] | None = None,
+        background_run: BackgroundRun | None = None,
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
@@ -235,14 +243,26 @@ class AgentRoundRunner:
             reasoning_metadata=response.reasoning_metadata,
             timestamp=datetime.now(timezone.utc),
             user_messages_before=list(state.pending_steer_messages),
+            background_injections=[
+                BackgroundInjection(content=item.content, ack_ids=list(item.ack_ids))
+                for item in state.pending_background
+            ],
         )
         state.pending_steer_messages.clear()
+        state.pending_background.clear()
 
         # Go's engine preserves a useful partial step when the caller cancels
         # during streaming. Do not feed partial text back as a final answer or
         # execute tool calls that never completed their model round.
         if response.cancelled:
-            if step.thought or step.reasoning_content or step.reasoning_signature or step.reasoning_metadata:
+            if (
+                step.thought
+                or step.reasoning_content
+                or step.reasoning_signature
+                or step.reasoning_metadata
+                or step.user_messages_before
+                or step.background_injections
+            ):
                 state.round_steps.append(step)
             return RoundOutcome(
                 RoundAction.CANCELLED,
@@ -262,6 +282,12 @@ class AgentRoundRunner:
                 if response.tool_calls:
                     self._record_truncated_calls(response, step)
                 state.round_steps.append(step)
+            elif step.user_messages_before or step.background_injections:
+                # Go's completion event carries pending input on a trailing
+                # metadata-only step when a response guard stops before the
+                # normal AgentStep is committed.
+                step.thought = ""
+                state.round_steps.append(step)
             answer = guard.answer or TRUNCATED_ANSWER_FALLBACK
             state.final_answer = answer
             state.is_complete = True
@@ -279,6 +305,11 @@ class AgentRoundRunner:
         if verdict.empty_content:
             retry = self.empty_retry.record_empty_response()
             if retry.retry:
+                state.pending_steer_messages[:0] = step.user_messages_before
+                state.pending_background[:0] = [
+                    BackgroundInjection(content=item.content, ack_ids=list(item.ack_ids))
+                    for item in step.background_injections
+                ]
                 return RoundOutcome(
                     RoundAction.RETRY_EMPTY,
                     state,
@@ -290,6 +321,7 @@ class AgentRoundRunner:
                 )
             state.final_answer = retry.fallback_answer
             state.is_complete = True
+            state.round_steps.append(step)
             return RoundOutcome(
                 RoundAction.FINISH,
                 state,
@@ -313,6 +345,8 @@ class AgentRoundRunner:
             )
 
         self._execute_tool_calls(response, step)
+        if background_run is not None:
+            step.background_seen_ids = list(background_run.take_seen())
         self._append_observation_messages(
             conversation, step, cancellation_event=cancellation_event
         )

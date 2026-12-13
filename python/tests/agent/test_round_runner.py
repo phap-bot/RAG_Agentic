@@ -21,7 +21,13 @@ from rag_agentic.agent.protocol_artifact import (
     sanitize_assistant_history,
 )
 from rag_agentic.agent.token import Estimator
-from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
+from rag_agentic.models.agent import (
+    AgentState,
+    AgentStep,
+    AgentToolCall,
+    BackgroundInjection,
+    ToolResult,
+)
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.model_context import ChunkReference
 from rag_agentic.models.model_context_registry import ModelContextRegistry
@@ -423,6 +429,28 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertTrue(state.is_complete)
         self.assertEqual([], state.round_steps)
 
+    def test_repeated_empty_guard_keeps_pending_delivery_metadata(self):
+        chat = FakeChat([[answer()], [answer()], [answer()]])
+        state = AgentState(
+            pending_background=[
+                BackgroundInjection(
+                    content="<background_notices>build completed</background_notices>",
+                    ack_ids=["sj_4"],
+                )
+            ]
+        )
+        runner = AgentRoundRunner(chat, {})
+
+        first = runner.run_round([], state)
+        second = runner.run_round(first.messages, state)
+        third = runner.run_round(second.messages, state)
+
+        self.assertEqual(RoundAction.RETRY_EMPTY, first.action)
+        self.assertEqual(RoundAction.RETRY_EMPTY, second.action)
+        self.assertEqual(RoundAction.FINISH, third.action)
+        self.assertEqual("", state.round_steps[-1].thought)
+        self.assertEqual(["sj_4"], state.round_steps[-1].background_injections[0].ack_ids)
+
     def test_invalid_arguments_unknown_tool_and_handler_error_become_tool_observations(self):
         chat = FakeChat(
             [
@@ -564,7 +592,14 @@ class RoundRunnerTests(unittest.TestCase):
                 yield StreamResponse(response_type=ResponseType.ERROR, content="upstream timeout", done=True)
 
         chat = CancellingChat([])
-        state = AgentState()
+        state = AgentState(
+            pending_background=[
+                BackgroundInjection(
+                    content="<background_notices>in progress</background_notices>",
+                    ack_ids=["sj_cancel"],
+                )
+            ]
+        )
         outcome = AgentRoundRunner(chat, {}).run_round(
             [], state, cancellation_event=cancellation
         )
@@ -572,6 +607,7 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(RoundAction.CANCELLED, outcome.action)
         self.assertFalse(state.is_complete)
         self.assertEqual("partial draft", state.round_steps[0].thought)
+        self.assertEqual(["sj_cancel"], state.round_steps[0].background_injections[0].ack_ids)
         self.assertEqual(1, len(chat.calls))
 
     def test_cancellation_exception_preserves_partial_step(self):

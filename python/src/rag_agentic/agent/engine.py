@@ -8,6 +8,7 @@ import logging
 from threading import Event
 from uuid import uuid4
 
+from rag_agentic.agent.background import BackgroundRun, background_notices_content
 from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
     AgentStreamEvent,
@@ -19,7 +20,7 @@ from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
 from rag_agentic.agent.think_stream import strip_think_blocks
-from rag_agentic.models.agent import AgentState
+from rag_agentic.models.agent import AgentState, BackgroundInjection
 from rag_agentic.models.api import Message, Options
 
 
@@ -67,6 +68,7 @@ class AgentLoop:
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
+        background_run: BackgroundRun | None = None,
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -78,17 +80,26 @@ class AgentLoop:
         allow_steer_overrun = False
         steer_overruns = 0
         before_model_request: Callable[[list[Message]], None] | None = None
-        if steer_sink is not None:
+        if steer_sink is not None or background_run is not None:
             def drain_before_model_request(transcript: list[Message]) -> None:
-                self._drain_steer_messages(
-                    steer_sink,
-                    turn_state,
-                    transcript,
-                    session_id=session_id,
-                    message_id=message_id,
-                    on_event=on_event,
-                    cancellation_event=cancellation_event,
-                )
+                if steer_sink is not None:
+                    self._drain_steer_messages(
+                        steer_sink,
+                        turn_state,
+                        transcript,
+                        session_id=session_id,
+                        message_id=message_id,
+                        on_event=on_event,
+                        cancellation_event=cancellation_event,
+                    )
+                if background_run is not None:
+                    self._inject_background(
+                        background_run,
+                        turn_state,
+                        transcript,
+                        before_final=False,
+                        cancellation_event=cancellation_event,
+                    )
 
             before_model_request = drain_before_model_request
 
@@ -120,6 +131,7 @@ class AgentLoop:
                     on_event=on_event,
                     cancellation_event=cancellation_event,
                     before_model_request=before_model_request,
+                    background_run=background_run,
                 )
             except Exception as exc:
                 if (
@@ -151,7 +163,7 @@ class AgentLoop:
                 return AgentTurnResult(turn_state, conversation, last_round)
             if last_round.action is RoundAction.FINISH:
                 if (
-                    steer_sink is not None
+                    (steer_sink is not None or background_run is not None)
                     and last_round.guard_reason == ""
                     and not last_round.verdict.empty_content
                     and last_round.response.finish_reason != "content_filter"
@@ -171,15 +183,25 @@ class AgentLoop:
                                 reasoning_metadata=last_round.response.reasoning_metadata,
                             )
                         )
-                        injected = self._drain_steer_messages(
-                            steer_sink,
-                            turn_state,
-                            conversation,
-                            session_id=session_id,
-                            message_id=message_id,
-                            on_event=on_event,
-                            cancellation_event=cancellation_event,
-                        )
+                        injected = 0
+                        if steer_sink is not None:
+                            injected += self._drain_steer_messages(
+                                steer_sink,
+                                turn_state,
+                                conversation,
+                                session_id=session_id,
+                                message_id=message_id,
+                                on_event=on_event,
+                                cancellation_event=cancellation_event,
+                            )
+                        if background_run is not None:
+                            injected += self._inject_background(
+                                background_run,
+                                turn_state,
+                                conversation,
+                                before_final=True,
+                                cancellation_event=cancellation_event,
+                            )
                         if injected:
                             last_round.step.intermediate_answer = True
                             turn_state.is_complete = False
@@ -276,6 +298,39 @@ class AgentLoop:
                     # Go ignores event-bus failures after persistence succeeds.
                     pass
         return injected
+
+    @staticmethod
+    def _inject_background(
+        run: BackgroundRun,
+        state: AgentState,
+        messages: list[Message],
+        *,
+        before_final: bool,
+        cancellation_event: Event | None,
+    ) -> int:
+        """Append a run-scoped notice and retain its ack IDs for step replay."""
+        try:
+            delivery = (
+                run.before_final(cancellation_event=cancellation_event)
+                if before_final
+                else run.round_start(cancellation_event=cancellation_event)
+            )
+        except Exception as exc:
+            logger.warning(
+                "background notices unavailable at round %d: %s",
+                state.current_round + 1,
+                exc,
+            )
+            return 0
+        if not delivery.text.strip():
+            return 0
+
+        content = background_notices_content(delivery.text)
+        messages.append(Message(role="user", content=content))
+        state.pending_background.append(
+            BackgroundInjection(content=content, ack_ids=list(delivery.ack_ids))
+        )
+        return 1
 
     def _synthesize_final(
         self,
