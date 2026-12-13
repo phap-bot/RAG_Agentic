@@ -41,6 +41,7 @@ from rag_agentic.agent.response_policy import (
 )
 from rag_agentic.agent.think_stream import ThinkStreamSplitter
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
 from rag_agentic.models.api import (
     ChatResponse,
@@ -168,6 +169,7 @@ class AgentRoundRunner:
         context_controller: ContextWindowController | None = None,
         model_context: ModelContextRegistry | None = None,
         chat_model_supports_vision: bool = False,
+        tool_image_describer: ToolImageDescriber | None = None,
     ) -> None:
         self.chat = chat
         self.tool_handlers = dict(tool_handlers)
@@ -180,6 +182,7 @@ class AgentRoundRunner:
         self.context_controller = context_controller
         self.model_context = model_context or ModelContextRegistry()
         self.chat_model_supports_vision = chat_model_supports_vision
+        self.tool_image_describer = tool_image_describer
 
     def run_round(
         self,
@@ -266,7 +269,9 @@ class AgentRoundRunner:
             )
 
         self._execute_tool_calls(response, step)
-        self._append_observation_messages(conversation, step)
+        self._append_observation_messages(
+            conversation, step, cancellation_event=cancellation_event
+        )
         state.round_steps.append(step)
         self._apply_failed_tool_guidance(conversation, step)
         state.current_round += 1
@@ -668,6 +673,8 @@ class AgentRoundRunner:
         self,
         messages: list[Message],
         step: AgentStep,
+        *,
+        cancellation_event: Event | None = None,
     ) -> None:
         if not step.tool_calls and not (
             step.thought or step.reasoning_content or step.reasoning_signature or step.reasoning_metadata
@@ -702,9 +709,15 @@ class AgentRoundRunner:
                     tool_call_id=call.id,
                 )
             )
-        self._append_tool_images(messages, step)
+        self._append_tool_images(messages, step, cancellation_event=cancellation_event)
 
-    def _append_tool_images(self, messages: list[Message], step: AgentStep) -> None:
+    def _append_tool_images(
+        self,
+        messages: list[Message],
+        step: AgentStep,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> None:
         """Preserve successful tool images as model evidence after all tool replies."""
         image_blocks: list[tuple[str, int, int]] = []
         images: list[str] = []
@@ -725,6 +738,13 @@ class AgentRoundRunner:
                 continue
 
             descriptions = result.image_descriptions
+            if len(descriptions) != len(result.images) and self.tool_image_describer is not None:
+                descriptions = describe_tool_result_images(
+                    result,
+                    self.tool_image_describer,
+                    cancellation_event=cancellation_event,
+                )
+                result.image_descriptions = descriptions
             if len(descriptions) == len(result.images):
                 lines = [
                     f"[{label}] {description or 'could not be described'}"

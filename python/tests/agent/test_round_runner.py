@@ -262,6 +262,34 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertIn("[image 1] A chart of monthly sales", messages[0].content)
         self.assertIn("fallible observations", messages[0].content)
 
+    def test_tool_image_describer_runs_once_and_reuses_live_description(self):
+        image = "data:image/png;base64,YQ=="
+        described = []
+
+        def describe(image_bytes, prompt, *, cancellation_event=None):
+            described.append((image_bytes, prompt))
+            return "A chart with monthly sales"
+
+        result = ToolResult(success=True, output="chart output", images=[image])
+        step = AgentStep(
+            tool_calls=[
+                AgentToolCall(id="read-1", name="read_file", result=result),
+            ]
+        )
+        runner = AgentRoundRunner(FakeChat([]), {}, tool_image_describer=describe)
+        first = [Message(role="tool", content="chart output", tool_call_id="read-1")]
+
+        runner._append_tool_images(first, step)
+
+        self.assertEqual([(b"a", described[0][1])], described)
+        self.assertIn("[image 1] A chart with monthly sales", first[0].content)
+        self.assertEqual(["A chart with monthly sales"], result.image_descriptions)
+        self.assertEqual("chart output", result.output)
+
+        second = [Message(role="tool", content="chart output", tool_call_id="read-1")]
+        runner._append_tool_images(second, step)
+        self.assertEqual(1, len(described), "saved live descriptions are reused")
+
     def test_truncated_tool_arguments_are_recorded_as_failure_and_never_executed(self):
         call = llm_call(args='{"query":"partial')
         invoked = []
