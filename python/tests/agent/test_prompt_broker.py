@@ -9,12 +9,14 @@ from rag_agentic.agent.prompt_broker import (
     AlreadyResolved,
     InvalidResponse,
     PromptBroker,
+    PromptDelegation,
     PromptNotFound,
     PromptSpec,
     ResolveRequest,
     SuspendSpec,
     TenantMismatch,
     UserMismatch,
+    prompt_delegation,
 )
 from rag_agentic.application.repository.agent_prompt import (
     SQLAgentPromptRepository,
@@ -212,6 +214,33 @@ class PromptBrokerTests(unittest.TestCase):
         finally:
             self.broker.store = original
         self.assertEqual(PROMPT_DONE, self.store.get(prompt.id).status)
+
+    def test_delegated_wait_requires_snapshot_and_registers_before_prompt(self):
+        with prompt_delegation(PromptDelegation()):
+            with self.assertRaisesRegex(ValueError, "durable snapshot"):
+                self.broker.await_prompt(PromptSpec(self.prompt(), timeout=5))
+
+        order = []
+        prompt = self.prompt()
+        with prompt_delegation(PromptDelegation(
+            register=lambda row: order.append(("register", row.id, self.store.get(row.id))),
+        )):
+            result = self.broker.await_prompt(PromptSpec(
+                prompt, timeout=5,
+                suspend=SuspendSpec(snapshot={"version": 1}, snapshot_version=1),
+            ))
+        self.assertTrue(result.suspended)
+        self.assertEqual([("register", prompt.id, None)], order)
+        self.assertEqual(PROMPT_SUSPENDED, self.store.get(prompt.id).status)
+
+    def test_delegation_fence_rejects_stale_worker_before_persist(self):
+        def reject_stale_worker():
+            raise RuntimeError("worker lease lost")
+
+        with prompt_delegation(PromptDelegation(check=reject_stale_worker)):
+            with self.assertRaisesRegex(RuntimeError, "lease lost"):
+                self.broker.await_prompt(PromptSpec(self.prompt(), timeout=1))
+        self.assertEqual([], self.store.list_by_session("session-1", [PROMPT_PENDING]))
 
     def test_reaper_suspends_orphaned_waiter_and_runs_hook(self):
         from datetime import datetime, timedelta, timezone

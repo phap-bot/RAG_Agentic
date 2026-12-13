@@ -12,6 +12,8 @@ import json
 import threading
 import time
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -73,6 +75,36 @@ class PromptSpec:
     emit: Callable[[AgentPrompt], None] | None = None
     suspend: SuspendSpec | None = None
     fallback_timeout: float = 0.0
+
+
+@dataclass
+class PromptDelegation:
+    """Parent-owned callbacks attached around delegated tool execution."""
+
+    register: Callable[[AgentPrompt], None] | None = None
+    check: Callable[[], None] | None = None
+
+
+_delegation: ContextVar[PromptDelegation | None] = ContextVar("agent_prompt_delegation", default=None)
+
+
+@contextmanager
+def prompt_delegation(delegation: PromptDelegation):
+    """Bind parent prompt ownership to the current synchronous task context."""
+    token = _delegation.set(delegation)
+    try:
+        yield
+    finally:
+        _delegation.reset(token)
+
+
+def check_delegation(canceled: threading.Event | None = None) -> None:
+    """Reject canceled or stale delegated work before prompt side effects."""
+    if canceled is not None and canceled.is_set():
+        raise PromptBrokerError("delegated run canceled")
+    delegation = _delegation.get()
+    if delegation is not None and delegation.check is not None:
+        delegation.check()
 
 
 @dataclass
@@ -197,16 +229,27 @@ class PromptBroker:
         prompt = spec.prompt
         if prompt is None:
             raise ValueError("agent prompt: nil prompt")
+        delegation = _delegation.get()
+        if delegation is not None:
+            check_delegation(canceled)
+        suspend_spec = spec.suspend
+        timeout = spec.timeout
+        fallback_timeout = spec.fallback_timeout
+        if delegation is not None:
+            if suspend_spec is None:
+                raise ValueError("delegated prompts require a durable snapshot")
+            fallback_timeout = 0
+            timeout = 0
         prompt.assign_id()
         owner = str(uuid4())
         snapshot_saved = False
-        if spec.suspend is not None:
+        if suspend_spec is not None:
             if not prompt.assistant_message_id:
                 raise ValueError("agent prompt: a suspendable prompt needs an assistant message")
             if self.suspensions is None:
-                if spec.fallback_timeout <= 0:
+                if fallback_timeout <= 0:
                     raise PromptBrokerError("suspendable prompt requires a suspension store")
-                spec.timeout, spec.suspend = spec.fallback_timeout, None
+                timeout, suspend_spec = fallback_timeout, None
             else:
                 prompt.suspendable = True
                 try:
@@ -215,15 +258,23 @@ class PromptBroker:
                         tenant_id=prompt.tenant_id,
                         session_id=prompt.session_id,
                         prompt_id=prompt.id,
-                        snapshot_version=spec.suspend.snapshot_version,
-                        snapshot=spec.suspend.snapshot,
+                        snapshot_version=suspend_spec.snapshot_version,
+                        snapshot=suspend_spec.snapshot,
                     ))
                     snapshot_saved = True
                 except Exception as exc:
-                    if spec.fallback_timeout <= 0:
+                    if fallback_timeout <= 0:
                         raise PromptBrokerError("persist run state") from exc
                     logger.warning("persist run state of prompt %s; falling back to in-memory wait: %s", prompt.id, exc)
-                    spec.timeout, spec.suspend, prompt.suspendable = spec.fallback_timeout, None, False
+                    timeout, suspend_spec, prompt.suspendable = fallback_timeout, None, False
+
+        if delegation is not None and delegation.register is not None:
+            try:
+                delegation.register(prompt)
+            except Exception:
+                if snapshot_saved:
+                    self._drop_snapshot(prompt.assistant_message_id, prompt.id)
+                raise
 
         prompt.status = PROMPT_PENDING
         prompt.owner_instance = owner
@@ -246,7 +297,7 @@ class PromptBroker:
                     self._close_as_owner(prompt.id, owner, PROMPT_CANCELED, "prompt could not be delivered")
                     raise PromptBrokerError("emit agent prompt") from exc
 
-            deadline = time.monotonic() + max(spec.timeout, 0)
+            deadline = time.monotonic() + max(timeout, 0)
             next_renewal = time.monotonic() + self.renew_interval
             while True:
                 outcome = self._closed(prompt.id, owner)
@@ -257,7 +308,7 @@ class PromptBroker:
                     outcome = self._close_as_owner(prompt.id, owner, PROMPT_CANCELED, "request canceled")
                     return outcome
                 if now >= deadline:
-                    if spec.suspend is not None:
+                    if suspend_spec is not None:
                         outcome = self._suspend(prompt.id, owner)
                     else:
                         outcome = self._close_as_owner(prompt.id, owner, PROMPT_EXPIRED, spec.timeout_reason)
@@ -335,6 +386,7 @@ class PromptBroker:
         return PromptResolution(row)
 
     def consume(self, prompt_id: str, to_status: str, owner: str) -> bool:
+        check_delegation()
         if to_status not in (PROMPT_EXECUTING, PROMPT_DONE):
             raise ValueError("consumption target must be executing or done")
         last_error: Exception | None = None
