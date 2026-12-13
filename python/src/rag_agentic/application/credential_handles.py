@@ -81,6 +81,10 @@ class CredentialHandleStore:
         self.ttl_seconds = ttl_seconds
         self._key_provider = key_provider or _system_aes_key
 
+    def available(self) -> bool:
+        key = self._key_provider()
+        return isinstance(key, bytes) and len(key) == 32
+
     def _handle_key(self, session_id: str, handle: str) -> str:
         return f"{self.prefix}handle:{session_id}:{handle}"
 
