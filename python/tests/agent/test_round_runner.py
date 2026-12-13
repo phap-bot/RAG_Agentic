@@ -90,6 +90,17 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_provider_request_uses_sanitized_copy_not_mutated_agent_transcript(self):
+        messages = [Message(role="user", content="summary"), Message(role="user", content="current question")]
+        chat = FakeChat([[answer("answer")]])
+
+        outcome = AgentRoundRunner(chat, {}).run_round(messages, AgentState())
+
+        self.assertEqual(1, len(chat.calls[0][0]))
+        self.assertEqual("summary\n\ncurrent question", chat.calls[0][0][0].content)
+        self.assertEqual(2, len(messages))
+        self.assertEqual(2, len(outcome.messages))
+
     def test_natural_answer_stream_strips_inline_think_and_updates_state(self):
         usage = TokenUsage(prompt_tokens=80, completion_tokens=12, total_tokens=92)
         chat = FakeChat([[answer("<think>private plan</think>42", usage=usage)]])

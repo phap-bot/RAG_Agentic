@@ -29,10 +29,10 @@ from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
+from rag_agentic.agent.message_sanitizer import sanitize_messages
 from rag_agentic.agent.protocol_artifact import (
     ProtocolAnswerGuard,
     ProtocolArtifactError,
-    sanitize_assistant_history,
 )
 from rag_agentic.agent.response_policy import (
     ResponseVerdict,
@@ -291,7 +291,7 @@ class AgentRoundRunner:
             }
             try:
                 response = self._collect_response_once(
-                    sanitize_assistant_history(messages),
+                    sanitize_messages(messages),
                     options,
                     iteration=iteration,
                     on_event=on_event,
