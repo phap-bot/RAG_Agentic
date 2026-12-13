@@ -1,4 +1,5 @@
 from rag_agentic.models.agent import ToolResult
+from rag_agentic.models.api import FunctionCall, LLMToolCall
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 
 
@@ -417,3 +418,29 @@ def test_graph_query_reports_validation_limits_as_lower_bounds():
     assert "at least 7 valid in-scope evidence chunks" in output
     assert 'chunks_total="' not in output
     assert 'relations_total="' not in output
+
+
+def test_database_query_registers_only_known_source_id_columns_for_follow_up_tools():
+    registry = ModelContextRegistry()
+    output = registry.model_tool_result_for_tool(
+        "database_query",
+        ToolResult(
+            success=True,
+            output="knowledge_id | knowledge_base_id\ndoc-real | kb-real",
+            data={
+                "display_type": "database_query",
+                "rows": [
+                    {"knowledge_id": "doc-real", "knowledge_base_id": "kb-real"},
+                ],
+            },
+        ),
+    )
+
+    assert "doc://1 | kb://1" in output
+    follow_up = LLMToolCall(
+        function=FunctionCall(
+            name="wiki_read_source_doc", arguments='{"knowledge_id":"doc://1"}'
+        )
+    )
+    registry.decode_tool_calls([follow_up])
+    assert follow_up.function.arguments == '{"knowledge_id":"doc-real"}'

@@ -38,6 +38,8 @@ def render_tool_output(
         output = sources.compact_public_citations(output, evidence=True)
     if display_type == "web_fetch_results":
         return render_web_fetch(sources, _rows(data.get("results")), output)
+    if display_type == "database_query":
+        return render_database_query(sources, _rows(data.get("rows")), output)
     if not result.success:
         return failed_tool_text(output, error)
 
@@ -272,6 +274,17 @@ def render_document_info(
         count += 1
     pieces.append("</documents>")
     return "\n".join(pieces) if count else sources.compact_known_text(fallback)
+
+
+def render_database_query(
+    sources: SourceRegistry, rows: Sequence[Mapping[str, Any]], fallback: str
+) -> str:
+    """Register only declared ID columns before returning database output."""
+    for row in rows:
+        for key, value in row.items():
+            if isinstance(key, str) and isinstance(value, str):
+                sources._register_source_id_by_key(key, value, evidence=True)
+    return sources.compact_known_text(fallback)
 
 
 def render_web_search(
