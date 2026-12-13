@@ -21,12 +21,13 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     and_,
+    delete,
     insert,
     or_,
     select,
     update,
-    delete,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -42,6 +43,7 @@ from rag_agentic.models.agent_prompt import (
     AgentPromptTransition,
     AgentRunSuspension,
 )
+from rag_agentic.models.agent_grant import AgentGrant, GrantScope
 
 
 metadata = MetaData()
@@ -89,11 +91,173 @@ agent_run_suspensions = Table(
 )
 Index("idx_agent_run_suspensions_session", agent_run_suspensions.c.session_id)
 
+agent_grants = Table(
+    "agent_grants",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("user_id", String(128), nullable=False),
+    Column("scope", String(16), nullable=False),
+    Column("scope_id", String(64), nullable=False),
+    Column("grant_key", String(512), nullable=False),
+    Column("label", Text, nullable=False, default=""),
+    Column("binding_hash", String(64), nullable=False, default=""),
+    Column("risk", String(16), nullable=False, default="write"),
+    Column("prompt_id", String(36), nullable=False, default=""),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("last_used_at", DateTime(timezone=True)),
+    Column("expires_at", DateTime(timezone=True)),
+    Column("revoked_at", DateTime(timezone=True)),
+    UniqueConstraint(
+        "tenant_id", "user_id", "scope", "scope_id", "grant_key",
+        name="idx_agent_grants_key",
+    ),
+)
+Index("idx_agent_grants_scope", agent_grants.c.tenant_id, agent_grants.c.scope, agent_grants.c.scope_id)
+
 _LEASED_STATUSES = (PROMPT_PENDING, PROMPT_ANSWERED, PROMPT_EXECUTING)
 
 
 class AgentPromptRepositoryError(RuntimeError):
     """Database operation failed while persisting an agent prompt."""
+
+
+class AgentGrantRepositoryError(RuntimeError):
+    """Database operation failed while persisting an agent grant."""
+
+
+class SQLAgentGrantRepository:
+    """Durable remembered grants with owner-scoped revoke and upsert."""
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._sessions = sessions
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def find_grant(
+        self, tenant_id: int, user_id: str, scope: GrantScope, key: str,
+    ) -> AgentGrant | None:
+        try:
+            with self._sessions() as session:
+                row = session.execute(
+                    select(agent_grants).where(
+                        agent_grants.c.tenant_id == tenant_id,
+                        agent_grants.c.user_id == user_id,
+                        agent_grants.c.scope == scope.scope,
+                        agent_grants.c.scope_id == scope.scope_id,
+                        agent_grants.c.grant_key == key,
+                    )
+                ).mappings().first()
+        except Exception as exc:
+            raise AgentGrantRepositoryError("find agent grant") from exc
+        return AgentGrant.from_wire(dict(row)) if row is not None else None
+
+    def save_grant(self, grant: AgentGrant | None) -> None:
+        if (
+            grant is None or grant.tenant_id == 0 or not grant.user_id
+            or not grant.scope or not grant.scope_id or not grant.grant_key
+        ):
+            raise ValueError("agent grant identity is required")
+        grant.assign_id()
+        if not grant.risk:
+            grant.risk = "write"
+        now = self._clock()
+        if grant.created_at == datetime.min.replace(tzinfo=timezone.utc):
+            grant.created_at = now
+        grant.updated_at = now
+        values = _grant_values(grant)
+        try:
+            with self._sessions() as session, session.begin():
+                dialect = session.bind.dialect.name if session.bind is not None else ""
+                if dialect == "postgresql":
+                    statement = postgres_insert(agent_grants).values(**values)
+                    statement = statement.on_conflict_do_update(
+                        index_elements=[
+                            agent_grants.c.tenant_id,
+                            agent_grants.c.user_id,
+                            agent_grants.c.scope,
+                            agent_grants.c.scope_id,
+                            agent_grants.c.grant_key,
+                        ],
+                        set_=_grant_update_values(statement.excluded, now),
+                    )
+                elif dialect == "sqlite":
+                    statement = sqlite_insert(agent_grants).values(**values)
+                    statement = statement.on_conflict_do_update(
+                        index_elements=[
+                            agent_grants.c.tenant_id,
+                            agent_grants.c.user_id,
+                            agent_grants.c.scope,
+                            agent_grants.c.scope_id,
+                            agent_grants.c.grant_key,
+                        ],
+                        set_=_grant_update_values(statement.excluded, now),
+                    )
+                else:
+                    raise ValueError(f"unsupported SQL dialect for agent grants: {dialect}")
+                session.execute(statement)
+        except Exception as exc:
+            if isinstance(exc, ValueError):
+                raise
+            raise AgentGrantRepositoryError("save agent grant") from exc
+
+    def touch_grant(self, grant_id: str, at: datetime) -> None:
+        try:
+            with self._sessions() as session, session.begin():
+                session.execute(
+                    update(agent_grants).where(agent_grants.c.id == grant_id).values(last_used_at=at)
+                )
+        except Exception as exc:
+            raise AgentGrantRepositoryError("touch agent grant") from exc
+
+    def list_grants(self, tenant_id: int, user_id: str, scope: str, scope_id: str) -> list[AgentGrant]:
+        try:
+            with self._sessions() as session:
+                rows = session.execute(
+                    select(agent_grants).where(
+                        agent_grants.c.tenant_id == tenant_id,
+                        agent_grants.c.user_id == user_id,
+                        agent_grants.c.scope == scope,
+                        agent_grants.c.scope_id == scope_id,
+                        agent_grants.c.revoked_at.is_(None),
+                    ).order_by(agent_grants.c.created_at.desc())
+                ).mappings().all()
+        except Exception as exc:
+            raise AgentGrantRepositoryError("list agent grants") from exc
+        return [AgentGrant.from_wire(dict(row)) for row in rows]
+
+    def revoke_grant(self, tenant_id: int, user_id: str, grant_id: str, at: datetime) -> bool:
+        try:
+            with self._sessions() as session, session.begin():
+                result = session.execute(
+                    update(agent_grants).where(
+                        agent_grants.c.id == grant_id,
+                        agent_grants.c.tenant_id == tenant_id,
+                        agent_grants.c.user_id == user_id,
+                        agent_grants.c.revoked_at.is_(None),
+                    ).values(revoked_at=at, updated_at=at)
+                )
+                return result.rowcount > 0
+        except Exception as exc:
+            raise AgentGrantRepositoryError("revoke agent grant") from exc
+
+    def delete_scopes(self, tenant_id: int, scope: str, scope_ids: Sequence[str]) -> None:
+        if not scope_ids:
+            return
+        try:
+            with self._sessions() as session, session.begin():
+                session.execute(delete(agent_grants).where(
+                    agent_grants.c.tenant_id == tenant_id,
+                    agent_grants.c.scope == scope,
+                    agent_grants.c.scope_id.in_(list(scope_ids)),
+                ))
+        except Exception as exc:
+            raise AgentGrantRepositoryError("delete agent grant scopes") from exc
 
 
 class SQLAgentPromptRepository:
@@ -370,4 +534,38 @@ def _suspension_values(row: AgentRunSuspension) -> dict[str, Any]:
         "snapshot": row.snapshot,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
+    }
+
+
+def _grant_values(row: AgentGrant) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "tenant_id": row.tenant_id,
+        "user_id": row.user_id,
+        "scope": row.scope,
+        "scope_id": row.scope_id,
+        "grant_key": row.grant_key,
+        "label": row.label,
+        "binding_hash": row.binding_hash,
+        "risk": row.risk,
+        "prompt_id": row.prompt_id,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "last_used_at": row.last_used_at,
+        "expires_at": row.expires_at,
+        "revoked_at": row.revoked_at,
+    }
+
+
+def _grant_update_values(excluded, now: datetime) -> dict[str, Any]:
+    return {
+        "label": excluded.label,
+        "binding_hash": excluded.binding_hash,
+        "risk": excluded.risk,
+        "prompt_id": excluded.prompt_id,
+        "created_at": excluded.created_at,
+        "updated_at": now,
+        "last_used_at": None,
+        "expires_at": excluded.expires_at,
+        "revoked_at": None,
     }

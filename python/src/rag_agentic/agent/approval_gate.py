@@ -6,10 +6,10 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol
 
 from rag_agentic.agent.mcp_risk import MCPApprovalPolicy, MCPTool, declared_risk
-from rag_agentic.agent.policy import Action, Rules, Verdict, decide
+from rag_agentic.agent.policy import Action, Rules, Verdict, covers, decide
 from rag_agentic.agent.prompt_broker import (
     PromptBroker,
     PromptOutcome,
@@ -24,6 +24,14 @@ from rag_agentic.models.agent_prompt import (
     PROMPT_KIND_TOOL_APPROVAL,
     AgentPrompt,
     PromptSuspension,
+)
+from rag_agentic.models.agent_grant import (
+    GRANT_LAPSE_REVOKED,
+    GRANT_SCOPE_SESSION,
+    AgentGrant,
+    GrantScope,
+    current_grant_scope,
+    current_standing_grant_scope,
 )
 from rag_agentic.models.approval import (
     MCPOAuthPromptRequest,
@@ -59,6 +67,12 @@ class ApprovalDecision:
 
 
 PromptEmitter = Callable[[dict[str, Any]], None]
+
+
+class GrantStore(Protocol):
+    def find_grant(self, tenant_id: int, user_id: str, scope: GrantScope, key: str) -> AgentGrant | None: ...
+    def save_grant(self, grant: AgentGrant) -> None: ...
+    def touch_grant(self, grant_id: str, at: datetime) -> None: ...
 
 
 @dataclass
@@ -111,6 +125,7 @@ class ApprovalGate:
         *,
         timeout: float = 10 * 60,
         hot_wait: float = 30,
+        grant_store: GrantStore | None = None,
     ) -> None:
         if timeout <= 0 or hot_wait < 0:
             raise ValueError("approval timeout must be positive and hot wait non-negative")
@@ -118,6 +133,7 @@ class ApprovalGate:
         self.mcp_policy = mcp_policy
         self.timeout = timeout
         self.hot_wait = hot_wait
+        self.grant_store = grant_store
         self.broker.register_kind(PROMPT_KIND_TOOL_APPROVAL, validate_tool_approval_response)
         self.broker.register_kind(PROMPT_KIND_MCP_OAUTH, validate_mcp_oauth_response)
 
@@ -141,6 +157,9 @@ class ApprovalGate:
     def _request_tool_approval(
         self, request: PendingApprovalRequest,
     ) -> ApprovalDecision:
+        granted, lapsed = self._has_grant(request)
+        if granted:
+            return ApprovalDecision(approved=True, granted=True)
         if request.run_mode == "unattended":
             return ApprovalDecision(reason=UNATTENDED_APPROVAL_REASON)
         if request.run_mode == "deferred" and request.snapshot is None:
@@ -166,7 +185,7 @@ class ApprovalGate:
             args=args,
             grant=request.grant,
             grant_scope=request.grant_scope if request.grant_risk in ("", "write") else "",
-            grant_lapsed=request.grant_lapsed,
+            grant_lapsed=lapsed or request.grant_lapsed,
             grant_risk=(request.grant_risk or "write") if request.grant else "",
             grant_label=request.grant_label if request.grant else "",
         )
@@ -196,7 +215,7 @@ class ApprovalGate:
                 "args": args,
                 "args_json": _args_json(request.args),
                 "grant_scope": prompt_request.grant_scope,
-                "grant_lapsed": request.grant_lapsed,
+                "grant_lapsed": prompt_request.grant_lapsed,
                 "timeout_seconds": max(int(wait), 1),
                 "hot_wait_seconds": max(int(wait), 1),
                 "suspendable": raised.suspendable,
@@ -339,6 +358,8 @@ class ApprovalGate:
                 )
                 return
             decision.reason = "could not confirm tool approval; tool was not executed"
+        elif consumed and decision.approved and decision.allow_in_session:
+            self._remember_grant(decision, prompt)
         if emit is not None:
             emit(_event(
                 decision.pending_id + "-approval-resolved", "tool_approval_resolved",
@@ -354,6 +375,68 @@ class ApprovalGate:
                 prompt.assistant_message_id,
                 prompt.request_id,
             ))
+
+    def _has_grant(self, request: PendingApprovalRequest) -> tuple[bool, str]:
+        store = self.grant_store
+        if store is None or not request.grant or not request.user_id or request.tenant_id == 0:
+            return False, ""
+        scopes: list[GrantScope] = []
+        run_scope = current_grant_scope()
+        if run_scope is not None:
+            scopes.append(run_scope)
+        elif request.session_id:
+            scopes.append(GrantScope(GRANT_SCOPE_SESSION, request.session_id))
+        standing = current_standing_grant_scope()
+        if standing is not None:
+            scopes.append(standing)
+        first_lapse = ""
+        for scope in scopes:
+            try:
+                grant = store.find_grant(request.tenant_id, request.user_id, scope, request.grant)
+            except Exception:
+                logger.warning("read agent approval grant", exc_info=True)
+                continue
+            if grant is None or not covers(grant.risk, request.grant_risk or "write"):
+                continue
+            lapse = grant.lapse_at(datetime.now(timezone.utc), scope.binding_hash)
+            if lapse:
+                if lapse == GRANT_LAPSE_REVOKED:
+                    continue
+                if not first_lapse:
+                    first_lapse = lapse
+                continue
+            try:
+                store.touch_grant(grant.id, datetime.now(timezone.utc))
+            except Exception:
+                logger.warning("record agent approval grant use", exc_info=True)
+            return True, ""
+        return False, first_lapse
+
+    def _remember_grant(self, decision: ApprovalDecision, prompt: AgentPrompt) -> None:
+        if self.grant_store is None or not decision.approved or not decision.allow_in_session:
+            return
+        try:
+            request = ToolApprovalPromptRequest.from_wire(prompt.request)
+            if not request.grant:
+                return
+            scope = current_grant_scope()
+            if scope is None and prompt.session_id:
+                scope = GrantScope(GRANT_SCOPE_SESSION, prompt.session_id)
+            if scope is None or prompt.tenant_id == 0 or not prompt.user_id:
+                return
+            self.grant_store.save_grant(AgentGrant(
+                tenant_id=prompt.tenant_id,
+                user_id=prompt.user_id,
+                scope=scope.scope,
+                scope_id=scope.scope_id,
+                grant_key=request.grant,
+                label=request.grant_scope,
+                binding_hash=scope.binding_hash,
+                prompt_id=prompt.id,
+                risk="write",
+            ))
+        except Exception:
+            logger.warning("remember agent approval grant", exc_info=True)
 
     def mark_executed(self, pending_id: str) -> None:
         self.broker.mark_executed(pending_id)

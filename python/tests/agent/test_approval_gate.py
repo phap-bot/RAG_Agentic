@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -13,12 +14,20 @@ from rag_agentic.agent.approval_gate import (
     PendingApprovalRequest,
 )
 from rag_agentic.application.repository.agent_prompt import (
+    SQLAgentGrantRepository,
     SQLAgentPromptRepository,
     SQLAgentRunSuspensionRepository,
     metadata,
 )
 from rag_agentic.agent.prompt_broker import AlreadyResolved, InvalidResponse, PromptBroker, ResolveRequest
 from rag_agentic.models.agent_prompt import AgentPrompt, PROMPT_DONE, PROMPT_EXECUTING, PROMPT_PENDING, PROMPT_SUSPENDED
+from rag_agentic.models.agent_grant import (
+    GRANT_SCOPE_AUTOMATION,
+    GRANT_SCOPE_SESSION,
+    AgentGrant,
+    GrantScope,
+    grant_scopes,
+)
 
 
 class ApprovalGateTests(unittest.TestCase):
@@ -27,9 +36,9 @@ class ApprovalGateTests(unittest.TestCase):
         self.engine = create_engine(f"sqlite:///{Path(self.temp_dir.name) / 'agent.db'}")
         with self.engine.begin() as connection:
             metadata.create_all(connection)
-        sessions = sessionmaker(self.engine, expire_on_commit=False)
-        self.prompt_store = SQLAgentPromptRepository(sessions)
-        self.snapshot_store = SQLAgentRunSuspensionRepository(sessions)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False)
+        self.prompt_store = SQLAgentPromptRepository(self.sessions)
+        self.snapshot_store = SQLAgentRunSuspensionRepository(self.sessions)
         self.broker = PromptBroker(
             self.prompt_store, self.snapshot_store,
             poll_interval=0.005, lease_ttl=1, renew_interval=0.1,
@@ -181,6 +190,75 @@ class ApprovalGateTests(unittest.TestCase):
         self.assertTrue(decision.approved)
         self.assertEqual(["mcp_oauth_required", "mcp_oauth_resolved"], [event["type"] for event in events])
         self.assertEqual(PROMPT_DONE, self.prompt_store.get(decision.pending_id).status)
+
+    def test_approved_session_grant_skips_later_prompt_and_records_use(self):
+        grants = SQLAgentGrantRepository(self.sessions)
+        gate = ApprovalGate(self.broker, grant_store=grants, timeout=1, hot_wait=0.01)
+        request = self.request()
+
+        def emit(event):
+            if event["type"] == "tool_approval_required":
+                gate.resolve_for_resume(
+                    tenant_id=7, user_id="user-1", session_id="session-1",
+                    pending_id=event["data"]["pending_id"], approved=True,
+                    allow_in_session=True,
+                )
+
+        request.emit = emit
+        approved = gate.request_and_wait(request)
+        self.assertTrue(approved.approved)
+        scope = GrantScope(GRANT_SCOPE_SESSION, "session-1")
+        saved = grants.find_grant(7, "user-1", scope, "files.write")
+        self.assertIsNotNone(saved)
+        self.assertEqual("write", saved.risk)
+        self.assertEqual(approved.pending_id, saved.prompt_id)
+        later_request = self.request(emit=lambda _event: self.fail("remembered grant must skip the prompt"))
+        later = gate.request_and_wait(later_request)
+        self.assertTrue(later.approved)
+        self.assertTrue(later.granted)
+        self.assertIsNotNone(grants.find_grant(7, "user-1", scope, "files.write").last_used_at)
+
+    def test_expired_grant_is_reported_on_next_approval_prompt(self):
+        grants = SQLAgentGrantRepository(self.sessions)
+        now = datetime.now(timezone.utc)
+        scope = GrantScope(GRANT_SCOPE_SESSION, "session-1")
+        grants.save_grant(AgentGrant(
+            tenant_id=7, user_id="user-1", scope=scope.scope, scope_id=scope.scope_id,
+            grant_key="files.write", label="folder /tmp", expires_at=now - timedelta(seconds=1),
+        ))
+        gate = ApprovalGate(self.broker, grant_store=grants, timeout=1, hot_wait=0.01)
+        observed_lapses = []
+
+        def emit(event):
+            if event["type"] == "tool_approval_required":
+                observed_lapses.append(event["data"]["grant_lapsed"])
+                gate.resolve_for_resume(
+                    tenant_id=7, user_id="user-1", pending_id=event["data"]["pending_id"],
+                    approved=False, reason="declined",
+                )
+
+        decision = gate.request_and_wait(self.request(emit=emit))
+        self.assertFalse(decision.approved)
+        self.assertEqual(["expired"], observed_lapses)
+
+    def test_standing_automation_grant_can_cover_destructive_call_for_same_binding(self):
+        grants = SQLAgentGrantRepository(self.sessions)
+        run_scope = GrantScope(GRANT_SCOPE_SESSION, "session-1")
+        standing_scope = GrantScope(GRANT_SCOPE_AUTOMATION, "automation-1", "binding-a")
+        grants.save_grant(AgentGrant(
+            tenant_id=7, user_id="user-1", scope=standing_scope.scope,
+            scope_id=standing_scope.scope_id, grant_key="files.delete",
+            risk="destructive", binding_hash="binding-a",
+        ))
+        gate = ApprovalGate(self.broker, grant_store=grants, timeout=1, hot_wait=0.01)
+        request = self.request(
+            grant="files.delete", grant_risk="destructive",
+            emit=lambda _event: self.fail("standing grant should cover this call"),
+        )
+        with grant_scopes(run_scope, standing_scope):
+            decision = gate.request_and_wait(request)
+        self.assertTrue(decision.approved)
+        self.assertTrue(decision.granted)
 
 
 if __name__ == "__main__":
