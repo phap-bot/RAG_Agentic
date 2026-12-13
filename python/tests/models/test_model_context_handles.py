@@ -188,6 +188,43 @@ class ModelContextHandleTests(unittest.TestCase):
         )
         self.assertEqual("Source url://1; document doc://1", compacted)
 
+    def test_expand_handles_cites_current_evidence_and_uses_durable_fallbacks(self):
+        registry = SourceRegistry()
+        evidence = registry.register_chunk(
+            ChunkReference(
+                chunk_id="chunk-a",
+                knowledge_id="doc-a",
+                knowledge_base_id="kb-a",
+                document_title='Guide "A" & B',
+            )
+        )
+        navigation = registry.register_context_chunk(
+            ChunkReference(chunk_id="chunk-b", knowledge_id="doc-b")
+        )
+        document = registry.register_document("doc-a")
+        knowledge_base = registry.register_knowledge_base("kb-a")
+        web = registry.register_web("https://example.com/page", "Example & Docs")
+        self.assertEqual(
+            'Evidence <kb doc="Guide &#34;A&#34; &amp; B" chunk_id="chunk-a" kb_id="kb-a" />',
+            registry.expand_handle_text(f"Evidence {evidence}"),
+        )
+        self.assertEqual("weknora://doc/doc-b", registry.expand_handle_text(navigation))
+        self.assertEqual("weknora://doc/doc-a", registry.expand_handle_text(document))
+        self.assertEqual("weknora://kb/kb-a", registry.expand_handle_text(knowledge_base))
+        self.assertEqual("https://example.com/page", registry.expand_handle_text(web))
+        self.assertEqual("missing  end", registry.expand_handle_text("missing kb://99 end"))
+        self.assertEqual(
+            '<web url="https://example.com/page" title="Example &amp; Docs" />',
+            registry.citation_tag(web),
+        )
+
+    def test_disabled_citations_expand_known_chunk_to_its_document(self):
+        registry = SourceRegistry(citations_enabled=False)
+        handle = registry.register_chunk(
+            ChunkReference(chunk_id="chunk-a", knowledge_id="doc-a")
+        )
+        self.assertEqual("weknora://doc/doc-a", registry.expand_handle_text(handle))
+
 
 if __name__ == "__main__":
     unittest.main()

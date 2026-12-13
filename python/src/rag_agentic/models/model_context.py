@@ -6,6 +6,7 @@ See the repository LICENSE for the upstream MIT attribution and terms.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import escape as html_escape
 import re
 from threading import RLock
 from typing import Callable, Generic, TypeVar
@@ -352,6 +353,49 @@ class SourceRegistry:
                 text = text.replace(pair.value, pair.handle)
         return text
 
+    def expand_handle_text(self, text: str) -> str:
+        """Expand model handles for user text, dropping unbacked handles."""
+        def expand(_token: str, handle: str) -> str:
+            resolved = self.resolve(handle)
+            if resolved is None:
+                return ""
+            if resolved.prefix == "chunk://":
+                citation = self.citation_tag(handle)
+                if citation:
+                    return citation
+                if resolved.chunk and resolved.chunk.knowledge_id:
+                    return f"weknora://doc/{resolved.chunk.knowledge_id}"
+                return ""
+            return self._durable_text(handle)
+
+        return self._rewrite_handles(text, expand)
+
+    def citation_tag(self, handle: str) -> str:
+        """Render registered evidence citations when citation policy allows."""
+        canonical = canonical_source_handle(handle)
+        if not self.citations_enabled or not canonical or not self.is_citable(canonical):
+            return ""
+        resolved = self.resolve(canonical)
+        if resolved is None:
+            return ""
+        if resolved.prefix == "url://":
+            _key, title, found = self.web_pages.resolve(canonical)
+            if not found:
+                return ""
+            return (
+                f'<web url="{_escape_attribute(resolved.durable_id)}" '
+                f'title="{_escape_attribute(title or "")}" />'
+            )
+        if resolved.prefix != "chunk://" or resolved.chunk is None:
+            return ""
+        attributes = (
+            f'doc="{_escape_attribute(resolved.chunk.document_title)}" '
+            f'chunk_id="{_escape_attribute(resolved.durable_id)}"'
+        )
+        if resolved.chunk.knowledge_base_id:
+            attributes += f' kb_id="{_escape_attribute(resolved.chunk.knowledge_base_id)}"'
+        return f"<kb {attributes} />"
+
     def handle_for_durable(self, durable_id: str) -> tuple[str, bool]:
         for table, key in (
             (self.chunks, durable_id),
@@ -427,3 +471,8 @@ def _canonical_web_url(raw_url: str) -> str:
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
     except ValueError:
         return raw_url.strip()
+
+
+def _escape_attribute(value: str) -> str:
+    # Match Go html.EscapeString's quote and apostrophe spellings.
+    return html_escape(value, quote=True).replace("&quot;", "&#34;").replace("&#x27;", "&#39;")
