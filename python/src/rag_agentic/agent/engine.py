@@ -98,6 +98,8 @@ class AgentLoop:
                     ) from exc
                 return AgentTurnResult(turn_state, conversation, last_round)
             conversation = last_round.messages
+            if last_round.action is RoundAction.CANCELLED:
+                return AgentTurnResult(turn_state, conversation, last_round)
             if last_round.action is RoundAction.FINISH:
                 return AgentTurnResult(turn_state, conversation, last_round)
 

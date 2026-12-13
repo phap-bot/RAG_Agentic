@@ -113,6 +113,7 @@ class RoundAction(str, Enum):
     CONTINUE = "continue"
     RETRY_EMPTY = "retry_empty"
     FINISH = "finish"
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True)
@@ -195,6 +196,17 @@ class AgentRoundRunner:
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
+        if cancellation_event is not None and cancellation_event.is_set():
+            response = ChatResponse(cancelled=True)
+            step = AgentStep(iteration=state.current_round, timestamp=datetime.now(timezone.utc))
+            return RoundOutcome(
+                RoundAction.CANCELLED,
+                state,
+                conversation,
+                response,
+                step,
+                ResponseVerdict(done=False),
+            )
         response = self.collect_response(
             conversation,
             options,
@@ -213,6 +225,21 @@ class AgentRoundRunner:
             reasoning_metadata=response.reasoning_metadata,
             timestamp=datetime.now(timezone.utc),
         )
+
+        # Go's engine preserves a useful partial step when the caller cancels
+        # during streaming. Do not feed partial text back as a final answer or
+        # execute tool calls that never completed their model round.
+        if response.cancelled:
+            if step.thought or step.reasoning_content or step.reasoning_signature or step.reasoning_metadata:
+                state.round_steps.append(step)
+            return RoundOutcome(
+                RoundAction.CANCELLED,
+                state,
+                conversation,
+                response,
+                step,
+                ResponseVerdict(done=False),
+            )
 
         if not response.tool_calls:
             self.tool_failure_guard.reset()
@@ -519,6 +546,8 @@ class AgentRoundRunner:
         for event in stream:
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    break
                 detail = event.content or str((event.data or {}).get("error", "LLM stream failed"))
                 raise RuntimeError(detail)
 
@@ -575,12 +604,13 @@ class AgentRoundRunner:
                 if isinstance(metadata, Mapping):
                     reasoning_metadata = metadata
 
-        if not terminal:
+        cancelled = cancellation_event is not None and cancellation_event.is_set()
+        if not terminal and not cancelled:
             raise IncompleteLLMStreamError(
                 "stream ended early: the model's response ended before it finished "
                 "(connection interrupted)"
             )
-        if finish_reason == FinishReasonIncomplete:
+        if finish_reason == FinishReasonIncomplete and not cancelled:
             raise IncompleteLLMStreamError(
                 "incomplete response: the model's response ended before it finished "
                 "(connection interrupted)"
@@ -608,6 +638,7 @@ class AgentRoundRunner:
             tool_calls=calls,
             finish_reason=finish_reason,
             usage=usage if usage is not None else ChatResponse().usage,
+            cancelled=cancelled,
         )
         self.model_context.decode_tool_calls(response.tool_calls)
         return response

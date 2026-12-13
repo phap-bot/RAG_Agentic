@@ -459,12 +459,38 @@ class RoundRunnerTests(unittest.TestCase):
             ]]
         )
         events = []
-        with self.assertRaises(RuntimeError):
-            NoWaitRoundRunner(chat, {}).run_round(
-                [], AgentState(), on_event=events.append, cancellation_event=cancellation
-            )
-        self.assertEqual(1, len(chat.calls))
+        state = AgentState()
+        outcome = NoWaitRoundRunner(chat, {}).run_round(
+            [], state, on_event=events.append, cancellation_event=cancellation
+        )
+        self.assertEqual(RoundAction.CANCELLED, outcome.action)
+        self.assertEqual([], chat.calls)
+        self.assertFalse(state.is_complete)
+        self.assertEqual([], state.round_steps)
         self.assertFalse(any(event.reset_answer for event in events))
+
+    def test_cancellation_during_stream_preserves_partial_step(self):
+        from threading import Event
+
+        cancellation = Event()
+
+        class CancellingChat(FakeChat):
+            def chat_stream(self, messages, options=None, *, cancellation_event=None):
+                self.calls.append((list(messages), options, cancellation_event))
+                yield StreamResponse(response_type=ResponseType.ANSWER, content="partial draft")
+                cancellation.set()
+                yield StreamResponse(response_type=ResponseType.ERROR, content="upstream timeout", done=True)
+
+        chat = CancellingChat([])
+        state = AgentState()
+        outcome = AgentRoundRunner(chat, {}).run_round(
+            [], state, cancellation_event=cancellation
+        )
+
+        self.assertEqual(RoundAction.CANCELLED, outcome.action)
+        self.assertFalse(state.is_complete)
+        self.assertEqual("partial draft", state.round_steps[0].thought)
+        self.assertEqual(1, len(chat.calls))
 
     def test_event_sink_failure_is_not_retried(self):
         chat = FakeChat([[answer("visible")], [answer("must not run")]])
