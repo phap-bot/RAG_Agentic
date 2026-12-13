@@ -14,7 +14,7 @@ from rag_agentic.agent.engine import (
     MAX_ITERATIONS_FALLBACK,
     AgentLoop,
 )
-from rag_agentic.models.agent import AgentState, ToolResult
+from rag_agentic.models.agent import AgentState, AgentStep, BackgroundInjection, ToolResult
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
@@ -81,6 +81,39 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_completion_steps_preserve_suspended_and_pending_boundary_data(self):
+        existing = AgentStep(iteration=0, thought="completed")
+        suspended = AgentStep(iteration=1, thought="waiting on input")
+        state = AgentState(
+            round_steps=[existing],
+            pending_steer_messages=["steer-row"],
+            pending_background=[
+                BackgroundInjection(
+                    content="<background_notices>still running</background_notices>",
+                    ack_ids=["sj_pending"],
+                )
+            ],
+            suspended={"prompt_id": "p1"},
+            suspended_step=suspended,
+        )
+        background = FakeBackgroundRun(seen_batches=[["sj_seen"]])
+        cancellation = Event()
+        cancellation.set()
+
+        result = AgentLoop(AgentRoundRunner(FakeChat([]), {})).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            cancellation_event=cancellation,
+            background_run=background,
+        )
+
+        self.assertEqual([existing, suspended], result.completion_steps[:2])
+        trailing = result.completion_steps[-1]
+        self.assertEqual(["steer-row"], trailing.user_messages_before)
+        self.assertEqual(["sj_pending"], trailing.background_injections[0].ack_ids)
+        self.assertEqual(["sj_seen"], trailing.background_seen_ids)
+        self.assertEqual([existing], state.round_steps)
+
     def test_turn_runs_tool_round_then_finishes_naturally(self):
         chat = FakeChat(
             [

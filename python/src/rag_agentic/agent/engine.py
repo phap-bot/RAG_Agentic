@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import logging
 from threading import Event
 from uuid import uuid4
@@ -20,7 +21,7 @@ from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
 from rag_agentic.agent.think_stream import strip_think_blocks
-from rag_agentic.models.agent import AgentState, BackgroundInjection
+from rag_agentic.models.agent import AgentState, AgentStep, BackgroundInjection
 from rag_agentic.models.api import Message, Options
 
 
@@ -44,6 +45,7 @@ class AgentTurnResult:
     state: AgentState
     messages: list[Message]
     last_round: RoundOutcome | None = None
+    completion_steps: list[AgentStep] = field(default_factory=list)
 
 
 class AgentLoop:
@@ -110,7 +112,7 @@ class AgentLoop:
         ):
             allow_steer_overrun = False
             if cancellation_event is not None and cancellation_event.is_set():
-                return AgentTurnResult(turn_state, conversation, last_round)
+                return self._turn_result(turn_state, conversation, last_round, background_run)
             round_options = options
             if pending_runtime_notice:
                 base_notice = options.runtime_notice if options is not None else ""
@@ -152,7 +154,7 @@ class AgentLoop:
                     raise RuntimeError(
                         f"LLM call failed: {exc} (synthesis also failed: {synthesis_error})"
                     ) from exc
-                return AgentTurnResult(turn_state, conversation, last_round)
+                return self._turn_result(turn_state, conversation, last_round, background_run)
             conversation = last_round.messages
             if last_round.action is RoundAction.RETRY_EMPTY:
                 pending_runtime_notice = (
@@ -160,7 +162,7 @@ class AgentLoop:
                 )
                 continue
             if last_round.action is RoundAction.CANCELLED:
-                return AgentTurnResult(turn_state, conversation, last_round)
+                return self._turn_result(turn_state, conversation, last_round, background_run)
             if last_round.action is RoundAction.FINISH:
                 if (
                     (steer_sink is not None or background_run is not None)
@@ -211,10 +213,10 @@ class AgentLoop:
                                 steer_overruns += 1
                                 allow_steer_overrun = True
                             continue
-                return AgentTurnResult(turn_state, conversation, last_round)
+                return self._turn_result(turn_state, conversation, last_round, background_run)
 
         if cancellation_event is not None and cancellation_event.is_set():
-            return AgentTurnResult(turn_state, conversation, last_round)
+            return self._turn_result(turn_state, conversation, last_round, background_run)
         self._synthesize_final(
             conversation,
             turn_state,
@@ -222,7 +224,34 @@ class AgentLoop:
             on_event=on_event,
             cancellation_event=cancellation_event,
         )
-        return AgentTurnResult(turn_state, conversation, last_round)
+        return self._turn_result(turn_state, conversation, last_round, background_run)
+
+    @staticmethod
+    def _turn_result(
+        state: AgentState,
+        messages: list[Message],
+        last_round: RoundOutcome | None,
+        background_run: BackgroundRun | None,
+    ) -> AgentTurnResult:
+        """Build the completion view, including any undelivered boundary data."""
+        steps = list(state.round_steps)
+        if state.suspended_step is not None:
+            steps.append(state.suspended_step)
+        seen_ids = list(background_run.take_seen() or []) if background_run is not None else []
+        if state.pending_steer_messages or state.pending_background or seen_ids:
+            steps.append(
+                AgentStep(
+                    iteration=state.current_round,
+                    timestamp=datetime.now(timezone.utc),
+                    user_messages_before=list(state.pending_steer_messages),
+                    background_injections=[
+                        BackgroundInjection(content=item.content, ack_ids=list(item.ack_ids))
+                        for item in state.pending_background
+                    ],
+                    background_seen_ids=seen_ids,
+                )
+            )
+        return AgentTurnResult(state, messages, last_round, completion_steps=steps)
 
     def _within_iteration_budget(self, round_number: int) -> bool:
         return self.max_iterations < 0 or round_number < self.max_iterations
