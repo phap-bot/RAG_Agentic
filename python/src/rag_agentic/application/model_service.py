@@ -11,6 +11,7 @@ from rag_agentic.models.transcription_runtime import (
     config_from_model,
     create_remote_transcriber,
 )
+from rag_agentic.models.tool_images import ToolImageDescriber, adapt_vlm_tool_image_describer
 from rag_agentic.models.vlm_runtime import VLMConfig, create_vlm
 
 logger = logging.getLogger(__name__)
@@ -161,3 +162,7 @@ class ModelService:
                 config.model_name,
             )
             raise
+
+    def get_tool_image_describer(self, tenant_id: int, model_id: str) -> ToolImageDescriber:
+        """Resolve a tenant VLM as the Agent round runner's image fallback."""
+        return adapt_vlm_tool_image_describer(self.get_vlm_model(tenant_id, model_id))

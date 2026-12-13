@@ -1,3 +1,5 @@
+from threading import Event
+
 import pytest
 
 from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
@@ -162,6 +164,28 @@ def test_get_vlm_model_maps_tenant_scoped_row_to_vlm_factory():
     assert configs[0].custom_headers == {"X-Tenant": "workspace"}
     assert configs[0].override == {"protocol": "responses"}
     assert configs[0].max_concurrency == 3
+
+
+def test_model_service_adapts_vlm_to_agent_tool_image_description():
+    row = {
+        "id": "vision-row",
+        "name": "vision-model",
+        "source": "remote",
+        "parameters": {"base_url": "https://vision.example.test/v1"},
+    }
+    calls = []
+
+    class FakeVLM:
+        def predict(self, images, prompt, options=None, *, cancellation_event=None):
+            calls.append((images, prompt, options, cancellation_event))
+            return "chart summary"
+
+    service = ModelService(ModelRepository(row), vlm_factory=lambda _config: FakeVLM())
+    describe = service.get_tool_image_describer(7, "vision-row")
+    cancelled = Event()
+
+    assert describe(b"image-bytes", "Read this chart", cancellation_event=cancelled) == "chart summary"
+    assert calls == [([b"image-bytes"], "Read this chart", None, cancelled)]
 
 
 def test_get_vlm_model_defaults_local_interface_to_ollama():

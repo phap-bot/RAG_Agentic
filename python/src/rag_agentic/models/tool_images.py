@@ -47,6 +47,32 @@ class ToolImageDescriber(Protocol):
     ) -> str: ...
 
 
+class VisionModel(Protocol):
+    def predict(
+        self,
+        image_bytes: list[bytes],
+        prompt: str,
+        options: object | None = None,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> str: ...
+
+
+def adapt_vlm_tool_image_describer(vlm: VisionModel) -> ToolImageDescriber:
+    """Adapt the shared VLM contract to the Agent's one-image callback."""
+    def describe(
+        image_bytes: bytes,
+        prompt: str,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> str:
+        return vlm.predict(
+            [image_bytes], prompt, cancellation_event=cancellation_event
+        )
+
+    return describe
+
+
 def tool_image_prompt(result: ToolResult) -> str:
     """Build the bounded VLM prompt requested by the tool call."""
     prompt = (
