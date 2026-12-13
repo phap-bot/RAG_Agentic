@@ -2,7 +2,9 @@
 
 External MCP schemas and IDs remain opaque. This sidecar records only HTTP(S)
 URLs that actually appeared in a successful result; it never treats foreign IDs
-as knowledge chunks or constructs links from them.
+as knowledge chunks or constructs links from them. Ported from
+Tencent/WeKnora's ``internal/modelcontext/mcp_sources.go``; see the repository
+``LICENSE`` for original attribution and terms.
 """
 
 from __future__ import annotations

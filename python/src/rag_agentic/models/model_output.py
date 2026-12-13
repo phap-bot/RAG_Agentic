@@ -3,7 +3,9 @@
 The durable ``ToolResult`` remains unchanged for storage and UI. This module
 builds the model-facing view and registers evidence through the request's
 ``SourceRegistry``. Built-in result schemas are explicit; unknown and external
-payloads stay opaque.
+payloads stay opaque. The behavior follows Tencent/WeKnora's
+``internal/modelcontext/model_output.go``; original attribution and terms stay
+in the repository ``LICENSE``.
 """
 
 from __future__ import annotations

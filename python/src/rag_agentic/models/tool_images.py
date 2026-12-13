@@ -3,6 +3,9 @@
 Tool images are untrusted evidence. This module mirrors Go's bounded VLM
 fallback: descriptions are aligned to image order, each batch has a finite
 wait, malformed data is skipped, and provider errors become empty observations.
+The behavior follows Tencent/WeKnora's ``internal/agent/tool_images.go`` and
+``internal/types/image_read.go``; see the repository ``LICENSE`` for original
+attribution and terms.
 """
 
 from __future__ import annotations
