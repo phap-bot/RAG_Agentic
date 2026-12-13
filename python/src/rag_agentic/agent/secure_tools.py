@@ -13,6 +13,7 @@ from rag_agentic.agent.secure_form_gate import SecureFormAnswer, SecureFormReque
 from rag_agentic.application.credential_handles import CredentialUnavailable, SecretHandleNotFound
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.agent_prompt import AgentPrompt, PROMPT_KIND_SECURE_FORM
+from rag_agentic.models.api import FunctionDef, Tool
 from rag_agentic.models.secure_form import (
     SECRET_FILL_CREDENTIAL_UNAVAILABLE,
     SECRET_FILL_FILLED,
@@ -34,6 +35,83 @@ from rag_agentic.models.secure_form import (
 
 logger = logging.getLogger(__name__)
 _SECRET_REF = re.compile(r"^@?e[0-9]{1,6}$")
+TOOL_REQUEST_SECURE_FORM = "request_secure_form"
+TOOL_BROWSER_FILL_SECRET = "browser_fill_secret"
+
+_SECURE_FORM_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "maxLength": 200},
+        "kind": {"type": "string", "enum": ["login"]},
+        "site": {"type": "string"},
+        "domains": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+        "parts": {"type": "array", "items": {"type": "string", "enum": ["username", "password"]}},
+        "prefill": {"type": "object", "properties": {"username": {"type": "string"}}},
+        "extra": {
+            "type": "array", "maxItems": 12,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "label": {"type": "string", "maxLength": 200},
+                    "type": {"type": "string", "enum": ["text", "email", "password", "one_time_code", "number"]},
+                    "required": {"type": "boolean"},
+                },
+                "required": ["name", "type"],
+            },
+        },
+        "allow_save": {"type": "boolean"},
+    },
+    "required": ["title", "site"],
+}
+_BROWSER_FILL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "handle": {"type": "string", "description": "Handle from request_secure_form, e.g. cred_1"},
+        "targets": {
+            "type": "object", "additionalProperties": {"type": "string"},
+            "description": "Field name mapped to its ref from the latest browser snapshot",
+        },
+    },
+    "required": ["handle", "targets"],
+}
+
+
+def secure_form_tool_definitions() -> list[Tool]:
+    """Return model-facing definitions matching the Go secure-form tools."""
+    return [
+        Tool(type="function", function=FunctionDef(
+            name=TOOL_REQUEST_SECURE_FORM,
+            description=(
+                "Ask the user for credentials or verification codes through a secure card. "
+                "The model receives an opaque handle, never credential values. Never ask for passwords or codes in chat."
+            ),
+            parameters=_SECURE_FORM_PARAMETERS,
+        )),
+        Tool(type="function", function=FunctionDef(
+            name=TOOL_BROWSER_FILL_SECRET,
+            description=(
+                "Fill selected current snapshot refs from a secure credential handle. Values only go to "
+                "user-approved https domains; passwords only go into password inputs. The page is not submitted."
+            ),
+            parameters=_BROWSER_FILL_PARAMETERS,
+        )),
+    ]
+
+
+def bind_secure_form_tools(
+    asker: SecureFormAsker | None,
+    handles: SecretHandles | None,
+    browser: SecureBrowser | None,
+    context: SecureToolContext,
+) -> dict[str, Callable[[Mapping[str, Any]], ToolResult]]:
+    """Bind turn-scoped identity and capabilities as round-runner handlers."""
+    request_tool = RequestSecureFormTool(asker, browser)
+    fill_tool = BrowserFillSecretTool(handles, browser)
+    return {
+        TOOL_REQUEST_SECURE_FORM: lambda arguments: request_tool.execute(arguments, context),
+        TOOL_BROWSER_FILL_SECRET: lambda arguments: fill_tool.execute(arguments, context),
+    }
 
 
 class SecureFormAsker(Protocol):

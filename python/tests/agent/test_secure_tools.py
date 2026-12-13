@@ -5,6 +5,8 @@ from rag_agentic.agent.secure_tools import (
     BrowserFillSecretTool,
     RequestSecureFormTool,
     SecureToolContext,
+    bind_secure_form_tools,
+    secure_form_tool_definitions,
 )
 from rag_agentic.application.credential_handles import CredentialUnavailable, SecretHandleNotFound
 from rag_agentic.models.agent_prompt import AgentPrompt, PROMPT_KIND_SECURE_FORM
@@ -144,6 +146,23 @@ class SecureToolTests(unittest.TestCase):
         )
         self.assertFalse(result.success)
         self.assertIsNone(browser.request)
+
+    def test_tool_definitions_and_round_runner_bindings(self):
+        definitions = secure_form_tool_definitions()
+        self.assertEqual(["request_secure_form", "browser_fill_secret"], [item.function.name for item in definitions])
+        self.assertEqual(["title", "site"], definitions[0].function.parameters["required"])
+        self.assertEqual(["handle", "targets"], definitions[1].function.parameters["required"])
+
+        asker, browser, handles = FakeAsker(), FakeBrowser(), FakeHandles()
+        handlers = bind_secure_form_tools(asker, handles, browser, self.context)
+        result = handlers["request_secure_form"]({"title": "Log in", "site": "github.com", "kind": "login"})
+        self.assertTrue(result.success)
+        self.assertEqual("https://github.com", asker.request.form.observed_origin)
+        filled = handlers["browser_fill_secret"]({
+            "handle": "cred_1", "targets": {"username": "e2", "password": "e3"},
+        })
+        self.assertTrue(filled.success)
+        self.assertEqual(1, len(handles.completed))
 
 
 if __name__ == "__main__":
