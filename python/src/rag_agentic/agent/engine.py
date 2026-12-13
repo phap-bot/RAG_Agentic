@@ -13,6 +13,7 @@ from rag_agentic.agent.round_runner import (
     RoundOutcome,
     StreamEventSinkError,
 )
+from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.models.agent import AgentState
@@ -65,15 +66,28 @@ class AgentLoop:
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
         last_round = None
+        pending_runtime_notice = ""
 
         while self.max_iterations < 0 or turn_state.current_round < self.max_iterations:
             if cancellation_event is not None and cancellation_event.is_set():
                 return AgentTurnResult(turn_state, conversation, last_round)
+            round_options = options
+            if pending_runtime_notice:
+                base_notice = options.runtime_notice if options is not None else ""
+                combined_notice = "\n".join(
+                    part for part in (base_notice, pending_runtime_notice) if part
+                )
+                round_options = (
+                    replace(options, runtime_notice=combined_notice)
+                    if options is not None
+                    else Options(runtime_notice=combined_notice)
+                )
+                pending_runtime_notice = ""
             try:
                 last_round = self.runner.run_round(
                     conversation,
                     turn_state,
-                    options=options,
+                    options=round_options,
                     on_event=on_event,
                     cancellation_event=cancellation_event,
                 )
@@ -98,6 +112,11 @@ class AgentLoop:
                     ) from exc
                 return AgentTurnResult(turn_state, conversation, last_round)
             conversation = last_round.messages
+            if last_round.action is RoundAction.RETRY_EMPTY:
+                pending_runtime_notice = (
+                    last_round.runtime_notice or EMPTY_RESPONSE_RETRY_NOTICE
+                )
+                continue
             if last_round.action is RoundAction.CANCELLED:
                 return AgentTurnResult(turn_state, conversation, last_round)
             if last_round.action is RoundAction.FINISH:

@@ -4,6 +4,7 @@ from threading import Event
 from rag_agentic.agent.compaction import CompactionSettings
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
+from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.engine import (
@@ -114,6 +115,30 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("Direct summary", state.final_answer)
         self.assertEqual([], state.round_steps)
         self.assertEqual(1, len(chat.calls))
+
+    def test_empty_response_runtime_notice_reaches_only_retry_requests(self):
+        chat = FakeChat([[answer()], [answer()], [answer("Recovered answer")]])
+        state = AgentState()
+        original_options = Options(runtime_notice="caller notice")
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            options=original_options,
+        )
+
+        self.assertEqual("Recovered answer", state.final_answer)
+        self.assertEqual(3, len(chat.calls))
+        self.assertEqual("caller notice", chat.calls[0][1].runtime_notice)
+        self.assertEqual(
+            "caller notice\n" + EMPTY_RESPONSE_RETRY_NOTICE,
+            chat.calls[1][1].runtime_notice,
+        )
+        self.assertEqual(
+            "caller notice\n" + EMPTY_RESPONSE_RETRY_NOTICE,
+            chat.calls[2][1].runtime_notice,
+        )
+        self.assertEqual("caller notice", original_options.runtime_notice)
 
     def test_cancellation_before_round_skips_model_and_synthesis(self):
         chat = FakeChat([])
