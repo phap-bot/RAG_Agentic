@@ -112,6 +112,7 @@ class AgentLoop:
                 iteration=state.current_round,
                 on_event=on_event,
                 cancellation_event=cancellation_event,
+                recover_protocol_artifact=False,
             )
             if response.usage.total_tokens > 0:
                 state.turn_usage.accumulate(response.usage)

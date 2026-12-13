@@ -11,7 +11,7 @@ remain outside this unit.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
@@ -29,6 +29,11 @@ from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
+from rag_agentic.agent.protocol_artifact import (
+    ProtocolAnswerGuard,
+    ProtocolArtifactError,
+    sanitize_assistant_history,
+)
 from rag_agentic.agent.response_policy import (
     ResponseVerdict,
     analyze_response,
@@ -53,6 +58,13 @@ TRUNCATED_ARGUMENTS_ERROR = (
     "Tool call was not executed: the model output was cut off before the arguments "
     "finished, so they are incomplete rather than wrong. Re-issue the call with a "
     "complete JSON object. If the payload is large, split it across several smaller calls."
+)
+PROTOCOL_ARTIFACT_RETRY_NOTICE = (
+    '<runtime_event>{"source":"runtime","type":"invalid_response_retry","message":"'
+    "The previous model response was invalid provider protocol data, not an answer. "
+    "Continue from the existing tool and delegated results and provide the actual "
+    "requested response. Do not repeat completed operations or output internal "
+    'serialization metadata."}</runtime_event>'
 )
 _INVALID_TOOL_ID_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 
@@ -253,6 +265,7 @@ class AgentRoundRunner:
         iteration: int,
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
+        recover_protocol_artifact: bool = True,
     ) -> ChatResponse:
         if self.context_controller is not None:
             current_tokens = self.context_controller.estimate_current_tokens(messages)
@@ -265,6 +278,7 @@ class AgentRoundRunner:
                 messages[:] = managed
 
         transient_retries = 0
+        protocol_artifact_retried = False
         while True:
             attempt_state: dict[str, Any] = {
                 "answer_emitted": False,
@@ -272,7 +286,7 @@ class AgentRoundRunner:
             }
             try:
                 response = self._collect_response_once(
-                    messages,
+                    sanitize_assistant_history(messages),
                     options,
                     iteration=iteration,
                     on_event=on_event,
@@ -284,6 +298,21 @@ class AgentRoundRunner:
                     cancellation_event is not None and cancellation_event.is_set()
                 ):
                     raise
+                if (
+                    isinstance(exc, ProtocolArtifactError)
+                    and recover_protocol_artifact
+                    and not protocol_artifact_retried
+                ):
+                    protocol_artifact_retried = True
+                    self._reset_attempt_answer(attempt_state, iteration, on_event)
+                    current_notice = options.runtime_notice if options is not None else ""
+                    retry_notice = "\n".join(
+                        part for part in (current_notice, PROTOCOL_ARTIFACT_RETRY_NOTICE) if part
+                    )
+                    options = replace(options, runtime_notice=retry_notice) if options else Options(
+                        runtime_notice=retry_notice
+                    )
+                    continue
                 if (
                     self.context_controller is not None
                     and not self.context_controller.overflow_recovered
@@ -372,6 +401,7 @@ class AgentRoundRunner:
         reasoning_metadata: Mapping[str, Any] = {}
         terminal = False
         splitter = ThinkStreamSplitter()
+        protocol_guard = ProtocolAnswerGuard()
 
         def emit(kind: str, content: str = "", *, done: bool = False, event: StreamResponse | None = None,
                  reset: bool = False) -> None:
@@ -422,7 +452,7 @@ class AgentRoundRunner:
                 if reset:
                     emit("answer_reset", reset=True, event=event)
                 if answer_text:
-                    emit("answer", answer_text, event=event)
+                    emit("answer", protocol_guard.feed(answer_text), event=event)
                 if event.tool_calls is not None:
                     calls = event.tool_calls
                 if event.done:
@@ -431,7 +461,10 @@ class AgentRoundRunner:
                         reasoning.append(tail_think)
                         emit("thinking", tail_think, event=event)
                     if tail_answer:
-                        emit("answer", tail_answer, event=event)
+                        emit("answer", protocol_guard.feed(tail_answer), event=event)
+                    protocol_tail = protocol_guard.flush()
+                    if protocol_tail:
+                        emit("answer", protocol_tail, event=event)
                     reset = splitter.take_answer_reset()
                     if reset:
                         emit("answer_reset", reset=True, event=event)

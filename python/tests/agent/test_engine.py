@@ -124,6 +124,25 @@ class AgentLoopTests(unittest.TestCase):
         self.assertTrue(state.is_complete)
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
 
+    def test_final_synthesis_rejects_protocol_artifact_without_retry(self):
+        artifact = "authorized=false</arg_value:6124c78e>"
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(response_type=ResponseType.ANSWER, content=artifact),
+                    StreamResponse(response_type=ResponseType.ANSWER, done=True, finish_reason="stop"),
+                ],
+                [answer("must not be requested")],
+            ]
+        )
+        state = AgentState()
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+                [Message(role="user", content="Question")], state=state
+            )
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
+        self.assertEqual(1, len(chat.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

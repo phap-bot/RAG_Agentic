@@ -13,9 +13,15 @@ from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE, STALLED_ANSWER_FALLBACK
+from rag_agentic.agent.protocol_artifact import (
+    ProtocolAnswerGuard,
+    ProtocolArtifactError,
+    is_protocol_artifact,
+    sanitize_assistant_history,
+)
 from rag_agentic.agent.token import Estimator
 from rag_agentic.models.agent import AgentState, ToolResult
-from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, TokenUsage
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -401,6 +407,71 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertTrue(controller.overflow_recovered)
         self.assertTrue(any(event.reset_answer for event in events))
         self.assertEqual("compressed", chat.calls[1][0][1].content)
+
+    def test_protocol_answer_guard_suppresses_artifacts_across_every_chunk_boundary(self):
+        bodies = (
+            "openai＿reasoning: " + "A" * 128 + "=</arg_value:6124c78e>",
+            "authorized=false</arg_value:6124c78e>",
+            "\n\n</tool_calls:6124c78e>",
+            "</arg_value:6124c78e></tool_call:6124c78e>",
+        )
+        for body in bodies:
+            for split in range(len(body) + 1):
+                guard = ProtocolAnswerGuard()
+                self.assertEqual("", guard.feed(body[:split]))
+                self.assertEqual("", guard.feed(body[split:]))
+                with self.assertRaises(ProtocolArtifactError):
+                    guard.flush()
+
+    def test_protocol_answer_guard_preserves_normal_text_and_history_sanitizes_assistant_only(self):
+        body = "</tool_calls:6124c78e> is an example"
+        guard = ProtocolAnswerGuard()
+        streamed = guard.feed(body)
+        self.assertEqual(body, streamed + guard.flush())
+        artifact = "authorized=false</arg_value:6124c78e>"
+        self.assertTrue(is_protocol_artifact(artifact))
+        messages = [Message(role="user", content=artifact), Message(role="assistant", content="ok\n" + artifact)]
+        sanitized = sanitize_assistant_history(messages)
+        self.assertEqual(artifact, sanitized[0].content)
+        self.assertIn("ok", sanitized[1].content)
+        self.assertNotIn(artifact, sanitized[1].content)
+        self.assertIn(artifact, messages[1].content)
+
+    def test_protocol_artifact_response_retries_once_without_leaking_draft(self):
+        artifact = "authorized=false</arg_value:6124c78e>"
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(response_type=ResponseType.ANSWER, content=artifact[:12]),
+                    StreamResponse(response_type=ResponseType.ANSWER, content=artifact[12:]),
+                    StreamResponse(response_type=ResponseType.ANSWER, done=True, finish_reason="stop"),
+                ],
+                [answer("valid answer")],
+            ]
+        )
+        events = []
+        outcome = AgentRoundRunner(chat, {}).run_round(
+            [Message(role="user", content="question")],
+            AgentState(),
+            options=Options(runtime_notice="existing notice"),
+            on_event=events.append,
+        )
+        self.assertEqual("valid answer", outcome.state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        self.assertIn("existing notice", chat.calls[1][1].runtime_notice)
+        self.assertIn("invalid provider protocol", chat.calls[1][1].runtime_notice)
+        self.assertFalse(any(artifact in event.content for event in events))
+
+    def test_repeated_protocol_artifact_fails_after_single_retry(self):
+        artifact = "authorized=false</arg_value:6124c78e>"
+        response = [
+            StreamResponse(response_type=ResponseType.ANSWER, content=artifact),
+            StreamResponse(response_type=ResponseType.ANSWER, done=True, finish_reason="stop"),
+        ]
+        chat = FakeChat([response, response])
+        with self.assertRaises(ProtocolArtifactError):
+            AgentRoundRunner(chat, {}).run_round([Message(role="user", content="question")], AgentState())
+        self.assertEqual(2, len(chat.calls))
 
 
 if __name__ == "__main__":
