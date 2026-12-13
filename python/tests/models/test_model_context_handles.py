@@ -296,6 +296,37 @@ class ModelContextHandleTests(unittest.TestCase):
             actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
             self.assertEqual(expected, actual, f"split at {split}")
 
+    def test_public_citations_compact_to_request_handles_without_granting_evidence(self):
+        registry = SourceRegistry()
+        public = (
+            'Knowledge <kb doc="A &amp; B.pdf" chunk_id="chunk-real" kb_id="kb-real" />; '
+            'web <web url="https://example.com/a?x=1&amp;y=2" title="Example &amp; More" />'
+        )
+
+        compacted = registry.compact_public_citations(public, evidence=False)
+
+        self.assertEqual(
+            'Knowledge <ref id="chunk://1"/>; web <ref id="url://1"/>', compacted
+        )
+        self.assertEqual(" ", registry.expand_text('<ref id="chunk://1"/> <ref id="url://1"/>'))
+        registry.register_chunk(ChunkReference(chunk_id="chunk-real"))
+        registry.register_web("https://example.com/a?x=1&y=2")
+        self.assertEqual(
+            '<kb doc="A &amp; B.pdf" chunk_id="chunk-real" kb_id="kb-real" /> '
+            '<web url="https://example.com/a?x=1&amp;y=2" title="Example &amp; More" />',
+            registry.expand_text('<ref id="chunk://1"/> <ref id="url://1"/>'),
+        )
+
+    def test_public_citation_compaction_preserves_json_string_escaping(self):
+        registry = SourceRegistry()
+        registry.register_chunk(ChunkReference(chunk_id="chunk-real"))
+        input_json = r'{"citation":"<kb doc=\"Guide\" chunk_id=\"chunk-real\" />"}'
+
+        encoded = registry.compact_public_citations(input_json, evidence=False)
+        decoded = json.loads(encoded)
+
+        self.assertEqual('<ref id="chunk://1"/>', decoded["citation"])
+
     def test_source_text_stream_flush_preserves_partial_ordinary_scheme_prefix(self):
         registry = SourceRegistry(citations_enabled=False)
         decoder = SourceTextStreamDecoder(registry)

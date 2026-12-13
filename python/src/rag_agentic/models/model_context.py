@@ -6,7 +6,7 @@ See the repository LICENSE for the upstream MIT attribution and terms.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from html import escape as html_escape
+from html import escape as html_escape, unescape as html_unescape
 import json
 import re
 from threading import RLock
@@ -178,6 +178,11 @@ _DURABLE_URI = re.compile(
 )
 _PUBLIC_KB_TAG = re.compile(r"<kb\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _PUBLIC_WEB_TAG = re.compile(r"<web\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_CHUNK_ATTR = re.compile(r'\bchunk_id\s*=\s*"([^"]*)"', re.IGNORECASE)
+_DOC_ATTR = re.compile(r'\bdoc\s*=\s*"([^"]*)"', re.IGNORECASE)
+_KB_ATTR = re.compile(r'\bkb_id\s*=\s*"([^"]*)"', re.IGNORECASE)
+_URL_ATTR = re.compile(r'\burl\s*=\s*"([^"]*)"', re.IGNORECASE)
+_TITLE_ATTR = re.compile(r'\btitle\s*=\s*"([^"]*)"', re.IGNORECASE)
 _REF_CANDIDATE = re.compile(r"<ref(?:\s|$)[^>]*(?:>|$)", re.IGNORECASE | re.DOTALL)
 _REF_TAG = re.compile(r'<ref\s+id\s*=\s*"([^"]+)"\s*/?>', re.IGNORECASE)
 _REF_ID_DOUBLE = re.compile(r'\bid\s*=\s*"([^"]*)"', re.IGNORECASE)
@@ -590,6 +595,49 @@ class SourceRegistry:
         text = _PUBLIC_WEB_TAG.sub("", text)
         return _REF_CANDIDATE.sub(lambda match: self._rewrite_ref_tag(match.group(0)), text)
 
+    def compact_public_citations(self, text: str, *, evidence: bool = False) -> str:
+        """Replace canonical public citation tags with request-local private refs."""
+        if not text:
+            return text
+
+        def rewrite_tag(tag: str, rewrite: Callable[[str], str]) -> str:
+            if _JSON_CITATION_TAG.match(tag):
+                try:
+                    decoded = json.loads('"' + tag + '"')
+                except json.JSONDecodeError:
+                    return ""
+                rewritten = rewrite(decoded)
+                return json.dumps(rewritten, ensure_ascii=False)[1:-1]
+            return rewrite(tag)
+
+        def compact_chunk(tag: str) -> str:
+            chunk_id = _attribute(_CHUNK_ATTR, tag)
+            if not chunk_id:
+                return tag
+            handle = self.register_chunk(
+                ChunkReference(
+                    chunk_id=chunk_id,
+                    knowledge_base_id=_attribute(_KB_ATTR, tag),
+                    document_title=_attribute(_DOC_ATTR, tag),
+                ),
+                evidence=evidence,
+            )
+            return f'<ref id="{handle}"/>' if handle else tag
+
+        def compact_web(tag: str) -> str:
+            raw_url = _attribute(_URL_ATTR, tag)
+            if not raw_url:
+                return tag
+            handle = self.register_web(raw_url, _attribute(_TITLE_ATTR, tag), evidence=evidence)
+            return f'<ref id="{handle}"/>' if handle else tag
+
+        text = _PUBLIC_KB_TAG.sub(
+            lambda match: rewrite_tag(match.group(0), compact_chunk), text
+        )
+        return _PUBLIC_WEB_TAG.sub(
+            lambda match: rewrite_tag(match.group(0), compact_web), text
+        )
+
     def handle_for_durable(self, durable_id: str) -> tuple[str, bool]:
         for table, key in (
             (self.chunks, durable_id),
@@ -685,6 +733,11 @@ def _canonical_web_url(raw_url: str) -> str:
 def _escape_attribute(value: str) -> str:
     # Match Go html.EscapeString's quote and apostrophe spellings.
     return html_escape(value, quote=True).replace("&quot;", "&#34;").replace("&#x27;", "&#39;")
+
+
+def _attribute(expression: re.Pattern[str], tag: str) -> str:
+    match = expression.search(tag)
+    return html_unescape(match.group(1)) if match is not None else ""
 
 
 def _keep_literal_ref(tag: str) -> bool:
