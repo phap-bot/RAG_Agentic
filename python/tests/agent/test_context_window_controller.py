@@ -186,6 +186,69 @@ class ContextWindowControllerTests(unittest.TestCase):
             )
         self.assertIs(cancellation, compactor.last_cancellation_event)
 
+    def test_final_answer_preparation_compacts_and_clamps_completion_budget(self):
+        compacted = [Message(role="system", content="system"), Message(role="user", content="summary")]
+        compactor = StubCompactor(
+            self.settings,
+            [CompactionResult(
+                messages=compacted,
+                summary="summary",
+                reason=CompactionReason.THRESHOLD,
+                tokens_before=30_000,
+                tokens_after=5_000,
+                messages_before=3,
+                messages_after=2,
+            )],
+        )
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=20_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        controller = ContextWindowController(compactor, self.estimator, settings=settings)
+        messages, budget = controller.prepare_final_answer(
+            [Message(role="user", content="x " * 20_000)],
+            "final instructions",
+            completion_budget=8_000,
+        )
+        self.assertEqual("summary", messages[-1].content)
+        self.assertLessEqual(budget, 8_000)
+        self.assertEqual(CompactionReason.THRESHOLD, compactor.calls[0][1])
+
+    def test_final_answer_overflow_recovery_is_independent_of_react_recovery_flag(self):
+        compacted = [Message(role="user", content="summary")]
+        compactor = StubCompactor(
+            self.settings,
+            [CompactionResult(
+                messages=compacted,
+                summary="summary",
+                reason=CompactionReason.OVERFLOW,
+                tokens_before=30_000,
+                tokens_after=5_000,
+                messages_before=3,
+                messages_after=1,
+            )],
+        )
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=20_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        controller = ContextWindowController(
+            compactor,
+            self.estimator,
+            settings=settings,
+            completion_budget=2_000,
+        )
+        controller.overflow_recovered = True
+        before = [Message(role="user", content="x " * 20_000)]
+        messages, changed = controller.recover_final_answer_overflow(before, "final notice")
+        self.assertTrue(changed)
+        self.assertEqual("summary", messages[0].content)
+        self.assertEqual(CompactionReason.OVERFLOW, compactor.calls[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

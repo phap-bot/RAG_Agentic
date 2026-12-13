@@ -17,6 +17,12 @@ from rag_agentic.models.api import ChatResponse, Message, TokenUsage
 
 
 MIN_FREED_FRACTION = 20
+CONTEXT_SAFETY_TOKENS = 4096
+DEFAULT_COMPLETION_BUDGET = 4096
+
+
+class ContextWindowBudgetError(RuntimeError):
+    """The final prompt cannot leave a usable completion budget in the window."""
 
 
 class ContextWindowController:
@@ -116,6 +122,94 @@ class ContextWindowController:
             self.estimator,
             tool_result_budget(self.settings.max_context_tokens),
         )
+        if changed:
+            self.context_rewrites += 1
+        return trimmed, changed
+
+    def prepare_final_answer(
+        self,
+        messages: list[Message],
+        notice: str,
+        *,
+        completion_budget: int,
+        cancellation_event: Event | None = None,
+    ) -> tuple[list[Message], int]:
+        """Compact final-synthesis history and fit its output budget to the window."""
+        max_context = self.settings.max_context_tokens
+        if max_context <= 0:
+            return messages, completion_budget
+
+        input_budget = max(max_context - completion_budget - CONTEXT_SAFETY_TOKENS, 1)
+        if self.final_answer_input_tokens(messages, notice) > input_budget:
+            compacted, changed = self.run_compaction(
+                messages,
+                CompactionReason.THRESHOLD,
+                cancellation_event=cancellation_event,
+            )
+            messages = compacted
+            input_tokens = self.final_answer_input_tokens(messages, notice)
+            if input_tokens > input_budget:
+                messages, _ = self._trim_final_tool_results(messages, notice, input_budget)
+
+        available = max_context - self.final_answer_input_tokens(messages, notice) - CONTEXT_SAFETY_TOKENS
+        clamped_budget = max(min(completion_budget, available), 1)
+        if self.final_answer_input_tokens(messages, notice) + clamped_budget > max_context:
+            raise ContextWindowBudgetError(
+                "final answer synthesis cannot fit after compaction: estimated input "
+                f"{self.final_answer_input_tokens(messages, notice)} tokens plus completion "
+                f"budget {clamped_budget} exceeds context window {max_context}"
+            )
+        return messages, clamped_budget
+
+    def recover_final_answer_overflow(
+        self,
+        messages: list[Message],
+        notice: str,
+        *,
+        completion_budget: int | None = None,
+        cancellation_event: Event | None = None,
+    ) -> tuple[list[Message], bool]:
+        """Give final synthesis its own overflow repair, independent of ReAct."""
+        if self.settings.max_context_tokens <= 0:
+            return messages, False
+        before = self.final_answer_input_tokens(messages, notice)
+        compacted, changed = self.run_compaction(
+            messages,
+            CompactionReason.OVERFLOW,
+            cancellation_event=cancellation_event,
+        )
+        input_budget = max(
+            self.settings.max_context_tokens
+            - (completion_budget or self.completion_budget or DEFAULT_COMPLETION_BUDGET)
+            - CONTEXT_SAFETY_TOKENS,
+            1,
+        )
+        if self.final_answer_input_tokens(compacted, notice) > input_budget or not changed:
+            compacted, _ = self._trim_final_tool_results(compacted, notice, input_budget)
+        return compacted, self.final_answer_input_tokens(compacted, notice) < before
+
+    def final_answer_input_tokens(self, messages: list[Message], notice: str) -> int:
+        return self.estimator.estimate_messages(messages) + self.estimator.estimate_message(
+            Message(role="system", content=notice)
+        )
+
+    def _trim_final_tool_results(
+        self,
+        messages: list[Message],
+        notice: str,
+        input_budget: int,
+    ) -> tuple[list[Message], bool]:
+        input_tokens = self.final_answer_input_tokens(messages, notice)
+        tool_tokens = sum(
+            self.estimator.estimate_message(message)
+            for message in messages
+            if message.role == "tool"
+        )
+        budget = min(
+            tool_result_budget(self.settings.max_context_tokens),
+            max(input_budget - (input_tokens - tool_tokens), 1),
+        )
+        trimmed, changed = trim_tool_results_to_budget(messages, self.estimator, budget)
         if changed:
             self.context_rewrites += 1
         return trimmed, changed

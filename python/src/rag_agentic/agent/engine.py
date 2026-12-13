@@ -29,6 +29,7 @@ FINAL_SYNTHESIS_NOTICE = (
     'succeeded."}</runtime_event>'
 )
 MAX_ITERATIONS_FALLBACK = "Sorry, I was unable to generate a complete answer."
+DEFAULT_COMPLETION_BUDGET = 4096
 
 
 @dataclass
@@ -128,7 +129,23 @@ class AgentLoop:
             tool_choice="none",
             thinking=False,
         )
+        controller = self.runner.context_controller
+        requested_budget = None
         try:
+            if controller is not None:
+                requested_budget = (
+                    final_options.completion_budget()
+                    or controller.completion_budget
+                    or DEFAULT_COMPLETION_BUDGET
+                )
+                prepared, completion_budget = controller.prepare_final_answer(
+                    messages,
+                    FINAL_SYNTHESIS_NOTICE,
+                    completion_budget=requested_budget,
+                    cancellation_event=cancellation_event,
+                )
+                messages[:] = prepared
+                final_options.max_completion_tokens = completion_budget
             response = self.runner.collect_response(
                 messages,
                 final_options,
@@ -136,6 +153,8 @@ class AgentLoop:
                 on_event=on_event,
                 cancellation_event=cancellation_event,
                 recover_protocol_artifact=False,
+                independent_overflow_recovery=controller is not None,
+                final_answer_completion_budget=requested_budget,
             )
             if response.usage.total_tokens > 0:
                 state.turn_usage.accumulate(response.usage)

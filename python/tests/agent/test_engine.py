@@ -1,14 +1,18 @@
 import unittest
 from threading import Event
 
+from rag_agentic.agent.compaction import CompactionSettings
+from rag_agentic.agent.compactor import CompactionReason, CompactionResult
+from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
+from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.engine import (
     FINAL_SYNTHESIS_NOTICE,
     MAX_ITERATIONS_FALLBACK,
     AgentLoop,
 )
 from rag_agentic.models.agent import AgentState, ToolResult
-from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -20,6 +24,17 @@ class FakeChat:
     def chat_stream(self, messages, options=None, *, cancellation_event=None):
         self.calls.append((list(messages), options, cancellation_event))
         yield from self.responses.pop(0)
+
+
+class StubCompactor:
+    def __init__(self, settings, results):
+        self.settings = settings
+        self.results = list(results)
+        self.calls = []
+
+    def compact(self, messages, reason, *, cancellation_event=None):
+        self.calls.append((messages, reason))
+        return self.results.pop(0)
 
 
 def answer(content="", *, calls=None):
@@ -168,6 +183,91 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(3, len(chat.calls))
         self.assertEqual(FINAL_SYNTHESIS_NOTICE, chat.calls[-1][1].runtime_notice)
         self.assertEqual(RoundAction.CONTINUE, result.last_round.action)
+
+    def test_final_synthesis_has_independent_context_overflow_retry(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=20_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compacted = [Message(role="user", content="x")]
+        compactor = StubCompactor(
+            settings,
+            [CompactionResult(
+                messages=compacted,
+                summary="x",
+                reason=CompactionReason.OVERFLOW,
+                tokens_before=12_000,
+                tokens_after=5_000,
+                messages_before=3,
+                messages_after=1,
+            )],
+        )
+        controller = ContextWindowController(
+            compactor, Estimator(), settings=settings, completion_budget=2_000
+        )
+        controller.overflow_recovered = True
+        first = StreamResponse(
+            response_type=ResponseType.ANSWER,
+            content="partial",
+            usage=TokenUsage(prompt_tokens=19_900, completion_tokens=1_000, total_tokens=20_900),
+            done=True,
+            finish_reason="length",
+        )
+        chat = FakeChat([[first], [answer("complete summary")]])
+        state = AgentState()
+        AgentLoop(AgentRoundRunner(chat, {}, context_controller=controller), max_iterations=0).run_turn(
+            [Message(role="user", content="question " * 200)], state=state
+        )
+
+        self.assertEqual("complete summary", state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual(CompactionReason.OVERFLOW, compactor.calls[0][1])
+        self.assertEqual("x", chat.calls[1][0][0].content)
+        self.assertEqual(2_000, chat.calls[0][1].max_completion_tokens)
+        self.assertEqual(20_900, state.turn_usage.total_tokens)
+
+    def test_final_synthesis_stops_after_one_unsuccessful_overflow_retry(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=20_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compacted = [Message(role="user", content="x")]
+        compactor = StubCompactor(
+            settings,
+            [CompactionResult(
+                messages=compacted,
+                summary="x",
+                reason=CompactionReason.OVERFLOW,
+                tokens_before=12_000,
+                tokens_after=5_000,
+                messages_before=3,
+                messages_after=1,
+            )],
+        )
+        controller = ContextWindowController(
+            compactor, Estimator(), settings=settings, completion_budget=2_000
+        )
+        controller.overflow_recovered = True
+        truncated = StreamResponse(
+            response_type=ResponseType.ANSWER,
+            content="partial",
+            usage=TokenUsage(prompt_tokens=19_900, completion_tokens=1_000, total_tokens=20_900),
+            done=True,
+            finish_reason="length",
+        )
+        chat = FakeChat([[truncated], [truncated]])
+        state = AgentState()
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(AgentRoundRunner(chat, {}, context_controller=controller), max_iterations=0).run_turn(
+                [Message(role="user", content="question " * 200)], state=state
+            )
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual(1, len(compactor.calls))
 
 
 if __name__ == "__main__":

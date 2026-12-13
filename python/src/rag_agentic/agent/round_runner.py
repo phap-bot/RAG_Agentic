@@ -48,6 +48,7 @@ from rag_agentic.models.api import (
     LLMToolCall,
     Message,
     Options,
+    TokenUsage,
     ToolCall as AssistantToolCall,
 )
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
@@ -266,6 +267,8 @@ class AgentRoundRunner:
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
         recover_protocol_artifact: bool = True,
+        independent_overflow_recovery: bool = False,
+        final_answer_completion_budget: int | None = None,
     ) -> ChatResponse:
         if self.context_controller is not None:
             current_tokens = self.context_controller.estimate_current_tokens(messages)
@@ -279,6 +282,8 @@ class AgentRoundRunner:
 
         transient_retries = 0
         protocol_artifact_retried = False
+        independent_overflow_recovered = False
+        overflow_retry_usage = TokenUsage()
         while True:
             attempt_state: dict[str, Any] = {
                 "answer_emitted": False,
@@ -315,13 +320,28 @@ class AgentRoundRunner:
                     continue
                 if (
                     self.context_controller is not None
-                    and not self.context_controller.overflow_recovered
+                    and (
+                        (independent_overflow_recovery and not independent_overflow_recovered)
+                        or (
+                            not independent_overflow_recovery
+                            and not self.context_controller.overflow_recovered
+                        )
+                    )
                     and is_overflow_error(exc)
                 ):
-                    recovered, changed = self.context_controller.recover_overflow(
-                        messages,
-                        cancellation_event=cancellation_event,
-                    )
+                    if independent_overflow_recovery:
+                        independent_overflow_recovered = True
+                        recovered, changed = self.context_controller.recover_final_answer_overflow(
+                            messages,
+                            options.runtime_notice if options is not None else "",
+                            completion_budget=final_answer_completion_budget,
+                            cancellation_event=cancellation_event,
+                        )
+                    else:
+                        recovered, changed = self.context_controller.recover_overflow(
+                            messages,
+                            cancellation_event=cancellation_event,
+                        )
                     if changed:
                         messages[:] = recovered
                         self._reset_attempt_answer(attempt_state, iteration, on_event)
@@ -336,22 +356,53 @@ class AgentRoundRunner:
                     raise InterruptedError("LLM retry cancelled") from exc
                 continue
 
-            if (
+            hit_context_limit = (
                 self.context_controller is not None
-                and not self.context_controller.overflow_recovered
+                and (
+                    (independent_overflow_recovery and not independent_overflow_recovered)
+                    or (
+                        not independent_overflow_recovery
+                        and not self.context_controller.overflow_recovered
+                    )
+                )
+                and self.context_controller.response_hit_context_limit(response)
+            )
+            if (
+                independent_overflow_recovery
+                and independent_overflow_recovered
+                and self.context_controller is not None
                 and self.context_controller.response_hit_context_limit(response)
             ):
-                recovered, changed = self.context_controller.recover_overflow(
-                    messages,
-                    cancellation_event=cancellation_event,
-                )
+                raise RuntimeError("final answer synthesis reached the context window after retry")
+
+            if hit_context_limit:
+                if independent_overflow_recovery:
+                    independent_overflow_recovered = True
+                    overflow_retry_usage.accumulate(response.usage)
+                    recovered, changed = self.context_controller.recover_final_answer_overflow(
+                        messages,
+                        options.runtime_notice if options is not None else "",
+                        completion_budget=final_answer_completion_budget,
+                        cancellation_event=cancellation_event,
+                    )
+                else:
+                    recovered, changed = self.context_controller.recover_overflow(
+                        messages,
+                        cancellation_event=cancellation_event,
+                    )
                 if changed:
                     messages[:] = recovered
                     self._reset_attempt_answer(attempt_state, iteration, on_event)
                     continue
+                if independent_overflow_recovery:
+                    raise RuntimeError(
+                        "final answer synthesis reached the context window and could not be compacted"
+                    )
 
             if self.context_controller is not None:
                 self.context_controller.record_usage(response.usage, len(messages))
+            if overflow_retry_usage.total_tokens > 0:
+                response.usage.accumulate(overflow_retry_usage)
             return response
 
     @staticmethod
