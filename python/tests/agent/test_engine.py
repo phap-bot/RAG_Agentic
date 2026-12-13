@@ -129,6 +129,30 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIsNone(result.last_round)
         self.assertEqual([], chat.calls)
 
+    def test_cancellation_during_stream_does_not_synthesize_or_complete(self):
+        cancellation = Event()
+
+        class CancellingChat(FakeChat):
+            def chat_stream(self, messages, options=None, *, cancellation_event=None):
+                self.calls.append((list(messages), options, cancellation_event))
+                yield StreamResponse(response_type=ResponseType.ANSWER, content="partial")
+                cancellation.set()
+                yield StreamResponse(response_type=ResponseType.ERROR, content="cancelled", done=True)
+
+        chat = CancellingChat([])
+        state = AgentState()
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=3).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            cancellation_event=cancellation,
+        )
+
+        self.assertEqual(RoundAction.CANCELLED, result.last_round.action)
+        self.assertEqual(1, len(chat.calls))
+        self.assertFalse(state.is_complete)
+        self.assertEqual("", state.final_answer)
+        self.assertEqual("partial", state.round_steps[0].thought)
+
     def test_synthesis_failure_sets_go_compatible_fallback_and_propagates(self):
         chat = FakeChat([RuntimeError("provider unavailable")])
         state = AgentState()
