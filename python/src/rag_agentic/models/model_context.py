@@ -5,6 +5,7 @@ See the repository LICENSE for the upstream MIT attribution and terms.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from html import escape as html_escape, unescape as html_unescape
 import json
@@ -13,7 +14,7 @@ from threading import RLock
 from typing import Callable, Generic, Sequence, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
-from rag_agentic.models.api import LLMToolCall
+from rag_agentic.models.api import LLMToolCall, Message
 from rag_agentic.models.tool_policy import SOURCE_KEY_SPACES
 
 Metadata = TypeVar("Metadata")
@@ -183,6 +184,22 @@ _DOC_ATTR = re.compile(r'\bdoc\s*=\s*"([^"]*)"', re.IGNORECASE)
 _KB_ATTR = re.compile(r'\bkb_id\s*=\s*"([^"]*)"', re.IGNORECASE)
 _URL_ATTR = re.compile(r'\burl\s*=\s*"([^"]*)"', re.IGNORECASE)
 _TITLE_ATTR = re.compile(r'\btitle\s*=\s*"([^"]*)"', re.IGNORECASE)
+_KNOWLEDGE_ID_ATTR = re.compile(r'\bknowledge_id\s*=\s*"([^"]+)"', re.IGNORECASE)
+_KNOWLEDGE_ID_ELEMENT = re.compile(
+    r"<knowledge_id>\s*([^<]+?)\s*</knowledge_id>", re.IGNORECASE | re.DOTALL
+)
+_KNOWLEDGE_BASE_ATTR = re.compile(
+    r'\b(?:knowledge_base_id|kb_id)\s*=\s*"([^"]+)"', re.IGNORECASE
+)
+_KNOWLEDGE_BASE_ELEMENT = re.compile(
+    r"<(?:knowledge_base_id|kb_id)>\s*([^<]+?)\s*</(?:knowledge_base_id|kb_id)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_LEGACY_CHUNK_TAG = re.compile(r"<(?:chunk|faq)\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_FAQ_ID_ATTR = re.compile(r'\bfaq_id\s*=\s*"([^"]+)"', re.IGNORECASE)
+_KNOWLEDGE_TITLE_ATTR = re.compile(r'\bknowledge_title\s*=\s*"([^"]*)"', re.IGNORECASE)
+_WEB_PAGE_HEADER = re.compile(r'<page id="(url://[1-9][0-9]*)"[^>]*>')
+_WEB_PAGE_URL_ATTR = re.compile(r' url="[^"]*"')
 _REF_CANDIDATE = re.compile(r"<ref(?:\s|$)[^>]*(?:>|$)", re.IGNORECASE | re.DOTALL)
 _REF_TAG = re.compile(r'<ref\s+id\s*=\s*"([^"]+)"\s*/?>', re.IGNORECASE)
 _REF_ID_DOUBLE = re.compile(r'\bid\s*=\s*"([^"]*)"', re.IGNORECASE)
@@ -638,6 +655,102 @@ class SourceRegistry:
             lambda match: rewrite_tag(match.group(0), compact_web), text
         )
 
+    def encode_messages_with_policies(
+        self,
+        messages: Sequence[Message],
+        argument_allowed: Callable[[str, str], bool] | None = None,
+        result_allowed: Callable[[str], bool] | None = None,
+    ) -> list[Message]:
+        """Encode replayed chat history without mutating caller-owned messages."""
+        if not messages:
+            return messages if isinstance(messages, list) else []
+        output = deepcopy(list(messages))
+
+        # Register all historical tool-call identifiers before compacting tool
+        # output so earlier messages can reuse metadata found later in history.
+        for message in output:
+            process_result = message.role == "tool" and (
+                result_allowed is None or result_allowed(message.name)
+            )
+            reasoning_before = message.reasoning_content
+            if message.role == "assistant" or process_result:
+                message.content = self.compact_public_citations(
+                    message.content, evidence=False
+                )
+                message.reasoning_content = self.compact_public_citations(
+                    message.reasoning_content, evidence=False
+                )
+            message.content = self.encode_durable_uris(message.content)
+            message.reasoning_content = self.encode_durable_uris(message.reasoning_content)
+            if message.reasoning_content != reasoning_before:
+                _drop_stale_reasoning_signature(message)
+
+            for part in message.multi_content:
+                if part.type != "text":
+                    continue
+                if message.role == "assistant" or process_result:
+                    part.text = self.compact_public_citations(part.text, evidence=False)
+                part.text = self.encode_durable_uris(part.text)
+
+            for call in message.tool_calls:
+                tool_name = call.function.name
+                self.register_tool_arguments(
+                    call.function.arguments,
+                    lambda key, name=tool_name: argument_allowed is None
+                    or argument_allowed(name, key),
+                )
+
+        # Decode any durable IDs in replayed tool arguments and then re-encode
+        # only identities registered by this request.
+        for message in output:
+            process_result = message.role == "tool" and (
+                result_allowed is None or result_allowed(message.name)
+            )
+            if process_result:
+                self._register_legacy_tool_references(message.content, evidence=False)
+                message.content = self.compact_known_text(message.content)
+                if message.name in {"web_search", "web_fetch"}:
+                    message.content = self._restore_web_page_urls(message.content)
+            self.encode_tool_calls_with_policy(message.tool_calls, argument_allowed)
+        return output
+
+    def _register_legacy_tool_references(self, text: str, *, evidence: bool) -> None:
+        if not text:
+            return
+        for expression in (_KNOWLEDGE_ID_ATTR, _KNOWLEDGE_ID_ELEMENT):
+            for match in expression.finditer(text):
+                self.register_document(match.group(1).strip())
+        for expression in (_KNOWLEDGE_BASE_ATTR, _KNOWLEDGE_BASE_ELEMENT):
+            for match in expression.finditer(text):
+                self.register_knowledge_base(match.group(1).strip())
+        for match in _LEGACY_CHUNK_TAG.finditer(text):
+            tag = match.group(0)
+            chunk_id = _attribute(_CHUNK_ATTR, tag) or _attribute(_FAQ_ID_ATTR, tag)
+            if not chunk_id:
+                continue
+            self.register_chunk(
+                ChunkReference(
+                    chunk_id=chunk_id,
+                    knowledge_id=_attribute(_KNOWLEDGE_ID_ATTR, tag),
+                    knowledge_base_id=_attribute(_KNOWLEDGE_BASE_ATTR, tag)
+                    or _attribute(_KB_ATTR, tag),
+                    document_title=_attribute(_KNOWLEDGE_TITLE_ATTR, tag)
+                    or _attribute(_DOC_ATTR, tag),
+                ),
+                evidence=evidence,
+            )
+
+    def _restore_web_page_urls(self, text: str) -> str:
+        def restore(match: re.Match[str]) -> str:
+            handle = match.group(1)
+            resolved = self.resolve(handle)
+            header = _WEB_PAGE_URL_ATTR.sub("", match.group(0))
+            if resolved is None or resolved.prefix != "url://":
+                return header
+            return header[:-1].rstrip() + f' url="{_escape_attribute(resolved.durable_id)}">'
+
+        return _WEB_PAGE_HEADER.sub(restore, text)
+
     def handle_for_durable(self, durable_id: str) -> tuple[str, bool]:
         for table, key in (
             (self.chunks, durable_id),
@@ -738,6 +851,14 @@ def _escape_attribute(value: str) -> str:
 def _attribute(expression: re.Pattern[str], tag: str) -> str:
     match = expression.search(tag)
     return html_unescape(match.group(1)) if match is not None else ""
+
+
+def _drop_stale_reasoning_signature(message: Message) -> None:
+    prefix = "anthropic-messages:"
+    if message.reasoning_signature.startswith(prefix) and message.reasoning_signature.removeprefix(
+        prefix
+    ):
+        message.reasoning_signature = ""
 
 
 def _keep_literal_ref(tag: str) -> bool:

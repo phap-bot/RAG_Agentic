@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import unittest
 
-from rag_agentic.models.api import FunctionCall, LLMToolCall
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, ToolCall
 from rag_agentic.models.model_context import (
     BidirectionalHandleTable,
     ChunkReference,
@@ -12,6 +12,7 @@ from rag_agentic.models.model_context import (
     SourceTextStreamDecoder,
     canonical_source_handle,
 )
+from rag_agentic.models.tool_policy import source_argument_allowed, source_output_allowed
 
 
 class ModelContextHandleTests(unittest.TestCase):
@@ -326,6 +327,77 @@ class ModelContextHandleTests(unittest.TestCase):
         decoded = json.loads(encoded)
 
         self.assertEqual('<ref id="chunk://1"/>', decoded["citation"])
+
+    def test_source_message_encoding_replays_history_without_mutating_callers(self):
+        registry = SourceRegistry()
+        messages = [
+            Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        function=FunctionCall(
+                            name="knowledge_search",
+                            arguments=(
+                                '{"knowledge_base_ids":["kb-real"],'
+                                '"knowledge_ids":["doc-real"]}'
+                            ),
+                        )
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                name="knowledge_search",
+                content=(
+                    '<chunk chunk_id="chunk-real" knowledge_id="doc-real" '
+                    'knowledge_base_id="kb-real" knowledge_title="Legacy Doc">content</chunk>'
+                ),
+            ),
+            Message(
+                role="assistant",
+                content='Legacy answer <kb doc="Legacy Doc" chunk_id="chunk-real" kb_id="kb-real" />',
+            ),
+        ]
+
+        encoded = registry.encode_messages_with_policies(
+            messages, source_argument_allowed, source_output_allowed
+        )
+
+        self.assertEqual(
+            {"knowledge_base_ids": ["kb://1"], "knowledge_ids": ["doc-real"]},
+            json.loads(encoded[0].tool_calls[0].function.arguments),
+        )
+        self.assertIn('chunk_id="chunk://1"', encoded[1].content)
+        self.assertIn('knowledge_id="doc://1"', encoded[1].content)
+        self.assertEqual('Legacy answer <ref id="chunk://1"/>', encoded[2].content)
+        self.assertEqual(
+            messages[0].tool_calls[0].function.arguments,
+            '{"knowledge_base_ids":["kb-real"],"knowledge_ids":["doc-real"]}',
+        )
+        self.assertEqual("", registry.expand_text('<ref id="chunk://1"/>'))
+
+    def test_source_message_encoding_gates_dynamic_tool_results_and_restores_web_targets(self):
+        registry = SourceRegistry()
+        registry.register_web("https://example.com/one?a=1&b=2", "First")
+        messages = [
+            Message(role="tool", name="call_mcp_tool", content='{"knowledge_id":"doc-real"}'),
+            Message(
+                role="tool",
+                name="web_search",
+                content='<retrieval><page id="url://1" title="First"></page></retrieval>',
+            ),
+        ]
+
+        encoded = registry.encode_messages_with_policies(
+            messages, source_argument_allowed, source_output_allowed
+        )
+
+        self.assertEqual('{"knowledge_id":"doc-real"}', encoded[0].content)
+        self.assertIn('url="https://example.com/one?a=1&amp;b=2"', encoded[1].content)
+        replayed = registry.encode_messages_with_policies(
+            encoded, source_argument_allowed, source_output_allowed
+        )
+        self.assertEqual(encoded[1].content, replayed[1].content)
 
     def test_source_text_stream_flush_preserves_partial_ordinary_scheme_prefix(self):
         registry = SourceRegistry(citations_enabled=False)
