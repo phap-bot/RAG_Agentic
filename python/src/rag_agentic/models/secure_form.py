@@ -24,6 +24,17 @@ SECRET_FIELD_PASSWORD = "password"
 SECRET_FIELD_ONE_TIME_CODE = "one_time_code"
 SECRET_FIELD_NUMBER = "number"
 
+SECRET_FILL_FILLED = "filled"
+SECRET_FILL_HOST_MISMATCH = "host_mismatch"
+SECRET_FILL_INSECURE_ORIGIN = "insecure_origin"
+SECRET_FILL_REF_NOT_FOUND = "ref_not_found"
+SECRET_FILL_NOT_EDITABLE = "not_editable"
+SECRET_FILL_NOT_PASSWORD_FIELD = "not_password_field"
+SECRET_FILL_PAGE_CHANGED = "page_changed"
+SECRET_FILL_VERIFY_FAILED = "verify_failed"
+SECRET_FILL_HANDLE_EXPIRED = "handle_expired"
+SECRET_FILL_CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _HANDLE = re.compile(r"^cred_[1-9][0-9]{0,9}$")
 _HOST_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -234,6 +245,25 @@ class ResolvedSecret:
     domains: list[str] = field(default_factory=list)
     fields: list[SecretField] = field(default_factory=list)
     vault_item_id: str = ""
+
+
+@dataclass
+class SecretFillField:
+    name: str
+    ref: str
+    type: str
+    value: str = field(repr=False)
+
+
+@dataclass
+class SecretFillRequest:
+    domains: list[str]
+    fields: list[SecretFillField]
+
+
+@dataclass
+class SecretFillResult:
+    fields: dict[str, str] = field(default_factory=dict)
 
 
 def valid_secret_handle(handle: str) -> bool:
