@@ -11,6 +11,7 @@ remain outside this unit.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -41,6 +42,7 @@ from rag_agentic.agent.response_policy import (
 )
 from rag_agentic.agent.think_stream import ThinkStreamSplitter
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
 from rag_agentic.models.api import (
@@ -171,7 +173,11 @@ class AgentRoundRunner:
         model_context: ModelContextRegistry | None = None,
         chat_model_supports_vision: bool = False,
         tool_image_describer: ToolImageDescriber | None = None,
+        parallel_tool_calls: bool = False,
+        max_parallel_tool_calls: int = 8,
     ) -> None:
+        if max_parallel_tool_calls < 1:
+            raise ValueError("max_parallel_tool_calls must be positive")
         self.chat = chat
         self.tool_handlers = dict(tool_handlers)
         self.response_guard = ResponseLoopGuard(
@@ -184,6 +190,8 @@ class AgentRoundRunner:
         self.model_context = model_context or ModelContextRegistry()
         self.chat_model_supports_vision = chat_model_supports_vision
         self.tool_image_describer = tool_image_describer
+        self.parallel_tool_calls = parallel_tool_calls
+        self.max_parallel_tool_calls = max_parallel_tool_calls
 
     def run_round(
         self,
@@ -662,49 +670,82 @@ class AgentRoundRunner:
         return response
 
     def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> None:
-        for index, call in enumerate(response.tool_calls):
-            name = call.function.name
-            call_id = normalize_tool_call_id(call.id, name, index)
-            arguments, parse_error = _decode_arguments(call.function.arguments)
-            started = perf_counter()
-
-            if is_length_finish_reason(response.finish_reason):
-                args: Mapping[str, Any] = {"_raw": call.function.arguments}
-                result = ToolResult(success=False, error=TRUNCATED_ARGUMENTS_ERROR)
-            elif parse_error:
-                args = {"_raw": call.function.arguments}
-                result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
-            elif call.unresolved_handles and not _web_fetch_validates_references(call):
-                args = arguments
-                result = ToolResult(
-                    success=False,
-                    error=(
-                        "Tool arguments contain unresolved model handles: "
-                        + ", ".join(call.unresolved_handles)
-                    ),
-                )
-            elif name not in self.tool_handlers:
-                args = arguments
-                result = ToolResult(success=False, error=f"Unknown tool: {name}")
-            else:
-                args = arguments
-                try:
-                    result = self.tool_handlers[name](arguments)
-                    if not isinstance(result, ToolResult):
-                        raise TypeError("tool handler must return ToolResult")
-                except Exception as exc:  # Tool errors are observations for the model to recover from.
-                    result = ToolResult(success=False, error=str(exc))
-
-            step.tool_calls.append(
-                AgentToolCall(
-                    id=call_id,
-                    name=name,
-                    args=args,
-                    result=result,
-                    duration=max(0, round((perf_counter() - started) * 1000)),
-                    provider_metadata=call.provider_metadata,
-                )
+        calls = response.tool_calls
+        if not calls:
+            return
+        if is_length_finish_reason(response.finish_reason):
+            self._record_truncated_calls(response, step)
+            return
+        if not self.parallel_tool_calls or len(calls) < 2:
+            step.tool_calls.extend(
+                self._execute_one_tool_call(call, index)
+                for index, call in enumerate(calls)
             )
+            return
+
+        # Batch only contiguous allowlisted reads. Await each batch before a
+        # write or unknown-tool barrier, and retain model order in the transcript.
+        results: list[AgentToolCall] = []
+        index = 0
+        while index < len(calls):
+            if not can_run_concurrently(calls[index].function.name):
+                results.append(self._execute_one_tool_call(calls[index], index))
+                index += 1
+                continue
+
+            batch_start = index
+            while index < len(calls) and can_run_concurrently(calls[index].function.name):
+                index += 1
+            with ThreadPoolExecutor(
+                max_workers=min(self.max_parallel_tool_calls, index - batch_start)
+            ) as executor:
+                futures = [
+                    executor.submit(self._execute_one_tool_call, calls[call_index], call_index)
+                    for call_index in range(batch_start, index)
+                ]
+                results.extend(future.result() for future in futures)
+
+        step.tool_calls.extend(results)
+
+    def _execute_one_tool_call(self, call: LLMToolCall, index: int) -> AgentToolCall:
+        """Execute one complete call and convert failures to model-visible results."""
+        name = call.function.name
+        call_id = normalize_tool_call_id(call.id, name, index)
+        arguments, parse_error = _decode_arguments(call.function.arguments)
+        started = perf_counter()
+
+        if parse_error:
+            args: Mapping[str, Any] = {"_raw": call.function.arguments}
+            result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
+        elif call.unresolved_handles and not _web_fetch_validates_references(call):
+            args = arguments
+            result = ToolResult(
+                success=False,
+                error=(
+                    "Tool arguments contain unresolved model handles: "
+                    + ", ".join(call.unresolved_handles)
+                ),
+            )
+        elif name not in self.tool_handlers:
+            args = arguments
+            result = ToolResult(success=False, error=f"Unknown tool: {name}")
+        else:
+            args = arguments
+            try:
+                result = self.tool_handlers[name](arguments)
+                if not isinstance(result, ToolResult):
+                    raise TypeError("tool handler must return ToolResult")
+            except Exception as exc:  # Tool errors are observations for the model to recover from.
+                result = ToolResult(success=False, error=str(exc))
+
+        return AgentToolCall(
+            id=call_id,
+            name=name,
+            args=args,
+            result=result,
+            duration=max(0, round((perf_counter() - started) * 1000)),
+            provider_metadata=call.provider_metadata,
+        )
 
     def _record_truncated_calls(self, response: ChatResponse, step: AgentStep) -> None:
         for index, call in enumerate(response.tool_calls):

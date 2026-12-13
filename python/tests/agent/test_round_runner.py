@@ -1,4 +1,5 @@
 import unittest
+from threading import Barrier, Lock
 
 from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
@@ -307,6 +308,72 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertIn("output was cut off", recorded.result.error)
         self.assertEqual("tool", outcome.messages[-1].role)
         self.assertIn("Re-issue the call", outcome.messages[-1].content)
+
+    def test_parallel_read_tools_run_concurrently_and_keep_model_order(self):
+        rendezvous = Barrier(2)
+        chat = FakeChat(
+            [[answer(calls=[
+                llm_call("read_1", "read_file", '{"path":"one"}'),
+                llm_call("read_2", "read_file", '{"path":"two"}'),
+            ])]]
+        )
+
+        def read_file(args):
+            rendezvous.wait(timeout=2)
+            return ToolResult(success=True, output=args["path"])
+
+        state = AgentState()
+        outcome = AgentRoundRunner(
+            chat,
+            {"read_file": read_file},
+            parallel_tool_calls=True,
+            max_parallel_tool_calls=2,
+        ).run_round([], state)
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        self.assertEqual(["read_1", "read_2"], [call.id for call in state.round_steps[0].tool_calls])
+        self.assertEqual(["one", "two"], [call.result.output for call in state.round_steps[0].tool_calls])
+
+    def test_mutation_is_a_barrier_between_concurrent_read_batches(self):
+        rendezvous = Barrier(2)
+        events = []
+        event_lock = Lock()
+        chat = FakeChat(
+            [[answer(calls=[
+                llm_call("read_1", "read_file", '{"sequence":1}'),
+                llm_call("read_2", "read_file", '{"sequence":2}'),
+                llm_call("write", "write_file", '{"path":"out"}'),
+                llm_call("read_3", "read_file", '{"sequence":3}'),
+            ])]]
+        )
+
+        def read_file(args):
+            sequence = args["sequence"]
+            if sequence < 3:
+                rendezvous.wait(timeout=2)
+            with event_lock:
+                events.append(f"read_{sequence}")
+            return ToolResult(success=True)
+
+        def write_file(_args):
+            with event_lock:
+                events.append("write")
+            return ToolResult(success=True)
+
+        state = AgentState()
+        AgentRoundRunner(
+            chat,
+            {"read_file": read_file, "write_file": write_file},
+            parallel_tool_calls=True,
+            max_parallel_tool_calls=2,
+        ).run_round([], state)
+
+        self.assertCountEqual(["read_1", "read_2"], events[:2])
+        self.assertEqual(["write", "read_3"], events[2:])
+        self.assertEqual(
+            ["read_1", "read_2", "write", "read_3"],
+            [call.id for call in state.round_steps[0].tool_calls],
+        )
 
     def test_truncated_final_answer_marks_step_and_terminal_stream_event(self):
         chat = FakeChat([[answer("partial final answer", finish="length")]])
