@@ -411,8 +411,12 @@ class AgentState:
     turn_usage: TokenUsage = field(default_factory=TokenUsage)
     pending_steer_messages: list[str] = field(default_factory=list, repr=False)
     pending_background: list[BackgroundInjection] = field(default_factory=list, repr=False)
+    user_messages: dict[str, str] = field(default_factory=dict, repr=False)
+    turn_query: str = field(default="", repr=False)
+    turn_image_urls: list[str] = field(default_factory=list, repr=False)
     suspended: Any = field(default=None, repr=False)
     suspended_step: AgentStep | None = field(default=None, repr=False)
+    suspension_snapshot: Any = field(default=None, repr=False)
 
     def to_wire(self) -> dict[str, Any]:
         """Serialize durable turn state, excluding in-flight runtime details."""

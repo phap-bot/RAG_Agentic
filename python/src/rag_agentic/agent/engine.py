@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import json
 import logging
 from threading import Event
 from uuid import uuid4
@@ -15,14 +16,22 @@ from rag_agentic.agent.round_runner import (
     AgentStreamEvent,
     RoundAction,
     RoundOutcome,
+    ResponseVerdict,
     StreamEventSinkError,
 )
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
 from rag_agentic.agent.think_stream import strip_think_blocks
-from rag_agentic.models.agent import AgentState, AgentStep, BackgroundInjection
-from rag_agentic.models.api import Message, Options
+from rag_agentic.agent.suspend import (
+    RUN_SNAPSHOT_VERSION,
+    PendingCall,
+    PendingRound,
+    RunSnapshot,
+    decode_run_snapshot,
+)
+from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
+from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options
 
 
 FINAL_SYNTHESIS_NOTICE = (
@@ -77,6 +86,14 @@ class AgentLoop:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
+        if not turn_state.turn_query:
+            current_user = next((message for message in reversed(conversation) if message.role == "user"), None)
+            if current_user is not None:
+                turn_state.turn_query = current_user.content
+                turn_state.turn_image_urls = [
+                    image for image in current_user.images
+                    if image.startswith(("http://", "https://"))
+                ]
         last_round = None
         pending_runtime_notice = ""
         allow_steer_overrun = False
@@ -228,6 +245,181 @@ class AgentLoop:
         )
         return self._turn_result(turn_state, conversation, last_round, background_run)
 
+    def resume_turn(
+        self,
+        snapshot: RunSnapshot | bytes | str,
+        base_messages: Sequence[Message],
+        *,
+        answered_call_id: str,
+        answered_result: ToolResult,
+        resume_blocked_tool: Callable[[PendingCall, ToolResult], ToolResult] | None = None,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+        steer_sink: SteerSink | None = None,
+        background_run: BackgroundRun | None = None,
+        session_id: str = "",
+        message_id: str = "",
+    ) -> AgentTurnResult:
+        """Resume a suspended round from a durable snapshot.
+
+        ``base_messages`` contains the system prompt and earlier conversation,
+        but not the suspended query. The application resolves the user's prompt
+        into ``answered_result`` before calling this method.
+        """
+        saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
+        if saved.version != RUN_SNAPSHOT_VERSION:
+            raise ValueError(f"unsupported run snapshot version {saved.version}")
+        if saved.between_rounds or saved.collaboration_wait:
+            raise ValueError("collaboration wait snapshots require collaboration ownership")
+        pending = saved.pending_round
+        blocked = pending.blocked_index
+        if blocked < 0 or blocked >= len(pending.calls) or len(pending.step.tool_calls) != blocked:
+            raise ValueError(
+                f"snapshot round is inconsistent: blocked {blocked} of {len(pending.calls)} calls, "
+                f"{len(pending.step.tool_calls)} done"
+            )
+        if pending.calls[blocked].id != answered_call_id:
+            raise ValueError(
+                f"answer for call {answered_call_id} does not match blocked call "
+                f"{pending.calls[blocked].id}"
+            )
+        resolved_result = (
+            resume_blocked_tool(pending.calls[blocked], answered_result)
+            if resume_blocked_tool is not None
+            else answered_result
+        )
+        if not isinstance(resolved_result, ToolResult):
+            raise TypeError("resume_blocked_tool must return ToolResult")
+        if resolved_result.suspend is not None:
+            raise ValueError("answered tool result cannot remain suspended")
+
+        state = AgentState(
+            current_round=saved.current_round,
+            round_steps=list(saved.completed_steps),
+            knowledge_refs=list(saved.knowledge_refs),
+            turn_usage=replace(saved.turn_usage),
+            user_messages=dict(saved.user_messages),
+            turn_query=saved.query,
+            turn_image_urls=list(saved.image_urls),
+        )
+        conversation = list(base_messages)
+        conversation.append(Message(role="user", content=saved.query, images=list(saved.image_urls)))
+        self._replay_steps(conversation, state.round_steps, saved)
+        self._append_step_boundary(conversation, pending.step, saved)
+        self.runner._append_observation_messages(conversation, pending.step)
+
+        step = replace(pending.step, tool_calls=list(pending.step.tool_calls))
+        blocked_call = pending.calls[blocked]
+        step.tool_calls.append(
+            self._answered_tool_call(blocked_call, resolved_result)
+        )
+        for index in range(blocked + 1, len(pending.calls)):
+            if cancellation_event is not None and cancellation_event.is_set():
+                state.suspended_step = step
+                return self._turn_result(state, conversation, None, background_run)
+            call = pending.calls[index]
+            execution = self.runner._execute_one_tool_call(
+                LLMToolCall(
+                    id=call.id,
+                    type="function",
+                    function=FunctionCall(name=call.name, arguments=call.arguments),
+                    provider_metadata=call.provider_metadata,
+                    unresolved_handles=list(call.unresolved_handles),
+                ),
+                index,
+            )
+            if execution.result is not None and execution.result.suspend is not None:
+                state.suspended = execution.result.suspend
+                state.suspended_step = step
+                state.suspension_snapshot = self._resume_snapshot(
+                    saved, state, step, pending.calls, index
+                )
+                suspended_round = RoundOutcome(
+                    RoundAction.SUSPENDED,
+                    state,
+                    conversation,
+                    ChatResponse(),
+                    step,
+                    ResponseVerdict(done=False),
+                )
+                return self._turn_result(state, conversation, suspended_round, background_run)
+            step.tool_calls.append(execution)
+
+        state.round_steps.append(step)
+        self.runner._append_observation_messages(conversation, step, cancellation_event=cancellation_event)
+        state.current_round += 1
+        return self.run_turn(
+            conversation,
+            state=state,
+            options=options,
+            on_event=on_event,
+            cancellation_event=cancellation_event,
+            steer_sink=steer_sink,
+            background_run=background_run,
+            session_id=session_id,
+            message_id=message_id,
+        )
+
+    def _replay_steps(
+        self,
+        messages: list[Message],
+        steps: Sequence[AgentStep],
+        snapshot: RunSnapshot,
+    ) -> None:
+        for step in steps:
+            self._append_step_boundary(messages, step, snapshot)
+            self.runner._append_observation_messages(messages, step)
+
+    @staticmethod
+    def _append_step_boundary(
+        messages: list[Message], step: AgentStep, snapshot: RunSnapshot
+    ) -> None:
+        for message_id in step.user_messages_before:
+            content = snapshot.user_messages.get(message_id)
+            if content is None:
+                raise ValueError(f"missing steered message {message_id} in run snapshot")
+            messages.append(Message(role="user", content=steer_message_content(content)))
+        messages.extend(
+            Message(role="user", content=item.content) for item in step.background_injections
+        )
+
+    @staticmethod
+    def _answered_tool_call(call: PendingCall, result: ToolResult) -> AgentToolCall:
+        try:
+            arguments = json.loads(call.arguments or "{}")
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments are not an object")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            arguments = {"_raw": call.arguments}
+        return AgentToolCall(
+            id=call.id,
+            name=call.name,
+            args=arguments,
+            result=result,
+            provider_metadata=call.provider_metadata,
+        )
+
+    @staticmethod
+    def _resume_snapshot(
+        original: RunSnapshot,
+        state: AgentState,
+        step: AgentStep,
+        calls: Sequence[PendingCall],
+        blocked_index: int,
+    ) -> RunSnapshot:
+        return replace(
+            original,
+            completed_steps=list(state.round_steps),
+            current_round=state.current_round,
+            turn_usage=replace(state.turn_usage),
+            pending_round=PendingRound(
+                step=step,
+                calls=list(calls),
+                blocked_index=blocked_index,
+            ),
+        )
+
     @staticmethod
     def _turn_result(
         state: AgentState,
@@ -308,6 +500,7 @@ class AgentLoop:
                 break
 
             messages.append(Message(role="user", content=steer_message_content(content)))
+            state.user_messages[user_message_id] = content
             state.pending_steer_messages.append(user_message_id)
             injected += 1
             if on_event is not None:

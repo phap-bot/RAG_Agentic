@@ -14,7 +14,8 @@ from rag_agentic.agent.engine import (
     MAX_ITERATIONS_FALLBACK,
     AgentLoop,
 )
-from rag_agentic.models.agent import AgentState, AgentStep, BackgroundInjection, ToolResult
+from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
+from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
@@ -152,6 +153,128 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIsNotNone(state.suspended_step)
         self.assertEqual([], state.round_steps)
         self.assertEqual(1, len(chat.calls))
+
+    def test_resume_replays_completed_calls_answers_blocked_call_then_continues(self):
+        completed = AgentStep(
+            iteration=0,
+            thought="Previous round",
+            tool_calls=[
+                AgentToolCall(
+                    id="old-call",
+                    name="old_tool",
+                    args={"q": "old"},
+                    result=ToolResult(success=True, output="old observation"),
+                )
+            ],
+        )
+        already_done = AgentToolCall(
+            id="done-call",
+            name="first",
+            args={"x": 1},
+            result=ToolResult(success=True, output="first result"),
+        )
+        snapshot = RunSnapshot(
+            query="Question",
+            completed_steps=[completed],
+            current_round=1,
+            pending_round=PendingRound(
+                step=AgentStep(iteration=1, thought="Waiting for approval", tool_calls=[already_done]),
+                calls=[
+                    PendingCall("done-call", "first", '{"x":1}'),
+                    PendingCall("blocked-call", "approval", '{"x":2}', provider_metadata={"p": "m"}),
+                    PendingCall("later-call", "search", '{"q":"next"}'),
+                ],
+                blocked_index=1,
+            ),
+        )
+        chat = FakeChat([[answer("Done")]])
+        later_calls = []
+        resumed = []
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda args: later_calls.append(args) or ToolResult(success=True, output="later result")},
+        )
+
+        result = AgentLoop(runner, max_iterations=5).resume_turn(
+            snapshot,
+            [Message(role="system", content="system")],
+            answered_call_id="blocked-call",
+            answered_result=ToolResult(success=True, output="approved"),
+            resume_blocked_tool=lambda call, result: (
+                resumed.append((call.id, result.output))
+                or ToolResult(success=True, output="approval consumed")
+            ),
+        )
+
+        self.assertEqual("Done", result.state.final_answer)
+        self.assertEqual([{"q": "next"}], later_calls)
+        self.assertEqual(2, result.state.current_round)
+        self.assertEqual([("blocked-call", "approved")], resumed)
+        self.assertEqual("approval consumed", result.state.round_steps[1].tool_calls[1].result.output)
+        sent = chat.calls[0][0]
+        self.assertIn("old observation", [message.content for message in sent])
+        self.assertIn("first result", [message.content for message in sent])
+        self.assertIn("approval consumed", [message.content for message in sent])
+        self.assertIn("later result", [message.content for message in sent])
+
+    def test_resume_rejects_mismatched_answer_and_unsupported_collaboration_wait(self):
+        snapshot = RunSnapshot(
+            query="Question",
+            pending_round=PendingRound(
+                calls=[PendingCall("blocked", "approval", "{}")],
+                blocked_index=0,
+            ),
+        )
+        loop = AgentLoop(AgentRoundRunner(FakeChat([]), {}))
+
+        with self.assertRaisesRegex(ValueError, "does not match blocked call"):
+            loop.resume_turn(
+                snapshot,
+                [],
+                answered_call_id="other",
+                answered_result=ToolResult(success=True),
+            )
+        snapshot.collaboration_wait = True
+        with self.assertRaisesRegex(ValueError, "require collaboration ownership"):
+            loop.resume_turn(
+                snapshot,
+                [],
+                answered_call_id="blocked",
+                answered_result=ToolResult(success=True),
+            )
+
+    def test_resume_can_suspend_again_on_a_later_tool_call(self):
+        next_suspension = {"prompt_id": "prompt-next"}
+        snapshot = RunSnapshot(
+            query="Question",
+            pending_round=PendingRound(
+                step=AgentStep(iteration=0, thought="Need approval"),
+                calls=[
+                    PendingCall("blocked", "approval", "{}"),
+                    PendingCall("next", "review", '{"path":"a"}'),
+                ],
+                blocked_index=0,
+            ),
+        )
+        loop = AgentLoop(
+            AgentRoundRunner(
+                FakeChat([]),
+                {"review": lambda _: ToolResult(success=False, suspend=next_suspension)},
+            )
+        )
+
+        result = loop.resume_turn(
+            snapshot,
+            [],
+            answered_call_id="blocked",
+            answered_result=ToolResult(success=True, output="approved"),
+        )
+
+        self.assertEqual(RoundAction.SUSPENDED, result.last_round.action)
+        self.assertIs(next_suspension, result.state.suspended)
+        self.assertEqual(1, result.state.suspension_snapshot.pending_round.blocked_index)
+        self.assertEqual(1, len(result.state.suspension_snapshot.pending_round.step.tool_calls))
+        self.assertEqual("approved", result.state.suspension_snapshot.pending_round.step.tool_calls[0].result.output)
 
     def test_iteration_budget_uses_text_only_final_synthesis(self):
         chat = FakeChat(

@@ -240,12 +240,20 @@ class RoundRunnerTests(unittest.TestCase):
             return ToolResult(success=True, output="must not run")
 
         state = AgentState()
-        outcome = AgentRoundRunner(chat, {"first": first, "second": second}).run_round([], state)
+        outcome = AgentRoundRunner(chat, {"first": first, "second": second}).run_round(
+            [Message(role="user", content="Question")], state
+        )
 
         self.assertEqual(RoundAction.SUSPENDED, outcome.action)
         self.assertEqual(["first"], invoked)
         self.assertIs(suspension, state.suspended)
         self.assertIs(outcome.step, state.suspended_step)
+        self.assertIsNotNone(state.suspension_snapshot)
+        self.assertEqual("Question", state.suspension_snapshot.query)
+        self.assertEqual(0, state.suspension_snapshot.pending_round.blocked_index)
+        self.assertEqual(["call_1", "call_2"], [
+            call.id for call in state.suspension_snapshot.pending_round.calls
+        ])
         self.assertEqual([], outcome.step.tool_calls)
         self.assertEqual([], state.round_steps)
         self.assertEqual(0, state.current_round)

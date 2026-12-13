@@ -44,6 +44,7 @@ from rag_agentic.agent.response_policy import (
 from rag_agentic.agent.think_stream import ThinkStreamSplitter
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
+from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
 from rag_agentic.models.agent import (
     AgentState,
@@ -349,6 +350,41 @@ class AgentRoundRunner:
         if suspended_call is not None:
             state.suspended = suspended_call.result.suspend
             state.suspended_step = step
+            blocked_index = next(
+                index
+                for index, call in enumerate(response.tool_calls)
+                if normalize_tool_call_id(call.id, call.function.name, index) == suspended_call.id
+            )
+            user_messages = [message for message in conversation if message.role == "user"]
+            current_user = user_messages[-1] if user_messages else None
+            query = state.turn_query or (current_user.content if current_user is not None else "")
+            image_urls = list(state.turn_image_urls) or [
+                image for image in (current_user.images if current_user is not None else [])
+                if image.startswith(("http://", "https://"))
+            ]
+            state.suspension_snapshot = RunSnapshot(
+                query=query,
+                image_urls=image_urls,
+                user_messages=dict(state.user_messages),
+                completed_steps=list(state.round_steps),
+                current_round=state.current_round,
+                turn_usage=state.turn_usage,
+                knowledge_refs=list(state.knowledge_refs),
+                pending_round=PendingRound(
+                    step=step,
+                    calls=[
+                        PendingCall(
+                            id=normalize_tool_call_id(call.id, call.function.name, index),
+                            name=call.function.name,
+                            arguments=call.function.arguments,
+                            unresolved_handles=list(call.unresolved_handles),
+                            provider_metadata=call.provider_metadata,
+                        )
+                        for index, call in enumerate(response.tool_calls)
+                    ],
+                    blocked_index=blocked_index,
+                ),
+            )
             if background_run is not None:
                 step.background_seen_ids = list(background_run.take_seen())
             return RoundOutcome(
@@ -766,7 +802,6 @@ class AgentRoundRunner:
             batch_start = index
             while index < len(calls) and can_run_concurrently(calls[index].function.name):
                 index += 1
-            batch_results: list[AgentToolCall]
             with ThreadPoolExecutor(
                 max_workers=min(self.max_parallel_tool_calls, index - batch_start)
             ) as executor:
@@ -774,13 +809,7 @@ class AgentRoundRunner:
                     executor.submit(self._execute_one_tool_call, calls[call_index], call_index)
                     for call_index in range(batch_start, index)
                 ]
-                batch_results = [future.result() for future in futures]
-            for batch_offset, result in enumerate(batch_results):
-                if result.result is not None and result.result.suspend is not None:
-                    results.extend(batch_results[:batch_offset])
-                    step.tool_calls.extend(results)
-                    return result
-            results.extend(batch_results)
+                results.extend(future.result() for future in futures)
 
         step.tool_calls.extend(results)
         return None
