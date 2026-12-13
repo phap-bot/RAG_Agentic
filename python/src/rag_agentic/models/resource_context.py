@@ -6,8 +6,11 @@ remains the compatibility reference while Python runtime wiring is transferred.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import re
+from collections.abc import Sequence
 
+from rag_agentic.models.api import LLMToolCall, Message
 from rag_agentic.models.model_context import BidirectionalHandleTable
 
 
@@ -47,6 +50,32 @@ class ResourceRegistry:
         for pair in pairs:
             text = text.replace(pair.handle, pair.value)
         return text
+
+    def encode_messages(self, messages: Sequence[Message]) -> list[Message]:
+        """Encode text-bearing message fields on a copy, preserving binary fields."""
+        if not messages:
+            return messages if isinstance(messages, list) else []
+        encoded = deepcopy(list(messages))
+        for message in encoded:
+            message.content = self.encode_text(message.content)
+            reasoning_before = message.reasoning_content
+            message.reasoning_content = self.encode_text(reasoning_before)
+            if (
+                message.reasoning_content != reasoning_before
+                and message.reasoning_signature.startswith("anthropic-messages:")
+                and message.reasoning_signature.removeprefix("anthropic-messages:")
+            ):
+                message.reasoning_signature = ""
+            for part in message.multi_content:
+                part.text = self.encode_text(part.text)
+            for call in message.tool_calls:
+                call.function.arguments = self.encode_text(call.function.arguments)
+        return encoded
+
+    def decode_tool_calls(self, tool_calls: Sequence[LLMToolCall]) -> None:
+        """Restore resource aliases in model-generated tool-call JSON arguments."""
+        for call in tool_calls:
+            call.function.arguments = self.decode_text(call.function.arguments)
 
     def strip_orphan_handles(self, text: str) -> str:
         """Remove resource-shaped handles that have no durable backing."""

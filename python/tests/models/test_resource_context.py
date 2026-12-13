@@ -1,3 +1,10 @@
+from rag_agentic.models.api import (
+    FunctionCall,
+    LLMToolCall,
+    Message,
+    MessageContentPart,
+    ToolCall,
+)
 from rag_agentic.models.resource_context import (
     OrphanResourceStreamFilter,
     ResourceRegistry,
@@ -52,6 +59,66 @@ def test_resource_registry_reports_distinct_orphan_handles():
     ]
     assert registry.strip_orphan_handles("broken res://1") == "broken "
     assert registry.orphan_handles("res://0001") == []
+
+
+def test_resource_registry_encodes_message_copies_and_tool_arguments():
+    registry = ResourceRegistry()
+    resource = "resource://AbCdEfGhIjKlMnOpQrStUv"
+    messages = [
+        Message(
+            role="assistant",
+            content=f"see {resource}",
+            reasoning_content=f"thinking about {resource}",
+            reasoning_signature="anthropic-messages:signature",
+            multi_content=[MessageContentPart(type="text", text=f"part {resource}")],
+            tool_calls=[
+                ToolCall(
+                    function=FunctionCall(name="save", arguments=f'{{"path":"{resource}"}}')
+                )
+            ],
+            images=[resource],
+        )
+    ]
+
+    encoded = registry.encode_messages(messages)
+
+    assert encoded[0].content == "see res://0001"
+    assert encoded[0].reasoning_content == "thinking about res://0001"
+    assert encoded[0].reasoning_signature == ""
+    assert encoded[0].multi_content[0].text == "part res://0001"
+    assert encoded[0].tool_calls[0].function.arguments == '{"path":"res://0001"}'
+    assert encoded[0].images == [resource]
+    assert messages[0].content == f"see {resource}"
+    assert messages[0].reasoning_signature == "anthropic-messages:signature"
+
+    response_call = LLMToolCall(
+        function=FunctionCall(name="save", arguments='{"path":"res://0001"}')
+    )
+    registry.decode_tool_calls([response_call])
+    assert response_call.function.arguments == f'{{"path":"{resource}"}}'
+
+
+def test_resource_registry_keeps_unmodified_and_gemini_reasoning_signatures():
+    registry = ResourceRegistry()
+    resource = "resource://AbCdEfGhIjKlMnOpQrStUv"
+    messages = [
+        Message(
+            role="assistant",
+            reasoning_content="ordinary reasoning",
+            reasoning_signature="anthropic-messages:untouched",
+        ),
+        Message(
+            role="assistant",
+            reasoning_content=f"thinking about {resource}",
+            reasoning_signature="google-generative-ai:thought-signature",
+        ),
+    ]
+
+    encoded = registry.encode_messages(messages)
+
+    assert encoded[0].reasoning_signature == "anthropic-messages:untouched"
+    assert encoded[1].reasoning_content == "thinking about res://0001"
+    assert encoded[1].reasoning_signature == "google-generative-ai:thought-signature"
 
 
 def test_resource_stream_flush_preserves_ordinary_partial_words():
