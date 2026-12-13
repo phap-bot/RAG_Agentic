@@ -163,6 +163,8 @@ class AgentLoop:
                 continue
             if last_round.action is RoundAction.CANCELLED:
                 return self._turn_result(turn_state, conversation, last_round, background_run)
+            if last_round.action is RoundAction.SUSPENDED:
+                return self._turn_result(turn_state, conversation, last_round, background_run)
             if last_round.action is RoundAction.FINISH:
                 if (
                     (steer_sink is not None or background_run is not None)

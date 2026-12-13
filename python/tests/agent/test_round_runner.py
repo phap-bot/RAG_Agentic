@@ -224,6 +224,32 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("Found two sources", tool_result.content)
         self.assertEqual(recorded.id, tool_result.tool_call_id)
 
+    def test_suspended_tool_stops_round_and_keeps_only_completed_calls(self):
+        suspension = {"prompt_id": "prompt-1", "snapshot": "opaque"}
+        invoked = []
+        chat = FakeChat(
+            [[answer("Need approval", calls=[llm_call("call_1", "first"), llm_call("call_2", "second")])]]
+        )
+
+        def first(_args):
+            invoked.append("first")
+            return ToolResult(success=False, suspend=suspension)
+
+        def second(_args):
+            invoked.append("second")
+            return ToolResult(success=True, output="must not run")
+
+        state = AgentState()
+        outcome = AgentRoundRunner(chat, {"first": first, "second": second}).run_round([], state)
+
+        self.assertEqual(RoundAction.SUSPENDED, outcome.action)
+        self.assertEqual(["first"], invoked)
+        self.assertIs(suspension, state.suspended)
+        self.assertIs(outcome.step, state.suspended_step)
+        self.assertEqual([], outcome.step.tool_calls)
+        self.assertEqual([], state.round_steps)
+        self.assertEqual(0, state.current_round)
+
     def test_tool_images_are_attached_after_all_replies_for_vision_models(self):
         image = "data:image/png;base64,secret-image-data"
         chat = FakeChat([[answer("Inspecting", calls=[llm_call(name="read_image"), llm_call(name="search")])]])

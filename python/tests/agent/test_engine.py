@@ -134,6 +134,25 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(2, len(chat.calls))
         self.assertEqual(RoundAction.FINISH, result.last_round.action)
 
+    def test_turn_returns_on_suspension_without_final_synthesis(self):
+        suspension = {"prompt_id": "prompt-1"}
+        chat = FakeChat([[answer("Waiting", calls=[llm_call()])]])
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _: ToolResult(success=False, suspend=suspension)},
+        )
+        state = AgentState()
+
+        result = AgentLoop(runner, max_iterations=5).run_turn(
+            [Message(role="user", content="Question")], state=state
+        )
+
+        self.assertEqual(RoundAction.SUSPENDED, result.last_round.action)
+        self.assertIs(suspension, state.suspended)
+        self.assertIsNotNone(state.suspended_step)
+        self.assertEqual([], state.round_steps)
+        self.assertEqual(1, len(chat.calls))
+
     def test_iteration_budget_uses_text_only_final_synthesis(self):
         chat = FakeChat(
             [

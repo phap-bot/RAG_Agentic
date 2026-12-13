@@ -123,6 +123,7 @@ class RoundAction(str, Enum):
     RETRY_EMPTY = "retry_empty"
     FINISH = "finish"
     CANCELLED = "cancelled"
+    SUSPENDED = "suspended"
 
 
 @dataclass(frozen=True)
@@ -344,7 +345,20 @@ class AgentRoundRunner:
                 RoundAction.FINISH, state, conversation, response, step, verdict
             )
 
-        self._execute_tool_calls(response, step)
+        suspended_call = self._execute_tool_calls(response, step)
+        if suspended_call is not None:
+            state.suspended = suspended_call.result.suspend
+            state.suspended_step = step
+            if background_run is not None:
+                step.background_seen_ids = list(background_run.take_seen())
+            return RoundOutcome(
+                RoundAction.SUSPENDED,
+                state,
+                conversation,
+                response,
+                step,
+                verdict,
+            )
         if background_run is not None:
             step.background_seen_ids = list(background_run.take_seen())
         self._append_observation_messages(
@@ -720,19 +734,20 @@ class AgentRoundRunner:
         self.model_context.decode_tool_calls(response.tool_calls)
         return response
 
-    def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> None:
+    def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> AgentToolCall | None:
         calls = response.tool_calls
         if not calls:
-            return
+            return None
         if is_length_finish_reason(response.finish_reason):
             self._record_truncated_calls(response, step)
-            return
+            return None
         if not self.parallel_tool_calls or len(calls) < 2:
-            step.tool_calls.extend(
-                self._execute_one_tool_call(call, index)
-                for index, call in enumerate(calls)
-            )
-            return
+            for index, call in enumerate(calls):
+                result = self._execute_one_tool_call(call, index)
+                if result.result is not None and result.result.suspend is not None:
+                    return result
+                step.tool_calls.append(result)
+            return None
 
         # Batch only contiguous allowlisted reads. Await each batch before a
         # write or unknown-tool barrier, and retain model order in the transcript.
@@ -740,13 +755,18 @@ class AgentRoundRunner:
         index = 0
         while index < len(calls):
             if not can_run_concurrently(calls[index].function.name):
-                results.append(self._execute_one_tool_call(calls[index], index))
+                result = self._execute_one_tool_call(calls[index], index)
+                if result.result is not None and result.result.suspend is not None:
+                    step.tool_calls.extend(results)
+                    return result
+                results.append(result)
                 index += 1
                 continue
 
             batch_start = index
             while index < len(calls) and can_run_concurrently(calls[index].function.name):
                 index += 1
+            batch_results: list[AgentToolCall]
             with ThreadPoolExecutor(
                 max_workers=min(self.max_parallel_tool_calls, index - batch_start)
             ) as executor:
@@ -754,9 +774,16 @@ class AgentRoundRunner:
                     executor.submit(self._execute_one_tool_call, calls[call_index], call_index)
                     for call_index in range(batch_start, index)
                 ]
-                results.extend(future.result() for future in futures)
+                batch_results = [future.result() for future in futures]
+            for batch_offset, result in enumerate(batch_results):
+                if result.result is not None and result.result.suspend is not None:
+                    results.extend(batch_results[:batch_offset])
+                    step.tool_calls.extend(results)
+                    return result
+            results.extend(batch_results)
 
         step.tool_calls.extend(results)
+        return None
 
     def _execute_one_tool_call(self, call: LLMToolCall, index: int) -> AgentToolCall:
         """Execute one complete call and convert failures to model-visible results."""
