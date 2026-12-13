@@ -98,8 +98,10 @@ class RoundRunnerTests(unittest.TestCase):
 
         outcome = AgentRoundRunner(chat, {}).run_round(messages, AgentState())
 
-        self.assertEqual(1, len(chat.calls[0][0]))
-        self.assertEqual("summary\n\ncurrent question", chat.calls[0][0][0].content)
+        self.assertEqual(2, len(chat.calls[0][0]))
+        self.assertEqual("system", chat.calls[0][0][0].role)
+        self.assertIn("Source handling protocol", chat.calls[0][0][0].content)
+        self.assertEqual("summary\n\ncurrent question", chat.calls[0][0][1].content)
         self.assertEqual(2, len(messages))
         self.assertEqual(2, len(outcome.messages))
 
@@ -125,7 +127,8 @@ class RoundRunnerTests(unittest.TestCase):
 
         outcome = runner.run_round(messages, AgentState(), on_event=events.append)
 
-        sent_message = chat.calls[0][0][0]
+        sent_message = chat.calls[0][0][1]
+        self.assertIn("Source handling protocol", chat.calls[0][0][0].content)
         self.assertIn("res://0001", sent_message.content)
         self.assertIn("doc://1", sent_message.content)
         self.assertEqual(

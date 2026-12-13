@@ -483,8 +483,17 @@ class AgentRoundRunner:
             except Exception as exc:
                 raise StreamEventSinkError("stream event callback failed") from exc
 
+        request_messages = self.model_context.encode_messages(messages)
+        protocol_prompt = self.model_context.protocol_prompt()
+        if request_messages and request_messages[0].role == "system":
+            if "## Source handling protocol (system-owned)" not in request_messages[0].content:
+                request_messages[0].content = (
+                    request_messages[0].content.rstrip() + "\n\n" + protocol_prompt.strip()
+                )
+        else:
+            request_messages.insert(0, Message(role="system", content=protocol_prompt.strip()))
         stream = self.chat.chat_stream(
-            self.model_context.encode_messages(messages),
+            request_messages,
             options,
             cancellation_event=cancellation_event,
         )

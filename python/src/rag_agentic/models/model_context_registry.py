@@ -34,6 +34,13 @@ ARGUMENT_RESOLUTION_RESOLVED = "resolved"
 ARGUMENT_RESOLUTION_PARTIALLY_RESOLVED = "partially_resolved"
 ARGUMENT_RESOLUTION_UNRESOLVED = "unresolved"
 _ISSUE_HANDLE = re.compile(r"i[1-9][0-9]*")
+_RESOURCE_HANDLE_PROTOCOL_PROMPT = """
+
+## Resource handle protocol (system-owned)
+Some durable resources and high-entropy Wiki slugs are represented by request-local res://NNNN handles. Wiki issues may use iN handles.
+- Copy supplied handles exactly in links, images, and tool arguments; they refer only to the supplied resource versions.
+- For downloadable deliverables generated in the session workspace, use sandbox:<file name>; never reuse or invent a
+  resource handle. This download convention does not apply to editing installed skill files."""
 
 
 class ModelContextRegistry:
@@ -70,10 +77,19 @@ class ModelContextRegistry:
     def register_mcp_tool(self, durable_ref: str) -> str:
         return self.mcp_tools.register(durable_ref)
 
+    def protocol_prompt(self) -> str:
+        """Return source, resource, and MCP handle instructions owned by runtime."""
+        return (
+            self.sources.protocol_prompt()
+            + _RESOURCE_HANDLE_PROTOCOL_PROMPT
+            + "\nMCP routing uses request-local msN server IDs and mtN tool references. "
+            + "Copy them exactly from the directory or describe result; never invent them.\n"
+        )
+
     def encode_messages(self, messages: Sequence[Message]) -> list[Message]:
         """Encode a model-facing copy in resource-before-source order."""
         if not messages:
-            return messages if isinstance(messages, list) else []
+            return []
         encoded = self.resources.encode_messages(messages)
         for message in encoded:
             if message.role in {"system", "user"}:

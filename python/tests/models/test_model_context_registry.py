@@ -121,3 +121,15 @@ def test_registry_decodes_response_text_and_invalidates_changed_anthropic_signat
     assert response.content == 'Evidence <kb doc="Doc" chunk_id="chunk-real" />'
     assert response.reasoning_content == "Reviewed weknora://doc/doc-real"
     assert response.reasoning_signature == ""
+
+
+def test_registry_protocol_prompt_covers_citation_resource_and_mcp_handles():
+    enabled = ModelContextRegistry().protocol_prompt()
+    disabled = ModelContextRegistry(citations_enabled=False).protocol_prompt()
+
+    assert 'Cite a knowledge chunk with exactly <ref id="chunk://N"/>' in enabled
+    assert "request-local res://NNNN handles" in enabled
+    assert "request-local msN server IDs and mtN tool references" in enabled
+    assert "Source citations are disabled" in disabled
+    assert "downloadable deliverables" in disabled
+    assert "a URL explicitly requested by the user" in disabled

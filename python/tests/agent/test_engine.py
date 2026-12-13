@@ -224,7 +224,9 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("complete summary", state.final_answer)
         self.assertEqual(2, len(chat.calls))
         self.assertEqual(CompactionReason.OVERFLOW, compactor.calls[0][1])
-        self.assertEqual("x", chat.calls[1][0][0].content)
+        self.assertEqual("system", chat.calls[1][0][0].role)
+        self.assertIn("Source handling protocol", chat.calls[1][0][0].content)
+        self.assertEqual("x", chat.calls[1][0][1].content)
         self.assertEqual(2_000, chat.calls[0][1].max_completion_tokens)
         self.assertEqual(20_900, state.turn_usage.total_tokens)
 
