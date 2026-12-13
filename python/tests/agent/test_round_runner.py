@@ -4,6 +4,7 @@ from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
     IncompleteLLMStreamError,
     RoundAction,
+    StreamEventSinkError,
     TRUNCATED_ANSWER_FALLBACK,
     normalize_tool_call_id,
 )
@@ -24,6 +25,11 @@ class FakeChat:
         if isinstance(result, Exception):
             raise result
         yield from result
+
+
+class NoWaitRoundRunner(AgentRoundRunner):
+    def _wait_for_retry(self, delay_seconds, cancellation_event):
+        return cancellation_event is not None and cancellation_event.is_set()
 
 
 def answer(content="", *, finish="stop", calls=None, usage=None):
@@ -186,14 +192,100 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(1, len(guidance))
         self.assertIn('"search" has failed 3 consecutive times', guidance[0].content)
 
-    def test_incomplete_stream_does_not_commit_a_round(self):
-        chat = FakeChat([[StreamResponse(response_type=ResponseType.ANSWER, content="partial")]])
+    def test_incomplete_stream_retries_before_committing_the_round(self):
+        chat = FakeChat(
+            [
+                [StreamResponse(response_type=ResponseType.ANSWER, content="partial")],
+                [answer("recovered")],
+            ]
+        )
         state = AgentState()
-        runner = AgentRoundRunner(chat, {})
+        runner = NoWaitRoundRunner(chat, {})
+        outcome = runner.run_round([], state)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual("recovered", state.final_answer)
+        self.assertEqual(1, len(state.round_steps))
+
+    def test_incomplete_stream_exhaustion_leaves_round_uncommitted(self):
+        partial = [StreamResponse(response_type=ResponseType.ANSWER, content="partial")]
+        chat = FakeChat([partial, partial, partial])
+        state = AgentState()
         with self.assertRaises(IncompleteLLMStreamError):
-            runner.run_round([], state)
+            NoWaitRoundRunner(chat, {}).run_round([], state)
+        self.assertEqual(3, len(chat.calls))
         self.assertEqual([], state.round_steps)
-        self.assertFalse(state.is_complete)
+
+    def test_transient_error_retries_and_retracts_partial_answer(self):
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(response_type=ResponseType.ANSWER, content="partial draft"),
+                    StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content="upstream returned 503",
+                        done=True,
+                    ),
+                ],
+                [answer("final answer")],
+            ]
+        )
+        events = []
+        state = AgentState()
+        outcome = NoWaitRoundRunner(chat, {}).run_round([], state, on_event=events.append)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual("final answer", state.final_answer)
+        self.assertEqual(1, sum(event.reset_answer for event in events))
+
+        rendered = ""
+        for event in events:
+            if event.reset_answer:
+                rendered = ""
+            elif event.kind == "answer":
+                rendered += event.content
+        self.assertEqual("final answer", rendered)
+
+    def test_transient_error_without_visible_answer_does_not_reset(self):
+        chat = FakeChat(
+            [
+                [StreamResponse(response_type=ResponseType.ERROR, content="upstream 502", done=True)],
+                [answer("recovered")],
+            ]
+        )
+        events = []
+        outcome = NoWaitRoundRunner(chat, {}).run_round([], AgentState(), on_event=events.append)
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertFalse(any(event.reset_answer for event in events))
+
+    def test_cancellation_preserves_partial_answer_without_retry(self):
+        from threading import Event
+
+        cancellation = Event()
+        cancellation.set()
+        chat = FakeChat(
+            [[
+                StreamResponse(response_type=ResponseType.ANSWER, content="partial draft"),
+                StreamResponse(response_type=ResponseType.ERROR, content="upstream timeout", done=True),
+            ]]
+        )
+        events = []
+        with self.assertRaises(RuntimeError):
+            NoWaitRoundRunner(chat, {}).run_round(
+                [], AgentState(), on_event=events.append, cancellation_event=cancellation
+            )
+        self.assertEqual(1, len(chat.calls))
+        self.assertFalse(any(event.reset_answer for event in events))
+
+    def test_event_sink_failure_is_not_retried(self):
+        chat = FakeChat([[answer("visible")], [answer("must not run")]])
+
+        def broken_sink(_):
+            raise RuntimeError("connection lost in websocket")
+
+        with self.assertRaises(StreamEventSinkError):
+            NoWaitRoundRunner(chat, {}).run_round([], AgentState(), on_event=broken_sink)
+        self.assertEqual(1, len(chat.calls))
 
     def test_call_ids_are_normalized_deterministically(self):
         self.assertEqual("call_a", normalize_tool_call_id("call_a", "search", 0))

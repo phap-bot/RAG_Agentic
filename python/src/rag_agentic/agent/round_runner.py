@@ -18,12 +18,13 @@ import hashlib
 import json
 import re
 from threading import Event
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any, Protocol
 
 from rag_agentic.agent.empty_response_retry import (
     EmptyResponseRetryPolicy,
 )
+from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
 from rag_agentic.agent.response_policy import (
     ResponseVerdict,
@@ -112,6 +113,10 @@ class RoundOutcome:
 
 class IncompleteLLMStreamError(RuntimeError):
     """Raised when a provider stream ends without its terminal answer event."""
+
+
+class StreamEventSinkError(RuntimeError):
+    """Separates application event callback failures from retryable LLM errors."""
 
 
 class AgentRoundRunner:
@@ -244,6 +249,58 @@ class AgentRoundRunner:
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
     ) -> ChatResponse:
+        for retry in range(MAX_LLM_RETRIES + 1):
+            attempt_state = {"answer_emitted": False}
+            try:
+                return self._collect_response_once(
+                    messages,
+                    options,
+                    iteration=iteration,
+                    on_event=on_event,
+                    cancellation_event=cancellation_event,
+                    attempt_state=attempt_state,
+                )
+            except Exception as exc:
+                if (
+                    retry >= MAX_LLM_RETRIES
+                    or isinstance(exc, StreamEventSinkError)
+                    or cancellation_event is not None and cancellation_event.is_set()
+                    or not is_transient_llm_error(exc)
+                ):
+                    raise
+                if attempt_state["answer_emitted"] and on_event is not None:
+                    try:
+                        on_event(
+                            AgentStreamEvent(
+                                kind="answer_reset",
+                                iteration=iteration,
+                                reset_answer=True,
+                            )
+                        )
+                    except Exception as sink_error:
+                        raise StreamEventSinkError("stream event callback failed") from sink_error
+                delay = llm_retry_delay(exc, retry + 1).total_seconds()
+                if self._wait_for_retry(delay, cancellation_event):
+                    raise InterruptedError("LLM retry cancelled") from exc
+        raise AssertionError("unreachable retry loop exit")
+
+    def _wait_for_retry(self, delay_seconds: float, cancellation_event: Event | None) -> bool:
+        """Wait for retry delay; return true if caller cancellation interrupted it."""
+        if cancellation_event is not None:
+            return cancellation_event.wait(delay_seconds)
+        sleep(delay_seconds)
+        return False
+
+    def _collect_response_once(
+        self,
+        messages: list[Message],
+        options: Options | None,
+        *,
+        iteration: int,
+        on_event: Callable[[AgentStreamEvent], None] | None,
+        cancellation_event: Event | None,
+        attempt_state: dict[str, bool],
+    ) -> ChatResponse:
         answer: list[str] = []
         reasoning: list[str] = []
         calls: list[LLMToolCall] = []
@@ -258,8 +315,12 @@ class AgentRoundRunner:
                  reset: bool = False) -> None:
             if on_event is None:
                 return
-            on_event(
-                AgentStreamEvent(
+            if kind == "answer" and content:
+                attempt_state["answer_emitted"] = True
+            elif kind == "answer_reset":
+                attempt_state["answer_emitted"] = False
+            try:
+                on_event(AgentStreamEvent(
                     kind=kind,
                     content=content,
                     done=done,
@@ -267,8 +328,9 @@ class AgentRoundRunner:
                     event_id=event.id if event is not None else "",
                     data=event.data or {} if event is not None else {},
                     reset_answer=reset,
-                )
-            )
+                ))
+            except Exception as exc:
+                raise StreamEventSinkError("stream event callback failed") from exc
 
         stream = self.chat.chat_stream(
             messages,
@@ -324,9 +386,15 @@ class AgentRoundRunner:
                     reasoning_metadata = metadata
 
         if not terminal:
-            raise IncompleteLLMStreamError("LLM stream ended without a terminal answer event")
+            raise IncompleteLLMStreamError(
+                "stream ended early: the model's response ended before it finished "
+                "(connection interrupted)"
+            )
         if finish_reason == FinishReasonIncomplete:
-            raise IncompleteLLMStreamError("LLM response was marked incomplete by the provider")
+            raise IncompleteLLMStreamError(
+                "incomplete response: the model's response ended before it finished "
+                "(connection interrupted)"
+            )
 
         return ChatResponse(
             content="".join(answer),
