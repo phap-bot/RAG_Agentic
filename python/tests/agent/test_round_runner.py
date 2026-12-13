@@ -22,6 +22,8 @@ from rag_agentic.agent.protocol_artifact import (
 from rag_agentic.agent.token import Estimator
 from rag_agentic.models.agent import AgentState, ToolResult
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
+from rag_agentic.models.model_context import ChunkReference
+from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -100,6 +102,66 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("summary\n\ncurrent question", chat.calls[0][0][0].content)
         self.assertEqual(2, len(messages))
         self.assertEqual(2, len(outcome.messages))
+
+    def test_model_context_encodes_request_and_decodes_split_answer_handles_before_events(self):
+        resource = "resource://AbCdEfGhIjKlMnOpQrStUv"
+        context = ModelContextRegistry()
+        context.resources.encode_text(resource)
+        context.register_document("doc-real")
+        context.register_chunk(ChunkReference(chunk_id="chunk-real", document_title="Doc"))
+        messages = [Message(role="user", content=f"Open {resource} weknora://doc/doc-real")]
+        chat = FakeChat(
+            [[
+                StreamResponse(response_type=ResponseType.ANSWER, content="Image res:/"),
+                StreamResponse(
+                    response_type=ResponseType.ANSWER,
+                    content='/0001 <ref id="chunk:/',
+                ),
+                answer('/1"/>'),
+            ]]
+        )
+        events = []
+        runner = AgentRoundRunner(chat, {}, model_context=context)
+
+        outcome = runner.run_round(messages, AgentState(), on_event=events.append)
+
+        sent_message = chat.calls[0][0][0]
+        self.assertIn("res://0001", sent_message.content)
+        self.assertIn("doc://1", sent_message.content)
+        self.assertEqual(
+            'Image resource://AbCdEfGhIjKlMnOpQrStUv <kb doc="Doc" chunk_id="chunk-real" />',
+            outcome.response.content,
+        )
+        streamed = "".join(event.content for event in events if event.kind == "answer")
+        self.assertEqual(outcome.response.content, streamed)
+        self.assertNotIn("res://", streamed)
+        self.assertNotIn("chunk://", streamed)
+        self.assertNotIn("<ref", streamed)
+
+    def test_unresolved_handles_block_tool_execution_except_web_fetch_validation(self):
+        calls_seen = []
+        blocked_chat = FakeChat(
+            [[answer("", finish="tool_calls", calls=[llm_call(name="read_document", args='{"id":"doc://99"}')])]]
+        )
+        blocked_runner = AgentRoundRunner(
+            blocked_chat,
+            {"read_document": lambda args: calls_seen.append(args) or ToolResult(success=True)},
+        )
+        blocked = blocked_runner.run_round([], AgentState())
+        failed = blocked.state.round_steps[-1].tool_calls[0].result
+        self.assertEqual([], calls_seen)
+        self.assertIn("unresolved model handles: doc://99", failed.error)
+
+        fetch_chat = FakeChat(
+            [[answer("", finish="tool_calls", calls=[llm_call(name="web_fetch", args='{"url":"url://999"}')])]]
+        )
+        fetch_runner = AgentRoundRunner(
+            fetch_chat,
+            {"web_fetch": lambda args: calls_seen.append(args) or ToolResult(success=True, output="checked")},
+        )
+        fetched = fetch_runner.run_round([], AgentState())
+        self.assertEqual([{"url": "url://999"}], calls_seen)
+        self.assertTrue(fetched.state.round_steps[-1].tool_calls[0].result.success)
 
     def test_natural_answer_stream_strips_inline_think_and_updates_state(self):
         usage = TokenUsage(prompt_tokens=80, completion_tokens=12, total_tokens=92)

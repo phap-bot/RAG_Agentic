@@ -247,6 +247,11 @@ class LLMToolCall:
     type: str = ""
     function: FunctionCall = field(default_factory=FunctionCall)
     provider_metadata: ProviderMetadata = field(default_factory=dict)
+    # Request-local decode audit state. Providers and persisted chat messages
+    # must never receive these fields.
+    model_arguments: str = ""
+    argument_resolution: str = ""
+    unresolved_handles: list[str] = field(default_factory=list)
 
 
 @dataclass

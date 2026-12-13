@@ -51,6 +51,7 @@ from rag_agentic.models.api import (
     TokenUsage,
     ToolCall as AssistantToolCall,
 )
+from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
 
 
@@ -68,6 +69,7 @@ PROTOCOL_ARTIFACT_RETRY_NOTICE = (
     'serialization metadata."}</runtime_event>'
 )
 _INVALID_TOOL_ID_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
+_URL_HANDLE = re.compile(r"url://[1-9][0-9]*")
 
 
 def normalize_tool_call_id(call_id: str, tool_name: str, index: int) -> str:
@@ -154,6 +156,7 @@ class AgentRoundRunner:
         max_empty_response_retries: int = 2,
         max_consecutive_failed_tool_calls: int = 3,
         context_controller: ContextWindowController | None = None,
+        model_context: ModelContextRegistry | None = None,
     ) -> None:
         self.chat = chat
         self.tool_handlers = dict(tool_handlers)
@@ -164,6 +167,7 @@ class AgentRoundRunner:
         self.empty_retry = EmptyResponseRetryPolicy(max_retries=max_empty_response_retries)
         self.tool_failure_guard = FailedToolCallGuard(limit=max_consecutive_failed_tool_calls)
         self.context_controller = context_controller
+        self.model_context = model_context or ModelContextRegistry()
 
     def run_round(
         self,
@@ -480,10 +484,12 @@ class AgentRoundRunner:
                 raise StreamEventSinkError("stream event callback failed") from exc
 
         stream = self.chat.chat_stream(
-            messages,
+            self.model_context.encode_messages(messages),
             options,
             cancellation_event=cancellation_event,
         )
+        answer_decoder = self.model_context.stream_decoder()
+        thinking_decoder = self.model_context.stream_decoder()
         for event in stream:
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
@@ -491,11 +497,19 @@ class AgentRoundRunner:
                 raise RuntimeError(detail)
 
             if response_type == ResponseType.THINKING.value:
-                reasoning.append(event.content)
-                emit("thinking", event.content, done=event.done, event=event)
+                content = thinking_decoder.feed(event.content)
+                if event.done:
+                    content += thinking_decoder.flush()
+                if content:
+                    reasoning.append(content)
+                emit("thinking", content, done=event.done, event=event)
             elif response_type == ResponseType.ANSWER.value:
-                answer.append(event.content)
-                think_text, answer_text = splitter.feed(event.content)
+                content = answer_decoder.feed(event.content)
+                if event.done:
+                    content += answer_decoder.flush()
+                if content:
+                    answer.append(content)
+                think_text, answer_text = splitter.feed(content)
                 if think_text:
                     reasoning.append(think_text)
                     emit("thinking", think_text, event=event)
@@ -546,7 +560,21 @@ class AgentRoundRunner:
                 "(connection interrupted)"
             )
 
-        return ChatResponse(
+        thinking_tail = thinking_decoder.flush()
+        if thinking_tail:
+            reasoning.append(thinking_tail)
+            emit("thinking", thinking_tail)
+        answer_tail = answer_decoder.flush()
+        if answer_tail:
+            answer.append(answer_tail)
+            think_text, answer_text = splitter.feed(answer_tail)
+            if think_text:
+                reasoning.append(think_text)
+                emit("thinking", think_text)
+            if answer_text:
+                emit("answer", protocol_guard.feed(answer_text))
+
+        response = ChatResponse(
             content="".join(answer),
             reasoning_content="".join(reasoning),
             reasoning_signature=reasoning_signature,
@@ -555,6 +583,8 @@ class AgentRoundRunner:
             finish_reason=finish_reason,
             usage=usage if usage is not None else ChatResponse().usage,
         )
+        self.model_context.decode_tool_calls(response.tool_calls)
+        return response
 
     def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> None:
         for index, call in enumerate(response.tool_calls):
@@ -569,6 +599,15 @@ class AgentRoundRunner:
             elif parse_error:
                 args = {"_raw": call.function.arguments}
                 result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
+            elif call.unresolved_handles and not _web_fetch_validates_references(call):
+                args = arguments
+                result = ToolResult(
+                    success=False,
+                    error=(
+                        "Tool arguments contain unresolved model handles: "
+                        + ", ".join(call.unresolved_handles)
+                    ),
+                )
             elif name not in self.tool_handlers:
                 args = arguments
                 result = ToolResult(success=False, error=f"Unknown tool: {name}")
@@ -676,6 +715,12 @@ def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:
     if not isinstance(decoded, dict):
         return {}, "tool arguments must be a JSON object"
     return decoded, ""
+
+
+def _web_fetch_validates_references(call: LLMToolCall) -> bool:
+    return call.function.name == "web_fetch" and all(
+        _URL_HANDLE.fullmatch(handle) is not None for handle in call.unresolved_handles
+    )
 
 
 def _compact_json(value: Mapping[str, Any] | None) -> str:
