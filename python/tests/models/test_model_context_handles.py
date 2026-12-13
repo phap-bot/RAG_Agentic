@@ -7,6 +7,7 @@ from rag_agentic.models.model_context import (
     ChunkReference,
     HandleTable,
     SourceRegistry,
+    SourceTextStreamDecoder,
     canonical_source_handle,
 )
 
@@ -260,6 +261,43 @@ class ModelContextHandleTests(unittest.TestCase):
         encoded_json = '{"citation":"<ref id=\\"' + handle + '\\"/>"}'
         decoded = json.loads(registry.expand_text(encoded_json))
         self.assertEqual('<kb doc="Guide" chunk_id="chunk-a" />', decoded["citation"])
+
+    def test_source_text_stream_decoder_holds_handles_across_every_chunk_boundary(self):
+        registry = SourceRegistry(citations_enabled=False)
+        registry.register_knowledge_base("kb-a")
+        registry.register_document("doc-a")
+        registry.register_web("https://example.com/page")
+        registry.register_context_chunk(ChunkReference(chunk_id="chunk-a", knowledge_id="doc-a"))
+        text = "undo: kb://1 then url://1; doc://1 and chunk://1, unknown kb://9"
+        expected = (
+            "undo: weknora://kb/kb-a then https://example.com/page; weknora://doc/doc-a "
+            "and weknora://doc/doc-a, unknown "
+        )
+        for split in range(len(text) + 1):
+            decoder = SourceTextStreamDecoder(registry)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual(expected, actual, f"split at {split}")
+
+    def test_source_text_stream_decoder_expands_and_filters_split_citation_tags(self):
+        registry = SourceRegistry()
+        chunk = registry.register_chunk(
+            ChunkReference(chunk_id="chunk-a", document_title="Doc")
+        )
+        web = registry.register_web("https://example.com", "Example")
+        text = f'before <ref id="{chunk}"/> and <ref id="{web}"/> <ref id="chunk://99"/> <kb forged="yes"/>'
+        expected = (
+            'before <kb doc="Doc" chunk_id="chunk-a" /> and '
+            '<web url="https://example.com" title="Example" />  '
+        )
+        for split in range(len(text) + 1):
+            decoder = SourceTextStreamDecoder(registry)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual(expected, actual, f"split at {split}")
+
+    def test_source_text_stream_flush_preserves_partial_ordinary_scheme_prefix(self):
+        registry = SourceRegistry(citations_enabled=False)
+        decoder = SourceTextStreamDecoder(registry)
+        self.assertEqual("see kb:/", decoder.feed("see kb:/") + decoder.flush())
 
 
 if __name__ == "__main__":

@@ -519,3 +519,132 @@ def _keep_literal_ref(tag: str) -> bool:
         return True
     source_id = match.group(1)
     return bool(source_id and not canonical_source_handle(source_id))
+
+
+class _StreamHold:
+    def __init__(self, hold_length: Callable[[str], int], transform: Callable[[str], str]) -> None:
+        self._hold_length = hold_length
+        self._transform = transform
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        combined = self._pending + chunk
+        self._pending = ""
+        hold = self._hold_length(combined)
+        if 0 < hold <= len(combined):
+            self._pending = combined[-hold:]
+            combined = combined[:-hold]
+        return self._transform(combined)
+
+    def flush(self, transform: Callable[[str], str] | None = None) -> str:
+        pending, self._pending = self._pending, ""
+        return (transform or self._transform)(pending)
+
+
+class CitationStreamExpander:
+    """Keep split citation tags private and expand each completed tag once."""
+
+    def __init__(self, registry: SourceRegistry) -> None:
+        self._registry = registry
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        data = self._pending + chunk
+        self._pending = ""
+        output: list[str] = []
+        while data:
+            index = data.find("<")
+            if index < 0:
+                output.append(data)
+                break
+            output.append(data[:index])
+            data = data[index:]
+            lower = data.lower()
+            if _is_source_tag_pending(lower) and ">" not in data:
+                self._pending = data
+                break
+            if _is_named_tag_start(lower, "ref"):
+                end = data.find(">")
+                if end < 0:
+                    self._pending = data
+                    break
+                tag, data = data[: end + 1], data[end + 1 :]
+                output.append(self._registry._rewrite_ref_tag(tag))
+                continue
+            if _is_named_tag_start(lower, "kb") or _is_named_tag_start(lower, "web"):
+                end = data.find(">")
+                if end < 0:
+                    self._pending = data
+                    break
+                data = data[end + 1 :]
+                continue
+            output.append("<")
+            data = data[1:]
+        return "".join(output)
+
+    def flush(self) -> str:
+        pending, self._pending = self._pending, ""
+        if _is_source_tag_pending(pending.lower()) and not _keep_literal_ref(pending):
+            return ""
+        return self._registry._rewrite_ref_tag(pending)
+
+
+class SourceTextStreamDecoder:
+    """Compose citation and source-handle stream stages in Go-compatible order."""
+
+    def __init__(self, registry: SourceRegistry) -> None:
+        self._citations = CitationStreamExpander(registry)
+        self._handles = _StreamHold(
+            _source_handle_hold_length,
+            registry.expand_handle_text,
+        )
+
+    def feed(self, chunk: str) -> str:
+        return self._handles.feed(self._citations.feed(chunk))
+
+    def flush(self) -> str:
+        tail = self._citations.flush()
+        return self._handles.feed(tail) + self._handles.flush()
+
+
+def _is_named_tag_start(value: str, name: str) -> bool:
+    prefix = "<" + name
+    if not value.startswith(prefix):
+        return False
+    return len(value) == len(prefix) or value[len(prefix)] in " \t\r\n>"
+
+
+def _is_source_tag_pending(value: str) -> bool:
+    for name in ("ref", "kb", "web"):
+        prefix = "<" + name
+        if (len(value) <= len(prefix) and prefix.startswith(value)) or _is_named_tag_start(value, name):
+            return True
+    return False
+
+
+def _source_handle_hold_length(combined: str) -> int:
+    lower = combined.lower()
+    hold = 0
+    for prefix in _SOURCE_PREFIXES:
+        index = lower.rfind(prefix)
+        if index >= 0 and _at_token_boundary(lower, index):
+            suffix = lower[index + len(prefix) :]
+            if not suffix or all(char in "0123456789" for char in suffix):
+                hold = max(hold, len(lower) - index)
+        for size in range(1, len(prefix)):
+            start = len(lower) - size
+            if start >= 0 and lower.endswith(prefix[:size]) and _at_token_boundary(lower, start):
+                hold = max(hold, size)
+    return hold
+
+
+def _at_token_boundary(text: str, index: int) -> bool:
+    if index == 0:
+        return True
+    previous = text[index - 1]
+    return not (
+        "a" <= previous <= "z"
+        or "A" <= previous <= "Z"
+        or "0" <= previous <= "9"
+        or previous == "_"
+    )
