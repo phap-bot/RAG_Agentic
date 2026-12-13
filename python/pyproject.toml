@@ -17,6 +17,7 @@ dependencies = [
     "tiktoken>=0.8,<1",
     "SQLAlchemy>=2.0,<3",
     "psycopg[binary]>=3.2,<4",
+    "tldextract>=5.3,<6",
 ]
 
 [project.optional-dependencies]
