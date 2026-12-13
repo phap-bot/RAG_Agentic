@@ -159,7 +159,7 @@ class AgentRoundRunner:
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
-        response = self._collect_response(
+        response = self.collect_response(
             conversation,
             options,
             iteration=state.current_round,
@@ -241,7 +241,7 @@ class AgentRoundRunner:
             RoundAction.CONTINUE, state, conversation, response, step, verdict
         )
 
-    def _collect_response(
+    def collect_response(
         self,
         messages: list[Message],
         options: Options | None,

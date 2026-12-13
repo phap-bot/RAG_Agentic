@@ -106,7 +106,7 @@ class AgentLoop:
             thinking=False,
         )
         try:
-            response = self.runner._collect_response(
+            response = self.runner.collect_response(
                 messages,
                 final_options,
                 iteration=state.current_round,
