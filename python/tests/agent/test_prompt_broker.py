@@ -1,8 +1,9 @@
 import threading
+import tempfile
 import unittest
+from pathlib import Path
 
 from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.agent.prompt_broker import (
@@ -38,10 +39,10 @@ from rag_agentic.agent.prompt_broker import PromptRunHooks
 
 class PromptBrokerTests(unittest.TestCase):
     def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
         self.engine = create_engine(
-            "sqlite://",
+            f"sqlite:///{Path(self.temp_dir.name) / 'prompts.db'}",
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
         )
         with self.engine.begin() as connection:
             metadata.create_all(connection)
@@ -56,6 +57,7 @@ class PromptBrokerTests(unittest.TestCase):
 
     def tearDown(self):
         self.engine.dispose()
+        self.temp_dir.cleanup()
 
     @staticmethod
     def validate_approval(request, response):
