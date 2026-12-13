@@ -5,6 +5,7 @@ import unittest
 from rag_agentic.models.model_context import (
     BidirectionalHandleTable,
     ChunkReference,
+    HandleStreamDecoder,
     HandleTable,
     SourceRegistry,
     SourceTextStreamDecoder,
@@ -298,6 +299,25 @@ class ModelContextHandleTests(unittest.TestCase):
         registry = SourceRegistry(citations_enabled=False)
         decoder = SourceTextStreamDecoder(registry)
         self.assertEqual("see kb:/", decoder.feed("see kb:/") + decoder.flush())
+
+    def test_handle_stream_decoder_restores_split_handles_at_every_boundary(self):
+        table = HandleTable("ms", width=0, start=1)
+        handle = table.register("my-server-id")
+        text = f"route {handle} now"
+
+        for split in range(len(text) + 1):
+            decoder = HandleStreamDecoder(table)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual("route my-server-id now", actual, f"split at {split}")
+
+    def test_handle_stream_decoder_preserves_unknown_and_non_numeric_handles(self):
+        table = HandleTable("i", width=0, start=1)
+        table.register("issue-id")
+        decoder = HandleStreamDecoder(table)
+
+        actual = decoder.feed("known i1 unknown i99 invalid iabc") + decoder.flush()
+
+        self.assertEqual("known issue-id unknown i99 invalid iabc", actual)
 
 
 if __name__ == "__main__":

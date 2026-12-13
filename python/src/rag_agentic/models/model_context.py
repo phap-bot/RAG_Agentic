@@ -541,6 +541,30 @@ class _StreamHold:
         return (transform or self._transform)(pending)
 
 
+class HandleStreamDecoder:
+    """Decode registered public handles without leaking split tokens between chunks."""
+
+    def __init__(self, table: HandleTable) -> None:
+        self._table = table
+        self._stream = _StreamHold(self._hold_length, table.decode_known_text)
+
+    def feed(self, chunk: str) -> str:
+        return self._stream.feed(chunk)
+
+    def flush(self) -> str:
+        return self._stream.flush()
+
+    def _hold_length(self, combined: str) -> int:
+        start = len(combined)
+        while start > 0 and _is_handle_token_char(combined[start - 1]):
+            start -= 1
+        tail = combined[start:]
+        prefix = self._table._table.prefix
+        if _could_be_numeric_handle(tail, prefix):
+            return len(tail)
+        return 0
+
+
 class CitationStreamExpander:
     """Keep split citation tags private and expand each completed tag once."""
 
@@ -648,3 +672,22 @@ def _at_token_boundary(text: str, index: int) -> bool:
         or "0" <= previous <= "9"
         or previous == "_"
     )
+
+
+def _is_handle_token_char(char: str) -> bool:
+    return (
+        "a" <= char <= "z"
+        or "A" <= char <= "Z"
+        or "0" <= char <= "9"
+        or char in "-_"
+    )
+
+
+def _could_be_numeric_handle(value: str, prefix: str) -> bool:
+    if not value or not prefix:
+        return False
+    if prefix.startswith(value):
+        return True
+    if not value.startswith(prefix) or len(value) == len(prefix):
+        return False
+    return all("0" <= char <= "9" for char in value[len(prefix) :])
