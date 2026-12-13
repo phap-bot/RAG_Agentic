@@ -492,6 +492,29 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("partial draft", state.round_steps[0].thought)
         self.assertEqual(1, len(chat.calls))
 
+    def test_cancellation_exception_preserves_partial_step(self):
+        from threading import Event
+
+        cancellation = Event()
+
+        class CancellingChat(FakeChat):
+            def chat_stream(self, messages, options=None, *, cancellation_event=None):
+                self.calls.append((list(messages), options, cancellation_event))
+                yield StreamResponse(response_type=ResponseType.ANSWER, content="partial draft")
+                cancellation.set()
+                raise RuntimeError("provider stream interrupted")
+
+        chat = CancellingChat([])
+        state = AgentState()
+        outcome = AgentRoundRunner(chat, {}).run_round(
+            [], state, cancellation_event=cancellation
+        )
+
+        self.assertEqual(RoundAction.CANCELLED, outcome.action)
+        self.assertFalse(state.is_complete)
+        self.assertEqual("partial draft", state.round_steps[0].thought)
+        self.assertEqual(1, len(chat.calls))
+
     def test_event_sink_failure_is_not_retried(self):
         chat = FakeChat([[answer("visible")], [answer("must not run")]])
 

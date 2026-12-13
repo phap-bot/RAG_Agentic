@@ -543,7 +543,16 @@ class AgentRoundRunner:
         )
         answer_decoder = self.model_context.stream_decoder()
         thinking_decoder = self.model_context.stream_decoder()
-        for event in stream:
+        stream_iterator = iter(stream)
+        while True:
+            try:
+                event = next(stream_iterator)
+            except StopIteration:
+                break
+            except Exception:
+                if cancellation_event is None or not cancellation_event.is_set():
+                    raise
+                break
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
                 if cancellation_event is not None and cancellation_event.is_set():
