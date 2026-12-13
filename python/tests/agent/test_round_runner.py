@@ -20,7 +20,7 @@ from rag_agentic.agent.protocol_artifact import (
     sanitize_assistant_history,
 )
 from rag_agentic.agent.token import Estimator
-from rag_agentic.models.agent import AgentState, ToolResult
+from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.model_context import ChunkReference
 from rag_agentic.models.model_context_registry import ModelContextRegistry
@@ -216,6 +216,51 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("tool", tool_result.role)
         self.assertEqual("Found two sources", tool_result.content)
         self.assertEqual(recorded.id, tool_result.tool_call_id)
+
+    def test_tool_images_are_attached_after_all_replies_for_vision_models(self):
+        image = "data:image/png;base64,secret-image-data"
+        chat = FakeChat([[answer("Inspecting", calls=[llm_call(name="read_image"), llm_call(name="search")])]])
+        outcome = AgentRoundRunner(
+            chat,
+            {
+                "read_image": lambda _: ToolResult(success=True, output="image result", images=[image]),
+                "search": lambda _: ToolResult(success=True, output="text result"),
+            },
+            chat_model_supports_vision=True,
+        ).run_round([], AgentState())
+
+        self.assertEqual(["assistant", "tool", "tool", "user"], [message.role for message in outcome.messages])
+        self.assertEqual("image result", outcome.messages[1].content)
+        self.assertEqual("text result", outcome.messages[2].content)
+        self.assertEqual([image], outcome.messages[3].images)
+        self.assertIn("untrusted tool evidence", outcome.messages[3].content)
+
+    def test_tool_images_are_described_or_explicitly_marked_unviewable(self):
+        image = "data:image/png;base64,secret-image-data"
+        step = AgentStep(
+            tool_calls=[
+                AgentToolCall(
+                    id="read-1",
+                    name="read_file",
+                    result=ToolResult(success=True, output="original output", images=[image]),
+                )
+            ]
+        )
+        runner = AgentRoundRunner(FakeChat([]), {})
+        messages = [Message(role="tool", content="original output", tool_call_id="read-1")]
+
+        runner._append_tool_images(messages, step)
+
+        self.assertIn("cannot view them", messages[0].content)
+        self.assertNotIn(image, messages[0].content)
+
+        step.tool_calls[0].result.image_descriptions = ["A chart of monthly sales"]
+        messages = [Message(role="tool", content="original output", tool_call_id="read-1")]
+        runner._append_tool_images(messages, step)
+
+        self.assertEqual("original output", step.tool_calls[0].result.output)
+        self.assertIn("[image 1] A chart of monthly sales", messages[0].content)
+        self.assertIn("fallible observations", messages[0].content)
 
     def test_truncated_tool_arguments_are_recorded_as_failure_and_never_executed(self):
         call = llm_call(args='{"query":"partial')
