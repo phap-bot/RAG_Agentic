@@ -1,0 +1,206 @@
+import unittest
+
+from rag_agentic.agent.round_runner import (
+    AgentRoundRunner,
+    IncompleteLLMStreamError,
+    RoundAction,
+    TRUNCATED_ANSWER_FALLBACK,
+    normalize_tool_call_id,
+)
+from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE, STALLED_ANSWER_FALLBACK
+from rag_agentic.models.agent import AgentState, ToolResult
+from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
+from rag_agentic.models.stream import ResponseType, StreamResponse
+
+
+class FakeChat:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def chat_stream(self, messages, options=None, *, cancellation_event=None):
+        self.calls.append((list(messages), options, cancellation_event))
+        result = self.responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        yield from result
+
+
+def answer(content="", *, finish="stop", calls=None, usage=None):
+    return StreamResponse(
+        response_type=ResponseType.ANSWER,
+        content=content,
+        tool_calls=calls,
+        usage=usage,
+        done=True,
+        finish_reason=finish,
+    )
+
+
+def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
+    return LLMToolCall(
+        id=call_id,
+        type="function",
+        function=FunctionCall(name=name, arguments=args),
+        provider_metadata={"provider": {"opaque": True}},
+    )
+
+
+class RoundRunnerTests(unittest.TestCase):
+    def test_natural_answer_stream_strips_inline_think_and_updates_state(self):
+        usage = TokenUsage(prompt_tokens=80, completion_tokens=12, total_tokens=92)
+        chat = FakeChat([[answer("<think>private plan</think>42", usage=usage)]])
+        runner = AgentRoundRunner(chat, {})
+        events = []
+        state = AgentState()
+
+        outcome = runner.run_round([], state, on_event=events.append)
+
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual("42", state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertEqual(1, len(state.round_steps))
+        self.assertEqual((80, 12, 92), (
+            state.turn_usage.prompt_tokens,
+            state.turn_usage.completion_tokens,
+            state.turn_usage.total_tokens,
+        ))
+        self.assertTrue(any(event.kind == "thinking" and event.content == "private plan" for event in events))
+        self.assertTrue(any(event.kind == "answer" and event.content == "42" for event in events))
+        self.assertTrue(events[-1].done)
+
+    def test_tool_round_executes_json_call_and_appends_provider_compatible_messages(self):
+        call = llm_call()
+        chat = FakeChat([[answer("Searching", calls=[call])]])
+        invoked = []
+
+        def search(args):
+            invoked.append(dict(args))
+            return ToolResult(success=True, output="Found two sources")
+
+        state = AgentState()
+        outcome = AgentRoundRunner(chat, {"search": search}).run_round([], state)
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        self.assertEqual(1, state.current_round)
+        self.assertEqual([{"query": "rag"}], invoked)
+        self.assertEqual(1, len(state.round_steps))
+        recorded = state.round_steps[0].tool_calls[0]
+        self.assertEqual("call_a", recorded.id)
+        self.assertEqual({"query": "rag"}, recorded.args)
+        self.assertTrue(recorded.result.success)
+        assistant, tool_result = outcome.messages
+        self.assertEqual("assistant", assistant.role)
+        self.assertEqual("Searching", assistant.content)
+        self.assertEqual('{"query":"rag"}', assistant.tool_calls[0].function.arguments)
+        self.assertEqual(call.provider_metadata, assistant.tool_calls[0].provider_metadata)
+        self.assertEqual("tool", tool_result.role)
+        self.assertEqual("Found two sources", tool_result.content)
+        self.assertEqual(recorded.id, tool_result.tool_call_id)
+
+    def test_truncated_tool_arguments_are_recorded_as_failure_and_never_executed(self):
+        call = llm_call(args='{"query":"partial')
+        invoked = []
+        chat = FakeChat([[answer("", finish="length", calls=[call])]])
+        state = AgentState()
+        outcome = AgentRoundRunner(
+            chat, {"search": lambda args: invoked.append(args) or ToolResult(success=True)}
+        ).run_round([], state)
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        self.assertEqual([], invoked)
+        recorded = state.round_steps[0].tool_calls[0]
+        self.assertEqual({"_raw": '{"query":"partial'}, recorded.args)
+        self.assertFalse(recorded.result.success)
+        self.assertIn("output was cut off", recorded.result.error)
+        self.assertEqual("tool", outcome.messages[-1].role)
+        self.assertIn("Re-issue the call", outcome.messages[-1].content)
+
+    def test_third_consecutive_truncated_tool_round_finishes_with_fallback(self):
+        cutoff = [answer(finish="length", calls=[llm_call()]) for _ in range(3)]
+        chat = FakeChat([cutoff, cutoff, cutoff])
+        runner = AgentRoundRunner(chat, {"search": lambda _: self.fail("truncated tool call executed")})
+        state = AgentState()
+        first = runner.run_round([], state)
+        second = runner.run_round(first.messages, state)
+        third = runner.run_round(second.messages, state)
+        self.assertEqual(RoundAction.FINISH, third.action)
+        self.assertEqual("consecutive_length", third.guard_reason)
+        self.assertTrue(third.verdict.truncated)
+        self.assertEqual(TRUNCATED_ANSWER_FALLBACK, state.final_answer)
+        self.assertEqual(3, len(state.round_steps))
+        self.assertFalse(state.round_steps[-1].tool_calls[0].result.success)
+
+    def test_empty_natural_stops_retry_with_notice_then_fallback(self):
+        chat = FakeChat([[answer()], [answer()], [answer()]])
+        runner = AgentRoundRunner(chat, {})
+        state = AgentState()
+
+        first = runner.run_round([], state)
+        second = runner.run_round([], state)
+        third = runner.run_round([], state)
+
+        self.assertEqual(RoundAction.RETRY_EMPTY, first.action)
+        self.assertEqual(EMPTY_RESPONSE_RETRY_NOTICE, first.runtime_notice)
+        self.assertEqual(RoundAction.RETRY_EMPTY, second.action)
+        self.assertEqual(EMPTY_RESPONSE_RETRY_NOTICE, second.runtime_notice)
+        self.assertEqual(RoundAction.FINISH, third.action)
+        self.assertEqual(STALLED_ANSWER_FALLBACK, state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertEqual([], state.round_steps)
+
+    def test_invalid_arguments_unknown_tool_and_handler_error_become_tool_observations(self):
+        chat = FakeChat(
+            [
+                [answer(calls=[llm_call(name="search", args="[]")])],
+                [answer(calls=[llm_call(name="missing")])],
+                [answer(calls=[llm_call(name="fails")])],
+            ]
+        )
+        runner = AgentRoundRunner(
+            chat,
+            {"fails": lambda _: (_ for _ in ()).throw(RuntimeError("backend unavailable"))},
+        )
+        state = AgentState()
+        messages = []
+        for _ in range(3):
+            outcome = runner.run_round(messages, state)
+            messages = outcome.messages
+        self.assertIn("JSON object", state.round_steps[0].tool_calls[0].result.error)
+        self.assertEqual("Unknown tool: missing", state.round_steps[1].tool_calls[0].result.error)
+        self.assertEqual("backend unavailable", state.round_steps[2].tool_calls[0].result.error)
+
+    def test_repeated_failed_tool_call_adds_one_strategy_change_instruction(self):
+        call = llm_call(args='{"query":"same"}')
+        chat = FakeChat([[answer(calls=[call])] for _ in range(3)])
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _: ToolResult(success=False, error="temporary failure")},
+        )
+        state = AgentState()
+        messages = []
+        for _ in range(3):
+            outcome = runner.run_round(messages, state)
+            messages = outcome.messages
+        guidance = [message for message in messages if "consecutive times with identical arguments" in message.content]
+        self.assertEqual(1, len(guidance))
+        self.assertIn('"search" has failed 3 consecutive times', guidance[0].content)
+
+    def test_incomplete_stream_does_not_commit_a_round(self):
+        chat = FakeChat([[StreamResponse(response_type=ResponseType.ANSWER, content="partial")]])
+        state = AgentState()
+        runner = AgentRoundRunner(chat, {})
+        with self.assertRaises(IncompleteLLMStreamError):
+            runner.run_round([], state)
+        self.assertEqual([], state.round_steps)
+        self.assertFalse(state.is_complete)
+
+    def test_call_ids_are_normalized_deterministically(self):
+        self.assertEqual("call_a", normalize_tool_call_id("call_a", "search", 0))
+        self.assertEqual(normalize_tool_call_id("", "search", 0), normalize_tool_call_id("", "search", 0))
+        self.assertNotEqual(normalize_tool_call_id("bad/id", "search", 0), "bad/id")
+        self.assertLessEqual(len(normalize_tool_call_id("x" * 200, "search", 0)), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

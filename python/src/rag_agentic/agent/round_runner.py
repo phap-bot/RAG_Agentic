@@ -1,0 +1,483 @@
+"""Execute one streamed Think/Act/Observe round of the agent loop.
+
+This is the Python round kernel corresponding to ``runReActIteration`` in
+``internal/agent/engine.go``. It owns response assembly, response policy,
+truncation safety, tool dispatch, transcript updates, and usage aggregation.
+Application services provide the configured chat client, tool handlers, and
+stream event sink; turn-level concerns such as persistence and collaboration
+remain outside this unit.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import hashlib
+import json
+import re
+from threading import Event
+from time import perf_counter
+from typing import Any, Protocol
+
+from rag_agentic.agent.empty_response_retry import (
+    EmptyResponseRetryPolicy,
+)
+from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
+from rag_agentic.agent.response_policy import (
+    ResponseVerdict,
+    analyze_response,
+    is_length_finish_reason,
+)
+from rag_agentic.agent.think_stream import ThinkStreamSplitter
+from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, ToolResult
+from rag_agentic.models.api import (
+    ChatResponse,
+    FunctionCall,
+    LLMToolCall,
+    Message,
+    Options,
+    ToolCall as AssistantToolCall,
+)
+from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
+
+
+MAX_TOOL_CALL_ID_LENGTH = 64
+TRUNCATED_ARGUMENTS_ERROR = (
+    "Tool call was not executed: the model output was cut off before the arguments "
+    "finished, so they are incomplete rather than wrong. Re-issue the call with a "
+    "complete JSON object. If the payload is large, split it across several smaller calls."
+)
+_INVALID_TOOL_ID_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def normalize_tool_call_id(call_id: str, tool_name: str, index: int) -> str:
+    """Normalize a provider call ID while preserving uniqueness across repairs."""
+    original = call_id.strip()
+    if not original:
+        original = "call_" + hashlib.sha256(f"{tool_name}_{index}".encode()).digest()[:6].hex()
+    normalized = _INVALID_TOOL_ID_CHARS.sub("_", original)
+    if normalized != original or len(normalized) > MAX_TOOL_CALL_ID_LENGTH:
+        suffix = "_" + hashlib.sha256(original.encode()).digest()[:4].hex()
+        normalized = normalized[: MAX_TOOL_CALL_ID_LENGTH - len(suffix)] + suffix
+    return normalized
+
+
+class ChatStreamClient(Protocol):
+    def chat_stream(
+        self,
+        messages: list[Message],
+        options: Options | None = None,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> Iterable[StreamResponse]: ...
+
+
+class ToolHandler(Protocol):
+    def __call__(self, arguments: Mapping[str, Any]) -> ToolResult: ...
+
+
+class RoundAction(str, Enum):
+    CONTINUE = "continue"
+    RETRY_EMPTY = "retry_empty"
+    FINISH = "finish"
+
+
+@dataclass(frozen=True)
+class AgentStreamEvent:
+    """Provider-neutral event emitted by a round after inline-think filtering."""
+
+    kind: str
+    content: str = ""
+    done: bool = False
+    iteration: int = 0
+    event_id: str = ""
+    data: Mapping[str, Any] = field(default_factory=dict)
+    reset_answer: bool = False
+
+
+@dataclass
+class RoundOutcome:
+    action: RoundAction
+    state: AgentState
+    messages: list[Message]
+    response: ChatResponse
+    step: AgentStep
+    verdict: ResponseVerdict
+    runtime_notice: str = ""
+    guard_reason: str = ""
+
+
+class IncompleteLLMStreamError(RuntimeError):
+    """Raised when a provider stream ends without its terminal answer event."""
+
+
+class AgentRoundRunner:
+    """Run one model round and execute its tool calls in model order.
+
+    Create one runner per agent turn so retry/loop guards cannot leak state
+    across user requests. Tool handlers receive decoded JSON objects and
+    return ``ToolResult``; failures become model-visible tool results instead
+    of aborting the round.
+    """
+
+    def __init__(
+        self,
+        chat: ChatStreamClient,
+        tool_handlers: Mapping[str, ToolHandler],
+        *,
+        max_repeated_response_rounds: int = 2,
+        max_consecutive_length_rounds: int = 3,
+        max_empty_response_retries: int = 2,
+        max_consecutive_failed_tool_calls: int = 3,
+    ) -> None:
+        self.chat = chat
+        self.tool_handlers = dict(tool_handlers)
+        self.response_guard = ResponseLoopGuard(
+            max_repeated_rounds=max_repeated_response_rounds,
+            max_length_rounds=max_consecutive_length_rounds,
+        )
+        self.empty_retry = EmptyResponseRetryPolicy(max_retries=max_empty_response_retries)
+        self.tool_failure_guard = FailedToolCallGuard(limit=max_consecutive_failed_tool_calls)
+
+    def run_round(
+        self,
+        messages: Sequence[Message],
+        state: AgentState,
+        *,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+    ) -> RoundOutcome:
+        """Stream a model response, then finish, retry, or run its tools."""
+        conversation = list(messages)
+        response = self._collect_response(
+            conversation,
+            options,
+            iteration=state.current_round,
+            on_event=on_event,
+            cancellation_event=cancellation_event,
+        )
+        if response.usage.total_tokens > 0:
+            state.turn_usage.accumulate(response.usage)
+
+        step = AgentStep(
+            iteration=state.current_round,
+            thought=response.content,
+            reasoning_content=response.reasoning_content,
+            reasoning_signature=response.reasoning_signature,
+            reasoning_metadata=response.reasoning_metadata,
+            timestamp=datetime.now(timezone.utc),
+        )
+
+        if not response.tool_calls:
+            self.tool_failure_guard.reset()
+        guard = self.response_guard.observe(response)
+        if guard.stop:
+            if response.tool_calls and guard.truncated:
+                self._record_truncated_calls(response, step)
+                answer = TRUNCATED_ANSWER_FALLBACK
+                state.round_steps.append(step)
+            else:
+                answer = guard.answer
+            state.final_answer = answer
+            state.is_complete = True
+            return RoundOutcome(
+                RoundAction.FINISH,
+                state,
+                conversation,
+                response,
+                step,
+                ResponseVerdict(done=True, final_answer=answer, truncated=guard.truncated),
+                guard_reason=guard.reason,
+            )
+
+        verdict = analyze_response(response)
+        if verdict.empty_content:
+            retry = self.empty_retry.record_empty_response()
+            if retry.retry:
+                return RoundOutcome(
+                    RoundAction.RETRY_EMPTY,
+                    state,
+                    conversation,
+                    response,
+                    step,
+                    verdict,
+                    runtime_notice=self.empty_retry.take_runtime_notice(),
+                )
+            state.final_answer = retry.fallback_answer
+            state.is_complete = True
+            return RoundOutcome(
+                RoundAction.FINISH,
+                state,
+                conversation,
+                response,
+                step,
+                ResponseVerdict(done=True, final_answer=retry.fallback_answer),
+            )
+
+        if verdict.done:
+            state.round_steps.append(step)
+            state.final_answer = verdict.final_answer
+            state.is_complete = True
+            return RoundOutcome(
+                RoundAction.FINISH, state, conversation, response, step, verdict
+            )
+
+        self._execute_tool_calls(response, step)
+        self._append_observation_messages(conversation, step)
+        state.round_steps.append(step)
+        self._apply_failed_tool_guidance(conversation, step)
+        state.current_round += 1
+        return RoundOutcome(
+            RoundAction.CONTINUE, state, conversation, response, step, verdict
+        )
+
+    def _collect_response(
+        self,
+        messages: list[Message],
+        options: Options | None,
+        *,
+        iteration: int,
+        on_event: Callable[[AgentStreamEvent], None] | None,
+        cancellation_event: Event | None,
+    ) -> ChatResponse:
+        answer: list[str] = []
+        reasoning: list[str] = []
+        calls: list[LLMToolCall] = []
+        usage = None
+        finish_reason = ""
+        reasoning_signature = ""
+        reasoning_metadata: Mapping[str, Any] = {}
+        terminal = False
+        splitter = ThinkStreamSplitter()
+
+        def emit(kind: str, content: str = "", *, done: bool = False, event: StreamResponse | None = None,
+                 reset: bool = False) -> None:
+            if on_event is None:
+                return
+            on_event(
+                AgentStreamEvent(
+                    kind=kind,
+                    content=content,
+                    done=done,
+                    iteration=iteration,
+                    event_id=event.id if event is not None else "",
+                    data=event.data or {} if event is not None else {},
+                    reset_answer=reset,
+                )
+            )
+
+        stream = self.chat.chat_stream(
+            messages,
+            options,
+            cancellation_event=cancellation_event,
+        )
+        for event in stream:
+            response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
+            if response_type == ResponseType.ERROR.value:
+                detail = event.content or str((event.data or {}).get("error", "LLM stream failed"))
+                raise RuntimeError(detail)
+
+            if response_type == ResponseType.THINKING.value:
+                reasoning.append(event.content)
+                emit("thinking", event.content, done=event.done, event=event)
+            elif response_type == ResponseType.ANSWER.value:
+                answer.append(event.content)
+                think_text, answer_text = splitter.feed(event.content)
+                if think_text:
+                    reasoning.append(think_text)
+                    emit("thinking", think_text, event=event)
+                reset = splitter.take_answer_reset()
+                if reset:
+                    emit("answer_reset", reset=True, event=event)
+                if answer_text:
+                    emit("answer", answer_text, event=event)
+                if event.tool_calls is not None:
+                    calls = event.tool_calls
+                if event.done:
+                    tail_think, tail_answer = splitter.flush()
+                    if tail_think:
+                        reasoning.append(tail_think)
+                        emit("thinking", tail_think, event=event)
+                    if tail_answer:
+                        emit("answer", tail_answer, event=event)
+                    reset = splitter.take_answer_reset()
+                    if reset:
+                        emit("answer_reset", reset=True, event=event)
+                    emit("answer", done=True, event=event)
+                    terminal = True
+                    finish_reason = event.finish_reason
+            elif response_type == ResponseType.TOOL_CALL.value:
+                emit("tool_call", event.content, event=event)
+            else:
+                emit("provider_event", event.content, done=event.done, event=event)
+
+            if event.usage is not None:
+                usage = event.usage
+            if event.data:
+                reasoning_signature = str(event.data.get("reasoning_signature", reasoning_signature))
+                metadata = event.data.get("reasoning_metadata")
+                if isinstance(metadata, Mapping):
+                    reasoning_metadata = metadata
+
+        if not terminal:
+            raise IncompleteLLMStreamError("LLM stream ended without a terminal answer event")
+        if finish_reason == FinishReasonIncomplete:
+            raise IncompleteLLMStreamError("LLM response was marked incomplete by the provider")
+
+        return ChatResponse(
+            content="".join(answer),
+            reasoning_content="".join(reasoning),
+            reasoning_signature=reasoning_signature,
+            reasoning_metadata=reasoning_metadata,
+            tool_calls=calls,
+            finish_reason=finish_reason,
+            usage=usage if usage is not None else ChatResponse().usage,
+        )
+
+    def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> None:
+        for index, call in enumerate(response.tool_calls):
+            name = call.function.name
+            call_id = normalize_tool_call_id(call.id, name, index)
+            arguments, parse_error = _decode_arguments(call.function.arguments)
+            started = perf_counter()
+
+            if is_length_finish_reason(response.finish_reason):
+                args: Mapping[str, Any] = {"_raw": call.function.arguments}
+                result = ToolResult(success=False, error=TRUNCATED_ARGUMENTS_ERROR)
+            elif parse_error:
+                args = {"_raw": call.function.arguments}
+                result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
+            elif name not in self.tool_handlers:
+                args = arguments
+                result = ToolResult(success=False, error=f"Unknown tool: {name}")
+            else:
+                args = arguments
+                try:
+                    result = self.tool_handlers[name](arguments)
+                    if not isinstance(result, ToolResult):
+                        raise TypeError("tool handler must return ToolResult")
+                except Exception as exc:  # Tool errors are observations for the model to recover from.
+                    result = ToolResult(success=False, error=str(exc))
+
+            step.tool_calls.append(
+                AgentToolCall(
+                    id=call_id,
+                    name=name,
+                    args=args,
+                    result=result,
+                    duration=max(0, round((perf_counter() - started) * 1000)),
+                    provider_metadata=call.provider_metadata,
+                )
+            )
+
+    def _record_truncated_calls(self, response: ChatResponse, step: AgentStep) -> None:
+        for index, call in enumerate(response.tool_calls):
+            step.tool_calls.append(
+                AgentToolCall(
+                    id=normalize_tool_call_id(call.id, call.function.name, index),
+                    name=call.function.name,
+                    args={"_raw": call.function.arguments},
+                    result=ToolResult(success=False, error=TRUNCATED_ARGUMENTS_ERROR),
+                    provider_metadata=call.provider_metadata,
+                )
+            )
+
+    def _append_observation_messages(
+        self,
+        messages: list[Message],
+        step: AgentStep,
+    ) -> None:
+        if not step.tool_calls and not (
+            step.thought or step.reasoning_content or step.reasoning_signature or step.reasoning_metadata
+        ):
+            return
+
+        assistant_calls = [
+            AssistantToolCall(
+                id=call.id,
+                type="function",
+                function=FunctionCall(name=call.name, arguments=_compact_json(call.args)),
+                provider_metadata=call.provider_metadata,
+            )
+            for call in step.tool_calls
+        ]
+        messages.append(
+            Message(
+                role="assistant",
+                content=step.thought,
+                tool_calls=assistant_calls,
+                reasoning_content=step.reasoning_content,
+                reasoning_signature=step.reasoning_signature,
+                reasoning_metadata=step.reasoning_metadata,
+            )
+        )
+        for call in step.tool_calls:
+            messages.append(
+                Message(
+                    role="tool",
+                    content=_tool_result_text(call.result),
+                    name=call.name,
+                    tool_call_id=call.id,
+                )
+            )
+
+    def _apply_failed_tool_guidance(self, messages: list[Message], step: AgentStep) -> None:
+        guidance: tuple[str, int, bool] = ("", 0, False)
+        for call in step.tool_calls:
+            result = call.result
+            name, attempts, should_nudge = self.tool_failure_guard.record(
+                call.name,
+                call.args or {},
+                success=result is not None and result.success,
+            )
+            if should_nudge:
+                guidance = name, attempts, True
+        name, attempts, should_nudge = guidance
+        if should_nudge:
+            messages.append(
+                Message(
+                    role="user",
+                    content=(
+                        f'The tool "{name}" has failed {attempts} consecutive times with identical arguments. '
+                        "Do not call it again with those arguments. Switch to a different tool or use another "
+                        "approach to complete the task."
+                    ),
+                )
+            )
+
+
+def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:
+    try:
+        decoded = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError) as exc:
+        return {}, str(exc)
+    if not isinstance(decoded, dict):
+        return {}, "tool arguments must be a JSON object"
+    return decoded, ""
+
+
+def _compact_json(value: Mapping[str, Any] | None) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def _tool_result_text(result: ToolResult | None) -> str:
+    if result is None:
+        return ""
+    if result.success:
+        return result.output
+    output = result.output.strip()
+    error = result.error.strip()
+    if not output and not error:
+        return "Error: tool call failed"
+    if not output:
+        return "Error: " + error
+    if not error or error in output:
+        return output
+    return output + "\n\nError: " + error
