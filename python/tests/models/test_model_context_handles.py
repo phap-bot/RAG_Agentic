@@ -1,7 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 
-from rag_agentic.models.model_context import BidirectionalHandleTable, HandleTable
+from rag_agentic.models.model_context import (
+    BidirectionalHandleTable,
+    ChunkReference,
+    HandleTable,
+    SourceRegistry,
+    canonical_source_handle,
+)
 
 
 class ModelContextHandleTests(unittest.TestCase):
@@ -61,6 +67,80 @@ class ModelContextHandleTests(unittest.TestCase):
             self.assertEqual(by_value[value], handles[index + 100])
             self.assertEqual((value, True), table.resolve(by_value[value]))
         self.assertEqual(100, len(table))
+
+    def test_source_registry_reuses_chunk_handle_merges_metadata_and_tracks_evidence(self):
+        registry = SourceRegistry()
+        context_handle = registry.register_context_chunk(
+            ChunkReference(chunk_id="chunk-a", document_title="Guide")
+        )
+        self.assertEqual("chunk://1", context_handle)
+        self.assertFalse(registry.is_citable(context_handle))
+
+        handle = registry.register_chunk(
+            ChunkReference(
+                chunk_id="chunk-a",
+                knowledge_id="doc-a",
+                knowledge_base_id="kb-a",
+                chunk_index=7,
+                chunk_type="text",
+            )
+        )
+        self.assertEqual(context_handle, handle)
+        self.assertTrue(registry.is_citable(handle))
+        resolved = registry.resolve(handle)
+        self.assertEqual("chunk://", resolved.prefix)
+        self.assertEqual("chunk-a", resolved.durable_id)
+        self.assertEqual(
+            ChunkReference(
+                chunk_id="chunk-a",
+                knowledge_id="doc-a",
+                knowledge_base_id="kb-a",
+                document_title="Guide",
+                chunk_index=7,
+                chunk_type="text",
+            ),
+            resolved.chunk,
+        )
+        self.assertEqual(1, registry.count())
+
+    def test_source_registry_rejects_unknown_or_cross_namespace_model_handles(self):
+        registry = SourceRegistry()
+        self.assertEqual("", registry.register_document("doc://99"))
+        self.assertEqual("", registry.register_document("chunk://1"))
+        self.assertEqual("", registry.register_chunk(ChunkReference(chunk_id="url://1")))
+        self.assertEqual("doc://1", registry.register_document("doc://0"))
+        self.assertEqual("doc://2", registry.register_document("doc://01"))
+
+        chunk = registry.register_chunk(ChunkReference(chunk_id="durable-chunk"))
+        self.assertEqual(chunk, registry.register_chunk(ChunkReference(chunk_id="CHUNK://1")))
+        self.assertEqual(chunk, registry.register_chunk(ChunkReference(chunk_id="c1")))
+        self.assertEqual("chunk://1", canonical_source_handle(" C1 "))
+        self.assertEqual("", canonical_source_handle("c0"))
+
+    def test_source_registry_allocates_independent_spaces_and_canonicalizes_web_fragments(self):
+        registry = SourceRegistry()
+        document = registry.register_document("document-id")
+        knowledge_base = registry.register_knowledge_base("kb-id")
+        first_web = registry.register_web("https://example.com/page?q=1#first", "")
+        same_web = registry.register_web("https://example.com/page?q=1#second", "Page title")
+        self.assertEqual("doc://1", document)
+        self.assertEqual("kb://1", knowledge_base)
+        self.assertEqual("url://1", first_web)
+        self.assertEqual(first_web, same_web)
+        self.assertFalse(registry.is_citable(document))
+        self.assertTrue(registry.is_citable(first_web))
+        resolved_web = registry.resolve(first_web)
+        self.assertEqual("https://example.com/page?q=1#first", resolved_web.durable_id)
+        self.assertEqual("Page title", registry.web_pages.resolve(first_web)[1])
+        self.assertEqual(1, registry.count())
+
+    def test_source_registry_distinguishes_navigation_registration_from_evidence(self):
+        registry = SourceRegistry(citations_enabled=False)
+        handle = registry.register_web("https://example.com")
+        self.assertEqual("url://1", handle)
+        self.assertTrue(registry.is_citable(handle))
+        self.assertFalse(registry.citations_enabled)
+        self.assertEqual(1, registry.count())
 
 
 if __name__ == "__main__":

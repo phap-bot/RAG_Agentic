@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import re
 from threading import RLock
 from typing import Callable, Generic, TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 
 Metadata = TypeVar("Metadata")
@@ -149,3 +150,179 @@ class HandleTable:
 
     def decode_known_text(self, text: str) -> str:
         return self._table.decode_known_text(text)
+
+
+@dataclass
+class ChunkReference:
+    chunk_id: str = ""
+    knowledge_id: str = ""
+    knowledge_base_id: str = ""
+    document_title: str = ""
+    chunk_index: int = 0
+    chunk_type: str = ""
+
+
+_SOURCE_PREFIXES = ("chunk://", "doc://", "kb://", "url://")
+_SOURCE_HANDLE = re.compile(r"^(?:chunk|doc|kb|url)://([1-9][0-9]*)$", re.IGNORECASE)
+_LEGACY_SOURCE_HANDLE = re.compile(r"^([cdbw])([1-9][0-9]*)$", re.IGNORECASE)
+
+
+def canonical_source_handle(value: str) -> str:
+    """Return a canonical current/legacy source handle, or an empty string."""
+    value = value.strip()
+    match = _SOURCE_HANDLE.fullmatch(value)
+    if match:
+        return value.lower()
+    match = _LEGACY_SOURCE_HANDLE.fullmatch(value)
+    if match:
+        prefix = {"c": "chunk://", "d": "doc://", "b": "kb://", "w": "url://"}[
+            match.group(1).lower()
+        ]
+        return prefix + match.group(2)
+    return ""
+
+
+def _merge_chunk_reference(dst: ChunkReference, src: ChunkReference) -> ChunkReference:
+    return ChunkReference(
+        chunk_id=dst.chunk_id,
+        knowledge_id=dst.knowledge_id or src.knowledge_id,
+        knowledge_base_id=dst.knowledge_base_id or src.knowledge_base_id,
+        document_title=dst.document_title or src.document_title,
+        chunk_index=dst.chunk_index or src.chunk_index,
+        chunk_type=dst.chunk_type or src.chunk_type,
+    )
+
+
+@dataclass(frozen=True)
+class ResolvedSource:
+    prefix: str
+    durable_id: str
+    chunk: ChunkReference | None = None
+
+
+class SourceRegistry:
+    """Request-scoped source handles; registration alone does not grant citations."""
+
+    def __init__(self, citations_enabled: bool = True) -> None:
+        self.citations_enabled = citations_enabled
+        self.chunks: BidirectionalHandleTable[ChunkReference] = BidirectionalHandleTable(
+            "chunk://", 0, 1
+        )
+        self.documents: BidirectionalHandleTable[None] = BidirectionalHandleTable(
+            "doc://", 0, 1
+        )
+        self.knowledge_bases: BidirectionalHandleTable[None] = BidirectionalHandleTable(
+            "kb://", 0, 1
+        )
+        self.web_pages: BidirectionalHandleTable[str] = BidirectionalHandleTable(
+            "url://", 0, 1
+        )
+        self._citable: set[str] = set()
+        self._evidence_lock = RLock()
+
+    def count(self) -> int:
+        return self.chunks.size() + self.web_pages.size()
+
+    def register_chunk(self, reference: ChunkReference, *, evidence: bool = True) -> str:
+        reference = ChunkReference(
+            chunk_id=reference.chunk_id.strip(),
+            knowledge_id=reference.knowledge_id,
+            knowledge_base_id=reference.knowledge_base_id,
+            document_title=reference.document_title,
+            chunk_index=reference.chunk_index,
+            chunk_type=reference.chunk_type,
+        )
+        if not reference.chunk_id:
+            return ""
+        if is_source_handle_shaped(reference.chunk_id):
+            return self._known_handle(self.chunks, reference.chunk_id)
+        handle = self.chunks.register(
+            reference.chunk_id,
+            reference.chunk_id,
+            reference,
+            _merge_chunk_reference,
+        )
+        if evidence:
+            self._mark_citable(handle)
+        return handle
+
+    def register_context_chunk(self, reference: ChunkReference) -> str:
+        return self.register_chunk(reference, evidence=False)
+
+    def register_document(self, durable_id: str) -> str:
+        return self._register_plain_id(self.documents, durable_id)
+
+    def register_knowledge_base(self, durable_id: str) -> str:
+        return self._register_plain_id(self.knowledge_bases, durable_id)
+
+    def register_web(self, raw_url: str, title: str = "", *, evidence: bool = True) -> str:
+        raw_url = raw_url.strip()
+        if not raw_url:
+            return ""
+        if is_source_handle_shaped(raw_url):
+            return self._known_handle(self.web_pages, raw_url)
+        key = _canonical_web_url(raw_url)
+        handle = self.web_pages.register(
+            key,
+            raw_url,
+            title,
+            lambda previous, current: previous or current,
+        )
+        if evidence:
+            self._mark_citable(handle)
+        return handle
+
+    def chunk_handle(self, durable_id: str) -> tuple[str, bool]:
+        return self.chunks.handle_for_key(durable_id)
+
+    def is_citable(self, handle: str) -> bool:
+        canonical = canonical_source_handle(handle)
+        with self._evidence_lock:
+            return canonical in self._citable
+
+    def resolve(self, handle: str) -> ResolvedSource | None:
+        canonical = canonical_source_handle(handle)
+        if not canonical:
+            return None
+        if canonical.startswith("chunk://"):
+            durable_id, reference, found = self.chunks.resolve(canonical)
+            return ResolvedSource("chunk://", durable_id, reference) if found else None
+        if canonical.startswith("doc://"):
+            durable_id, _metadata, found = self.documents.resolve(canonical)
+            return ResolvedSource("doc://", durable_id) if found else None
+        if canonical.startswith("kb://"):
+            durable_id, _metadata, found = self.knowledge_bases.resolve(canonical)
+            return ResolvedSource("kb://", durable_id) if found else None
+        durable_id, _metadata, found = self.web_pages.resolve(canonical)
+        return ResolvedSource("url://", durable_id) if found else None
+
+    def _register_plain_id(self, table: BidirectionalHandleTable[None], durable_id: str) -> str:
+        durable_id = durable_id.strip()
+        if not durable_id:
+            return ""
+        if is_source_handle_shaped(durable_id):
+            return self._known_handle(table, durable_id)
+        return table.register(durable_id, durable_id, None)
+
+    @staticmethod
+    def _known_handle(table: BidirectionalHandleTable[Metadata], value: str) -> str:
+        canonical = canonical_source_handle(value)
+        return canonical if canonical and table.has(canonical) else ""
+
+    def _mark_citable(self, handle: str) -> None:
+        with self._evidence_lock:
+            self._citable.add(handle)
+
+
+def is_source_handle_shaped(value: str) -> bool:
+    return bool(canonical_source_handle(value))
+
+
+def _canonical_web_url(raw_url: str) -> str:
+    try:
+        parsed = urlsplit(raw_url.strip())
+        if not parsed.scheme or not parsed.netloc:
+            return raw_url.strip()
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    except ValueError:
+        return raw_url.strip()
