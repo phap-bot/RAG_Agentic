@@ -6,6 +6,7 @@ from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
+from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.engine import (
     FINAL_SYNTHESIS_NOTICE,
@@ -38,13 +39,13 @@ class StubCompactor:
         return self.results.pop(0)
 
 
-def answer(content="", *, calls=None):
+def answer(content="", *, calls=None, finish="stop"):
     return StreamResponse(
         response_type=ResponseType.ANSWER,
         content=content,
         tool_calls=calls,
         done=True,
-        finish_reason="stop",
+        finish_reason=finish,
     )
 
 
@@ -139,6 +140,149 @@ class AgentLoopTests(unittest.TestCase):
             chat.calls[2][1].runtime_notice,
         )
         self.assertEqual("caller notice", original_options.runtime_notice)
+
+    def test_steer_message_is_persisted_before_first_model_request(self):
+        event = {
+            "id": "steer-1",
+            "content": "  use the latest prices\r\nwith citations  ",
+            "mentioned_items": [{"type": "document", "id": "doc-1"}],
+            "channel": "api",
+        }
+
+        class SteerSink:
+            def __init__(self):
+                self.pending = [event]
+                self.persisted = []
+
+            def poll_steer(self, session_id, message_id, last_offset, *, cancellation_event=None):
+                self.poll_args = (session_id, message_id, last_offset)
+                return list(self.pending), len(self.pending)
+
+            def persist_steer_message(
+                self, session_id, message_id, steer_id, content, mentioned_items, channel,
+                *, cancellation_event=None,
+            ):
+                self.persisted.append(
+                    (session_id, message_id, steer_id, content, mentioned_items, channel)
+                )
+                self.pending.clear()
+                return "user-row-1"
+
+        chat = FakeChat([[answer("Done")]])
+        sink = SteerSink()
+        events = []
+        state = AgentState()
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=3).run_turn(
+            [Message(role="user", content="Original question")],
+            state=state,
+            steer_sink=sink,
+            session_id="session-1",
+            message_id="message-1",
+            on_event=events.append,
+        )
+
+        model_messages = chat.calls[0][0]
+        injected = next(message for message in model_messages if "<steer_message>" in message.content)
+        self.assertIn("use the latest prices\nwith citations", injected.content)
+        self.assertIn(STEER_CONTINUATION_GUIDANCE, injected.content)
+        self.assertEqual(
+            [("session-1", "message-1", "steer-1", "use the latest prices\nwith citations", event["mentioned_items"], "api")],
+            sink.persisted,
+        )
+        self.assertEqual(("session-1", "message-1", 0), sink.poll_args)
+        self.assertEqual(["user-row-1"], state.round_steps[0].user_messages_before)
+        self.assertTrue(any(item.kind == "user_message_injected" for item in events))
+        self.assertEqual("Done", result.state.final_answer)
+
+    def test_loop_end_steer_reopens_answer_once_past_iteration_cap(self):
+        class SteerSink:
+            def __init__(self):
+                self.poll_count = 0
+                self.pending = []
+
+            def poll_steer(self, _session_id, _message_id, _last_offset, *, cancellation_event=None):
+                self.poll_count += 1
+                if self.poll_count == 2:
+                    self.pending.append({"id": "late", "content": "include the new constraint"})
+                return list(self.pending), len(self.pending)
+
+            def persist_steer_message(
+                self, _session_id, _message_id, steer_id, _content, _mentioned_items, _channel,
+                *, cancellation_event=None,
+            ):
+                self.pending.clear()
+                return "late-user-row"
+
+        chat = FakeChat([[answer("Initial answer")], [answer("Revised answer")]])
+        sink = SteerSink()
+        state = AgentState()
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            steer_sink=sink,
+            session_id="session-1",
+            message_id="message-1",
+        )
+
+        self.assertEqual("Revised answer", state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertTrue(state.round_steps[0].intermediate_answer)
+        self.assertEqual(1, state.current_round)
+        self.assertEqual(2, len(chat.calls))
+        self.assertIn("Initial answer", chat.calls[1][0][-2].content)
+        self.assertIn("include the new constraint", chat.calls[1][0][-1].content)
+        self.assertEqual(["late-user-row"], state.round_steps[1].user_messages_before)
+        self.assertEqual(3, sink.poll_count)
+
+    def test_steer_persistence_failure_does_not_leak_unstored_text(self):
+        class SteerSink:
+            def __init__(self):
+                self.persist_attempts = 0
+
+            def poll_steer(self, _session_id, _message_id, _last_offset, *, cancellation_event=None):
+                return [{"id": "pending", "content": "do not lose this instruction"}], 1
+
+            def persist_steer_message(
+                self, _session_id, _message_id, _steer_id, _content, _mentioned_items, _channel,
+                *, cancellation_event=None,
+            ):
+                self.persist_attempts += 1
+                return ""
+
+        chat = FakeChat([[answer("Answer")]])
+        sink = SteerSink()
+        state = AgentState()
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2).run_turn(
+            [Message(role="user", content="Question")], state=state, steer_sink=sink
+        )
+
+        self.assertEqual(2, sink.persist_attempts)
+        self.assertFalse(any("<steer_message>" in message.content for message in chat.calls[0][0]))
+        self.assertEqual([], state.pending_steer_messages)
+        self.assertEqual("Answer", state.final_answer)
+
+    def test_content_filter_does_not_trigger_loop_end_steer_poll(self):
+        class SteerSink:
+            def __init__(self):
+                self.poll_count = 0
+
+            def poll_steer(self, _session_id, _message_id, _last_offset, *, cancellation_event=None):
+                self.poll_count += 1
+                return [], 0
+
+            def persist_steer_message(self, *_args):
+                self.fail("content-filtered turns must not persist steer messages")
+
+        chat = FakeChat([[answer("Blocked", finish="content_filter")]])
+        sink = SteerSink()
+        state = AgentState()
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2).run_turn(
+            [Message(role="user", content="Question")], state=state, steer_sink=sink
+        )
+
+        self.assertEqual(1, sink.poll_count)
+        self.assertEqual(1, len(chat.calls))
+        self.assertTrue(state.is_complete)
 
     def test_cancellation_before_round_skips_model_and_synthesis(self):
         chat = FakeChat([])

@@ -201,6 +201,7 @@ class AgentRoundRunner:
         options: Options | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
+        before_model_request: Callable[[list[Message]], None] | None = None,
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
@@ -221,6 +222,7 @@ class AgentRoundRunner:
             iteration=state.current_round,
             on_event=on_event,
             cancellation_event=cancellation_event,
+            before_model_request=before_model_request,
         )
         if response.usage.total_tokens > 0:
             state.turn_usage.accumulate(response.usage)
@@ -232,7 +234,9 @@ class AgentRoundRunner:
             reasoning_signature=response.reasoning_signature,
             reasoning_metadata=response.reasoning_metadata,
             timestamp=datetime.now(timezone.utc),
+            user_messages_before=list(state.pending_steer_messages),
         )
+        state.pending_steer_messages.clear()
 
         # Go's engine preserves a useful partial step when the caller cancels
         # during streaming. Do not feed partial text back as a final answer or
@@ -292,7 +296,11 @@ class AgentRoundRunner:
                 conversation,
                 response,
                 step,
-                ResponseVerdict(done=True, final_answer=retry.fallback_answer),
+                ResponseVerdict(
+                    done=True,
+                    final_answer=retry.fallback_answer,
+                    empty_content=True,
+                ),
             )
 
         if verdict.done:
@@ -326,7 +334,13 @@ class AgentRoundRunner:
         recover_protocol_artifact: bool = True,
         independent_overflow_recovery: bool = False,
         final_answer_completion_budget: int | None = None,
+        before_model_request: Callable[[list[Message]], None] | None = None,
     ) -> ChatResponse:
+        """Collect a complete response, optionally preparing the compacted transcript.
+
+        ``before_model_request`` runs once after context management and before
+        any provider retry, which lets a turn host append protected live input.
+        """
         if self.context_controller is not None:
             current_tokens = self.context_controller.estimate_current_tokens(messages)
             managed, changed = self.context_controller.manage_context_window(
@@ -336,6 +350,9 @@ class AgentRoundRunner:
             )
             if changed:
                 messages[:] = managed
+
+        if before_model_request is not None:
+            before_model_request(messages)
 
         transient_retries = 0
         protocol_artifact_retried = False

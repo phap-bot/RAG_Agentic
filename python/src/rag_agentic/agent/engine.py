@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+import logging
 from threading import Event
+from uuid import uuid4
 
 from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
@@ -15,6 +17,7 @@ from rag_agentic.agent.round_runner import (
 )
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
+from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.models.agent import AgentState
 from rag_agentic.models.api import Message, Options
@@ -31,6 +34,8 @@ FINAL_SYNTHESIS_NOTICE = (
 )
 MAX_ITERATIONS_FALLBACK = "Sorry, I was unable to generate a complete answer."
 DEFAULT_COMPLETION_BUDGET = 4096
+MAX_STEER_OVERRUNS = 1
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -61,14 +66,38 @@ class AgentLoop:
         options: Options | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
+        steer_sink: SteerSink | None = None,
+        session_id: str = "",
+        message_id: str = "",
     ) -> AgentTurnResult:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
         last_round = None
         pending_runtime_notice = ""
+        allow_steer_overrun = False
+        steer_overruns = 0
+        before_model_request: Callable[[list[Message]], None] | None = None
+        if steer_sink is not None:
+            def drain_before_model_request(transcript: list[Message]) -> None:
+                self._drain_steer_messages(
+                    steer_sink,
+                    turn_state,
+                    transcript,
+                    session_id=session_id,
+                    message_id=message_id,
+                    on_event=on_event,
+                    cancellation_event=cancellation_event,
+                )
 
-        while self.max_iterations < 0 or turn_state.current_round < self.max_iterations:
+            before_model_request = drain_before_model_request
+
+        while (
+            self.max_iterations < 0
+            or turn_state.current_round < self.max_iterations
+            or allow_steer_overrun
+        ):
+            allow_steer_overrun = False
             if cancellation_event is not None and cancellation_event.is_set():
                 return AgentTurnResult(turn_state, conversation, last_round)
             round_options = options
@@ -90,6 +119,7 @@ class AgentLoop:
                     options=round_options,
                     on_event=on_event,
                     cancellation_event=cancellation_event,
+                    before_model_request=before_model_request,
                 )
             except Exception as exc:
                 if (
@@ -120,6 +150,45 @@ class AgentLoop:
             if last_round.action is RoundAction.CANCELLED:
                 return AgentTurnResult(turn_state, conversation, last_round)
             if last_round.action is RoundAction.FINISH:
+                if (
+                    steer_sink is not None
+                    and last_round.guard_reason == ""
+                    and not last_round.verdict.empty_content
+                    and last_round.response.finish_reason != "content_filter"
+                ):
+                    next_round = turn_state.current_round + 1
+                    can_continue = (
+                        self._within_iteration_budget(next_round)
+                        or steer_overruns < MAX_STEER_OVERRUNS
+                    )
+                    if can_continue:
+                        conversation.append(
+                            Message(
+                                role="assistant",
+                                content=last_round.verdict.final_answer,
+                                reasoning_content=last_round.response.reasoning_content,
+                                reasoning_signature=last_round.response.reasoning_signature,
+                                reasoning_metadata=last_round.response.reasoning_metadata,
+                            )
+                        )
+                        injected = self._drain_steer_messages(
+                            steer_sink,
+                            turn_state,
+                            conversation,
+                            session_id=session_id,
+                            message_id=message_id,
+                            on_event=on_event,
+                            cancellation_event=cancellation_event,
+                        )
+                        if injected:
+                            last_round.step.intermediate_answer = True
+                            turn_state.is_complete = False
+                            turn_state.final_answer = ""
+                            turn_state.current_round += 1
+                            if not self._within_iteration_budget(next_round):
+                                steer_overruns += 1
+                                allow_steer_overrun = True
+                            continue
                 return AgentTurnResult(turn_state, conversation, last_round)
 
         if cancellation_event is not None and cancellation_event.is_set():
@@ -132,6 +201,81 @@ class AgentLoop:
             cancellation_event=cancellation_event,
         )
         return AgentTurnResult(turn_state, conversation, last_round)
+
+    def _within_iteration_budget(self, round_number: int) -> bool:
+        return self.max_iterations < 0 or round_number < self.max_iterations
+
+    @staticmethod
+    def _drain_steer_messages(
+        sink: SteerSink,
+        state: AgentState,
+        messages: list[Message],
+        *,
+        session_id: str,
+        message_id: str,
+        on_event: Callable[[AgentStreamEvent], None] | None,
+        cancellation_event: Event | None,
+    ) -> int:
+        """Persist queued user guidance before adding it to the model transcript."""
+        try:
+            events, _ = sink.poll_steer(
+                session_id,
+                message_id,
+                0,
+                cancellation_event=cancellation_event,
+            )
+        except Exception as exc:
+            logger.warning("steer poll failed at round %d: %s", state.current_round + 1, exc)
+            return 0
+        if not events:
+            return 0
+
+        injected = 0
+        for event in events:
+            raw_content = event.get("content", "")
+            content = sanitize_steer_content(raw_content if isinstance(raw_content, str) else "")
+            if not content:
+                continue
+            steer_id = str(event.get("id", ""))
+            try:
+                user_message_id = sink.persist_steer_message(
+                    session_id,
+                    message_id,
+                    steer_id,
+                    content,
+                    event.get("mentioned_items"),
+                    str(event.get("channel", "")),
+                    cancellation_event=cancellation_event,
+                )
+            except Exception as exc:
+                logger.warning("steer persistence failed for %s: %s", steer_id, exc)
+                break
+            if not user_message_id:
+                logger.warning("steer persistence failed for %s; leaving it pending", steer_id)
+                break
+
+            messages.append(Message(role="user", content=steer_message_content(content)))
+            state.pending_steer_messages.append(user_message_id)
+            injected += 1
+            if on_event is not None:
+                try:
+                    on_event(
+                        AgentStreamEvent(
+                            kind="user_message_injected",
+                            iteration=state.current_round,
+                            event_id="injected-" + uuid4().hex,
+                            data={
+                                "steer_id": steer_id,
+                                "message_id": message_id,
+                                "user_message_id": user_message_id,
+                                "content": content,
+                            },
+                        )
+                    )
+                except Exception:
+                    # Go ignores event-bus failures after persistence succeeds.
+                    pass
+        return injected
 
     def _synthesize_final(
         self,
