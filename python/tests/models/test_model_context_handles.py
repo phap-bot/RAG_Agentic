@@ -142,6 +142,52 @@ class ModelContextHandleTests(unittest.TestCase):
         self.assertFalse(registry.citations_enabled)
         self.assertEqual(1, registry.count())
 
+    def test_source_text_decode_preserves_unknown_handles_and_restores_known_values(self):
+        registry = SourceRegistry()
+        chunk = registry.register_chunk(
+            ChunkReference(
+                chunk_id="chunk-a",
+                knowledge_id="doc-a",
+                document_title="Guide",
+            )
+        )
+        document = registry.register_document("doc-a")
+        knowledge_base = registry.register_knowledge_base("kb-a")
+        web = registry.register_web("https://example.com/page?q=1#section")
+        source_text = f"{chunk}, {document}, {knowledge_base}, {web}, kb://999, url://1abc"
+        self.assertEqual(
+            "weknora://chunk/chunk-a, weknora://doc/doc-a, weknora://kb/kb-a, "
+            "https://example.com/page?q=1#section, kb://999, url://1abc",
+            registry.decode_durable_text(source_text),
+        )
+        self.assertEqual(
+            "chunk-a, doc-a, kb-a, https://example.com/page?q=1#section, kb://999, url://1abc",
+            registry.decode_bare_text(source_text),
+        )
+        self.assertEqual(["kb://999"], registry.unresolved_text_handles(source_text))
+        self.assertEqual(["kb://999", "kb://999"], registry.unresolved_text_handles("kb://999 and kb://999"))
+
+    def test_durable_uri_encoding_registers_addressability_without_citation_evidence(self):
+        registry = SourceRegistry()
+        encoded = registry.encode_durable_uris(
+            "read weknora://kb/kb-a, weknora://doc/doc-a, weknora://chunk/chunk-a"
+        )
+        self.assertEqual("read kb://1, doc://1, chunk://1", encoded)
+        self.assertFalse(registry.is_citable("chunk://1"))
+        self.assertEqual(
+            "read weknora://kb/kb-a, weknora://doc/doc-a, weknora://chunk/chunk-a",
+            registry.decode_durable_text(encoded),
+        )
+
+    def test_compact_known_text_replaces_registered_long_values_before_substrings(self):
+        registry = SourceRegistry()
+        registry.register_document("same-id")
+        registry.register_web("https://example.com/same-id#section")
+        compacted = registry.compact_known_text(
+            "Source https://example.com/same-id#section; document same-id"
+        )
+        self.assertEqual("Source url://1; document doc://1", compacted)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,10 @@ class ChunkReference:
 _SOURCE_PREFIXES = ("chunk://", "doc://", "kb://", "url://")
 _SOURCE_HANDLE = re.compile(r"^(?:chunk|doc|kb|url)://([1-9][0-9]*)$", re.IGNORECASE)
 _LEGACY_SOURCE_HANDLE = re.compile(r"^([cdbw])([1-9][0-9]*)$", re.IGNORECASE)
+_SOURCE_HANDLE_TOKEN = re.compile(r"\b(?:chunk|doc|kb|url)://[0-9A-Za-z_\-]*", re.IGNORECASE | re.ASCII)
+_DURABLE_URI_TOKEN = re.compile(
+    r"weknora://(kb|doc|chunk)/([0-9A-Za-z][0-9A-Za-z_\-]*)", re.IGNORECASE
+)
 
 
 def canonical_source_handle(value: str) -> str:
@@ -296,6 +300,70 @@ class SourceRegistry:
         durable_id, _metadata, found = self.web_pages.resolve(canonical)
         return ResolvedSource("url://", durable_id) if found else None
 
+    def decode_durable_text(self, text: str) -> str:
+        """Restore known handles in prose to URLs or durable workspace URIs."""
+        return self._rewrite_handles(
+            text, lambda token, handle: self._durable_text(handle) or token
+        )
+
+    def decode_bare_text(self, text: str) -> str:
+        """Restore known handles to raw IDs in expressions such as SQL."""
+        return self._rewrite_handles(
+            text, lambda token, handle: self._durable_id(handle) or token
+        )
+
+    def unresolved_text_handles(self, text: str) -> list[str]:
+        """Return every handle-shaped token that lacks a current registry row."""
+        unresolved: list[str] = []
+
+        def collect(token: str, handle: str) -> str:
+            if self._durable_id(handle) == "":
+                unresolved.append(handle)
+            return token
+
+        self._rewrite_handles(text, collect)
+        return unresolved
+
+    def encode_durable_uris(self, text: str) -> str:
+        """Turn durable ``weknora://`` references into this request's handles."""
+        if not text or "weknora://" not in text.lower():
+            return text
+
+        def encode(match: re.Match[str]) -> str:
+            kind, durable_id = match.group(1).lower(), match.group(2)
+            return self._register_durable(kind, durable_id) or match.group(0)
+
+        return _DURABLE_URI_TOKEN.sub(encode, text)
+
+    def compact_known_text(self, text: str) -> str:
+        """Compact only IDs already known to this request, after URI handling."""
+        if not text:
+            return text
+        text = self.encode_durable_uris(text)
+        pairs = (
+            self.chunks.pairs()
+            + self.documents.pairs()
+            + self.knowledge_bases.pairs()
+            + self.web_pages.pairs()
+        )
+        pairs.sort(key=lambda pair: len(pair.value), reverse=True)
+        for pair in pairs:
+            if pair.value:
+                text = text.replace(pair.value, pair.handle)
+        return text
+
+    def handle_for_durable(self, durable_id: str) -> tuple[str, bool]:
+        for table, key in (
+            (self.chunks, durable_id),
+            (self.documents, durable_id),
+            (self.knowledge_bases, durable_id),
+            (self.web_pages, _canonical_web_url(durable_id)),
+        ):
+            handle, found = table.handle_for_key(key)
+            if found:
+                return handle, True
+        return "", False
+
     def _register_plain_id(self, table: BidirectionalHandleTable[None], durable_id: str) -> str:
         durable_id = durable_id.strip()
         if not durable_id:
@@ -312,6 +380,39 @@ class SourceRegistry:
     def _mark_citable(self, handle: str) -> None:
         with self._evidence_lock:
             self._citable.add(handle)
+
+    def _rewrite_handles(self, text: str, rewrite: Callable[[str, str], str]) -> str:
+        if not text or "://" not in text:
+            return text
+
+        def replace_token(match: re.Match[str]) -> str:
+            token = match.group(0)
+            handle = canonical_source_handle(token)
+            return rewrite(token, handle) if handle else token
+
+        return _SOURCE_HANDLE_TOKEN.sub(replace_token, text)
+
+    def _durable_id(self, handle: str) -> str:
+        resolved = self.resolve(handle)
+        return resolved.durable_id if resolved else ""
+
+    def _durable_text(self, handle: str) -> str:
+        resolved = self.resolve(handle)
+        if resolved is None:
+            return ""
+        if resolved.prefix == "url://":
+            return resolved.durable_id
+        kind = resolved.prefix[:-3]
+        return f"weknora://{kind}/{resolved.durable_id}"
+
+    def _register_durable(self, kind: str, durable_id: str) -> str:
+        if kind == "kb":
+            return self.register_knowledge_base(durable_id)
+        if kind == "doc":
+            return self.register_document(durable_id)
+        if kind == "chunk":
+            return self.register_chunk(ChunkReference(chunk_id=durable_id), evidence=False)
+        return ""
 
 
 def is_source_handle_shaped(value: str) -> bool:
