@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape as html_escape
+import json
 import re
 from threading import RLock
 from typing import Callable, Generic, TypeVar
@@ -170,6 +171,13 @@ _SOURCE_HANDLE_TOKEN = re.compile(r"\b(?:chunk|doc|kb|url)://[0-9A-Za-z_\-]*", r
 _DURABLE_URI_TOKEN = re.compile(
     r"weknora://(kb|doc|chunk)/([0-9A-Za-z][0-9A-Za-z_\-]*)", re.IGNORECASE
 )
+_PUBLIC_KB_TAG = re.compile(r"<kb\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_PUBLIC_WEB_TAG = re.compile(r"<web\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_REF_CANDIDATE = re.compile(r"<ref(?:\s|$)[^>]*(?:>|$)", re.IGNORECASE | re.DOTALL)
+_REF_TAG = re.compile(r'<ref\s+id\s*=\s*"([^"]+)"\s*/?>', re.IGNORECASE)
+_REF_ID_DOUBLE = re.compile(r'\bid\s*=\s*"([^"]*)"', re.IGNORECASE)
+_REF_ID_SINGLE = re.compile(r"\bid\s*=\s*'([^']*)'", re.IGNORECASE)
+_JSON_CITATION_TAG = re.compile(r'\A<(?:ref|kb|web)\s+[a-z_]+\s*=\s*\\"', re.IGNORECASE)
 
 
 def canonical_source_handle(value: str) -> str:
@@ -396,6 +404,14 @@ class SourceRegistry:
             attributes += f' kb_id="{_escape_attribute(resolved.chunk.knowledge_base_id)}"'
         return f"<kb {attributes} />"
 
+    def expand_text(self, text: str) -> str:
+        """Replace private citation tags and discard model-authored public tags."""
+        if not text:
+            return text
+        text = _PUBLIC_KB_TAG.sub("", text)
+        text = _PUBLIC_WEB_TAG.sub("", text)
+        return _REF_CANDIDATE.sub(lambda match: self._rewrite_ref_tag(match.group(0)), text)
+
     def handle_for_durable(self, durable_id: str) -> tuple[str, bool]:
         for table, key in (
             (self.chunks, durable_id),
@@ -458,6 +474,21 @@ class SourceRegistry:
             return self.register_chunk(ChunkReference(chunk_id=durable_id), evidence=False)
         return ""
 
+    def _rewrite_ref_tag(self, tag: str) -> str:
+        if _JSON_CITATION_TAG.match(tag):
+            try:
+                decoded = json.loads('"' + tag + '"')
+            except json.JSONDecodeError:
+                return ""
+            rewritten = self._rewrite_ref_tag(decoded)
+            return json.dumps(rewritten, ensure_ascii=False)[1:-1]
+        if _keep_literal_ref(tag) or not self.citations_enabled:
+            return tag if _keep_literal_ref(tag) else ""
+        match = _REF_TAG.search(tag)
+        if not match:
+            return ""
+        return self.citation_tag(match.group(1))
+
 
 def is_source_handle_shaped(value: str) -> bool:
     return bool(canonical_source_handle(value))
@@ -476,3 +507,15 @@ def _canonical_web_url(raw_url: str) -> str:
 def _escape_attribute(value: str) -> str:
     # Match Go html.EscapeString's quote and apostrophe spellings.
     return html_escape(value, quote=True).replace("&quot;", "&#34;").replace("&#x27;", "&#39;")
+
+
+def _keep_literal_ref(tag: str) -> bool:
+    if not tag.lower().startswith("<ref"):
+        return False
+    if "://" in tag:
+        return False
+    match = _REF_ID_DOUBLE.search(tag) or _REF_ID_SINGLE.search(tag)
+    if match is None:
+        return True
+    source_id = match.group(1)
+    return bool(source_id and not canonical_source_handle(source_id))

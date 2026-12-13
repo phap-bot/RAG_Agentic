@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import unittest
 
 from rag_agentic.models.model_context import (
@@ -224,6 +225,41 @@ class ModelContextHandleTests(unittest.TestCase):
             ChunkReference(chunk_id="chunk-a", knowledge_id="doc-a")
         )
         self.assertEqual("weknora://doc/doc-a", registry.expand_handle_text(handle))
+
+    def test_expand_text_only_emits_canonical_registered_evidence_citations(self):
+        registry = SourceRegistry()
+        chunk = registry.register_chunk(
+            ChunkReference(chunk_id="chunk-a", document_title="Doc", knowledge_base_id="kb-a")
+        )
+        web = registry.register_web("https://example.com", "Example")
+        registry.register_context_chunk(ChunkReference(chunk_id="navigation-only"))
+        self.assertEqual(
+            '<kb doc="Doc" chunk_id="chunk-a" kb_id="kb-a" /> '
+            '<web url="https://example.com" title="Example" />  ',
+            registry.expand_text(
+                f'<ref id="{chunk}"/> <ref id="{web}"/> '
+                '<ref id="chunk://2"/> <ref id="url://999"/>'
+            ),
+        )
+        self.assertEqual("x   y", registry.expand_text('x <kb doc="forged"/> <web url="forged"/> y'))
+
+    def test_expand_text_preserves_literal_refs_and_drops_protocol_refs_when_disabled(self):
+        registry = SourceRegistry(citations_enabled=False)
+        text = 'literal <ref weknora_id="c1"/> and <ref id="example"/>; protocol <ref id="chunk://1"/>'
+        self.assertEqual(
+            'literal <ref weknora_id="c1"/> and <ref id="example"/>; protocol ',
+            registry.expand_text(text),
+        )
+        self.assertEqual("legacy ", registry.expand_text('legacy <ref id="c1"/>'))
+
+    def test_expand_text_handles_json_escaped_citation_markup(self):
+        registry = SourceRegistry()
+        handle = registry.register_chunk(
+            ChunkReference(chunk_id="chunk-a", document_title="Guide")
+        )
+        encoded_json = '{"citation":"<ref id=\\"' + handle + '\\"/>"}'
+        decoded = json.loads(registry.expand_text(encoded_json))
+        self.assertEqual('<kb doc="Guide" chunk_id="chunk-a" />', decoded["citation"])
 
 
 if __name__ == "__main__":
