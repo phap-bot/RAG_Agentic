@@ -609,7 +609,8 @@ def _annotate_web_search(output: str, data: Mapping[str, Any]) -> str:
 def _annotate_graph(output: str, data: Mapping[str, Any]) -> str:
     relations = _rows(data.get("relations"))
     errors = _string_list(data.get("errors"))
-    if not output.endswith("</retrieval>") or (not relations and not errors):
+    truncation = _graph_truncation_note(data, len(relations))
+    if not output.endswith("</retrieval>") or (not relations and not errors and not truncation):
         return output
     notes = [
         "  <relation source=\"{}\" type=\"{}\" target=\"{}\" />".format(
@@ -620,7 +621,72 @@ def _annotate_graph(output: str, data: Mapping[str, Any]) -> str:
         for relation in relations
     ]
     notes.extend(f"  <error>{escape_text(error)}</error>" for error in errors)
+    if truncation:
+        notes.append(truncation.rstrip("\n"))
     return output.removesuffix("</retrieval>") + "\n" + "\n".join(notes) + "\n</retrieval>"
+
+
+def _graph_truncation_note(data: Mapping[str, Any], shown_relations: int) -> str:
+    total_relations = _integer(data, "relations_total")
+    total_chunks = _integer(data, "graph_chunks_total")
+    fetched_chunks = total_chunks - _integer(data, "graph_chunks_omitted")
+    total_terms = _integer(data, "query_terms_total")
+    validation_limited = _boolean(data, "graph_validation_truncated")
+    if (
+        not validation_limited
+        and total_relations <= shown_relations
+        and total_chunks <= fetched_chunks
+        and total_terms <= 0
+    ):
+        return ""
+    attrs = []
+    if validation_limited:
+        attrs.extend(
+            [
+                'validation_stopped="true"',
+                f'candidates_validated_total="{_integer(data, "graph_candidates_validated_total")}"',
+                f'validation_limit_per_kb="{_integer(data, "graph_validation_limit_per_kb")}"',
+            ]
+        )
+    if total_relations > shown_relations or validation_limited:
+        total_key = (
+            "relations_total_at_least"
+            if _boolean(data, "relations_total_is_lower_bound")
+            else "relations_total"
+        )
+        attrs.extend(
+            [f'relations_shown="{shown_relations}"', f'{total_key}="{total_relations}"']
+        )
+    if total_chunks > fetched_chunks or validation_limited:
+        total_key = (
+            "chunks_total_at_least"
+            if _boolean(data, "graph_chunks_total_is_lower_bound")
+            else "chunks_total"
+        )
+        attrs.extend(
+            [f'chunks_fetched="{fetched_chunks}"', f'{total_key}="{total_chunks}"']
+        )
+    if total_terms > 0:
+        terms_shown = total_terms - _integer(data, "query_terms_omitted")
+        attrs.extend([f'terms_shown="{terms_shown}"', f'terms_total="{total_terms}"'])
+    message = "This graph query stopped at a result cap, so it is not the complete picture: "
+    if validation_limited:
+        message += (
+            f"evidence validation stopped at {_integer(data, 'graph_validation_limit_per_kb')} candidates per "
+            f"knowledge base; some candidate evidence was not checked. Found at least {total_chunks} "
+            f"valid in-scope evidence chunks and at least {total_relations} supported relations. "
+        )
+    if total_relations > shown_relations:
+        message += "the relations listed are a subset of these entities' relations, "
+    if total_chunks > fetched_chunks:
+        message += "some of their source chunks are missing, "
+    if total_terms > 0:
+        message += "and some words of the query were never matched against entity names, "
+    message += (
+        "so a relation may be absent only because it was dropped. Narrow the query to a single entity "
+        "name before concluding that a relation does not exist."
+    )
+    return "  <graph_truncated " + " ".join(attrs) + ">" + escape_text(message) + "</graph_truncated>\n"
 
 
 def _web_page_file_hints(row: Mapping[str, Any]) -> list[str]:

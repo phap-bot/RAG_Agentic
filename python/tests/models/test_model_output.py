@@ -345,3 +345,74 @@ def test_web_fetch_all_failures_explain_evidence_limits_and_retry_status():
     assert 'status="failed" retryable="true" error_code="dns_failed"' in output
     assert "use another relevant source" in output
     assert "page content was not verified" in output
+
+
+def test_graph_query_marks_capped_relations_chunks_and_unmatched_terms():
+    registry = ModelContextRegistry()
+    result = ToolResult(
+        success=True,
+        data={
+            "display_type": "graph_query_results",
+            "results": [
+                {
+                    "chunk_id": "graph-chunk",
+                    "chunk_index": 4,
+                    "knowledge_id": "graph-doc",
+                    "knowledge_base_id": "graph-kb",
+                    "knowledge_title": "Graph Source",
+                    "content": "A relates to B.",
+                }
+            ],
+            "relations": [
+                {"source": "Docker", "type": "depends_on", "target": f"Service{index:02d}"}
+                for index in range(30)
+            ],
+            "relations_total": 42,
+            "relations_omitted": 12,
+            "graph_chunks_total": 14,
+            "graph_chunks_omitted": 4,
+            "query_terms_total": 13,
+            "query_terms_omitted": 5,
+        },
+    )
+
+    output = registry.model_tool_result_for_tool("query_knowledge_graph", result)
+
+    assert (
+        '<graph_truncated relations_shown="30" relations_total="42" chunks_fetched="10" '
+        'chunks_total="14" terms_shown="8" terms_total="13">' in output
+    )
+    assert "not the complete picture" in output
+    assert '<relation source="Docker" type="depends_on" target="Service00" />' in output
+
+
+def test_graph_query_reports_validation_limits_as_lower_bounds():
+    registry = ModelContextRegistry()
+    output = registry.model_tool_result_for_tool(
+        "query_knowledge_graph",
+        ToolResult(
+            success=True,
+            data={
+                "display_type": "graph_query_results",
+                "results": [
+                    {"chunk_id": "graph-chunk", "content": "Evidence"},
+                ],
+                "graph_validation_truncated": True,
+                "graph_candidates_validated_total": 512,
+                "graph_validation_limit_per_kb": 512,
+                "graph_chunks_total": 7,
+                "graph_chunks_omitted": 0,
+                "graph_chunks_total_is_lower_bound": True,
+                "relations_total": 0,
+                "relations_total_is_lower_bound": True,
+            },
+        ),
+    )
+
+    assert 'validation_stopped="true" candidates_validated_total="512" validation_limit_per_kb="512"' in output
+    assert 'relations_total_at_least="0"' in output
+    assert 'chunks_total_at_least="7"' in output
+    assert "some candidate evidence was not checked" in output
+    assert "at least 7 valid in-scope evidence chunks" in output
+    assert 'chunks_total="' not in output
+    assert 'relations_total="' not in output
