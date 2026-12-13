@@ -237,6 +237,9 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(RoundAction.FINISH, outcome.action)
         self.assertEqual("final answer", state.final_answer)
         self.assertEqual(1, sum(event.reset_answer for event in events))
+        reset_event = next(event for event in events if event.reset_answer)
+        partial_answer = next(event for event in events if event.kind == "answer")
+        self.assertEqual(partial_answer.event_id, reset_event.event_id)
 
         rendered = ""
         for event in events:

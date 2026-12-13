@@ -20,6 +20,7 @@ import re
 from threading import Event
 from time import perf_counter, sleep
 from typing import Any, Protocol
+from uuid import uuid4
 
 from rag_agentic.agent.empty_response_retry import (
     EmptyResponseRetryPolicy,
@@ -250,7 +251,10 @@ class AgentRoundRunner:
         cancellation_event: Event | None,
     ) -> ChatResponse:
         for retry in range(MAX_LLM_RETRIES + 1):
-            attempt_state = {"answer_emitted": False}
+            attempt_state: dict[str, Any] = {
+                "answer_emitted": False,
+                "answer_event_id": "answer-" + uuid4().hex,
+            }
             try:
                 return self._collect_response_once(
                     messages,
@@ -274,6 +278,7 @@ class AgentRoundRunner:
                             AgentStreamEvent(
                                 kind="answer_reset",
                                 iteration=iteration,
+                                event_id=attempt_state["answer_event_id"],
                                 reset_answer=True,
                             )
                         )
@@ -325,7 +330,11 @@ class AgentRoundRunner:
                     content=content,
                     done=done,
                     iteration=iteration,
-                    event_id=event.id if event is not None else "",
+                    event_id=(
+                        attempt_state["answer_event_id"]
+                        if kind in {"answer", "answer_reset"}
+                        else event.id if event is not None else ""
+                    ),
                     data=event.data or {} if event is not None else {},
                     reset_answer=reset,
                 ))

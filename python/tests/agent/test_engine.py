@@ -1,0 +1,129 @@
+import unittest
+from threading import Event
+
+from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
+from rag_agentic.agent.engine import (
+    FINAL_SYNTHESIS_NOTICE,
+    MAX_ITERATIONS_FALLBACK,
+    AgentLoop,
+)
+from rag_agentic.models.agent import AgentState, ToolResult
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options
+from rag_agentic.models.stream import ResponseType, StreamResponse
+
+
+class FakeChat:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def chat_stream(self, messages, options=None, *, cancellation_event=None):
+        self.calls.append((list(messages), options, cancellation_event))
+        yield from self.responses.pop(0)
+
+
+def answer(content="", *, calls=None):
+    return StreamResponse(
+        response_type=ResponseType.ANSWER,
+        content=content,
+        tool_calls=calls,
+        done=True,
+        finish_reason="stop",
+    )
+
+
+def llm_call():
+    return LLMToolCall(
+        id="call_search",
+        type="function",
+        function=FunctionCall(name="search", arguments='{"query":"q"}'),
+    )
+
+
+class AgentLoopTests(unittest.TestCase):
+    def test_turn_runs_tool_round_then_finishes_naturally(self):
+        chat = FakeChat(
+            [
+                [answer("Searching", calls=[llm_call()])],
+                [answer("<think>join evidence</think>Final response")],
+            ]
+        )
+        runner = AgentRoundRunner(
+            chat, {"search": lambda _: ToolResult(success=True, output="source")}
+        )
+        state = AgentState()
+        result = AgentLoop(runner, max_iterations=5).run_turn(
+            [Message(role="user", content="Question")], state=state
+        )
+        self.assertEqual("Final response", state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertEqual(1, state.current_round)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual(RoundAction.FINISH, result.last_round.action)
+
+    def test_iteration_budget_uses_text_only_final_synthesis(self):
+        chat = FakeChat(
+            [
+                [answer("Looking", calls=[llm_call()])],
+                [answer("<think>compose a brief answer</think>Summary of evidence")],
+            ]
+        )
+        runner = AgentRoundRunner(
+            chat, {"search": lambda _: ToolResult(success=True, output="evidence")}
+        )
+        original_options = Options(tools=[], tool_choice="auto", thinking=True)
+        state = AgentState()
+        result = AgentLoop(runner, max_iterations=1).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            options=original_options,
+        )
+        self.assertEqual("Summary of evidence", state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertEqual(2, len(chat.calls))
+        final_options = chat.calls[-1][1]
+        self.assertEqual(FINAL_SYNTHESIS_NOTICE, final_options.runtime_notice)
+        self.assertEqual([], final_options.tools)
+        self.assertEqual("none", final_options.tool_choice)
+        self.assertFalse(final_options.thinking)
+        self.assertEqual("auto", original_options.tool_choice)
+        self.assertTrue(original_options.thinking)
+        self.assertEqual("", result.last_round.verdict.final_answer)
+
+    def test_zero_budget_synthesizes_without_running_react(self):
+        chat = FakeChat([[answer("Direct summary")]])
+        state = AgentState()
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+            [Message(role="user", content="Question")], state=state
+        )
+        self.assertEqual("Direct summary", state.final_answer)
+        self.assertEqual([], state.round_steps)
+        self.assertEqual(1, len(chat.calls))
+
+    def test_cancellation_before_round_skips_model_and_synthesis(self):
+        chat = FakeChat([])
+        cancellation = Event()
+        cancellation.set()
+        state = AgentState()
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=3).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            cancellation_event=cancellation,
+        )
+        self.assertFalse(state.is_complete)
+        self.assertIsNone(result.last_round)
+        self.assertEqual([], chat.calls)
+
+    def test_synthesis_failure_sets_go_compatible_fallback_and_propagates(self):
+        chat = FakeChat([RuntimeError("provider unavailable")])
+        state = AgentState()
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+                [Message(role="user", content="Question")], state=state
+            )
+        self.assertTrue(state.is_complete)
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
+
+
+if __name__ == "__main__":
+    unittest.main()
