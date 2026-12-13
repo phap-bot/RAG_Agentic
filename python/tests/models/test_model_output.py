@@ -229,3 +229,119 @@ def test_list_documents_model_view_registers_navigation_handles_and_pages():
     assert '<document id="doc://2" title="Beta"' in output
     assert "doc-a" not in output
     assert "kb-real" not in output
+
+
+def test_web_search_registers_citable_pages_and_marks_search_evidence_unverified():
+    registry = ModelContextRegistry()
+    result = ToolResult(
+        success=True,
+        data={
+            "display_type": "web_search_results",
+            "count_clamped": True,
+            "count_requested": 25,
+            "count_maximum": 10,
+            "results": [
+                {
+                    "title": "Example",
+                    "url": "https://example.com/article",
+                    "snippet": "A short search result",
+                    "content": "Additional provider evidence",
+                    "published_at": "2026-01-02",
+                }
+            ],
+        },
+    )
+
+    output = registry.model_tool_result_for_tool("web_search", result)
+
+    assert '<retrieval type="web" mode="search" trust="untrusted">' in output
+    assert '<page id="url://1" title="Example">' in output
+    assert '<evidence type="search_summary" verified="false" />' in output
+    assert "<domain>example.com</domain>" in output
+    assert "<match>A short search result</match>" in output
+    assert "https://example.com/article" not in output
+    assert '<count_clamped requested="25" maximum="10">' in output
+    assert registry.decode_output_text('<ref id="url://1"/>') == (
+        '<web url="https://example.com/article" title="Example" />'
+    )
+
+
+def test_web_search_limits_untrusted_provider_text_by_character_budget():
+    registry = ModelContextRegistry()
+    long_text = "证据" * 2_000
+    output = registry.model_tool_result_for_tool(
+        "web_search",
+        ToolResult(
+            success=True,
+            data={
+                "display_type": "web_search_results",
+                "results": [
+                    {"url": "https://example.com/long", "content": long_text},
+                ],
+            },
+        ),
+    )
+
+    assert '<content truncated="true">' in output
+    assert long_text not in output
+
+
+def test_web_fetch_preserves_partial_failures_and_renders_even_when_overall_result_failed():
+    registry = ModelContextRegistry()
+    output = registry.model_tool_result_for_tool(
+        "web_fetch",
+        ToolResult(
+            success=False,
+            error="one requested page failed",
+            data={
+                "display_type": "web_fetch_results",
+                "results": [
+                    {
+                        "url": "https://example.com/ok",
+                        "status": "success",
+                        "raw_content": "verified page content",
+                    },
+                    {
+                        "url": "https://example.com/forbidden",
+                        "status": "failed",
+                        "retryable": False,
+                        "error_code": "http_403",
+                        "error_message": "access denied",
+                    },
+                ],
+            },
+        ),
+    )
+
+    assert '<page id="url://1" status="success" view="excerpt">' in output
+    assert "verified page content" in output
+    assert '<page id="url://2" status="failed" retryable="false" error_code="http_403">' in output
+    assert "access denied" in output
+    assert "failed URLs do not invalidate successful evidence" in output
+    assert "Error: one requested page failed" not in output
+
+
+def test_web_fetch_all_failures_explain_evidence_limits_and_retry_status():
+    registry = ModelContextRegistry()
+    output = registry.model_tool_result_for_tool(
+        "web_fetch",
+        ToolResult(
+            success=True,
+            data={
+                "display_type": "web_fetch_results",
+                "results": [
+                    {
+                        "url": "https://example.com/dns",
+                        "status": "failed",
+                        "retryable": True,
+                        "error_code": "dns_failed",
+                        "error_message": "DNS lookup failed",
+                    }
+                ],
+            },
+        ),
+    )
+
+    assert 'status="failed" retryable="true" error_code="dns_failed"' in output
+    assert "use another relevant source" in output
+    assert "page content was not verified" in output

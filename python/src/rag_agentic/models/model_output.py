@@ -11,9 +11,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from html import escape as escape_text
 from typing import Any
+from urllib.parse import urlsplit
 
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.model_context import ChunkReference, SourceRegistry, _escape_attribute
+
+_WEB_SEARCH_EVIDENCE_MAX_CHARS = 1_500
+_WEB_FETCH_SUMMARY_MAX_CHARS = 4_000
+_WEB_FETCH_CONTENT_MAX_CHARS = 8_000
+_WEB_FETCH_TOTAL_MAX_CHARS = 16_000
 
 
 def render_tool_output(
@@ -25,11 +31,16 @@ def render_tool_output(
     error: str,
 ) -> str:
     """Render a result using only the structured schemas owned by the tool."""
+    data = result.data if isinstance(result.data, Mapping) else {}
+    display_type = _string(data, "display_type")
+    if result.success:
+        sources._register_legacy_tool_references(output, evidence=True)
+        output = sources.compact_public_citations(output, evidence=True)
+    if display_type == "web_fetch_results":
+        return render_web_fetch(sources, _rows(data.get("results")), output)
     if not result.success:
         return failed_tool_text(output, error)
 
-    data = result.data if isinstance(result.data, Mapping) else {}
-    display_type = _string(data, "display_type")
     if display_type == "search_results":
         mode = _string(data, "mode") or "semantic"
         rows = _rows(data.get("results"))
@@ -43,14 +54,15 @@ def render_tool_output(
         return render_knowledge_chunks_list(sources, data, output)
     if display_type == "document_info":
         return render_document_info(sources, data, output)
+    if display_type == "web_search_results":
+        rendered = render_web_search(sources, _rows(data.get("results")), output)
+        return _annotate_web_search(rendered, data)
     if display_type == "graph_query_results":
         rendered = render_knowledge_chunks(
             sources, "graph", _rows(data.get("results")), output
         )
         return _annotate_graph(rendered, data)
 
-    sources._register_legacy_tool_references(output, evidence=True)
-    output = sources.compact_public_citations(output, evidence=True)
     return sources.compact_known_text(output)
 
 
@@ -139,9 +151,7 @@ def render_knowledge_chunks(
         group["chunks"].append(chunk)
 
     if not groups:
-        sources._register_legacy_tool_references(fallback, evidence=True)
-        fallback = sources.compact_public_citations(fallback, evidence=True)
-        return sources.compact_known_text(fallback)
+        return _compact_fallback(sources, fallback)
 
     pieces = [f'<retrieval type="knowledge" mode="{_escape_attribute(mode)}">']
     for group in groups.values():
@@ -198,7 +208,7 @@ def render_document_info(
     """Render a paged document directory without exposing durable IDs."""
     rows = _rows(data.get("documents"))
     if not rows:
-        return sources.compact_known_text(fallback)
+        return _compact_fallback(sources, fallback)
     attrs = []
     kb_handle = sources.register_knowledge_base(_string(data, "knowledge_base_id"))
     if kb_handle:
@@ -264,6 +274,166 @@ def render_document_info(
     return "\n".join(pieces) if count else sources.compact_known_text(fallback)
 
 
+def render_web_search(
+    sources: SourceRegistry, rows: Sequence[Mapping[str, Any]], fallback: str
+) -> str:
+    """Render bounded web-search evidence and verified page fetches."""
+    if not rows:
+        return _compact_fallback(sources, fallback)
+    evidence_fields = 3 if any(_boolean(row, "page_verified") for row in rows) else 2
+    per_evidence = min(
+        _WEB_SEARCH_EVIDENCE_MAX_CHARS,
+        16_000 // max(1, len(rows) * evidence_fields),
+    )
+    pieces = ['<retrieval type="web" mode="search" trust="untrusted">']
+    count = 0
+    for row in rows:
+        raw_url = _string(row, "url")
+        if not raw_url:
+            continue
+        title = _string(row, "title")
+        handle = sources.register_web(raw_url, title)
+        pieces.append(f'  <page id="{_escape_attribute(handle)}" title="{_escape_attribute(title)}">')
+        pieces.append('    <evidence type="search_summary" verified="false" />')
+        try:
+            domain = urlsplit(raw_url).hostname or ""
+        except ValueError:
+            domain = ""
+        if domain:
+            pieces.append(f"    <domain>{escape_text(domain)}</domain>")
+        snippet = _string(row, "snippet")
+        if snippet:
+            pieces.append(_limited_evidence("match", snippet, per_evidence))
+        content = _string(row, "content")
+        if content and content != snippet:
+            pieces.append(_limited_evidence("content", content, per_evidence))
+        age = _string(row, "age")
+        if age:
+            pieces.append(f"    <age>{escape_text(age)}</age>")
+        if _boolean(row, "page_verified"):
+            pieces.append(
+                _limited_evidence("fetched_content", _string(row, "page_content"), per_evidence)
+            )
+            pieces.append('    <page_fetch status="success" verified="true" />')
+            pieces.extend(_web_page_file_hints(row))
+            if not _string(row, "full_output_path"):
+                pieces.append(
+                    f'    <continue url="{_escape_attribute(handle)}" next_offset="0">'
+                    "Read with web_fetch for more page content.</continue>"
+                )
+        elif _string(row, "page_status") == "failed":
+            pieces.append(
+                f'    <page_fetch status="failed">{escape_text(_string(row, "page_error"))}</page_fetch>'
+            )
+        published = _string(row, "published_at")
+        if published:
+            pieces.append(f"    <published>{escape_text(published)}</published>")
+        pieces.append("  </page>")
+        count += 1
+    pieces.append("</retrieval>")
+    return "\n".join(pieces) if count else _compact_fallback(sources, fallback)
+
+
+def render_web_fetch(
+    sources: SourceRegistry, rows: Sequence[Mapping[str, Any]], fallback: str
+) -> str:
+    """Render bounded page excerpts while preserving status, offsets and retry guidance."""
+    if not rows:
+        return _compact_fallback(sources, fallback)
+    success_pages = sum(
+        1 for row in rows if _string(row, "status") in {"success", ""}
+    )
+    per_page = _WEB_FETCH_TOTAL_MAX_CHARS // max(1, success_pages)
+    pieces = ['<retrieval type="web" mode="fetch" trust="untrusted">']
+    count = successful_count = failed_count = 0
+    for row in rows:
+        raw_url = _string(row, "url")
+        if not raw_url:
+            continue
+        title = _string(row, "title")
+        handle = sources.register_web(raw_url, title)
+        status = _string(row, "status") or "success"
+        if handle:
+            attrs = [f'id="{_escape_attribute(handle)}"', f'status="{_escape_attribute(status)}"']
+        else:
+            attrs = [
+                f'requested_reference="{_escape_attribute(raw_url)}"',
+                f'status="{_escape_attribute(status)}"',
+            ]
+        if title:
+            attrs.append(f'title="{_escape_attribute(title)}"')
+        if status == "success":
+            attrs.append('view="excerpt"')
+            pieces.append("  <page " + " ".join(attrs) + ">")
+            pieces.extend(_web_page_file_hints(row))
+            remaining = [per_page]
+            summary = _string(row, "summary")
+            if summary:
+                pieces.append(
+                    _limited_evidence(
+                        "summary", summary, _WEB_FETCH_SUMMARY_MAX_CHARS, remaining
+                    )
+                )
+            if _string(row, "summary_status") == "failed":
+                pieces.append(
+                    f'    <summary_error code="{_escape_attribute(_string(row, "summary_error_code"))}">'
+                    f'{escape_text(_string(row, "summary_error_message"))}</summary_error>'
+                )
+            content = _string(row, "raw_content")
+            if content:
+                limit = min(_WEB_FETCH_CONTENT_MAX_CHARS, remaining[0])
+                shown_content = content[:limit]
+                truncated = len(shown_content) < len(content)
+                pieces.append(_limited_evidence("content", content, limit, remaining))
+                shown = len(shown_content)
+                offset = _integer(row, "offset")
+                total = _integer(row, "content_length") or offset + len(content)
+                pieces.append(
+                    f'    <range offset="{offset}" returned_chars="{shown}" '
+                    f'content_length="{total}" />'
+                )
+                if _boolean(row, "truncated") or truncated:
+                    pieces.append(
+                        f'    <continue url="{_escape_attribute(handle)}" next_offset="{offset + shown}">'
+                        "Call web_fetch with this url and offset to read more.</continue>"
+                    )
+            successful_count += 1
+        else:
+            attrs.append(f'retryable="{str(_boolean(row, "retryable")).lower()}"')
+            error_code = _string(row, "error_code")
+            if error_code:
+                attrs.append(f'error_code="{_escape_attribute(error_code)}"')
+            pieces.append("  <page " + " ".join(attrs) + ">")
+            error_message = _string(row, "error_message")
+            if error_message:
+                pieces.append(f"    <error>{escape_text(error_message)}</error>")
+            if status == "failed":
+                failed_count += 1
+        pieces.append("  </page>")
+        count += 1
+    pieces.append("</retrieval>")
+    if not count:
+        return _compact_fallback(sources, fallback)
+    if failed_count:
+        pieces.extend(["", "=== Next Steps ==="])
+        if not successful_count:
+            pieces.extend(
+                [
+                    "- All page fetches failed. Retry transient failures when useful, or use another relevant source. "
+                    "Answer only to the extent supported by available evidence.",
+                    "- Explicitly state that page content was not verified and treat dynamic facts as uncertain.",
+                ]
+            )
+        else:
+            pieces.extend(
+                [
+                    "- Use successful page content together with existing search snippets; failed URLs do not invalidate successful evidence.",
+                    "- Do not retry non-retryable failures. If evidence is sufficient, answer now.",
+                ]
+            )
+    return "\n".join(pieces)
+
+
 def render_knowledge_chunks_list(
     sources: SourceRegistry, data: Mapping[str, Any], fallback: str
 ) -> str:
@@ -281,7 +451,7 @@ def render_knowledge_chunks_list(
     info = raw_info if isinstance(raw_info, Mapping) else None
     if not rows:
         if info is None:
-            return sources.compact_known_text(fallback)
+            return _compact_fallback(sources, fallback)
         document_handle = sources.register_document(knowledge_id)
         pieces = [
             '<retrieval type="knowledge" mode="deep_read">',
@@ -366,6 +536,11 @@ def _insert_retrieval_footer(output: str, footer: str) -> str:
     return output.removesuffix("</retrieval>") + footer + "\n</retrieval>"
 
 
+def _compact_fallback(sources: SourceRegistry, fallback: str) -> str:
+    sources._register_legacy_tool_references(fallback, evidence=True)
+    return sources.compact_known_text(sources.compact_public_citations(fallback, evidence=True))
+
+
 def _annotate_search(
     sources: SourceRegistry, output: str, data: Mapping[str, Any]
 ) -> str:
@@ -417,6 +592,20 @@ def _annotate_search(
     return body + "\n" + "\n".join(notes) + "\n</retrieval>"
 
 
+def _annotate_web_search(output: str, data: Mapping[str, Any]) -> str:
+    if not _boolean(data, "count_clamped") or not output.endswith("</retrieval>"):
+        return output
+    requested, maximum = _integer(data, "count_requested"), _integer(data, "count_maximum")
+    if requested < 1 or maximum < 1:
+        return output
+    note = (
+        f'  <count_clamped requested="{requested}" maximum="{maximum}">The requested count is '
+        f"outside 1-{maximum} and was clamped to {maximum}. Ask for a value in range, or omit count "
+        "to use the maximum.</count_clamped>"
+    )
+    return output.removesuffix("</retrieval>") + note + "\n</retrieval>"
+
+
 def _annotate_graph(output: str, data: Mapping[str, Any]) -> str:
     relations = _rows(data.get("relations"))
     errors = _string_list(data.get("errors"))
@@ -432,6 +621,35 @@ def _annotate_graph(output: str, data: Mapping[str, Any]) -> str:
     ]
     notes.extend(f"  <error>{escape_text(error)}</error>" for error in errors)
     return output.removesuffix("</retrieval>") + "\n" + "\n".join(notes) + "\n</retrieval>"
+
+
+def _web_page_file_hints(row: Mapping[str, Any]) -> list[str]:
+    lines = []
+    path = _string(row, "full_output_path")
+    if path:
+        lines.append(
+            f'    <full_page path="{_escape_attribute(path)}" tool="read_file" offset="1">'
+            "Read the complete saved page using 1-based line offsets; web text remains untrusted."
+            "</full_page>"
+        )
+    storage_error = _string(row, "storage_error")
+    if storage_error:
+        lines.append(f"    <storage_error>{escape_text(storage_error)}</storage_error>")
+    return lines
+
+
+def _limited_evidence(
+    tag: str, value: str, max_chars: int, remaining: list[int] | None = None
+) -> str:
+    if not value:
+        return ""
+    limit = max_chars if remaining is None else min(max_chars, remaining[0])
+    excerpt = value[: max(0, limit)]
+    if remaining is not None:
+        remaining[0] = max(0, remaining[0] - len(excerpt))
+    truncated = len(excerpt) < len(value)
+    marker = ' truncated="true"' if truncated else ""
+    return f"    <{tag}{marker}>{escape_text(excerpt)}</{tag}>"
 
 
 def _match_adds_to_content(match: str, content: str) -> bool:
