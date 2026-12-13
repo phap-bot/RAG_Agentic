@@ -12,6 +12,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import ChatResponse, LLMToolCall, Message
 from rag_agentic.models.model_context import (
     ChunkReference,
@@ -20,11 +21,17 @@ from rag_agentic.models.model_context import (
     _rewrite_json_string_values,
 )
 from rag_agentic.models.model_context_stream import ModelContextStreamDecoder
+from rag_agentic.models.model_output import (
+    failed_tool_text,
+    output_files_prompt,
+    render_tool_output,
+)
 from rag_agentic.models.resource_context import ResourceRegistry
 from rag_agentic.models.tool_policy import (
     TOOL_HANDLE_POLICIES,
     source_argument_allowed,
     source_bare_text_allowed,
+    source_compaction_allowed,
     source_output_allowed,
 )
 
@@ -85,6 +92,47 @@ class ModelContextRegistry:
             + "\nMCP routing uses request-local msN server IDs and mtN tool references. "
             + "Copy them exactly from the directory or describe result; never invent them.\n"
         )
+
+    def model_tool_result_for_tool(self, tool_name: str, result: ToolResult | None) -> str:
+        """Build the model-facing tool observation without mutating stored results."""
+        if result is None:
+            return ""
+        output = self.resources.encode_text(
+            self._encode_tool_private_result(tool_name, result.output)
+        )
+        error = self.resources.encode_text(
+            self._encode_tool_private_result(tool_name, result.error)
+        )
+        if source_output_allowed(tool_name):
+            model_output = render_tool_output(
+                self.sources, tool_name, result, output=output, error=error
+            )
+        elif result.success:
+            model_output = output
+        else:
+            model_output = failed_tool_text(output, error)
+        if source_compaction_allowed(tool_name):
+            model_output = self.sources.compact_known_text(model_output)
+        return self.resources.encode_text(model_output) + output_files_prompt(result)
+
+    def tool_image_sources_note(self, result: ToolResult | None) -> str:
+        """Map attached retrieval images to already registered chunk handles."""
+        if result is None or not result.images or not result.data:
+            return ""
+        raw_ids = result.data.get("context_images")
+        if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes, bytearray)):
+            return ""
+        ids = [value for value in raw_ids if isinstance(value, str)][: len(result.images)]
+        if not ids:
+            return ""
+        lines = ["Retrieved image sources (image numbers are 1-based within this message):"]
+        for index, chunk_id in enumerate(ids, start=1):
+            handle, found = self.sources.chunk_handle(chunk_id)
+            if found:
+                lines.append(f"Image {index}: chunk {handle}.")
+            else:
+                lines.append(f"Image {index}: source unavailable; do not invent a citation.")
+        return "\n\n" + "\n".join(lines)
 
     def encode_messages(self, messages: Sequence[Message]) -> list[Message]:
         """Encode a model-facing copy in resource-before-source order."""
