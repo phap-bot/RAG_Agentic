@@ -11,7 +11,9 @@ from rag_agentic.agent.round_runner import (
     AgentStreamEvent,
     RoundAction,
     RoundOutcome,
+    StreamEventSinkError,
 )
+from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.models.agent import AgentState
 from rag_agentic.models.api import Message, Options
@@ -66,13 +68,34 @@ class AgentLoop:
         while self.max_iterations < 0 or turn_state.current_round < self.max_iterations:
             if cancellation_event is not None and cancellation_event.is_set():
                 return AgentTurnResult(turn_state, conversation, last_round)
-            last_round = self.runner.run_round(
-                conversation,
-                turn_state,
-                options=options,
-                on_event=on_event,
-                cancellation_event=cancellation_event,
-            )
+            try:
+                last_round = self.runner.run_round(
+                    conversation,
+                    turn_state,
+                    options=options,
+                    on_event=on_event,
+                    cancellation_event=cancellation_event,
+                )
+            except Exception as exc:
+                if (
+                    not _has_tool_results(turn_state)
+                    or isinstance(exc, (ProtocolArtifactError, StreamEventSinkError))
+                    or cancellation_event is not None and cancellation_event.is_set()
+                ):
+                    raise
+                try:
+                    self._synthesize_final(
+                        conversation,
+                        turn_state,
+                        options=options,
+                        on_event=on_event,
+                        cancellation_event=cancellation_event,
+                    )
+                except Exception as synthesis_error:
+                    raise RuntimeError(
+                        f"LLM call failed: {exc} (synthesis also failed: {synthesis_error})"
+                    ) from exc
+                return AgentTurnResult(turn_state, conversation, last_round)
             conversation = last_round.messages
             if last_round.action is RoundAction.FINISH:
                 return AgentTurnResult(turn_state, conversation, last_round)
@@ -125,3 +148,7 @@ class AgentLoop:
             state.final_answer = MAX_ITERATIONS_FALLBACK
             state.is_complete = True
             raise RuntimeError("failed to synthesize final answer after max iterations") from exc
+
+
+def _has_tool_results(state: AgentState) -> bool:
+    return any(step.tool_calls for step in state.round_steps)

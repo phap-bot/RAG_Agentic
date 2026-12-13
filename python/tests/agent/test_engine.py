@@ -143,6 +143,32 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
         self.assertEqual(1, len(chat.calls))
 
+    def test_llm_failure_after_tool_results_synthesizes_from_live_transcript(self):
+        chat = FakeChat(
+            [
+                [answer("Searching", calls=[llm_call()])],
+                RuntimeError("provider disconnected"),
+                [answer("Summary from retrieved evidence")],
+            ]
+        )
+        tool_calls = []
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _: tool_calls.append("search") or ToolResult(success=True, output="evidence")},
+        )
+        state = AgentState()
+
+        result = AgentLoop(runner, max_iterations=5).run_turn(
+            [Message(role="user", content="Question")], state=state
+        )
+
+        self.assertEqual("Summary from retrieved evidence", state.final_answer)
+        self.assertTrue(state.is_complete)
+        self.assertEqual(["search"], tool_calls)
+        self.assertEqual(3, len(chat.calls))
+        self.assertEqual(FINAL_SYNTHESIS_NOTICE, chat.calls[-1][1].runtime_notice)
+        self.assertEqual(RoundAction.CONTINUE, result.last_round.action)
+
 
 if __name__ == "__main__":
     unittest.main()
