@@ -16,6 +16,7 @@ from uuid import uuid4
 PROMPT_KIND_TOOL_APPROVAL = "tool_approval"
 PROMPT_KIND_MCP_OAUTH = "mcp_oauth"
 PROMPT_KIND_ASK_USER = "ask_user"
+PROMPT_KIND_PAGE_ACTION = "page_action"
 
 PROMPT_PENDING = "pending"
 PROMPT_SUSPENDED = "suspended"
