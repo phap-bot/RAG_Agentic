@@ -373,6 +373,38 @@ class ModelContextHandleTests(unittest.TestCase):
         self.assertEqual("kb-durable", encoded["untrusted"])
         self.assertEqual("kb://2", encoded["durable"])
 
+    def test_tool_argument_registration_uses_declared_source_key_spaces(self):
+        registry = SourceRegistry(citations_enabled=False)
+        registry.register_tool_arguments(
+            json.dumps(
+                {
+                    "knowledge_base_id": "weknora://kb/kb-durable",
+                    "source_refs": ["doc-durable| A title | kept"],
+                    "chunk_id": "chunk-durable",
+                    "url": "https://example.com/page#section",
+                    "ignored": {"knowledge_id": "must-not-register"},
+                }
+            ),
+            lambda key: key in {"knowledge_base_id", "source_refs", "chunk_id", "url"},
+            evidence=True,
+        )
+
+        self.assertEqual(("kb://1", True), registry.knowledge_bases.handle_for_key("kb-durable"))
+        self.assertEqual(("doc://1", True), registry.documents.handle_for_key("doc-durable"))
+        self.assertEqual(("chunk://1", True), registry.chunks.handle_for_key("chunk-durable"))
+        self.assertEqual(("url://1", True), registry.web_pages.handle_for_key("https://example.com/page"))
+        self.assertEqual(("", False), registry.documents.handle_for_key("must-not-register"))
+        self.assertTrue(registry.is_citable("chunk://1"))
+
+    def test_tool_argument_registration_ignores_malformed_json(self):
+        registry = SourceRegistry(citations_enabled=False)
+
+        registry.register_tool_arguments(
+            '{"knowledge_id":"doc-durable"', lambda _key: True
+        )
+
+        self.assertEqual(0, registry.documents.size())
+
     def test_unresolved_tool_handles_include_scheme_and_legacy_id_fields(self):
         registry = SourceRegistry(citations_enabled=False)
         registry.register_knowledge_base("kb-durable")

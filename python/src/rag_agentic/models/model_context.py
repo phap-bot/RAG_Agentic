@@ -420,6 +420,35 @@ class SourceRegistry:
                 call.function.arguments, encode
             )
 
+    def register_tool_arguments(
+        self,
+        raw_arguments: str,
+        allowed: Callable[[str], bool] | None,
+        *,
+        evidence: bool = False,
+    ) -> None:
+        """Register durable IDs only from structured, explicitly allowed fields."""
+        if not raw_arguments.strip():
+            return
+        try:
+            value = json.loads(raw_arguments)
+        except (json.JSONDecodeError, TypeError):
+            return
+
+        def walk(key: str, item: object) -> None:
+            if isinstance(item, str):
+                lower_key = key.lower()
+                if allowed is None or allowed(lower_key):
+                    self._register_source_id_by_key(lower_key, item, evidence=evidence)
+            elif isinstance(item, list):
+                for child in item:
+                    walk(key, child)
+            elif isinstance(item, dict):
+                for child_key, child in item.items():
+                    walk(child_key, child)
+
+        walk("", value)
+
     def decode_tool_calls_with_policy(
         self,
         tool_calls: Sequence[LLMToolCall],
@@ -488,6 +517,27 @@ class SourceRegistry:
 
         collect("", value)
         return sorted(unresolved)
+
+    def _register_source_id_by_key(self, key: str, value: str, *, evidence: bool) -> None:
+        value = value.strip()
+        durable = _parse_durable_uri(value)
+        if durable is not None:
+            value = durable[1]
+        if not value or is_source_handle_shaped(value):
+            return
+        space = SOURCE_KEY_SPACES.get(key.lower())
+        if space == "chunk":
+            self.register_chunk(ChunkReference(chunk_id=value), evidence=evidence)
+        elif space == "document":
+            self.register_document(value)
+        elif space == "document_ref":
+            self.register_document(value.split("|", maxsplit=1)[0].strip())
+        elif space == "knowledge_base":
+            self.register_knowledge_base(value)
+        elif space == "web":
+            parsed = urlsplit(value)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+                self.register_web(value, evidence=evidence)
 
     def expand_handle_text(self, text: str) -> str:
         """Expand model handles for user text, dropping unbacked handles."""
