@@ -226,7 +226,7 @@ class SecureFormPromptResponse:
 class SecretField:
     name: str
     type: str
-    value: str
+    value: str = field(repr=False)
 
 
 @dataclass
