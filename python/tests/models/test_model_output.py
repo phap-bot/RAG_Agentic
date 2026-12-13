@@ -102,7 +102,8 @@ def test_opaque_mcp_payload_is_not_reinterpreted_as_knowledge_evidence():
 
     output = registry.model_tool_result_for_tool("call_mcp_tool", result)
 
-    assert output == external_payload
+    assert output.startswith(external_payload)
+    assert '<source id="url://1" url="https://example.com/article"/>' in output
     assert registry.decode_output_text('<ref id="chunk://1"/>') == ""
 
 

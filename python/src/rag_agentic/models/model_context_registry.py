@@ -21,6 +21,7 @@ from rag_agentic.models.model_context import (
     _rewrite_json_string_values,
 )
 from rag_agentic.models.model_context_stream import ModelContextStreamDecoder
+from rag_agentic.models.mcp_sources import mcp_source_candidates
 from rag_agentic.models.model_output import (
     failed_tool_text,
     output_files_prompt,
@@ -113,6 +114,12 @@ class ModelContextRegistry:
             model_output = failed_tool_text(output, error)
         if source_compaction_allowed(tool_name):
             model_output = self.sources.compact_known_text(model_output)
+        if (
+            result.success
+            and self.sources.citations_enabled
+            and (tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"))
+        ):
+            model_output += mcp_source_candidates(result.output, self.register_web)
         return self.resources.encode_text(model_output) + output_files_prompt(result)
 
     def tool_image_sources_note(self, result: ToolResult | None) -> str:
