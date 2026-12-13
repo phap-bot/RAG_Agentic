@@ -245,12 +245,12 @@ class AgentRoundRunner:
             self.tool_failure_guard.reset()
         guard = self.response_guard.observe(response)
         if guard.stop:
-            if response.tool_calls and guard.truncated:
-                self._record_truncated_calls(response, step)
-                answer = TRUNCATED_ANSWER_FALLBACK
+            if guard.truncated:
+                step.truncated = True
+                if response.tool_calls:
+                    self._record_truncated_calls(response, step)
                 state.round_steps.append(step)
-            else:
-                answer = guard.answer
+            answer = guard.answer or TRUNCATED_ANSWER_FALLBACK
             state.final_answer = answer
             state.is_complete = True
             return RoundOutcome(
@@ -288,6 +288,7 @@ class AgentRoundRunner:
             )
 
         if verdict.done:
+            step.truncated = verdict.truncated
             state.round_steps.append(step)
             state.final_answer = verdict.final_answer
             state.is_complete = True
@@ -510,6 +511,14 @@ class AgentRoundRunner:
                 attempt_state["answer_emitted"] = True
             elif kind == "answer_reset":
                 attempt_state["answer_emitted"] = False
+            event_data = dict(event.data) if event is not None and event.data else {}
+            if (
+                kind == "answer"
+                and done
+                and event is not None
+                and is_length_finish_reason(event.finish_reason)
+            ):
+                event_data["truncated"] = True
             try:
                 on_event(AgentStreamEvent(
                     kind=kind,
@@ -521,7 +530,7 @@ class AgentRoundRunner:
                         if kind in {"answer", "answer_reset"}
                         else event.id if event is not None else ""
                     ),
-                    data=event.data or {} if event is not None else {},
+                    data=event_data,
                     reset_answer=reset,
                 ))
             except Exception as exc:

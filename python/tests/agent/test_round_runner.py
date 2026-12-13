@@ -308,6 +308,20 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("tool", outcome.messages[-1].role)
         self.assertIn("Re-issue the call", outcome.messages[-1].content)
 
+    def test_truncated_final_answer_marks_step_and_terminal_stream_event(self):
+        chat = FakeChat([[answer("partial final answer", finish="length")]])
+        state = AgentState()
+        events = []
+        outcome = AgentRoundRunner(chat, {}).run_round(
+            [], state, on_event=events.append
+        )
+
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertTrue(outcome.verdict.truncated)
+        self.assertTrue(state.round_steps[-1].truncated)
+        terminal = next(event for event in events if event.kind == "answer" and event.done)
+        self.assertTrue(terminal.data["truncated"])
+
     def test_third_consecutive_truncated_tool_round_finishes_with_fallback(self):
         cutoff = [answer(finish="length", calls=[llm_call()]) for _ in range(3)]
         chat = FakeChat([cutoff, cutoff, cutoff])
@@ -321,6 +335,7 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertTrue(third.verdict.truncated)
         self.assertEqual(TRUNCATED_ANSWER_FALLBACK, state.final_answer)
         self.assertEqual(3, len(state.round_steps))
+        self.assertTrue(state.round_steps[-1].truncated)
         self.assertFalse(state.round_steps[-1].tool_calls[0].result.success)
 
     def test_empty_natural_stops_retry_with_notice_then_fallback(self):
