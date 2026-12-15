@@ -118,4 +118,3 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         )
 
         self.assertTrue(engine.kwargs["cancellation_event"].is_set())
-
