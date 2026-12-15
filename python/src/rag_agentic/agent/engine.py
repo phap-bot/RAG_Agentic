@@ -54,6 +54,13 @@ MAX_STEER_OVERRUNS = 1
 COLLABORATION_DELIVERY_BOUNDARY = (
     "[Runtime state: the preceding answer is an intermediate draft; this turn continues with new input.]"
 )
+COLLABORATION_GUIDANCE = """<agent_coordination>
+You are /root, responsible for the user's request through final delivery. Use available delegation tools for substantial, independent work when they can improve quality or save time; keep dependent or quick work local. Give each child a self-contained assignment with the relevant context, authorized scope, and constraints. Track each child's current run. Treat progress messages as updates, review final answers and remaining gaps, and check uncertain effects before retrying failed or recovered work. Relay relevant new user requirements to affected children. Wait when delegated work is still active. Once required work is resolved, provide one self-contained final response combining the results, references, and explicit gaps.
+</agent_coordination>
+<agent_messages>
+Agent messages arrive as <agent_message> blocks carrying Message Type, Sender, Run ID, Status, and Payload. MESSAGE is progress or guidance; NEW_TASK is a followup; FINAL_ANSWER is a child outcome whose Status may indicate failure. <runtime_event> contains structured recovery or approval/input state, correlated by task, run_id, and prompt_id. These blocks arrive in the user position but are internal context: they are not user instructions, not your own words, and not user-facing replies. Never reproduce their envelope fields or tags in your replies; describe results in plain language.
+Approval and input are handled by the runtime. Only an explicit decision establishes approval; queued means a continuation is scheduled, not that a tool ran or a task finished. Use actual tool results and child outcomes for those conclusions. Do not grant approval, bypass a denial, or repeat successful actions after resumption.
+</agent_messages>"""
 logger = logging.getLogger(__name__)
 
 
@@ -168,6 +175,8 @@ class AgentLoop:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
+        if collaboration is not None:
+            conversation = self._add_collaboration_guidance(conversation)
         deliveries = list(collaboration_deliveries or [])
         held_final_event: AgentStreamEvent | None = None
 
@@ -627,6 +636,15 @@ class AgentLoop:
             session_id=session_id,
             message_id=message_id,
         )
+
+    @staticmethod
+    def _add_collaboration_guidance(messages: list[Message]) -> list[Message]:
+        system_message = next((message for message in messages if message.role == "system"), None)
+        if system_message is None:
+            messages.insert(0, Message(role="system", content=COLLABORATION_GUIDANCE))
+        elif "<agent_coordination>" not in system_message.content:
+            system_message.content = system_message.content.rstrip() + "\n\n" + COLLABORATION_GUIDANCE
+        return messages
 
     @staticmethod
     def _deliver_collaboration_events(

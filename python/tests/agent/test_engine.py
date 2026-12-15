@@ -140,6 +140,9 @@ class AgentLoopTests(unittest.TestCase):
 
         self.assertEqual("Final answer", result.state.final_answer)
         self.assertEqual(2, len(chat.calls))
+        system_prompt = next(message.content for message in chat.calls[0][0] if message.role == "system")
+        self.assertIn("<agent_coordination>", system_prompt)
+        self.assertIn("<agent_messages>", system_prompt)
         second_transcript = chat.calls[1][0]
         self.assertTrue(any("FINAL_ANSWER" in message.content and "evidence found" in message.content
                             for message in second_transcript))
@@ -193,6 +196,8 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(2, collaboration.seen)
         self.assertEqual(1, collaboration.cleared)
         transcript = chat.calls[0][0]
+        system_prompt = next(message.content for message in transcript if message.role == "system")
+        self.assertEqual(1, system_prompt.count("<agent_coordination>"))
         content = "\n".join(message.content for message in transcript)
         before_event = content.index("before users")
         steer = content.index("<steer_message>")
