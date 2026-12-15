@@ -1,4 +1,5 @@
 import unittest
+import json
 from threading import Barrier, Lock
 
 from rag_agentic.agent.round_runner import (
@@ -9,6 +10,7 @@ from rag_agentic.agent.round_runner import (
     TRUNCATED_ANSWER_FALLBACK,
     normalize_tool_call_id,
 )
+from rag_agentic.agent.suspend import RunSnapshot
 from rag_agentic.agent.compaction import CompactionSettings
 from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
@@ -66,6 +68,15 @@ class StubCompactor:
         return result
 
 
+class ContextAwareTool:
+    def __init__(self):
+        self.context = None
+
+    def execute_with_context(self, arguments, context):
+        self.context = context
+        return ToolResult(success=True, output=str(arguments))
+
+
 def compaction_result(messages, before=12_000, after=5_000):
     return CompactionResult(
         messages=messages,
@@ -99,6 +110,43 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_contextual_tool_handler_receives_stable_call_and_turn_identity(self):
+        chat = FakeChat([
+            [answer(calls=[llm_call("provider-call-17", "wait_agent", '{"timeout_ms":1000}')])],
+            [answer("done")],
+        ])
+        handler = ContextAwareTool()
+        state = AgentState()
+
+        outcome = AgentRoundRunner(chat, {}).run_round(
+            [],
+            state,
+            extra_tool_handlers={"wait_agent": handler},
+            collaboration_snapshot=RunSnapshot(
+                query="Question",
+                current_round=0,
+                collaboration_wait=True,
+                collaboration_cursor=5,
+                request={"agent_id": "agent-1"},
+            ),
+            session_id="session-7",
+            message_id="message-9",
+        )
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        self.assertEqual("provider-call-17", handler.context.tool_call_id)
+        self.assertEqual(0, handler.context.iteration)
+        self.assertEqual("session-7", handler.context.session_id)
+        self.assertEqual("message-9", handler.context.message_id)
+        self.assertTrue(state.round_steps[0].tool_calls[0].result.success)
+        saved = RunSnapshot.from_wire(json.loads(handler.context.snapshot_bytes))
+        self.assertTrue(saved.collaboration_wait)
+        self.assertFalse(saved.between_rounds)
+        self.assertEqual("wait_agent", saved.pending_round.calls[0].name)
+        self.assertEqual(0, saved.pending_round.blocked_index)
+        self.assertEqual(5, saved.collaboration_cursor)
+        self.assertEqual({"agent_id": "agent-1"}, saved.request)
+
     def test_provider_request_uses_sanitized_copy_not_mutated_agent_transcript(self):
         messages = [Message(role="user", content="summary"), Message(role="user", content="current question")]
         chat = FakeChat([[answer("answer")]])

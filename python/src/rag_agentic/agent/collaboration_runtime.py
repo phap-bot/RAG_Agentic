@@ -65,6 +65,7 @@ class CollaborationParentBinding:
     closing: bool = False
     recovered: bool = False
     has_input: Callable[[], bool] | None = None
+    wait_cursor: int = 0
 
     def check(self) -> None:
         self.runtime.check_parent(self.scope, self.owner)
@@ -81,6 +82,9 @@ class CollaborationParentBinding:
 
         self.runtime.store.change(self.scope, save, parent_owner=self.owner)
         self.wait_until = until
+
+    def save_wait_for(self, snapshot: bytes | None, duration: timedelta) -> None:
+        self.save_wait(snapshot, self.runtime._clock() + duration)
 
     def clear_wait(self) -> None:
         def clear(group: CollaborationGroup) -> None:
@@ -127,6 +131,37 @@ class CollaborationParentBinding:
         self.check()
         group = self.runtime.store.read(self.scope)
         return [deepcopy(event) for event in group.events or [] if event.sequence <= self.seen]
+
+    def list_agents(self, prefix: str = "") -> list[dict[str, object]]:
+        self.check()
+        group = self.runtime.store.read(self.scope)
+        return [view.to_wire() for view in group.member_views(prefix)]
+
+    def wait_for_update(
+        self,
+        after_sequence: int,
+        timeout: float,
+        cancellation_event: Event | None = None,
+    ) -> tuple[bool, bool]:
+        """Wait for child input or user steer without consuming mailbox events."""
+        deadline = monotonic() + max(timeout, 0.0)
+        while True:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise CollaborationStoreError("collaboration wait canceled")
+            if self.has_input is not None and self.has_input():
+                return False, True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False, False
+            updated = self.runtime.wait(
+                self.scope,
+                max(after_sequence, self.wait_cursor),
+                min(remaining, self.runtime.poll_interval),
+                cancellation_event=cancellation_event,
+            )
+            if updated:
+                self.wait_cursor = self.runtime.store.read(self.scope).next_sequence
+                return True, False
 
     def before_finish(self, cancellation_event: Event | None = None) -> tuple[list[CollaborationEvent], bool, bool]:
         """Wait until the parent can finish, receive events, or process user input."""

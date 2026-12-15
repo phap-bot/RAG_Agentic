@@ -37,6 +37,7 @@ from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, Backg
 from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options
 from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.agent.collaboration_runtime import CollaborationParentBinding
+from rag_agentic.agent.collaboration_tools import CollaborationToolSet
 
 
 FINAL_SYNTHESIS_NOTICE = (
@@ -167,6 +168,7 @@ class AgentLoop:
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
         collaboration: CollaborationParentBinding | None = None,
+        collaboration_resolver: Callable[[str], str] | None = None,
         suspend_request: Any = None,
         collaboration_deliveries: list[CollaborationDelivery] | None = None,
         session_id: str = "",
@@ -177,6 +179,16 @@ class AgentLoop:
         conversation = list(messages)
         if collaboration is not None:
             conversation = self._add_collaboration_guidance(conversation)
+        collaboration_tools = (
+            CollaborationToolSet(collaboration, collaboration_resolver)
+            if collaboration is not None
+            else None
+        )
+        if collaboration_tools is not None:
+            definition_names = {tool.function.name for tool in collaboration_tools.definitions}
+            collisions = definition_names.intersection(self.runner.tool_handlers)
+            if collisions:
+                raise ValueError("collaboration tool names are already registered: " + ", ".join(sorted(collisions)))
         deliveries = list(collaboration_deliveries or [])
         held_final_event: AgentStreamEvent | None = None
 
@@ -216,6 +228,7 @@ class AgentLoop:
         pending_runtime_notice = ""
         allow_steer_overrun = False
         steer_overruns = 0
+        collaboration_snapshot: RunSnapshot | None = None
         before_model_request: Callable[[list[Message]], None] | None = None
         if steer_sink is not None or background_run is not None or collaboration is not None:
             def drain_before_model_request(transcript: list[Message]) -> None:
@@ -247,6 +260,16 @@ class AgentLoop:
                             before_step=len(turn_state.round_steps),
                             before_users=False,
                         )
+                if collaboration_snapshot is not None:
+                    collaboration_snapshot.query = turn_state.turn_query
+                    collaboration_snapshot.completed_steps = deepcopy(turn_state.round_steps)
+                    collaboration_snapshot.current_round = turn_state.current_round
+                    collaboration_snapshot.turn_usage = replace(turn_state.turn_usage)
+                    collaboration_snapshot.collaboration_deliveries = deepcopy(deliveries)
+                    collaboration_snapshot.collaboration_cursor = collaboration.seen if collaboration else None
+                    collaboration_snapshot.image_urls = list(turn_state.turn_image_urls)
+                    collaboration_snapshot.user_messages = dict(turn_state.user_messages)
+                    collaboration_snapshot.knowledge_refs = list(turn_state.knowledge_refs)
 
             before_model_request = drain_before_model_request
 
@@ -271,6 +294,32 @@ class AgentLoop:
                     else Options(runtime_notice=combined_notice)
                 )
                 pending_runtime_notice = ""
+            if collaboration_tools is not None:
+                names = {tool.function.name for tool in collaboration_tools.definitions}
+                collisions = names.intersection(
+                    tool.function.name for tool in (round_options.tools if round_options is not None else [])
+                )
+                if collisions:
+                    raise ValueError("collaboration tool names are already defined: " + ", ".join(sorted(collisions)))
+                round_options = replace(
+                    round_options or Options(),
+                    tools=[*(round_options.tools if round_options is not None else []), *collaboration_tools.definitions],
+                )
+            collaboration_snapshot = None
+            if collaboration is not None and suspend_request is not None:
+                collaboration_snapshot = RunSnapshot(
+                    query=turn_state.turn_query,
+                    completed_steps=deepcopy(turn_state.round_steps),
+                    current_round=turn_state.current_round,
+                    turn_usage=replace(turn_state.turn_usage),
+                    collaboration_deliveries=deepcopy(deliveries),
+                    collaboration_cursor=collaboration.seen,
+                    collaboration_wait=True,
+                    request=suspend_request,
+                    image_urls=list(turn_state.turn_image_urls),
+                    user_messages=dict(turn_state.user_messages),
+                    knowledge_refs=list(turn_state.knowledge_refs),
+                )
             try:
                 last_round = self.runner.run_round(
                     conversation,
@@ -280,6 +329,10 @@ class AgentLoop:
                     cancellation_event=cancellation_event,
                     before_model_request=before_model_request,
                     background_run=background_run,
+                    extra_tool_handlers=collaboration_tools.handlers if collaboration_tools is not None else None,
+                    collaboration_snapshot=collaboration_snapshot,
+                    session_id=session_id,
+                    message_id=message_id,
                 )
             except Exception as exc:
                 if (
@@ -448,6 +501,8 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
+        collaboration: CollaborationParentBinding | None = None,
+        collaboration_resolver: Callable[[str], str] | None = None,
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -460,8 +515,8 @@ class AgentLoop:
         saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
         if saved.version != RUN_SNAPSHOT_VERSION:
             raise ValueError(f"unsupported run snapshot version {saved.version}")
-        if saved.between_rounds or saved.collaboration_wait:
-            raise ValueError("collaboration wait snapshots require collaboration ownership")
+        if saved.between_rounds:
+            raise ValueError("between-round collaboration waits require collaboration resume")
         pending = saved.pending_round
         blocked = pending.blocked_index
         if blocked < 0 or blocked >= len(pending.calls) or len(pending.step.tool_calls) != blocked:
@@ -469,6 +524,15 @@ class AgentLoop:
                 f"snapshot round is inconsistent: blocked {blocked} of {len(pending.calls)} calls, "
                 f"{len(pending.step.tool_calls)} done"
             )
+        if saved.collaboration_wait and (
+            collaboration is None or pending.calls[blocked].name != "wait_agent"
+        ):
+            raise ValueError(
+                "collaboration wait snapshots require collaboration ownership; "
+                "tool wait requires its parent binding"
+            )
+        if collaboration is not None and saved.collaboration_cursor is not None:
+            collaboration.seen = saved.collaboration_cursor
         if pending.calls[blocked].id != answered_call_id:
             raise ValueError(
                 f"answer for call {answered_call_id} does not match blocked call "
@@ -495,11 +559,19 @@ class AgentLoop:
         )
         conversation = list(base_messages)
         conversation.append(Message(role="user", content=saved.query, images=list(saved.image_urls)))
-        self._replay_steps(conversation, state.round_steps, saved)
-        self._append_step_boundary(conversation, pending.step, saved)
+        collaboration_deliveries = saved.collaboration_deliveries if collaboration is not None else []
+        self._replay_steps(conversation, state.round_steps, saved, collaboration_deliveries)
+        self._append_collaboration_step_boundary(
+            conversation, pending.step, saved, len(state.round_steps), collaboration_deliveries,
+        )
         self.runner._append_observation_messages(conversation, pending.step)
 
         step = replace(pending.step, tool_calls=list(pending.step.tool_calls))
+        collaboration_tools = (
+            CollaborationToolSet(collaboration, collaboration_resolver)
+            if collaboration is not None
+            else None
+        )
         blocked_call = pending.calls[blocked]
         step.tool_calls.append(
             self._answered_tool_call(blocked_call, resolved_result)
@@ -509,6 +581,22 @@ class AgentLoop:
                 state.suspended_step = step
                 return self._turn_result(state, conversation, None, background_run)
             call = pending.calls[index]
+            snapshot_bytes = None
+            if collaboration_tools is not None and call.name == "wait_agent":
+                snapshot_template = replace(saved, collaboration_wait=True, between_rounds=False)
+                pending_response = ChatResponse(tool_calls=[
+                    LLMToolCall(
+                        id=item.id,
+                        type="function",
+                        function=FunctionCall(name=item.name, arguments=item.arguments),
+                        provider_metadata=item.provider_metadata,
+                        unresolved_handles=list(item.unresolved_handles),
+                    )
+                    for item in pending.calls
+                ])
+                snapshot_bytes = self.runner._collaboration_wait_snapshot(
+                    pending_response, step, state, snapshot_template, index, conversation,
+                )
             execution = self.runner._execute_one_tool_call(
                 LLMToolCall(
                     id=call.id,
@@ -518,6 +606,12 @@ class AgentLoop:
                     unresolved_handles=list(call.unresolved_handles),
                 ),
                 index,
+                iteration=state.current_round,
+                session_id=session_id,
+                message_id=message_id,
+                extra_tool_handlers=collaboration_tools.handlers if collaboration_tools is not None else None,
+                snapshot_bytes=snapshot_bytes,
+                cancellation_event=cancellation_event,
             )
             if execution.result is not None and execution.result.suspend is not None:
                 state.suspended = execution.result.suspend
@@ -547,6 +641,10 @@ class AgentLoop:
             cancellation_event=cancellation_event,
             steer_sink=steer_sink,
             background_run=background_run,
+            collaboration=collaboration,
+            collaboration_resolver=collaboration_resolver,
+            suspend_request=saved.request if collaboration is not None else None,
+            collaboration_deliveries=collaboration_deliveries,
             session_id=session_id,
             message_id=message_id,
         )
@@ -562,6 +660,7 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
+        collaboration_resolver: Callable[[str], str] | None = None,
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -631,8 +730,78 @@ class AgentLoop:
             steer_sink=steer_sink,
             background_run=background_run,
             collaboration=collaboration,
+            collaboration_resolver=collaboration_resolver,
             suspend_request=saved.request,
             collaboration_deliveries=deliveries,
+            session_id=session_id,
+            message_id=message_id,
+        )
+
+    def resume_collaboration_tool_wait(
+        self,
+        snapshot: RunSnapshot | bytes | str,
+        base_messages: Sequence[Message],
+        *,
+        collaboration: CollaborationParentBinding,
+        collaboration_resolver: Callable[[str], str] | None = None,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+        steer_sink: SteerSink | None = None,
+        background_run: BackgroundRun | None = None,
+        session_id: str = "",
+        message_id: str = "",
+    ) -> AgentTurnResult:
+        """Resume a durable wait_agent tool call claimed by the collaboration runtime."""
+        saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
+        pending = saved.pending_round
+        blocked = pending.blocked_index
+        if (
+            not saved.collaboration_wait
+            or saved.between_rounds
+            or blocked < 0
+            or blocked >= len(pending.calls)
+            or pending.calls[blocked].name != "wait_agent"
+        ):
+            raise ValueError("snapshot is not a pending collaboration wait_agent call")
+        cursor = saved.collaboration_cursor or 0
+        collaboration.seen = cursor
+        collaboration.wait_cursor = cursor
+        group = collaboration.runtime.store.read(collaboration.scope)
+        interrupted = bool(collaboration.has_input and collaboration.has_input())
+        session_id = session_id or collaboration.scope.session_id
+        message_id = message_id or collaboration.scope.id
+        if steer_sink is not None and collaboration.has_input is None:
+            collaboration.has_input = lambda: bool(steer_sink.poll_steer(
+                session_id,
+                message_id,
+                0,
+                cancellation_event=cancellation_event,
+            )[0])
+            interrupted = collaboration.has_input()
+        updated = not interrupted and any(event.sequence > cursor for event in group.events or [])
+        collaboration.wait_cursor = max(collaboration.wait_cursor, group.next_sequence)
+        collaboration.clear_wait()
+        result = ToolResult(
+            success=True,
+            output=json.dumps({
+                "updated": updated,
+                "timed_out": not updated and not interrupted,
+                "interrupted": interrupted,
+            }, separators=(",", ":")),
+        )
+        return self.resume_turn(
+            saved,
+            base_messages,
+            answered_call_id=pending.calls[blocked].id,
+            answered_result=result,
+            collaboration=collaboration,
+            collaboration_resolver=collaboration_resolver,
+            options=options,
+            on_event=on_event,
+            cancellation_event=cancellation_event,
+            steer_sink=steer_sink,
+            background_run=background_run,
             session_id=session_id,
             message_id=message_id,
         )
@@ -679,23 +848,40 @@ class AgentLoop:
         messages: list[Message],
         steps: Sequence[AgentStep],
         snapshot: RunSnapshot,
+        collaboration_deliveries: Sequence[CollaborationDelivery] = (),
     ) -> None:
-        for step in steps:
-            self._append_step_boundary(messages, step, snapshot)
+        for index, step in enumerate(steps):
+            self._append_collaboration_step_boundary(
+                messages, step, snapshot, index, collaboration_deliveries,
+            )
             self.runner._append_observation_messages(messages, step)
 
-    @staticmethod
-    def _append_step_boundary(
-        messages: list[Message], step: AgentStep, snapshot: RunSnapshot
+    def _append_collaboration_step_boundary(
+        self,
+        messages: list[Message],
+        step: AgentStep,
+        snapshot: RunSnapshot,
+        before_step: int,
+        deliveries: Sequence[CollaborationDelivery],
     ) -> None:
-        for message_id in step.user_messages_before:
-            content = snapshot.user_messages.get(message_id)
+        for delivery in deliveries:
+            if delivery.before_step == before_step and delivery.before_users:
+                self._append_collaboration_events(
+                    messages,
+                    [CollaborationEvent.from_wire(item) for item in delivery.events],
+                )
+        for user_message_id in step.user_messages_before:
+            content = snapshot.user_messages.get(user_message_id)
             if content is None:
-                raise ValueError(f"missing steered message {message_id} in run snapshot")
+                raise ValueError(f"missing steered message {user_message_id} in run snapshot")
             messages.append(Message(role="user", content=steer_message_content(content)))
-        messages.extend(
-            Message(role="user", content=item.content) for item in step.background_injections
-        )
+        for delivery in deliveries:
+            if delivery.before_step == before_step and not delivery.before_users:
+                self._append_collaboration_events(
+                    messages,
+                    [CollaborationEvent.from_wire(item) for item in delivery.events],
+                )
+        messages.extend(Message(role="user", content=item.content) for item in step.background_injections)
 
     @staticmethod
     def _answered_tool_call(call: PendingCall, result: ToolResult) -> AgentToolCall:

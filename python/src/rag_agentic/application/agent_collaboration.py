@@ -29,8 +29,14 @@ class AgentCollaborationExecutor:
     with the hosting application; no request credentials are persisted here.
     """
 
-    def __init__(self, runtime: CollaborationTaskRuntime) -> None:
+    def __init__(
+        self,
+        runtime: CollaborationTaskRuntime,
+        *,
+        resolve_agent: Callable[[str], str] | None = None,
+    ) -> None:
         self.runtime = runtime
+        self.resolve_agent = resolve_agent
 
     def run_parent_turn(
         self,
@@ -82,6 +88,7 @@ class AgentCollaborationExecutor:
                 steer_sink=steer_sink,
                 background_run=background_run,
                 collaboration=binding,
+                collaboration_resolver=self.resolve_agent,
                 suspend_request=request_snapshot,
                 session_id=scope.session_id,
                 message_id=scope.id,

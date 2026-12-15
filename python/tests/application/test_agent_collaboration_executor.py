@@ -4,17 +4,40 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+import json
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.agent.engine import AgentLoop
 from rag_agentic.application.agent_collaboration import AgentCollaborationExecutor
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.agent.round_runner import RoundAction
-from rag_agentic.models.agent_collaboration import CollaborationScope
-from rag_agentic.models.api import Message
+from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
+from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+from rag_agentic.models.api import FunctionCall, LLMToolCall, Message
+from rag_agentic.models.stream import ResponseType, StreamResponse
+
+
+class FakeChat:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def chat_stream(self, messages, options=None, *, cancellation_event=None):
+        self.calls.append((list(messages), options, cancellation_event))
+        yield from self.responses.pop(0)
+
+
+def answer(content="", *, calls=None):
+    return StreamResponse(
+        response_type=ResponseType.ANSWER,
+        content=content,
+        tool_calls=calls,
+        done=True,
+        finish_reason="stop",
+    )
 
 
 class FakeEngine:
@@ -118,3 +141,43 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         )
 
         self.assertTrue(engine.kwargs["cancellation_event"].is_set())
+
+    def test_parent_loop_exposes_tools_spawns_child_and_waits_for_its_result(self):
+        self.runtime.runner = lambda _cancel, _work: CollaborationResult(answer="child evidence")
+        self.runtime.start()
+        spawn = LLMToolCall(
+            id="call_spawn",
+            type="function",
+            function=FunctionCall(
+                name="spawn_agent",
+                arguments=json.dumps({"task_name": "research", "message": "Find primary sources"}),
+            ),
+        )
+        chat = FakeChat([
+            [answer(calls=[spawn])],
+            [answer("Final answer after reviewing child evidence")],
+            [answer("Final answer after reviewing child evidence")],
+        ])
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=5)
+
+        try:
+            result = AgentCollaborationExecutor(
+                self.runtime,
+                resolve_agent=lambda _agent_id: '{"agent":"inherited"}',
+            ).run_parent_turn(
+                loop,
+                self.scope,
+                [Message(role="user", content="Research this topic")],
+                request_snapshot={"agent_id": "agent-1", "message_id": "message-1"},
+            )
+        finally:
+            self.runtime.stop(timeout=5)
+
+        self.assertEqual("Final answer after reviewing child evidence", result.state.final_answer)
+        self.assertEqual("completed", self.store.read(self.scope).status)
+        self.assertEqual(1, len(self.store.read(self.scope).members))
+        self.assertIn("spawn_agent", {tool.function.name for tool in chat.calls[0][1].tools})
+        self.assertTrue(any(
+            "FINAL_ANSWER" in message.content and "child evidence" in message.content
+            for messages, _, _ in chat.calls[1:] for message in messages
+        ))

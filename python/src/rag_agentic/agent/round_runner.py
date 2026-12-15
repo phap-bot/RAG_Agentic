@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -119,6 +120,24 @@ class ToolHandler(Protocol):
     def __call__(self, arguments: Mapping[str, Any]) -> ToolResult: ...
 
 
+@dataclass(frozen=True)
+class ToolCallContext:
+    """Stable call identity and turn scope for runtime-owned tools."""
+
+    tool_call_id: str
+    iteration: int
+    session_id: str = ""
+    message_id: str = ""
+    snapshot_bytes: bytes | None = None
+    cancellation_event: Event | None = None
+
+
+class ContextualToolHandler(Protocol):
+    def execute_with_context(
+        self, arguments: Mapping[str, Any], context: ToolCallContext,
+    ) -> ToolResult: ...
+
+
 class RoundAction(str, Enum):
     CONTINUE = "continue"
     RETRY_EMPTY = "retry_empty"
@@ -212,6 +231,10 @@ class AgentRoundRunner:
         cancellation_event: Event | None = None,
         before_model_request: Callable[[list[Message]], None] | None = None,
         background_run: BackgroundRun | None = None,
+        extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
+        collaboration_snapshot: RunSnapshot | None = None,
+        session_id: str = "",
+        message_id: str = "",
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
@@ -346,7 +369,17 @@ class AgentRoundRunner:
                 RoundAction.FINISH, state, conversation, response, step, verdict
             )
 
-        suspended_call = self._execute_tool_calls(response, step)
+        suspended_call = self._execute_tool_calls(
+            response,
+            step,
+            extra_tool_handlers=extra_tool_handlers,
+            collaboration_snapshot=collaboration_snapshot,
+            session_id=session_id,
+            message_id=message_id,
+            state=state,
+            messages=conversation,
+            cancellation_event=cancellation_event,
+        )
         if suspended_call is not None:
             state.suspended = suspended_call.result.suspend
             state.suspended_step = step
@@ -770,7 +803,19 @@ class AgentRoundRunner:
         self.model_context.decode_tool_calls(response.tool_calls)
         return response
 
-    def _execute_tool_calls(self, response: ChatResponse, step: AgentStep) -> AgentToolCall | None:
+    def _execute_tool_calls(
+        self,
+        response: ChatResponse,
+        step: AgentStep,
+        *,
+        extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
+        collaboration_snapshot: RunSnapshot | None = None,
+        session_id: str = "",
+        message_id: str = "",
+        state: AgentState,
+        messages: Sequence[Message],
+        cancellation_event: Event | None,
+    ) -> AgentToolCall | None:
         calls = response.tool_calls
         if not calls:
             return None
@@ -779,7 +824,13 @@ class AgentRoundRunner:
             return None
         if not self.parallel_tool_calls or len(calls) < 2:
             for index, call in enumerate(calls):
-                result = self._execute_one_tool_call(call, index)
+                result = self._execute_one_tool_call(
+                    call, index, iteration=step.iteration, session_id=session_id,
+                    message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    snapshot_bytes=self._collaboration_wait_snapshot(
+                        response, step, state, collaboration_snapshot, index, messages,
+                    ), cancellation_event=cancellation_event,
+                )
                 if result.result is not None and result.result.suspend is not None:
                     return result
                 step.tool_calls.append(result)
@@ -791,7 +842,13 @@ class AgentRoundRunner:
         index = 0
         while index < len(calls):
             if not can_run_concurrently(calls[index].function.name):
-                result = self._execute_one_tool_call(calls[index], index)
+                result = self._execute_one_tool_call(
+                    calls[index], index, iteration=step.iteration, session_id=session_id,
+                    message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    snapshot_bytes=self._collaboration_wait_snapshot(
+                        response, step, state, collaboration_snapshot, index, messages,
+                    ), cancellation_event=cancellation_event,
+                )
                 if result.result is not None and result.result.suspend is not None:
                     step.tool_calls.extend(results)
                     return result
@@ -806,7 +863,19 @@ class AgentRoundRunner:
                 max_workers=min(self.max_parallel_tool_calls, index - batch_start)
             ) as executor:
                 futures = [
-                    executor.submit(self._execute_one_tool_call, calls[call_index], call_index)
+                    executor.submit(
+                        self._execute_one_tool_call,
+                        calls[call_index],
+                        call_index,
+                        iteration=step.iteration,
+                        session_id=session_id,
+                        message_id=message_id,
+                        extra_tool_handlers=extra_tool_handlers,
+                        snapshot_bytes=self._collaboration_wait_snapshot(
+                            response, step, state, collaboration_snapshot, call_index, messages,
+                        ),
+                        cancellation_event=cancellation_event,
+                    )
                     for call_index in range(batch_start, index)
                 ]
                 results.extend(future.result() for future in futures)
@@ -814,7 +883,18 @@ class AgentRoundRunner:
         step.tool_calls.extend(results)
         return None
 
-    def _execute_one_tool_call(self, call: LLMToolCall, index: int) -> AgentToolCall:
+    def _execute_one_tool_call(
+        self,
+        call: LLMToolCall,
+        index: int,
+        *,
+        iteration: int = 0,
+        session_id: str = "",
+        message_id: str = "",
+        extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
+        snapshot_bytes: bytes | None = None,
+        cancellation_event: Event | None = None,
+    ) -> AgentToolCall:
         """Execute one complete call and convert failures to model-visible results."""
         name = call.function.name
         call_id = normalize_tool_call_id(call.id, name, index)
@@ -833,13 +913,23 @@ class AgentRoundRunner:
                     + ", ".join(call.unresolved_handles)
                 ),
             )
-        elif name not in self.tool_handlers:
+        elif name not in self.tool_handlers and name not in (extra_tool_handlers or {}):
             args = arguments
             result = ToolResult(success=False, error=f"Unknown tool: {name}")
         else:
             args = arguments
             try:
-                result = self.tool_handlers[name](arguments)
+                handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
+                if hasattr(handler, "execute_with_context"):
+                    result = handler.execute_with_context(
+                        arguments,
+                        ToolCallContext(
+                            call_id, iteration, session_id, message_id,
+                            snapshot_bytes, cancellation_event,
+                        ),
+                    )
+                else:
+                    result = handler(arguments)
                 if not isinstance(result, ToolResult):
                     raise TypeError("tool handler must return ToolResult")
             except Exception as exc:  # Tool errors are observations for the model to recover from.
@@ -853,6 +943,51 @@ class AgentRoundRunner:
             duration=max(0, round((perf_counter() - started) * 1000)),
             provider_metadata=call.provider_metadata,
         )
+
+    @staticmethod
+    def _collaboration_wait_snapshot(
+        response: ChatResponse,
+        step: AgentStep,
+        state: AgentState,
+        template: RunSnapshot | None,
+        blocked_index: int,
+        messages: Sequence[Message],
+    ) -> bytes | None:
+        if template is None or response.tool_calls[blocked_index].function.name != "wait_agent":
+            return None
+        pending_calls = [
+            PendingCall(
+                id=normalize_tool_call_id(call.id, call.function.name, index),
+                name=call.function.name,
+                arguments=call.function.arguments,
+                unresolved_handles=list(call.unresolved_handles),
+                provider_metadata=call.provider_metadata,
+            )
+            for index, call in enumerate(response.tool_calls)
+        ]
+        current_user = next((message for message in reversed(messages) if message.role == "user"), None)
+        query = state.turn_query or (current_user.content if current_user is not None else "")
+        image_urls = list(state.turn_image_urls) or (
+            [image for image in current_user.images if image.startswith(("http://", "https://"))]
+            if current_user is not None
+            else []
+        )
+        snapshot = replace(
+            template,
+            query=query,
+            pending_round=PendingRound(
+                step=deepcopy(step), calls=pending_calls, blocked_index=blocked_index,
+            ),
+            completed_steps=deepcopy(state.round_steps),
+            current_round=state.current_round,
+            turn_usage=replace(state.turn_usage),
+            collaboration_wait=True,
+            between_rounds=False,
+            image_urls=image_urls,
+            user_messages=dict(state.user_messages),
+            knowledge_refs=list(state.knowledge_refs),
+        )
+        return json.dumps(snapshot.to_wire(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def _record_truncated_calls(self, response: ChatResponse, step: AgentStep) -> None:
         for index, call in enumerate(response.tool_calls):
