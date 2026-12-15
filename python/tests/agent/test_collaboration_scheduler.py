@@ -3,7 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from rag_agentic.application.repository.agent_collaboration import (
     SQLAgentCollaborationStore,
 )
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+from rag_agentic.models.agent_collaboration import CollaborationEvent, CollaborationResult, CollaborationScope
 
 
 class CollaborationSchedulerTests(unittest.TestCase):
@@ -301,6 +301,156 @@ class CollaborationSchedulerTests(unittest.TestCase):
         runtime.check_parent_finalization(self.scope, binding.owner)
         with self.assertRaises(CollaborationConflict):
             binding.check()
+
+    def test_parent_recovery_claims_a_preexisting_event_once_and_resumes_safe_snapshot(self):
+        original = CollaborationTaskRuntime(self.store, lease_seconds=2)
+        binding = original.claim_parent(self.scope)
+        wait_until = datetime.now(timezone.utc) + timedelta(hours=1)
+        binding.save_wait(b'{"safe":true}', wait_until)
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+            setattr(group, "next_sequence", 1),
+            setattr(group, "events", [CollaborationEvent(1, "child", "run-1", "succeeded", "result")]),
+        ))
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def wake(cancel, recovered, snapshot):
+            calls.append((recovered, snapshot))
+            entered.set()
+            release.wait(3)
+            recovered.clear_wait()
+
+        first = CollaborationTaskRuntime(self.store, wake_parent=wake, lease_seconds=2)
+        second = CollaborationTaskRuntime(self.store, wake_parent=wake, lease_seconds=2)
+        tickers = [threading.Thread(target=runtime.tick) for runtime in (first, second)]
+        for ticker in tickers:
+            ticker.start()
+        for ticker in tickers:
+            ticker.join()
+        self.assertTrue(entered.wait(3))
+        self.assertEqual(1, len(calls))
+        recovered, snapshot = calls[0]
+        self.assertEqual(b'{"safe":true}', snapshot)
+        self.assertEqual(0, recovered.seen)  # the resumed parent must still observe the result event
+        self.assertEqual(wait_until, recovered.wait_until)
+        with self.assertRaises(CollaborationConflict):
+            binding.check()
+
+        release.set()
+        self.wait_for(lambda: self.store.read(self.scope).parent_wait is None)
+
+    def test_parent_recovery_waits_for_input_or_event_and_honors_durable_input(self):
+        binding = CollaborationTaskRuntime(self.store).claim_parent(self.scope)
+        binding.save_wait(b"checkpoint", datetime.now(timezone.utc) + timedelta(hours=1))
+        self.store.change(self.scope, lambda group: setattr(
+            group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc),
+        ))
+        calls = []
+        runtime = CollaborationTaskRuntime(
+            self.store,
+            wake_parent=lambda _cancel, _binding, snapshot: calls.append(snapshot),
+        )
+        runtime.tick()
+        self.assertEqual([], calls)
+        self.assertIsNotNone(self.store.read(self.scope).parent_wait)
+
+        self.store.change(self.scope, lambda group: setattr(group, "parent_lease", datetime.min.replace(tzinfo=timezone.utc)))
+        input_runtime = CollaborationTaskRuntime(
+            self.store,
+            wake_parent=lambda _cancel, _binding, snapshot: calls.append(snapshot),
+            parent_input=lambda _scope, message_id: message_id == self.scope.id,
+            lease_seconds=2,
+        )
+        input_runtime.tick()
+        self.wait_for(lambda: len(calls) == 1)
+        self.assertEqual(b"checkpoint", calls[0])
+
+    def test_expired_parent_uses_retryable_close_outbox_without_replaying_snapshot(self):
+        original = CollaborationTaskRuntime(self.store, lease_seconds=2)
+        parent = original.claim_parent(self.scope)
+        original.spawn(self.scope, "spawn", "child", "agent", "{}", "work", parent_owner=parent.owner)
+        parent.save_wait(b"must not replay", datetime.now(timezone.utc) + timedelta(hours=1))
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+            setattr(group, "deadline", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+        ))
+        attempts = []
+
+        def failed_delivery(_cancel, binding, snapshot):
+            attempts.append(snapshot)
+            self.assertIsNone(snapshot)
+            binding.runtime.check_parent_finalization(binding.scope, binding.owner)
+            raise RuntimeError("temporary stream delivery failure")
+
+        retrying = CollaborationTaskRuntime(self.store, wake_parent=failed_delivery, lease_seconds=2)
+        retrying.tick()
+        self.wait_for(lambda: bool(attempts))
+        closing = self.store.read(self.scope)
+        self.assertEqual("cancelling", closing.status)
+        self.assertTrue(closing.parent_close_pending)
+        self.assertEqual("cancelled", closing.members[0].runs[0].state)
+
+        self.store.change(self.scope, lambda group: setattr(
+            group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc),
+        ))
+        def successful_delivery(_cancel, binding, snapshot):
+            self.assertIsNone(snapshot)
+            binding.runtime.check_parent_finalization(binding.scope, binding.owner)
+            attempts.append(snapshot)
+
+        successful = CollaborationTaskRuntime(
+            self.store,
+            wake_parent=successful_delivery,
+            runner=lambda _cancel, _work: self.fail("uncertain child execution must never replay"),
+            lease_seconds=2,
+        )
+        successful.tick()
+        self.wait_for(lambda: self.store.read(self.scope).status == "cancelled")
+        closed = self.store.read(self.scope)
+        self.assertFalse(closed.parent_close_pending)
+        self.assertEqual([None, None], attempts)
+
+    def test_scheduler_stop_cancels_parent_recovery_without_canceling_the_group(self):
+        entered, canceled = threading.Event(), threading.Event()
+
+        def wake(cancellation, _binding, _snapshot):
+            entered.set()
+            cancellation.wait(3)
+            canceled.set()
+
+        runtime = CollaborationTaskRuntime(self.store, wake_parent=wake, poll_interval=0.01, lease_seconds=1)
+        parent = runtime.claim_parent(self.scope)
+        parent.save_wait(b"checkpoint", datetime.now(timezone.utc) - timedelta(seconds=1))
+        self.store.change(self.scope, lambda group: setattr(
+            group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc),
+        ))
+
+        runtime.start()
+        self.assertTrue(entered.wait(3))
+        runtime.stop(timeout=3)
+        self.assertTrue(canceled.is_set())
+        current = self.store.read(self.scope)
+        self.assertEqual("active", current.status)
+        self.assertIsNotNone(current.parent_wait)
+
+    def test_failed_live_parent_resume_cancels_group_without_replaying_snapshot(self):
+        parent = CollaborationTaskRuntime(self.store).claim_parent(self.scope)
+        parent.save_wait(b"safe checkpoint", datetime.now(timezone.utc) - timedelta(seconds=1))
+        self.store.change(self.scope, lambda group: setattr(
+            group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc),
+        ))
+        attempts = []
+
+        def fail_resume(_cancel, _binding, snapshot):
+            attempts.append(snapshot)
+            raise RuntimeError("parent engine could not be resumed")
+
+        runtime = CollaborationTaskRuntime(self.store, wake_parent=fail_resume)
+        runtime.tick()
+        self.wait_for(lambda: self.store.read(self.scope).status == "cancelled")
+        self.assertEqual([b"safe checkpoint"], attempts)
+        self.assertIsNone(self.store.read(self.scope).parent_wait)
 
 
 if __name__ == "__main__":

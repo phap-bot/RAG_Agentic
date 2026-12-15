@@ -24,10 +24,10 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationEvent,
     CollaborationGroup,
     CollaborationMember,
-    ParentWait,
     CollaborationResult,
     CollaborationRun,
     CollaborationScope,
+    ParentWait,
 )
 
 _TASK_NAME = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
@@ -143,6 +143,12 @@ class CollaborationParentBinding:
         return canceled, stop
 
 
+@dataclass
+class _ParentRecoveryClaim:
+    wait: ParentWait | None = None
+    closing: bool = False
+
+
 def _byte_length(value: str) -> int:
     return len(value.encode("utf-8"))
 
@@ -199,7 +205,8 @@ class CollaborationTaskRuntime:
         concurrency: int = 3,
         max_running: int = 32,
         reconcile: Callable[[CollaborationScope], None] | None = None,
-        wake_parent: Callable[[CollaborationScope], None] | None = None,
+        wake_parent: Callable[[Event, CollaborationParentBinding, bytes | None], None] | None = None,
+        parent_input: Callable[[CollaborationScope, str], bool] | None = None,
         prune: Callable[[], None] | None = None,
         prune_interval: float = 600,
         clock: Callable[[], datetime] | None = None,
@@ -214,12 +221,14 @@ class CollaborationTaskRuntime:
         self.max_running = max_running
         self.reconcile = reconcile
         self.wake_parent = wake_parent
+        self.parent_input = parent_input
         self.prune = prune
         self.prune_interval = prune_interval
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = Lock()
         self._workers_changed = Condition(self._lock)
         self._workers: dict[str, Thread] = {}
+        self._parent_workers: dict[str, Thread] = {}
         self._run_cancellations: dict[str, Event] = {}
         self._running = 0
         self._scheduler: Thread | None = None
@@ -326,6 +335,155 @@ class CollaborationTaskRuntime:
             or group.parent_owner != owner or self._clock() > group.parent_lease
         ):
             raise CollaborationConflict("collaboration changed; refresh its state")
+
+    def _wake_parent(self, scope: CollaborationScope, cancellation_event: Event | None) -> None:
+        """Claim and dispatch one due safe checkpoint or terminal outbox."""
+        if self.wake_parent is None:
+            return
+
+        input_ready = False
+        input_message = ""
+        if self.parent_input is not None:
+            try:
+                group = self.store.read(scope)
+                now = self._clock()
+                if (
+                    group.status == "active" and group.parent_wait is not None
+                    and (not group.parent_owner or now > group.parent_lease)
+                ):
+                    input_message = group.parent_message_id
+                    input_ready = self.parent_input(scope, input_message)
+            except Exception:
+                return
+
+        claimed = _ParentRecoveryClaim()
+        owner = str(uuid.uuid4())
+
+        def claim(group: CollaborationGroup) -> None:
+            claimed.wait = None
+            claimed.closing = False
+            now = self._clock()
+            if (
+                (group.status != "active" and not group.parent_close_pending)
+                or (group.parent_owner and now < group.parent_lease)
+            ):
+                return
+            wait = group.parent_wait
+            if group.parent_close_pending or now >= group.deadline or wait is None:
+                if not group.parent_message_id or (
+                    wait is None and not group.parent_close_pending and not group.parent_owner
+                ):
+                    return
+                claimed.closing = True
+                group.parent_close_pending = True
+                group.status = "cancelling"
+                group.parent_wait = None
+                for member in group.members or []:
+                    if member.runs and _active(member.runs[-1]):
+                        member.runs[-1].cancel_requested = True
+                claimed.wait = ParentWait()
+                group.parent_owner = owner
+                group.parent_lease = now + self.lease
+                return
+
+            ready = now >= wait.until or (input_ready and group.parent_message_id == input_message)
+            ready = ready or any(event.sequence > wait.after for event in group.events or [])
+            if not ready:
+                return
+            claimed.wait = deepcopy(wait)
+            group.parent_owner = owner
+            group.parent_lease = now + self.lease
+
+        try:
+            self.store.change(scope, claim, cancellation_event=cancellation_event)
+        except CollaborationStoreError:
+            return
+        wait = claimed.wait
+        if wait is None:
+            return
+        binding = CollaborationParentBinding(
+            runtime=self,
+            scope=scope,
+            owner=owner,
+            seen=wait.after,
+            wait_until=wait.until,
+            closing=claimed.closing,
+        )
+        self._launch_parent_recovery(binding, wait.snapshot, cancellation_event)
+
+    def _launch_parent_recovery(
+        self,
+        binding: CollaborationParentBinding,
+        snapshot: bytes | None,
+        server_cancellation: Event | None,
+    ) -> None:
+        with self._workers_changed:
+            thread = Thread(
+                target=self._parent_recovery_entry,
+                args=(binding, snapshot, server_cancellation),
+                name=f"agent-parent-recovery-{binding.scope.id[:8]}",
+                daemon=True,
+            )
+            self._parent_workers[binding.owner] = thread
+            thread.start()
+
+    def _parent_recovery_entry(
+        self,
+        binding: CollaborationParentBinding,
+        snapshot: bytes | None,
+        server_cancellation: Event | None,
+    ) -> None:
+        callback_cancellation = Event()
+        heartbeat_cancellation, stop_heartbeat = binding.start()
+        monitor_stop = Event()
+
+        def monitor() -> None:
+            while not monitor_stop.wait(min(self.poll_interval, 0.1)):
+                if heartbeat_cancellation.is_set() or (
+                    server_cancellation is not None and server_cancellation.is_set()
+                ):
+                    callback_cancellation.set()
+                    return
+
+        monitor_thread = Thread(target=monitor, name=f"agent-parent-cancel-{binding.scope.id[:8]}", daemon=True)
+        monitor_thread.start()
+        error: Exception | None = None
+        try:
+            if binding.closing:
+                self.check_parent_finalization(binding.scope, binding.owner)
+            else:
+                self.check_parent(binding.scope, binding.owner)
+            if self.wake_parent is None:
+                return
+            self.wake_parent(callback_cancellation, binding, snapshot)
+            if callback_cancellation.is_set():
+                raise CollaborationStoreError("parent recovery canceled")
+            if binding.closing:
+                def acknowledge(group: CollaborationGroup) -> None:
+                    group.parent_close_pending = False
+                    self._settle(group)
+
+                self.store.change(binding.scope, acknowledge)
+        except Exception as exc:
+            error = exc
+            if not binding.closing and not callback_cancellation.is_set():
+                try:
+                    self.cancel(binding.scope, parent_owner=binding.owner)
+                except CollaborationStoreError:
+                    pass
+        finally:
+            monitor_stop.set()
+            monitor_thread.join()
+            stop_heartbeat()
+            with self._workers_changed:
+                self._parent_workers.pop(binding.owner, None)
+                self._workers_changed.notify_all()
+        if error is not None:
+            logger.warning(
+                "collaboration parent recovery failed for %s",
+                binding.scope.id,
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     def spawn(
         self,
@@ -586,11 +744,7 @@ class CollaborationTaskRuntime:
                     self.reconcile(scope)
                 except Exception:
                     continue
-            if self.wake_parent is not None:
-                try:
-                    self.wake_parent(scope)
-                except Exception:
-                    continue
+            self._wake_parent(scope, cancellation_event)
             with self._lock:
                 capacity = max(self.max_running - self._running, 0) if self.max_running > 0 else -1
             claimed: list[CollaborationWork] = []
@@ -691,9 +845,9 @@ class CollaborationTaskRuntime:
                 except Exception:
                     pass
             stop_event.wait(self.poll_interval)
-        # Match Go Stop: the scheduling loop joins in-flight executions.
+        # Match Go Stop: wait for child executions and parent recovery workers.
         with self._workers_changed:
-            while self._running:
+            while self._running or self._parent_workers:
                 self._workers_changed.wait(self.poll_interval)
 
     def _launch(self, work: CollaborationWork, server_cancellation: Event | None) -> None:
