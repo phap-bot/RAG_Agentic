@@ -1,0 +1,121 @@
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.application.agent_collaboration import AgentCollaborationExecutor
+from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
+from rag_agentic.application.repository.agent_prompt import metadata
+from rag_agentic.agent.round_runner import RoundAction
+from rag_agentic.models.agent_collaboration import CollaborationScope
+from rag_agentic.models.api import Message
+
+
+class FakeEngine:
+    def __init__(self, action, effect=None, error=None):
+        self.action = action
+        self.effect = effect
+        self.error = error
+        self.kwargs = None
+
+    def run_turn(self, messages, **kwargs):
+        self.kwargs = kwargs
+        if self.effect is not None:
+            self.effect(kwargs["collaboration"])
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(last_round=SimpleNamespace(action=self.action))
+
+
+class AgentCollaborationExecutorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        db = create_engine(f"sqlite:///{Path(self.temp_dir.name) / 'executor.db'}", connect_args={"timeout": 5})
+        with db.begin() as connection:
+            metadata.create_all(connection)
+        self.db = db
+        sessions = sessionmaker(db, expire_on_commit=False)
+        self.store = SQLAgentCollaborationStore(sessions)
+        self.runtime = CollaborationTaskRuntime(self.store, lease_seconds=3)
+        self.executor = AgentCollaborationExecutor(self.runtime)
+        self.scope = CollaborationScope(tenant_id=7, user_id="user-1", session_id="session-1", id="message-1")
+
+    def tearDown(self):
+        self.db.dispose()
+        self.temp_dir.cleanup()
+
+    def test_finished_parent_turn_closes_its_empty_group(self):
+        engine = FakeEngine(RoundAction.FINISH)
+        result = self.executor.run_parent_turn(
+            engine,
+            self.scope,
+            [Message(role="user", content="Question")],
+            request_snapshot={"agent_id": "agent-1", "message_id": "message-1"},
+        )
+
+        group = self.store.read(self.scope)
+        self.assertIsNotNone(result)
+        self.assertEqual("completed", group.status)
+        self.assertIs(engine.kwargs["collaboration"].runtime, self.runtime)
+        self.assertEqual("session-1", engine.kwargs["session_id"])
+        self.assertEqual("message-1", engine.kwargs["message_id"])
+
+    def test_suspended_parent_releases_lease_for_a_later_execution(self):
+        engine = FakeEngine(RoundAction.SUSPENDED)
+        self.executor.run_parent_turn(engine, self.scope, [], request_snapshot={"agent_id": "agent-1"})
+
+        group = self.store.read(self.scope)
+        self.assertEqual("active", group.status)
+        self.assertEqual("", group.parent_owner)
+        self.assertEqual(datetime.min.replace(tzinfo=timezone.utc), group.parent_lease)
+
+    def test_parent_failure_cancels_delegated_work(self):
+        engine = FakeEngine(
+            RoundAction.CONTINUE,
+            effect=lambda binding: self.runtime.spawn(
+                self.scope,
+                "spawn-call",
+                "research",
+                "agent-1",
+                "{}",
+                "Find the source",
+                parent_owner=binding.owner,
+            ),
+            error=RuntimeError("parent failed"),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "parent failed"):
+            self.executor.run_parent_turn(engine, self.scope, [], request_snapshot={"agent_id": "agent-1"})
+
+        group = self.store.read(self.scope)
+        self.assertIn(group.status, {"cancelled", "cancelling"})
+        self.assertIn(group.members[0].runs[0].state, {"interrupted", "cancelled"})
+
+    def test_invalid_request_snapshot_fails_before_claiming_parent(self):
+        with self.assertRaises(TypeError):
+            self.executor.run_parent_turn(FakeEngine(RoundAction.FINISH), self.scope, [], request_snapshot=object())
+        with self.assertRaises(TypeError):
+            self.executor.run_parent_turn(FakeEngine(RoundAction.FINISH), self.scope, [], request_snapshot=None)
+
+        self.assertIsNone(self.store.active_for_parent(self.scope))
+
+    def test_caller_cancellation_is_visible_before_the_engine_starts(self):
+        cancellation = Event()
+        cancellation.set()
+        engine = FakeEngine(RoundAction.CANCELLED)
+        self.executor.run_parent_turn(
+            engine,
+            self.scope,
+            [],
+            request_snapshot={"agent_id": "agent-1"},
+            cancellation_event=cancellation,
+        )
+
+        self.assertTrue(engine.kwargs["cancellation_event"].is_set())
+

@@ -152,6 +152,32 @@ class CollaborationParentBinding:
                 cancellation_event=cancellation_event,
             )
 
+    def end(self, *, suspended: bool = False) -> None:
+        """Release or cancel this parent execution using Go Binding.End semantics."""
+        try:
+            group = self.runtime.store.read(self.scope)
+            if group.status != "active":
+                return
+            if group.parent_wait is not None:
+                # A saved wait remains owned until its stream settles or its lease expires.
+                return
+            if suspended:
+                def release(current: CollaborationGroup) -> None:
+                    if current.status != "active":
+                        return
+                    current.parent_owner = ""
+                    current.parent_lease = datetime.min.replace(tzinfo=timezone.utc)
+
+                self.runtime.store.change(self.scope, release, parent_owner=self.owner)
+                return
+            if not self.has_delegated_work() and self.runtime.finish(
+                self.scope, self.seen, parent_owner=self.owner,
+            ):
+                return
+            self.runtime.cancel(self.scope, parent_owner=self.owner)
+        except Exception:
+            logger.warning("failed to end collaboration parent %s", self.scope.id, exc_info=True)
+
     def start(self) -> tuple[Event, Callable[[], None]]:
         """Renew this parent's lease until stopped; signal cancellation when fenced."""
         canceled, stopped = Event(), Event()
