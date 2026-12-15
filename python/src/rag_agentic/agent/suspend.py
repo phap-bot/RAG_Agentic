@@ -58,6 +58,32 @@ def _token_usage_from_wire(value: Any) -> TokenUsage:
 
 
 @dataclass
+class CollaborationDelivery:
+    """Collaboration input's exact position in the model transcript."""
+
+    before_step: int = 0
+    before_users: bool = False
+    events: list[Mapping[str, Any]] = field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "before_step": self.before_step,
+            "events": [dict(event) for event in self.events],
+        }
+        if self.before_users:
+            wire["before_users"] = True
+        return wire
+
+    @classmethod
+    def from_wire(cls, value: Mapping[str, Any]) -> CollaborationDelivery:
+        return cls(
+            before_step=int(value.get("before_step", 0)),
+            before_users=bool(value.get("before_users", False)),
+            events=_mapping_items(value.get("events")),
+        )
+
+
+@dataclass
 class PendingCall:
     """One model tool call captured before it executes or while it is blocked."""
 
@@ -121,7 +147,7 @@ class RunSnapshot:
     current_round: int = 0
     turn_usage: TokenUsage = field(default_factory=TokenUsage)
     version: int = RUN_SNAPSHOT_VERSION
-    collaboration_deliveries: list[Mapping[str, Any]] = field(default_factory=list)
+    collaboration_deliveries: list[CollaborationDelivery] = field(default_factory=list)
     collaboration_cursor: int | None = None
     mcp_tool_refs: list[str] = field(default_factory=list)
     collaboration_wait: bool = False
@@ -141,7 +167,7 @@ class RunSnapshot:
             "pending_round": self.pending_round.to_wire(),
         }
         if self.collaboration_deliveries:
-            wire["collaboration_deliveries"] = [dict(item) for item in self.collaboration_deliveries]
+            wire["collaboration_deliveries"] = [item.to_wire() for item in self.collaboration_deliveries]
         if self.collaboration_cursor is not None:
             wire["collaboration_cursor"] = self.collaboration_cursor
         if self.mcp_tool_refs:
@@ -172,7 +198,10 @@ class RunSnapshot:
             current_round=int(value.get("current_round", 0)),
             turn_usage=_token_usage_from_wire(value.get("turn_usage")),
             version=int(value.get("version", 0)),
-            collaboration_deliveries=_mapping_items(value.get("collaboration_deliveries")),
+            collaboration_deliveries=[
+                CollaborationDelivery.from_wire(item)
+                for item in _mapping_items(value.get("collaboration_deliveries"))
+            ],
             collaboration_cursor=(
                 int(value["collaboration_cursor"]) if value.get("collaboration_cursor") is not None else None
             ),

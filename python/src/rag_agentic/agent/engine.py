@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from threading import Event
+from typing import Any
 from uuid import uuid4
 
 from rag_agentic.agent.background import BackgroundRun, background_notices_content
@@ -25,6 +27,7 @@ from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_mes
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.agent.suspend import (
     RUN_SNAPSHOT_VERSION,
+    CollaborationDelivery,
     PendingCall,
     PendingRound,
     RunSnapshot,
@@ -32,6 +35,8 @@ from rag_agentic.agent.suspend import (
 )
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options
+from rag_agentic.models.agent_collaboration import CollaborationEvent
+from rag_agentic.agent.collaboration_runtime import CollaborationParentBinding
 
 
 FINAL_SYNTHESIS_NOTICE = (
@@ -46,7 +51,81 @@ FINAL_SYNTHESIS_NOTICE = (
 MAX_ITERATIONS_FALLBACK = "Sorry, I was unable to generate a complete answer."
 DEFAULT_COMPLETION_BUDGET = 4096
 MAX_STEER_OVERRUNS = 1
+COLLABORATION_DELIVERY_BOUNDARY = (
+    "[Runtime state: the preceding answer is an intermediate draft; this turn continues with new input.]"
+)
 logger = logging.getLogger(__name__)
+
+
+def format_collaboration_event(event: CollaborationEvent) -> str:
+    """Render durable coordination events as clearly marked model input."""
+    kind = {
+        "message": "MESSAGE",
+        "followup": "NEW_TASK",
+        "succeeded": "FINAL_ANSWER",
+        "failed": "FINAL_ANSWER",
+        "interrupted": "FINAL_ANSWER",
+        "cancelled": "FINAL_ANSWER",
+        "needs_attention": "FINAL_ANSWER",
+    }.get(event.kind, "RUNTIME_NOTICE")
+    if kind == "RUNTIME_NOTICE":
+        try:
+            notice = json.loads(event.content)
+        except (json.JSONDecodeError, TypeError):
+            notice = None
+        if not isinstance(notice, dict) or notice.get("source") != "runtime" or not notice.get("type"):
+            notice = {"message": event.content}
+        notice.update(source="runtime", task=event.from_name, run_id=event.run_id, sequence=event.sequence)
+        notice["type"] = event.kind
+        if event.kind in {"waiting", "resumed"}:
+            resumed = event.kind == "resumed"
+            notice.update(
+                type="prompt_resolved" if resumed else "prompt_required",
+                execution_state="queued" if resumed else "waiting",
+            )
+            if notice.get("prompt_kind") == "tool_approval":
+                notice["type"] = "approval_resolved" if resumed else "approval_required"
+            if not resumed:
+                notice["decision"] = ""
+        serialized = json.dumps(notice, ensure_ascii=False, separators=(",", ":"))
+        serialized = serialized.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        serialized = serialized.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        return f"<runtime_event>\n{serialized}\n</runtime_event>"
+
+    sender = event.from_name
+    if sender == "root":
+        sender = "/root"
+    elif sender != "runtime" and not sender.startswith("/"):
+        sender = "/root/" + sender
+    lines = [f"Message Type: {kind}", f"Sender: {sender}"]
+    if event.run_id:
+        lines.append("Run ID: " + event.run_id)
+    lines.extend((f"Sequence: {event.sequence}", f"Status: {event.kind}"))
+    if kind == "FINAL_ANSWER":
+        try:
+            payload = json.loads(event.content)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if isinstance(result, dict):
+            session_id = payload.get("session_id", "")
+            if session_id:
+                lines.append("Session ID: " + str(session_id))
+            lines.append("Truncated: " + str(bool(result.get("truncated", False))).lower())
+            if result.get("error"):
+                lines.append("Error: " + json.dumps(result["error"], ensure_ascii=False))
+            if result.get("evidence"):
+                lines.append("Evidence: " + json.dumps(result["evidence"], ensure_ascii=False))
+            for artifact in result.get("artifacts", []):
+                if isinstance(artifact, dict) and str(artifact.get("url", "")).startswith("res://"):
+                    lines.append(
+                        f"File: {json.dumps(artifact.get('file_name', ''), ensure_ascii=False)} "
+                        f"Reference: {artifact['url']}"
+                    )
+            lines.append("Payload:\n" + str(result.get("answer", "")))
+            return "\n".join(lines)
+    lines.append("Payload:\n" + event.content)
+    return "\n".join(lines).replace("</agent_message", "<\\/agent_message")
 
 
 @dataclass
@@ -80,12 +159,42 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
+        collaboration: CollaborationParentBinding | None = None,
+        suspend_request: Any = None,
+        collaboration_deliveries: list[CollaborationDelivery] | None = None,
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
+        deliveries = list(collaboration_deliveries or [])
+        held_final_event: AgentStreamEvent | None = None
+
+        def emit_turn_event(event: AgentStreamEvent) -> None:
+            nonlocal held_final_event
+            if on_event is None:
+                return
+            if collaboration is not None and event.kind == "answer" and event.done:
+                held_final_event = event
+                event = replace(event, done=False)
+            on_event(event)
+
+        def release_final_event() -> None:
+            nonlocal held_final_event
+            if held_final_event is None or on_event is None:
+                return
+            event = replace(held_final_event, content="", done=True)
+            held_final_event = None
+            on_event(event)
+
+        if collaboration is not None and collaboration.has_input is None and steer_sink is not None:
+            collaboration.has_input = lambda: bool(steer_sink.poll_steer(
+                session_id,
+                message_id,
+                0,
+                cancellation_event=cancellation_event,
+            )[0])
         if not turn_state.turn_query:
             current_user = next((message for message in reversed(conversation) if message.role == "user"), None)
             if current_user is not None:
@@ -99,7 +208,7 @@ class AgentLoop:
         allow_steer_overrun = False
         steer_overruns = 0
         before_model_request: Callable[[list[Message]], None] | None = None
-        if steer_sink is not None or background_run is not None:
+        if steer_sink is not None or background_run is not None or collaboration is not None:
             def drain_before_model_request(transcript: list[Message]) -> None:
                 if steer_sink is not None:
                     self._drain_steer_messages(
@@ -108,7 +217,7 @@ class AgentLoop:
                         transcript,
                         session_id=session_id,
                         message_id=message_id,
-                        on_event=on_event,
+                        on_event=emit_turn_event,
                         cancellation_event=cancellation_event,
                     )
                 if background_run is not None:
@@ -119,6 +228,16 @@ class AgentLoop:
                         before_final=False,
                         cancellation_event=cancellation_event,
                     )
+                if collaboration is not None:
+                    events = collaboration.poll()
+                    if events:
+                        self._deliver_collaboration_events(
+                            transcript,
+                            deliveries,
+                            events,
+                            before_step=len(turn_state.round_steps),
+                            before_users=False,
+                        )
 
             before_model_request = drain_before_model_request
 
@@ -129,6 +248,7 @@ class AgentLoop:
         ):
             allow_steer_overrun = False
             if cancellation_event is not None and cancellation_event.is_set():
+                release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             round_options = options
             if pending_runtime_notice:
@@ -147,7 +267,7 @@ class AgentLoop:
                     conversation,
                     turn_state,
                     options=round_options,
-                    on_event=on_event,
+                    on_event=emit_turn_event,
                     cancellation_event=cancellation_event,
                     before_model_request=before_model_request,
                     background_run=background_run,
@@ -156,6 +276,7 @@ class AgentLoop:
                 if (
                     not _has_tool_results(turn_state)
                     or isinstance(exc, (ProtocolArtifactError, StreamEventSinkError))
+                    or collaboration is not None and collaboration.has_delegated_work()
                     or cancellation_event is not None and cancellation_event.is_set()
                 ):
                     raise
@@ -164,13 +285,14 @@ class AgentLoop:
                         conversation,
                         turn_state,
                         options=options,
-                        on_event=on_event,
+                        on_event=emit_turn_event,
                         cancellation_event=cancellation_event,
                     )
                 except Exception as synthesis_error:
                     raise RuntimeError(
                         f"LLM call failed: {exc} (synthesis also failed: {synthesis_error})"
                     ) from exc
+                release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             conversation = last_round.messages
             if last_round.action is RoundAction.RETRY_EMPTY:
@@ -179,8 +301,10 @@ class AgentLoop:
                 )
                 continue
             if last_round.action is RoundAction.CANCELLED:
+                release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             if last_round.action is RoundAction.SUSPENDED:
+                release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             if last_round.action is RoundAction.FINISH:
                 if (
@@ -212,7 +336,7 @@ class AgentLoop:
                                 conversation,
                                 session_id=session_id,
                                 message_id=message_id,
-                                on_event=on_event,
+                                on_event=emit_turn_event,
                                 cancellation_event=cancellation_event,
                             )
                         if background_run is not None:
@@ -232,17 +356,74 @@ class AgentLoop:
                                 steer_overruns += 1
                                 allow_steer_overrun = True
                             continue
+                if collaboration is not None and last_round.response.finish_reason != "content_filter":
+                    if suspend_request is not None:
+                        checkpoint_step = deepcopy(last_round.step)
+                        checkpoint_step.intermediate_answer = True
+                        snapshot = RunSnapshot(
+                            query=turn_state.turn_query,
+                            completed_steps=[*deepcopy(turn_state.round_steps[:-1]), checkpoint_step],
+                            current_round=turn_state.current_round + 1,
+                            turn_usage=replace(turn_state.turn_usage),
+                            collaboration_deliveries=deepcopy(deliveries),
+                            collaboration_cursor=collaboration.seen,
+                            collaboration_wait=True,
+                            between_rounds=True,
+                            request=suspend_request,
+                            image_urls=list(turn_state.turn_image_urls),
+                            user_messages=dict(turn_state.user_messages),
+                            knowledge_refs=list(turn_state.knowledge_refs),
+                        )
+                        encoded = json.dumps(snapshot.to_wire(), ensure_ascii=False, separators=(",", ":"))
+                        collaboration.save_wait(
+                            encoded.encode("utf-8"), datetime.now(timezone.utc) + timedelta(hours=1),
+                        )
+                    events, input_ready, finished = collaboration.before_finish(cancellation_event)
+                    if events or input_ready:
+                        collaboration.clear_wait()
+                        next_round = turn_state.current_round + 1
+                        if not self._within_iteration_budget(next_round):
+                            if input_ready and steer_overruns < MAX_STEER_OVERRUNS:
+                                steer_overruns += 1
+                                allow_steer_overrun = True
+                            else:
+                                raise RuntimeError(
+                                    "agent iteration budget exhausted with unprocessed collaboration events"
+                                )
+                        if last_round.verdict.final_answer:
+                            conversation.append(Message(role="system", content=COLLABORATION_DELIVERY_BOUNDARY))
+                        last_round.step.intermediate_answer = True
+                        turn_state.is_complete = False
+                        turn_state.final_answer = ""
+                        if events:
+                            self._deliver_collaboration_events(
+                                conversation,
+                                deliveries,
+                                events,
+                                before_step=len(turn_state.round_steps),
+                                before_users=True,
+                            )
+                        turn_state.current_round += 1
+                        held_final_event = None
+                        continue
+                    if not finished:
+                        raise RuntimeError("collaboration finish wait returned without a result")
+                release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
 
         if cancellation_event is not None and cancellation_event.is_set():
+            release_final_event()
             return self._turn_result(turn_state, conversation, last_round, background_run)
+        if collaboration is not None and collaboration.has_delegated_work():
+            raise RuntimeError("parent iteration budget exhausted; delegated work remains")
         self._synthesize_final(
             conversation,
             turn_state,
             options=options,
-            on_event=on_event,
+            on_event=emit_turn_event,
             cancellation_event=cancellation_event,
         )
+        release_final_event()
         return self._turn_result(turn_state, conversation, last_round, background_run)
 
     def resume_turn(
@@ -360,6 +541,120 @@ class AgentLoop:
             session_id=session_id,
             message_id=message_id,
         )
+
+    def resume_collaboration_wait(
+        self,
+        snapshot: RunSnapshot | bytes | str,
+        base_messages: Sequence[Message],
+        *,
+        collaboration: CollaborationParentBinding,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+        steer_sink: SteerSink | None = None,
+        background_run: BackgroundRun | None = None,
+        session_id: str = "",
+        message_id: str = "",
+    ) -> AgentTurnResult:
+        """Resume a parent from a between-round collaboration checkpoint.
+
+        ``base_messages`` contains the system prompt and prior session context,
+        but not the saved user query or agent steps.
+        """
+        saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
+        if not saved.collaboration_wait or not saved.between_rounds:
+            raise ValueError("snapshot is not a between-round collaboration wait")
+        if saved.collaboration_cursor is not None:
+            collaboration.seen = saved.collaboration_cursor
+
+        deliveries = deepcopy(saved.collaboration_deliveries)
+        if saved.collaboration_cursor is None and collaboration.seen > 0:
+            events = collaboration.delivered_events()
+            if events:
+                deliveries = [CollaborationDelivery(
+                    before_step=len(saved.completed_steps),
+                    events=[event.to_wire() for event in events],
+                )]
+        for delivery in deliveries:
+            if delivery.before_step < 0 or delivery.before_step > len(saved.completed_steps):
+                raise ValueError(f"invalid collaboration delivery boundary {delivery.before_step}")
+
+        state = AgentState(
+            current_round=saved.current_round,
+            round_steps=list(saved.completed_steps),
+            knowledge_refs=list(saved.knowledge_refs),
+            turn_usage=replace(saved.turn_usage),
+            user_messages=dict(saved.user_messages),
+            turn_query=saved.query,
+            turn_image_urls=list(saved.image_urls),
+        )
+        messages = list(base_messages)
+        messages.append(Message(role="user", content=saved.query, images=list(saved.image_urls)))
+
+        def replay_deliveries(before_step: int, before_users: bool) -> None:
+            for delivery in deliveries:
+                if delivery.before_step != before_step or delivery.before_users != before_users:
+                    continue
+                self._append_collaboration_events(
+                    messages,
+                    [CollaborationEvent.from_wire(item) for item in delivery.events],
+                )
+
+        for index, step in enumerate(state.round_steps):
+            replay_deliveries(index, True)
+            for user_message_id in step.user_messages_before:
+                content = saved.user_messages.get(user_message_id)
+                if content is None:
+                    raise ValueError(f"missing steered message {user_message_id} in run snapshot")
+                messages.append(Message(role="user", content=steer_message_content(content)))
+            replay_deliveries(index, False)
+            messages.extend(Message(role="user", content=item.content) for item in step.background_injections)
+            self.runner._append_observation_messages(messages, step)
+        replay_deliveries(len(state.round_steps), True)
+        replay_deliveries(len(state.round_steps), False)
+        collaboration.clear_wait()
+        return self.run_turn(
+            messages,
+            state=state,
+            options=options,
+            on_event=on_event,
+            cancellation_event=cancellation_event,
+            steer_sink=steer_sink,
+            background_run=background_run,
+            collaboration=collaboration,
+            suspend_request=saved.request,
+            collaboration_deliveries=deliveries,
+            session_id=session_id,
+            message_id=message_id,
+        )
+
+    @staticmethod
+    def _deliver_collaboration_events(
+        messages: list[Message],
+        deliveries: list[CollaborationDelivery],
+        events: Sequence[CollaborationEvent],
+        *,
+        before_step: int,
+        before_users: bool,
+    ) -> None:
+        if not events:
+            return
+        wire_events = [event.to_wire() for event in events]
+        deliveries.append(CollaborationDelivery(
+            before_step=before_step,
+            before_users=before_users,
+            events=wire_events,
+        ))
+        AgentLoop._append_collaboration_events(messages, events)
+
+    @staticmethod
+    def _append_collaboration_events(messages: list[Message], events: Sequence[CollaborationEvent]) -> None:
+        for event in events:
+            content = format_collaboration_event(event)
+            if not content.startswith("<runtime_event>"):
+                content = "<agent_message>\n" + content.replace("</agent_message", "<\\/agent_message")
+                content += "\n</agent_message>"
+            messages.append(Message(role="user", content=content))
 
     def _replay_steps(
         self,

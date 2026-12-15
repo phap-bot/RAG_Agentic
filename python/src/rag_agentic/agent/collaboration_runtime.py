@@ -64,6 +64,7 @@ class CollaborationParentBinding:
     wait_until: datetime | None = None
     closing: bool = False
     recovered: bool = False
+    has_input: Callable[[], bool] | None = None
 
     def check(self) -> None:
         self.runtime.check_parent(self.scope, self.owner)
@@ -89,6 +90,67 @@ class CollaborationParentBinding:
 
         self.runtime.store.change(self.scope, clear, parent_owner=self.owner)
         self.wait_until = None
+
+    def poll(self) -> list[CollaborationEvent]:
+        group = self.runtime.store.read(self.scope)
+        if group.status != "active":
+            raise CollaborationClosed("collaboration is closed")
+        if group.parent_owner != self.owner or self.runtime._clock() > group.parent_lease:
+            raise CollaborationConflict("collaboration changed; refresh its state")
+        events: list[CollaborationEvent] = []
+        if self.recovered:
+            events.append(CollaborationEvent(
+                from_name="runtime",
+                kind="recovered",
+                content=(
+                    "Recovered an unfinished delegation. Original task: " + group.root_query
+                    + ". Review durable results and current states before continuing. "
+                    "Check uncertain executions before repeating side effects."
+                ),
+            ))
+            self.recovered = False
+        events.extend(deepcopy(event) for event in group.events or [] if event.sequence > self.seen)
+        self.seen = group.next_sequence
+        return events
+
+    def pending_answer(self) -> bool:
+        group = self.runtime.store.read(self.scope)
+        if any(member.runs and _active(member.runs[-1]) for member in group.members or []):
+            return True
+        return any(event.sequence > self.seen for event in group.events or [])
+
+    def has_delegated_work(self) -> bool:
+        group = self.runtime.store.read(self.scope)
+        return _current_turn_member_count(group) > 0 or group.next_sequence > 0
+
+    def delivered_events(self) -> list[CollaborationEvent]:
+        self.check()
+        group = self.runtime.store.read(self.scope)
+        return [deepcopy(event) for event in group.events or [] if event.sequence <= self.seen]
+
+    def before_finish(self, cancellation_event: Event | None = None) -> tuple[list[CollaborationEvent], bool, bool]:
+        """Wait until the parent can finish, receive events, or process user input."""
+        while True:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise CollaborationStoreError("collaboration finish wait canceled")
+            if self.has_input is not None and self.has_input():
+                return [], True, False
+            if self.runtime.finish(
+                self.scope,
+                self.seen,
+                parent_owner=self.owner,
+                cancellation_event=cancellation_event,
+            ):
+                return [], False, True
+            events = self.poll()
+            if events:
+                return events, False, False
+            self.runtime.wait(
+                self.scope,
+                self.seen,
+                self.runtime.poll_interval,
+                cancellation_event=cancellation_event,
+            )
 
     def start(self) -> tuple[Event, Callable[[], None]]:
         """Renew this parent's lease until stopped; signal cancellation when fenced."""

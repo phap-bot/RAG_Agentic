@@ -1,3 +1,4 @@
+import json
 import unittest
 from threading import Event
 
@@ -14,7 +15,8 @@ from rag_agentic.agent.engine import (
     MAX_ITERATIONS_FALLBACK,
     AgentLoop,
 )
-from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
+from rag_agentic.agent.suspend import CollaborationDelivery, PendingCall, PendingRound, RunSnapshot
+from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -52,6 +54,39 @@ class FakeBackgroundRun:
         return []
 
 
+class FakeParentCollaboration:
+    def __init__(self, finish_results=(), polls=()):
+        self.finish_results = list(finish_results)
+        self.poll_results = list(polls)
+        self.seen = 0
+        self.has_input = None
+        self.saved = []
+        self.cleared = 0
+
+    def poll(self):
+        if self.poll_results:
+            events = self.poll_results.pop(0)
+            if events:
+                self.seen = max(self.seen, max(event.sequence for event in events))
+            return events
+        return []
+
+    def before_finish(self, _cancellation_event=None):
+        return self.finish_results.pop(0)
+
+    def save_wait(self, snapshot, until):
+        self.saved.append((snapshot, until))
+
+    def clear_wait(self):
+        self.cleared += 1
+
+    def has_delegated_work(self):
+        return True
+
+    def delivered_events(self):
+        return []
+
+
 class StubCompactor:
     def __init__(self, settings, results):
         self.settings = settings
@@ -82,6 +117,93 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_parent_final_answer_waits_for_children_and_saves_recoverable_checkpoint(self):
+        child_result = CollaborationEvent(
+            1,
+            "researcher",
+            "run-1",
+            "succeeded",
+            '{"result":{"answer":"evidence found"},"session_id":"child-session"}',
+        )
+        collaboration = FakeParentCollaboration(
+            finish_results=[([child_result], False, False), ([], False, True)],
+        )
+        chat = FakeChat([[answer("Preliminary answer")], [answer("Final answer")]])
+        events = []
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=5)
+        result = loop.run_turn(
+            [Message(role="user", content="Question")],
+            collaboration=collaboration,
+            suspend_request={"agent_id": "agent-1"},
+            on_event=events.append,
+        )
+
+        self.assertEqual("Final answer", result.state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        second_transcript = chat.calls[1][0]
+        self.assertTrue(any("FINAL_ANSWER" in message.content and "evidence found" in message.content
+                            for message in second_transcript))
+        self.assertEqual(1, collaboration.cleared)
+        self.assertEqual(2, len(collaboration.saved))
+        snapshot = RunSnapshot.from_wire(json.loads(collaboration.saved[0][0]))
+        self.assertTrue(snapshot.collaboration_wait)
+        self.assertTrue(snapshot.between_rounds)
+        self.assertTrue(snapshot.completed_steps[-1].intermediate_answer)
+        self.assertEqual({"agent_id": "agent-1"}, snapshot.request)
+        answer_events = [event for event in events if event.kind == "answer"]
+        self.assertTrue(answer_events)
+        self.assertTrue(answer_events[-1].done)
+        self.assertTrue(all(not event.done for event in answer_events[:-1]))
+
+    def test_resume_collaboration_wait_replays_events_at_saved_step_boundaries(self):
+        completed_step = AgentStep(
+            iteration=0,
+            thought="Prior work",
+            user_messages_before=["steer-1"],
+            background_injections=[BackgroundInjection(content="background context")],
+            tool_calls=[AgentToolCall(
+                id="tool-1", name="search", args={}, result=ToolResult(success=True, output="tool output"),
+            )],
+        )
+        before_users = CollaborationEvent(1, "writer", "run-1", "message", "before users")
+        after_users = CollaborationEvent(2, "writer", "run-1", "message", "after users")
+        snapshot = RunSnapshot(
+            query="Question",
+            completed_steps=[completed_step],
+            current_round=1,
+            collaboration_cursor=2,
+            collaboration_wait=True,
+            between_rounds=True,
+            request={"agent_id": "agent-1"},
+            user_messages={"steer-1": "change the order"},
+            collaboration_deliveries=[
+                CollaborationDelivery(0, True, [before_users.to_wire()]),
+                CollaborationDelivery(0, False, [after_users.to_wire()]),
+            ],
+        )
+        collaboration = FakeParentCollaboration(finish_results=[([], False, True)])
+        chat = FakeChat([[answer("Completed")]])
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=5).resume_collaboration_wait(
+            snapshot,
+            [Message(role="system", content="system prompt")],
+            collaboration=collaboration,
+        )
+
+        self.assertEqual("Completed", result.state.final_answer)
+        self.assertEqual(2, collaboration.seen)
+        self.assertEqual(1, collaboration.cleared)
+        transcript = chat.calls[0][0]
+        content = "\n".join(message.content for message in transcript)
+        before_event = content.index("before users")
+        steer = content.index("<steer_message>")
+        after_event = content.index("after users")
+        background = content.index("background context")
+        observation = content.index("tool output")
+        self.assertLess(before_event, steer)
+        self.assertLess(steer, after_event)
+        self.assertLess(after_event, background)
+        self.assertLess(background, observation)
+
     def test_completion_steps_preserve_suspended_and_pending_boundary_data(self):
         existing = AgentStep(iteration=0, thought="completed")
         suspended = AgentStep(iteration=1, thought="waiting on input")
