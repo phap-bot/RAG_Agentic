@@ -252,6 +252,56 @@ class CollaborationSchedulerTests(unittest.TestCase):
         with self.assertRaises(CollaborationClosed):
             runtime.wait(self.scope, 0, 1)
 
+    def test_parent_claim_checkpoint_and_stale_owner_fence(self):
+        runtime = CollaborationTaskRuntime(self.store, lease_seconds=10)
+        first = runtime.claim_parent(self.scope)
+        with self.assertRaisesRegex(ValueError, "already running"):
+            runtime.claim_parent(self.scope)
+
+        until = datetime.now(timezone.utc)
+        first.seen = 7
+        first.save_wait(b'{"safe":true}', until)
+        saved = self.store.read(self.scope)
+        self.assertEqual(first.owner, saved.parent_owner)
+        self.assertEqual(b'{"safe":true}', saved.parent_wait.snapshot)
+        self.assertEqual(7, saved.parent_wait.after)
+        self.assertEqual(until, saved.parent_wait.until)
+
+        self.store.change(self.scope, lambda group: setattr(group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        second = runtime.claim_parent(self.scope)
+        self.assertNotEqual(first.owner, second.owner)
+        with self.assertRaises(CollaborationConflict):
+            first.check()
+        with self.assertRaises(CollaborationConflict):
+            first.clear_wait()
+        self.assertIsNone(self.store.read(self.scope).parent_wait)
+        second.check()
+
+    def test_parent_heartbeat_renews_lease_and_allows_completed_delivery(self):
+        runtime = CollaborationTaskRuntime(self.store, poll_interval=0.005, lease_seconds=0.3)
+        binding = runtime.claim_parent(self.scope)
+        original_lease = self.store.read(self.scope).parent_lease
+        canceled, stop = binding.start()
+        self.wait_for(lambda: self.store.read(self.scope).parent_lease > original_lease, timeout=2)
+        binding.check()
+        self.assertFalse(canceled.is_set())
+
+        self.assertTrue(runtime.finish(self.scope, 0, parent_owner=binding.owner))
+        time.sleep(0.15)
+        self.assertFalse(canceled.is_set())  # completed parents may finish stream delivery
+        stop()
+
+    def test_parent_finalization_authority_is_separate_from_execution_authority(self):
+        runtime = CollaborationTaskRuntime(self.store)
+        binding = runtime.claim_parent(self.scope)
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "status", "cancelling"),
+            setattr(group, "parent_close_pending", True),
+        ))
+        runtime.check_parent_finalization(self.scope, binding.owner)
+        with self.assertRaises(CollaborationConflict):
+            binding.check()
+
 
 if __name__ == "__main__":
     unittest.main()

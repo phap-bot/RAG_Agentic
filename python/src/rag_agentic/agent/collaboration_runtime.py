@@ -24,6 +24,7 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationEvent,
     CollaborationGroup,
     CollaborationMember,
+    ParentWait,
     CollaborationResult,
     CollaborationRun,
     CollaborationScope,
@@ -50,6 +51,95 @@ class CollaborationWork:
     scope: CollaborationScope
     member: CollaborationMember
     run: CollaborationRun
+
+
+@dataclass
+class CollaborationParentBinding:
+    """Durable authority for one parent execution and its safe wait checkpoint."""
+
+    runtime: CollaborationTaskRuntime
+    scope: CollaborationScope
+    owner: str
+    seen: int = 0
+    wait_until: datetime | None = None
+    closing: bool = False
+
+    def check(self) -> None:
+        self.runtime.check_parent(self.scope, self.owner)
+
+    def save_wait(self, snapshot: bytes | None, until: datetime) -> None:
+        def save(group: CollaborationGroup) -> None:
+            if group.status != "active":
+                raise CollaborationClosed("collaboration is closed")
+            group.parent_wait = ParentWait(
+                snapshot=bytes(snapshot) if snapshot is not None else None,
+                after=self.seen,
+                until=until,
+            )
+
+        self.runtime.store.change(self.scope, save, parent_owner=self.owner)
+        self.wait_until = until
+
+    def clear_wait(self) -> None:
+        def clear(group: CollaborationGroup) -> None:
+            if group.status != "active":
+                raise CollaborationClosed("collaboration is closed")
+            group.parent_wait = None
+
+        self.runtime.store.change(self.scope, clear, parent_owner=self.owner)
+        self.wait_until = None
+
+    def start(self) -> tuple[Event, Callable[[], None]]:
+        """Renew this parent's lease until stopped; signal cancellation when fenced."""
+        canceled, stopped = Event(), Event()
+        lease_until = self.runtime._clock() + self.runtime.lease
+        interval = min(max(self.runtime.poll_interval, 1.0), max(self.runtime.lease.total_seconds() / 3, 0.001))
+
+        def heartbeat() -> None:
+            nonlocal lease_until
+            while not stopped.wait(interval):
+                completed = False
+
+                def renew(group: CollaborationGroup) -> None:
+                    nonlocal lease_until, completed
+                    completed = group.status == "completed"
+                    if completed:
+                        return
+                    closing = self.closing and group.parent_close_pending and group.status == "cancelling"
+                    if group.status != "active" and not closing:
+                        raise CollaborationClosed("collaboration is closed")
+                    now = self.runtime._clock()
+                    if group.parent_lease - now < self.runtime.lease * (2 / 3):
+                        group.parent_lease = now + self.runtime.lease
+                        self.runtime._touch_deadline(group, now)
+                    lease_until = group.parent_lease
+
+                try:
+                    self.runtime.store.change(self.scope, renew, parent_owner=self.owner)
+                except (
+                    CollaborationConflict,
+                    CollaborationClosed,
+                    CollaborationScopeError,
+                    CollaborationHistoryLimit,
+                ):
+                    canceled.set()
+                    return
+                except Exception:
+                    if self.runtime._clock() > lease_until:
+                        canceled.set()
+                        return
+                    continue
+                if completed:
+                    return  # preserve normal final stream delivery after completion
+
+        thread = Thread(target=heartbeat, name=f"agent-parent-heartbeat-{self.scope.id[:8]}", daemon=True)
+        thread.start()
+
+        def stop() -> None:
+            stopped.set()
+            thread.join()
+
+        return canceled, stop
 
 
 def _byte_length(value: str) -> int:
@@ -134,6 +224,37 @@ class CollaborationTaskRuntime:
         self._scheduler: Thread | None = None
         self._stop_event: Event | None = None
         self._started = False
+
+    def claim_parent(self, scope: CollaborationScope) -> CollaborationParentBinding:
+        """Claim an existing active group when no unexpired parent owns it."""
+        owner = str(uuid.uuid4())
+
+        def claim(group: CollaborationGroup) -> None:
+            if group.status != "active":
+                raise CollaborationClosed("collaboration is closed")
+            now = self._clock()
+            if group.parent_owner and now < group.parent_lease:
+                raise ValueError("the parent task is already running")
+            group.parent_wait = None
+            group.parent_owner = owner
+            group.parent_lease = now + self.lease
+
+        self.store.change(scope, claim)
+        return CollaborationParentBinding(self, scope, owner)
+
+    def check_parent(self, scope: CollaborationScope, owner: str) -> None:
+        group = self.store.read(scope)
+        if group.status != "active" or group.parent_owner != owner or self._clock() > group.parent_lease:
+            raise CollaborationConflict("collaboration changed; refresh its state")
+
+    def check_parent_finalization(self, scope: CollaborationScope, owner: str) -> None:
+        """Authorize only the claimed terminal delivery for a closing group."""
+        group = self.store.read(scope)
+        if (
+            not group.parent_close_pending or group.status != "cancelling"
+            or group.parent_owner != owner or self._clock() > group.parent_lease
+        ):
+            raise CollaborationConflict("collaboration changed; refresh its state")
 
     def spawn(
         self,
