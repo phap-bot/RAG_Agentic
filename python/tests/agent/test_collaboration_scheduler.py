@@ -4,13 +4,19 @@ import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
-from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
+from rag_agentic.application.repository.agent_collaboration import (
+    CollaborationClosed,
+    CollaborationConflict,
+    CollaborationStoreError,
+    SQLAgentCollaborationStore,
+)
 from rag_agentic.application.repository.agent_prompt import metadata
 from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
 
@@ -197,6 +203,54 @@ class CollaborationSchedulerTests(unittest.TestCase):
         self.assertEqual("", run.owner)
         self.assertEqual("waiting", group.events[0].kind)
         self.assertEqual("prompt_required", json.loads(group.events[0].content)["type"])
+
+    def test_inbox_ack_owner_fence_and_parent_finish_sequence(self):
+        entered = threading.Event()
+        release = threading.Event()
+        captured = []
+
+        def runner(_cancel, work):
+            captured.append(work)
+            entered.set()
+            release.wait(3)
+            return CollaborationResult(answer="child result")
+
+        runtime = CollaborationTaskRuntime(self.store, runner, poll_interval=0.01, lease_seconds=1)
+        member_id = runtime.spawn(self.scope, "spawn", "child", "agent", "{}", "initial")
+        runtime.tick()
+        self.assertTrue(entered.wait(3))
+        work = captured[0]
+        runtime.send(self.scope, "message", member_id, "use this source")
+        inbox = runtime.inbox(work, 0)
+        self.assertEqual("use this source", inbox[0].content)
+        self.assertEqual(1, self.store.read(self.scope).members[0].runs[0].delivered_sequence)
+        runtime.check_owner(work)
+        with self.assertRaises(CollaborationConflict):
+            runtime.check_owner(replace(work, run=replace(work.run, owner="stale-owner")))
+        observed = self.store.read(self.scope).next_sequence
+        self.assertFalse(runtime.finish(self.scope, observed))  # an active child fences parent finish
+
+        release.set()
+        self.wait_for(lambda: self.store.read(self.scope).members[0].runs[0].state == "succeeded")
+        group = self.store.read(self.scope)
+        self.assertEqual(2, group.next_sequence)  # parent guidance plus the child result
+        self.assertFalse(runtime.finish(self.scope, 0))
+        self.assertTrue(runtime.finish(self.scope, group.next_sequence))
+        self.assertEqual("completed", self.store.read(self.scope).status)
+
+    def test_wait_timeout_cancellation_preexisting_event_and_closed_group(self):
+        runtime = CollaborationTaskRuntime(self.store, poll_interval=0.005)
+        self.assertFalse(runtime.wait(self.scope, 0, 0.01))
+        canceled = threading.Event()
+        canceled.set()
+        with self.assertRaisesRegex(CollaborationStoreError, "wait canceled"):
+            runtime.wait(self.scope, 0, 1, cancellation_event=canceled)
+        runtime.spawn(self.scope, "spawn", "child", "agent", "{}", "q")
+        runtime.interrupt(self.scope, "child")
+        self.assertTrue(runtime.wait(self.scope, 0, 1))
+        runtime.cancel(self.scope)
+        with self.assertRaises(CollaborationClosed):
+            runtime.wait(self.scope, 0, 1)
 
 
 if __name__ == "__main__":

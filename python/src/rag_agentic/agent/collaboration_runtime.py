@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from threading import Condition, Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Callable
 
 from rag_agentic.application.repository.agent_collaboration import (
@@ -284,6 +284,99 @@ class CollaborationTaskRuntime:
             group.cancel()
 
         self.store.change(scope, mutate, parent_owner=parent_owner, cancellation_event=cancellation_event)
+
+    def finish(
+        self,
+        scope: CollaborationScope,
+        observed_sequence: int,
+        *,
+        parent_owner: str | None = None,
+        cancellation_event: Event | None = None,
+    ) -> bool:
+        """Close a parent group only after every result event was observed."""
+        finished = False
+
+        def mutate(group: CollaborationGroup) -> None:
+            nonlocal finished
+            finished = False
+            if group.status != "active":
+                raise CollaborationClosed("collaboration is closed")
+            if group.next_sequence != observed_sequence:
+                return
+            for member in group.members or []:
+                if member.runs and _active(member.runs[-1]):
+                    return
+                if any(run.cancel_requested and run.prompt_id for run in member.runs or []):
+                    return
+            group.status = "completed"
+            group.parent_wait = None
+            finished = True
+
+        self.store.change(scope, mutate, parent_owner=parent_owner, cancellation_event=cancellation_event)
+        return finished
+
+    def wait(
+        self,
+        scope: CollaborationScope,
+        after_sequence: int,
+        timeout: float,
+        *,
+        cancellation_event: Event | None = None,
+    ) -> bool:
+        """Wait for a mailbox event, checking durable state before sleeping."""
+        deadline = monotonic() + timeout
+        while True:
+            group = self.store.read(scope)
+            if group.status != "active":
+                raise CollaborationClosed("collaboration is closed")
+            if any(event.sequence > after_sequence for event in group.events or []):
+                return True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            if cancellation_event is not None and cancellation_event.wait(min(remaining, self.poll_interval)):
+                raise CollaborationStoreError("collaboration wait canceled")
+            if cancellation_event is None:
+                sleep(min(remaining, self.poll_interval))
+
+    def inbox(self, work: CollaborationWork, after_sequence: int) -> list[CollaborationEvent]:
+        """Durably acknowledge child guidance before returning it for execution."""
+        group = self.store.read(work.scope)
+        member = _find_member(group, work.member.id)
+        if not any(event.sequence > after_sequence for event in member.mail or []):
+            return []
+        output: list[CollaborationEvent] = []
+
+        def acknowledge(current_group: CollaborationGroup) -> None:
+            output.clear()
+            current_member = _find_member(current_group, work.member.id)
+            run = _current(current_member)
+            now = self._clock()
+            if (
+                run.id != work.run.id or run.owner != work.run.owner or run.state != "running"
+                or now > run.lease
+            ):
+                raise CollaborationConflict("collaboration changed; refresh its state")
+            if current_group.status != "active" or run.cancel_requested:
+                raise CollaborationClosed("collaboration is closed")
+            for event in current_member.mail or []:
+                if event.sequence > after_sequence:
+                    output.append(deepcopy(event))
+                    run.delivered_sequence = max(run.delivered_sequence, event.sequence)
+
+        self.store.change(work.scope, acknowledge)
+        return output
+
+    def check_owner(self, work: CollaborationWork) -> None:
+        """Reject child side effects after cancellation, takeover, or lease expiry."""
+        group = self.store.read(work.scope)
+        member = _find_member(group, work.member.id)
+        run = _current(member)
+        if (
+            group.status != "active" or run.state != "running" or run.cancel_requested
+            or run.id != work.run.id or run.owner != work.run.owner or self._clock() > run.lease
+        ):
+            raise CollaborationConflict("collaboration changed; refresh its state")
 
     def tick(self, cancellation_event: Event | None = None) -> None:
         """Recover expired leases and atomically claim queued runs for execution."""
