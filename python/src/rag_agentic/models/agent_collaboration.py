@@ -391,6 +391,15 @@ class CollaborationGroup:
         self.events = self.events if self.events is not None else []
         self.events.append(CollaborationEvent(self.next_sequence, member.name, run.id, run.state, content))
 
+    def publish_prompt_state(self, member: CollaborationMember, run: CollaborationRun, kind: str) -> None:
+        self.next_sequence += 1
+        notice = prompt_state_notice(member, run, kind, self.next_sequence)
+        content = json.dumps(notice.to_wire(), ensure_ascii=False, separators=(",", ":"))
+        content = (content.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+                   .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+        self.events = self.events if self.events is not None else []
+        self.events.append(CollaborationEvent(self.next_sequence, member.name, run.id, kind, content))
+
     def cancel(self) -> None:
         self.status = "cancelling"
         self.parent_wait = None

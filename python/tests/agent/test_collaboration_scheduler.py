@@ -1,0 +1,203 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
+from rag_agentic.application.repository.agent_prompt import metadata
+from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+
+
+class CollaborationSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.engine = create_engine(f"sqlite:///{Path(self.temp_dir.name) / 'scheduler.db'}", connect_args={"timeout": 5})
+        with self.engine.begin() as connection:
+            metadata.create_all(connection)
+        sessions = sessionmaker(self.engine, expire_on_commit=False)
+        self.store = SQLAgentCollaborationStore(sessions)
+        self.scope = CollaborationScope(tenant_id=7, user_id="user-1", session_id="session-1", id="group-1")
+        self.store.ensure(self.scope)
+
+    def tearDown(self):
+        self.engine.dispose()
+        self.temp_dir.cleanup()
+
+    def wait_for(self, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("condition did not become true before timeout")
+
+    def test_tick_claims_and_commits_result_once_without_storing_answer_twice(self):
+        calls = []
+
+        def runner(_cancel, work):
+            calls.append(work.run.id)
+            return CollaborationResult(answer="child answer", evidence="source evidence")
+
+        runtime = CollaborationTaskRuntime(self.store, runner)
+        member_id = runtime.spawn(self.scope, "spawn", "research", "agent", "{}", "find sources")
+        runtime.tick()
+        self.wait_for(lambda: self.store.read(self.scope).members[0].runs[0].state == "succeeded")
+
+        group = self.store.read(self.scope)
+        run = group.members[0].runs[0]
+        self.assertEqual("", run.result.answer)
+        event_result = json.loads(group.events[0].content)["result"]
+        self.assertEqual("child answer", event_result["answer"])
+        self.assertEqual("source evidence", run.result.evidence)
+        self.assertEqual([run.id], calls)
+        self.assertEqual(member_id, group.members[0].id)
+
+    def test_group_concurrency_limit_is_shared_by_competing_scheduler_instances(self):
+        entered = []
+        entered_lock = threading.Lock()
+        release = threading.Event()
+        peak = 0
+        live = 0
+        peak_lock = threading.Lock()
+
+        def runner(_cancel, _work):
+            nonlocal live, peak
+            with peak_lock:
+                live += 1
+                peak = max(peak, live)
+            with entered_lock:
+                entered.append(True)
+            release.wait(5)
+            with peak_lock:
+                live -= 1
+            return CollaborationResult(answer="done")
+
+        first = CollaborationTaskRuntime(self.store, runner, concurrency=2)
+        second = CollaborationTaskRuntime(self.store, runner, concurrency=2)
+        for index in range(5):
+            first.spawn(self.scope, f"spawn-{index}", f"task_{index}", "agent", "{}", "q")
+        first.start()
+        second.start()
+        self.wait_for(lambda: len(entered) == 2)
+        time.sleep(0.05)
+        self.assertEqual(2, len(entered))
+        release.set()
+        self.wait_for(lambda: all(member.runs[-1].state == "succeeded" for member in self.store.read(self.scope).members))
+        first.stop(timeout=5)
+        second.stop(timeout=5)
+        self.assertEqual(2, peak)
+
+    def test_expired_running_child_is_fenced_without_replay_while_queue_continues(self):
+        first_id = self.runtime_spawn("first")
+        self.runtime_spawn("second")
+        self.store.change(self.scope, lambda group: (
+            setattr(group.members[0].runs[0], "state", "running"),
+            setattr(group.members[0].runs[0], "owner", "lost-worker"),
+            setattr(group.members[0].runs[0], "lease", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+        ))
+        calls = []
+        runtime = CollaborationTaskRuntime(self.store, lambda _cancel, work: (
+            calls.append(work.run.id) or CollaborationResult(answer="recovered queued work")
+        ))
+        runtime.tick()
+        self.wait_for(lambda: self.store.read(self.scope).members[1].runs[0].state == "succeeded")
+        group = self.store.read(self.scope)
+        self.assertEqual("needs_attention", group.members[0].runs[0].state)
+        self.assertNotIn(first_id, calls)
+        self.assertEqual("executor lease expired; execution was not replayed", group.members[0].runs[0].result.error)
+
+    def runtime_spawn(self, name):
+        return CollaborationTaskRuntime(self.store).spawn(self.scope, f"spawn-{name}", name, "agent", "{}", "q")
+
+    def test_runner_error_and_truncated_result_are_terminal_failures(self):
+        self.runtime_spawn("failure")
+        self.runtime_spawn("truncated")
+
+        def runner(_cancel, work):
+            if work.member.name == "failure":
+                raise RuntimeError("provider failed")
+            return CollaborationResult(answer="partial", truncated=True)
+
+        runtime = CollaborationTaskRuntime(self.store, runner)
+        runtime.tick()
+        self.wait_for(lambda: all(member.runs[0].state in {"failed", "succeeded"} for member in self.store.read(self.scope).members))
+        group = self.store.read(self.scope)
+        self.assertEqual("failed", group.members[0].runs[0].state)
+        self.assertEqual("provider failed", group.members[0].runs[0].result.error)
+        self.assertEqual("failed", group.members[1].runs[0].state)
+        self.assertIn("partial, not a complete deliverable", group.members[1].runs[0].result.error)
+
+    def test_interruption_cancels_cooperative_worker_and_fences_its_late_result(self):
+        entered = threading.Event()
+
+        def runner(cancel, _work):
+            entered.set()
+            cancel.wait(3)
+            return CollaborationResult(answer="late answer")
+
+        runtime = CollaborationTaskRuntime(self.store, runner, poll_interval=0.01, lease_seconds=1)
+        runtime.spawn(self.scope, "spawn", "child", "agent", "{}", "q")
+        runtime.start()
+        self.assertTrue(entered.wait(3))
+        runtime.cancel(self.scope)
+        self.wait_for(lambda: self.store.read(self.scope).status == "cancelled")
+        runtime.stop(timeout=5)
+        group = self.store.read(self.scope)
+        run = group.members[0].runs[0]
+        self.assertEqual("cancelled", run.state)
+        self.assertEqual("", run.result.answer)
+        self.assertEqual("cancelled", group.events[0].kind)
+        self.assertEqual("late answer", json.loads(group.events[0].content)["result"]["answer"])
+
+    def test_unconsumed_followup_is_converted_into_a_single_new_run(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def runner(_cancel, work):
+            calls.append(work.run.query)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(3)
+                return CollaborationResult(answer="first answer")
+            return CollaborationResult(answer="followup answer")
+
+        runtime = CollaborationTaskRuntime(self.store, runner, poll_interval=0.01, lease_seconds=1)
+        member_id = runtime.spawn(self.scope, "spawn", "child", "agent", "{}", "initial")
+        runtime.start()
+        self.assertTrue(entered.wait(3))
+        original_run = self.store.read(self.scope).members[0].runs[0].id
+        runtime.send(self.scope, "followup", member_id, "do the next part", original_run, True)
+        release.set()
+        self.wait_for(lambda: len(self.store.read(self.scope).members[0].runs) == 2
+                      and self.store.read(self.scope).members[0].runs[1].state == "succeeded")
+        runtime.stop(timeout=5)
+        group = self.store.read(self.scope)
+        self.assertEqual(["initial", "do the next part"], calls)
+        self.assertEqual("first answer", json.loads(group.events[0].content)["result"]["answer"])
+        self.assertEqual("followup answer", json.loads(group.events[1].content)["result"]["answer"])
+
+    def test_suspended_child_waits_for_prompt_resolution_instead_of_finishing(self):
+        self.runtime_spawn("child")
+        self.store.change(self.scope, lambda group: setattr(group.members[0].runs[0], "prompt_id", "prompt-1"))
+        runtime = CollaborationTaskRuntime(
+            self.store, lambda _cancel, _work: CollaborationResult(suspended=True),
+        )
+        runtime.tick()
+        self.wait_for(lambda: self.store.read(self.scope).members[0].runs[0].state == "waiting")
+        group = self.store.read(self.scope)
+        run = group.members[0].runs[0]
+        self.assertEqual("", run.owner)
+        self.assertEqual("waiting", group.events[0].kind)
+        self.assertEqual("prompt_required", json.loads(group.events[0].content)["type"])
+
+
+if __name__ == "__main__":
+    unittest.main()

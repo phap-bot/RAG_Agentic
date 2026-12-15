@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
-from threading import Event
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from threading import Condition, Event, Lock, Thread
+from time import monotonic
+from typing import Callable
 
 from rag_agentic.application.repository.agent_collaboration import (
     CollaborationClosed,
     CollaborationConflict,
+    CollaborationHistoryLimit,
+    CollaborationScopeError,
+    CollaborationStoreError,
     SQLAgentCollaborationStore,
 )
-from rag_agentic.models.agent_collaboration import CollaborationEvent, CollaborationGroup, CollaborationMember, CollaborationRun, CollaborationScope
+from rag_agentic.models.agent_collaboration import (
+    CollaborationEvent,
+    CollaborationGroup,
+    CollaborationMember,
+    CollaborationResult,
+    CollaborationRun,
+    CollaborationScope,
+)
 
 _TASK_NAME = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _MAX_TURN_CHILDREN = 16
@@ -19,6 +35,21 @@ _MAX_RUNS_PER_CHILD = 8
 _MAX_MAIL_PER_CHILD = 64
 _MAX_REQUESTS_PER_GROUP = 512
 _MAX_INPUT_BYTES = 512 << 10
+_COLLABORATION_HORIZON = timedelta(hours=1)
+logger = logging.getLogger(__name__)
+
+
+def _truncate(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "\n[truncated; full result is in the child conversation]"
+
+
+@dataclass
+class CollaborationWork:
+    scope: CollaborationScope
+    member: CollaborationMember
+    run: CollaborationRun
 
 
 def _byte_length(value: str) -> int:
@@ -65,10 +96,44 @@ def _current_turn_member_count(group: CollaborationGroup) -> int:
 
 
 class CollaborationTaskRuntime:
-    """Implements idempotent parent commands over the durable collaboration store."""
+    """Durable parent commands and bounded child execution scheduler."""
 
-    def __init__(self, store: SQLAgentCollaborationStore) -> None:
+    def __init__(
+        self,
+        store: SQLAgentCollaborationStore,
+        runner: Callable[[Event, CollaborationWork], CollaborationResult] | None = None,
+        *,
+        poll_interval: float = 0.25,
+        lease_seconds: float = 30,
+        concurrency: int = 3,
+        max_running: int = 32,
+        reconcile: Callable[[CollaborationScope], None] | None = None,
+        wake_parent: Callable[[CollaborationScope], None] | None = None,
+        prune: Callable[[], None] | None = None,
+        prune_interval: float = 600,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if poll_interval <= 0 or lease_seconds <= 0:
+            raise ValueError("poll interval and lease must be positive")
         self.store = store
+        self.runner = runner
+        self.poll_interval = poll_interval
+        self.lease = timedelta(seconds=lease_seconds)
+        self.concurrency = concurrency
+        self.max_running = max_running
+        self.reconcile = reconcile
+        self.wake_parent = wake_parent
+        self.prune = prune
+        self.prune_interval = prune_interval
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = Lock()
+        self._workers_changed = Condition(self._lock)
+        self._workers: dict[str, Thread] = {}
+        self._run_cancellations: dict[str, Event] = {}
+        self._running = 0
+        self._scheduler: Thread | None = None
+        self._stop_event: Event | None = None
+        self._started = False
 
     def spawn(
         self,
@@ -219,3 +284,287 @@ class CollaborationTaskRuntime:
             group.cancel()
 
         self.store.change(scope, mutate, parent_owner=parent_owner, cancellation_event=cancellation_event)
+
+    def tick(self, cancellation_event: Event | None = None) -> None:
+        """Recover expired leases and atomically claim queued runs for execution."""
+        if cancellation_event is not None and cancellation_event.is_set():
+            return
+        try:
+            scopes = self.store.pending()
+        except CollaborationStoreError:
+            return
+        for scope in scopes:
+            if cancellation_event is not None and cancellation_event.is_set():
+                return
+            if self.reconcile is not None:
+                try:
+                    self.reconcile(scope)
+                except Exception:
+                    continue
+            if self.wake_parent is not None:
+                try:
+                    self.wake_parent(scope)
+                except Exception:
+                    continue
+            with self._lock:
+                capacity = max(self.max_running - self._running, 0) if self.max_running > 0 else -1
+            claimed: list[CollaborationWork] = []
+
+            def claim(group: CollaborationGroup) -> None:
+                claimed.clear()
+                now = self._clock()
+                running = 0
+                if now > group.deadline and group.status == "active":
+                    group.status = "cancelling"
+                    group.parent_close_pending = self.wake_parent is not None and bool(group.parent_message_id)
+                    group.parent_wait = None
+                    for member in group.members or []:
+                        if member.runs:
+                            member.runs[-1].cancel_requested = True
+                for member in group.members or []:
+                    if not member.runs:
+                        continue
+                    run = member.runs[-1]
+                    if run.state == "running" and now > run.lease:
+                        run.state = "needs_attention"
+                        run.result.error = "executor lease expired; execution was not replayed"
+                        group.publish_run(member, run)
+                    if run.state == "running":
+                        running += 1
+                for member in group.members or []:
+                    if not member.runs:
+                        continue
+                    run = member.runs[-1]
+                    if run.state == "waiting" and (group.status != "active" or run.cancel_requested):
+                        run.state = "cancelled"
+                        group.publish_run(member, run)
+                    if run.state != "queued":
+                        continue
+                    if group.status != "active" or run.cancel_requested:
+                        run.state = "cancelled"
+                        group.publish_run(member, run)
+                        continue
+                    if running >= self.concurrency or len(claimed) == capacity:
+                        continue
+                    run.state = "running"
+                    run.owner = str(uuid.uuid4())
+                    run.lease = now + self.lease
+                    self._touch_deadline(group, now)
+                    run.attempt += 1
+                    running += 1
+                    member_copy = deepcopy(member)
+                    member_copy.runs = None
+                    member_copy.mail = None
+                    claimed.append(CollaborationWork(scope, member_copy, deepcopy(run)))
+                self._settle(group)
+
+            try:
+                self.store.change(scope, claim, cancellation_event=cancellation_event)
+            except CollaborationStoreError:
+                continue
+            for work in claimed:
+                self._launch(work, cancellation_event)
+
+    def start(self, parent_cancellation: Event | None = None) -> None:
+        """Start the recovery/claim loop once; repeated starts are idempotent."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            stop_event = Event()
+            self._stop_event = stop_event
+            self._scheduler = Thread(
+                target=self._schedule_loop,
+                args=(stop_event, parent_cancellation),
+                name="agent-collaboration-scheduler",
+                daemon=True,
+            )
+            self._scheduler.start()
+
+    def stop(self, timeout: float | None = None) -> None:
+        with self._lock:
+            stop_event, scheduler = self._stop_event, self._scheduler
+        if stop_event is None or scheduler is None:
+            return
+        stop_event.set()
+        scheduler.join(timeout)
+        if scheduler.is_alive():
+            raise TimeoutError("collaboration scheduler did not stop before the deadline")
+
+    def _schedule_loop(self, stop_event: Event, parent_cancellation: Event | None) -> None:
+        last_prune = 0.0
+        while not stop_event.is_set():
+            if parent_cancellation is not None and parent_cancellation.is_set():
+                stop_event.set()
+                break
+            self.tick(stop_event)
+            now = monotonic()
+            if self.prune is not None and self.prune_interval > 0 and now - last_prune >= self.prune_interval:
+                last_prune = now
+                try:
+                    self.prune()
+                except Exception:
+                    pass
+            stop_event.wait(self.poll_interval)
+        # Match Go Stop: the scheduling loop joins in-flight executions.
+        with self._workers_changed:
+            while self._running:
+                self._workers_changed.wait(self.poll_interval)
+
+    def _launch(self, work: CollaborationWork, server_cancellation: Event | None) -> None:
+        with self._lock:
+            run_cancel = Event()
+            self._run_cancellations[work.run.id] = run_cancel
+            thread = Thread(
+                target=self._worker_entry,
+                args=(work, run_cancel, server_cancellation),
+                name=f"agent-child-{work.run.id[:8]}",
+                daemon=True,
+            )
+            self._workers[work.run.id] = thread
+            self._running += 1
+            thread.start()
+
+    def _worker_entry(self, work: CollaborationWork, run_cancel: Event, server_cancellation: Event | None) -> None:
+        try:
+            self._execute(work, run_cancel, server_cancellation)
+        finally:
+            with self._workers_changed:
+                self._workers.pop(work.run.id, None)
+                self._run_cancellations.pop(work.run.id, None)
+                self._running -= 1
+                self._workers_changed.notify_all()
+
+    def _execute(self, work: CollaborationWork, run_cancel: Event, server_cancellation: Event | None) -> None:
+        heartbeat_stop = Event()
+        heartbeat = Thread(
+            target=self._heartbeat,
+            args=(work, run_cancel, heartbeat_stop, server_cancellation),
+            name=f"agent-child-heartbeat-{work.run.id[:8]}",
+            daemon=True,
+        )
+        heartbeat.start()
+        result = CollaborationResult()
+        run_error: Exception | None = None
+        try:
+            if self.runner is None:
+                raise RuntimeError("executor is unavailable")
+            result = self.runner(run_cancel, work)
+            if result is None:
+                raise RuntimeError("executor returned no result")
+        except Exception as exc:
+            run_error = exc
+        finally:
+            heartbeat_stop.set()
+            heartbeat.join()
+        if server_cancellation is not None and server_cancellation.is_set():
+            return  # The in-flight side effect is uncertain; its lease fences replay.
+
+        def finish(group: CollaborationGroup) -> None:
+            member = _find_member(group, work.member.id)
+            run = _current(member)
+            now = self._clock()
+            if run.id != work.run.id or run.owner != work.run.owner or run.state != "running" or now > run.lease:
+                raise CollaborationConflict("collaboration changed; refresh its state")
+            if result.suspended and run_error is None and group.status == "active" and not run.cancel_requested and run.prompt_id:
+                run.state = "waiting"
+                run.owner = ""
+                self._touch_deadline(group, now)
+                group.publish_prompt_state(member, run, "waiting")
+                return
+            result.consumed_sequence = max(result.consumed_sequence, run.delivered_sequence)
+            run.result = deepcopy(result)
+            run.result.error = _truncate(run.result.error, 1000)
+            run.state = "succeeded"
+            if result.truncated:
+                run.state = "failed"
+                run.result.error = (
+                    "Child answer reached its output limit; the attached answer is partial, not a complete deliverable."
+                )
+            if run_error is not None:
+                run.state = "failed"
+                run.result.error = _truncate(str(run_error), 1000)
+            if run.cancel_requested or group.status != "active":
+                run.state = "interrupted" if group.status == "active" else "cancelled"
+            group.publish_run(member, run)
+            run.result.answer = ""
+            mail = member.mail or []
+            followups = [
+                item.content for item in mail
+                if item.kind == "followup" and item.run_id == run.id and item.sequence > result.consumed_sequence
+            ]
+            if followups and group.status == "active" and not run.cancel_requested and member.runs and len(member.runs) < _MAX_RUNS_PER_CHILD:
+                member.runs.append(CollaborationRun(
+                    id=str(uuid.uuid4()), state="queued", query="\n\n".join(followups),
+                ))
+            member.mail = [
+                item for item in mail if item.kind != "followup" and item.sequence > result.consumed_sequence
+            ] or None
+            self._settle(group)
+
+        try:
+            self.store.change(work.scope, finish)
+        except CollaborationStoreError:
+            # A stale or failed commit cannot be allowed to overwrite a newer owner.
+            logger.warning("collaboration run %s result commit failed", work.run.id, exc_info=True)
+            return
+
+    def _heartbeat(
+        self,
+        work: CollaborationWork,
+        run_cancel: Event,
+        heartbeat_stop: Event,
+        server_cancellation: Event | None,
+    ) -> None:
+        interval = min(max(self.poll_interval, 1.0), max(self.lease.total_seconds() / 3, 0.001))
+        lease_until = work.run.lease
+        while not heartbeat_stop.wait(interval):
+            if server_cancellation is not None and server_cancellation.is_set():
+                run_cancel.set()
+                return
+            stop = False
+
+            def renew(group: CollaborationGroup) -> None:
+                nonlocal stop, lease_until
+                member = _find_member(group, work.member.id)
+                run = _current(member)
+                now = self._clock()
+                if run.id != work.run.id or run.owner != work.run.owner or run.state != "running" or now > run.lease:
+                    raise CollaborationConflict("collaboration changed; refresh its state")
+                if group.status != "active" or run.cancel_requested:
+                    stop = True
+                if run.lease - now < self.lease * (2 / 3):
+                    run.lease = now + self.lease
+                    self._touch_deadline(group, now)
+                lease_until = run.lease
+
+            try:
+                self.store.change(work.scope, renew)
+            except (CollaborationConflict, CollaborationClosed, CollaborationScopeError, CollaborationHistoryLimit):
+                run_cancel.set()
+                return
+            except Exception:
+                if self._clock() > lease_until:
+                    run_cancel.set()
+                    return
+                continue
+            if stop:
+                run_cancel.set()
+                return
+
+    def _touch_deadline(self, group: CollaborationGroup, now: datetime) -> None:
+        horizon = _COLLABORATION_HORIZON
+        until = now + horizon
+        if group.deadline < until - horizon / 10:
+            group.deadline = until
+
+    @staticmethod
+    def _settle(group: CollaborationGroup) -> None:
+        if group.status != "cancelling" or group.parent_close_pending:
+            return
+        for member in group.members or []:
+            if member.runs and _active(member.runs[-1]):
+                return
+            if any(run.prompt_id for run in member.runs or []):
+                return
+        group.status = "cancelled"
