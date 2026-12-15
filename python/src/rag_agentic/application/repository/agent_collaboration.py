@@ -49,6 +49,12 @@ class CollaborationHistoryLimit(CollaborationStoreError):
     """The aggregate reached its bounded storage limit."""
 
 
+class _MutationFailure(Exception):
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 collaborations = Table(
     "agent_collaborations",
     metadata,
@@ -61,7 +67,18 @@ collaborations = Table(
     Column("data", Text, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
-Index("idx_agent_collaborations_status", collaborations.c.status)
+Index("idx_agent_collaborations_status", collaborations.c.status, collaborations.c.updated_at)
+Index(
+    "idx_agent_collaborations_owner",
+    collaborations.c.tenant_id, collaborations.c.user_id, collaborations.c.session_id,
+)
+Index(
+    "idx_agent_collaborations_active_parent",
+    collaborations.c.tenant_id, collaborations.c.user_id, collaborations.c.session_id,
+    unique=True,
+    sqlite_where=collaborations.c.status.in_(["active", "cancelling"]),
+    postgresql_where=collaborations.c.status.in_(["active", "cancelling"]),
+)
 
 
 def _json_bytes(group: CollaborationGroup) -> bytes:
@@ -83,43 +100,8 @@ def _decode_group(raw: str, revision: int) -> CollaborationGroup:
         raise CollaborationStoreError("decode collaboration aggregate") from exc
 
 
-def _active(run) -> bool:
-    return run is not None and run.state in {"queued", "running", "waiting"}
-
-
-def _current(member):
-    return member.runs[-1] if member.runs else None
-
-
-def _publish(group: CollaborationGroup, member, run) -> None:
-    group.next_sequence += 1
-    content = json.dumps(
-        {"result": run.result.to_wire(), "session_id": member.session_id},
-        ensure_ascii=False, separators=(",", ":"),
-    )
-    group.events = group.events if group.events is not None else []
-    from rag_agentic.models.agent_collaboration import CollaborationEvent
-
-    group.events.append(CollaborationEvent(group.next_sequence, member.name, run.id, run.state, content))
-
-
 def _cancel_group(group: CollaborationGroup) -> None:
-    group.status = "cancelling"
-    group.parent_wait = None
-    for member in group.members or []:
-        run = _current(member)
-        if _active(run):
-            run.cancel_requested = True
-            if run.state in {"queued", "waiting"}:
-                run.state = "cancelled"
-                _publish(group, member, run)
-        member.mail = []
-    if group.parent_close_pending:
-        return
-    if not any(_active(_current(member)) for member in group.members or []) and not any(
-        run.prompt_id for member in group.members or [] for run in (member.runs or [])
-    ):
-        group.status = "cancelled"
+    group.cancel()
 
 
 def _truncate(value: str, limit: int) -> str:
@@ -245,7 +227,10 @@ class SQLAgentCollaborationStore:
                             group.parent_owner != parent_owner or self._clock() > group.parent_lease
                         ):
                             raise CollaborationConflict("collaboration changed; refresh its state")
-                        mutate(group)
+                        try:
+                            mutate(group)
+                        except Exception as exc:
+                            raise _MutationFailure(exc) from exc
 
                     payload = _json_bytes(group)
                     if len(payload) > self.max_aggregate_bytes:
@@ -286,6 +271,8 @@ class SQLAgentCollaborationStore:
                 return
             except (CollaborationConflict, CollaborationClosed, CollaborationScopeError, CollaborationHistoryLimit):
                 raise
+            except _MutationFailure as exc:
+                raise exc.cause
             except OperationalError as exc:
                 message = str(exc).lower()
                 if "locked" not in message and "busy" not in message:

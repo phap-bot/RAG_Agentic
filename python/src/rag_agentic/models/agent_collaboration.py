@@ -8,6 +8,7 @@ coordination state; callers should use the public status projection instead.
 from __future__ import annotations
 
 import base64
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -378,6 +379,39 @@ class CollaborationGroup:
                 previous_turn=member.inherited, progress=run.progress, prompt_id=run.prompt_id,
             ))
         return views
+
+    def publish_run(self, member: CollaborationMember, run: CollaborationRun) -> None:
+        self.next_sequence += 1
+        content = json.dumps(
+            {"result": run.result.to_wire(), "session_id": member.session_id},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        content = (content.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+                   .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+        self.events = self.events if self.events is not None else []
+        self.events.append(CollaborationEvent(self.next_sequence, member.name, run.id, run.state, content))
+
+    def cancel(self) -> None:
+        self.status = "cancelling"
+        self.parent_wait = None
+        for member in self.members or []:
+            member.mail = None
+            if not member.runs:
+                continue
+            run = member.runs[-1]
+            if run.state not in {"queued", "running", "waiting"}:
+                continue
+            run.cancel_requested = True
+            if run.state in {"queued", "waiting"}:
+                run.state = "cancelled"
+                self.publish_run(member, run)
+        if self.parent_close_pending:
+            return
+        if not any(
+            member.runs and member.runs[-1].state in {"queued", "running", "waiting"}
+            for member in self.members or []
+        ) and not any(run.prompt_id for member in self.members or [] for run in (member.runs or [])):
+            self.status = "cancelled"
 
 
 @dataclass

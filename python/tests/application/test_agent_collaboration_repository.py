@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from rag_agentic.application.repository.agent_collaboration import (
     CollaborationConflict,
     CollaborationHistoryLimit,
+    CollaborationStoreError,
     CollaborationScopeError,
     SQLAgentCollaborationStore,
 )
@@ -83,6 +84,11 @@ class AgentCollaborationRepositoryTests(unittest.TestCase):
         self.assertEqual(["group-1", "group-2"], [scope.id for scope in found])
         self.store.change(self.scope, lambda group: setattr(group, "status", "completed"))
         self.assertEqual(["group-2"], [scope.id for scope in self.store.pending()])
+
+    def test_database_allows_only_one_active_group_per_owner_session(self):
+        duplicate = CollaborationScope(tenant_id=7, user_id="user-1", session_id="session-1", id="group-duplicate")
+        with self.assertRaises(CollaborationStoreError):
+            self.store.ensure(duplicate)
 
     def test_oversize_active_change_closes_and_compacts_before_rejecting(self):
         store = SQLAgentCollaborationStore(self.sessions, clock=lambda: self.now, max_aggregate_bytes=3000)
