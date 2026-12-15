@@ -301,3 +301,40 @@ class SQLAgentCollaborationStore:
             tenant_id=row["tenant_id"], user_id=row["user_id"],
             session_id=row["session_id"], id=row["id"],
         ) for row in rows]
+
+    def active_for_parent(self, scope: CollaborationScope) -> CollaborationScope | None:
+        """Find the active aggregate for this tenant/user/session owner."""
+        try:
+            with self._sessions() as session:
+                row = session.execute(select(collaborations.c.id).where(
+                    collaborations.c.tenant_id == scope.tenant_id,
+                    collaborations.c.user_id == scope.user_id,
+                    collaborations.c.session_id == scope.session_id,
+                    collaborations.c.status == "active",
+                ).order_by(collaborations.c.updated_at.desc()).limit(1)).first()
+        except Exception as exc:
+            raise CollaborationStoreError("find active collaboration") from exc
+        if row is None:
+            return None
+        return CollaborationScope(
+            tenant_id=scope.tenant_id, user_id=scope.user_id,
+            session_id=scope.session_id, id=row[0],
+        )
+
+    def latest_for_parent(self, scope: CollaborationScope) -> CollaborationGroup | None:
+        """Read the newest prior aggregate, regardless of terminal status."""
+        try:
+            with self._sessions() as session:
+                row = session.execute(select(
+                    collaborations.c.data, collaborations.c.version,
+                ).where(
+                    collaborations.c.tenant_id == scope.tenant_id,
+                    collaborations.c.user_id == scope.user_id,
+                    collaborations.c.session_id == scope.session_id,
+                    collaborations.c.id != scope.id,
+                ).order_by(collaborations.c.updated_at.desc()).limit(1)).mappings().first()
+        except Exception as exc:
+            raise CollaborationStoreError("find prior collaboration") from exc
+        if row is None:
+            return None
+        return _decode_group(row["data"], row["version"])

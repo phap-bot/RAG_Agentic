@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
@@ -63,6 +63,7 @@ class CollaborationParentBinding:
     seen: int = 0
     wait_until: datetime | None = None
     closing: bool = False
+    recovered: bool = False
 
     def check(self) -> None:
         self.runtime.check_parent(self.scope, self.owner)
@@ -225,8 +226,34 @@ class CollaborationTaskRuntime:
         self._stop_event: Event | None = None
         self._started = False
 
+    def acquire_parent(self, requested: CollaborationScope) -> CollaborationParentBinding:
+        """Attach this turn to its active group or create a safe continuation."""
+        message_id = requested.id
+        active_scope = self.store.active_for_parent(requested)
+        recovered = active_scope is not None and active_scope.id != requested.id
+        if active_scope is not None:
+            scope, members = active_scope, None
+        else:
+            scope, members = self._previous_children(requested)
+            try:
+                self.store.ensure(scope, members)
+            except CollaborationStoreError:
+                # Concurrent first turns may both observe no predecessor. The
+                # active-group unique index admits one; the loser attaches to it.
+                raced_active = self.store.active_for_parent(requested)
+                if raced_active is None:
+                    raise
+                scope = raced_active
+                recovered = scope.id != requested.id
+        return self._claim_parent(scope, message_id, recovered)
+
     def claim_parent(self, scope: CollaborationScope) -> CollaborationParentBinding:
-        """Claim an existing active group when no unexpired parent owns it."""
+        """Claim an already ensured active group without resolving its lineage."""
+        return self._claim_parent(scope, scope.id, False)
+
+    def _claim_parent(
+        self, scope: CollaborationScope, message_id: str, recovered: bool,
+    ) -> CollaborationParentBinding:
         owner = str(uuid.uuid4())
 
         def claim(group: CollaborationGroup) -> None:
@@ -236,11 +263,55 @@ class CollaborationTaskRuntime:
             if group.parent_owner and now < group.parent_lease:
                 raise ValueError("the parent task is already running")
             group.parent_wait = None
+            group.parent_message_id = message_id
             group.parent_owner = owner
             group.parent_lease = now + self.lease
 
         self.store.change(scope, claim)
-        return CollaborationParentBinding(self, scope, owner)
+        return CollaborationParentBinding(self, scope, owner, recovered=recovered)
+
+    def _previous_children(
+        self, requested: CollaborationScope,
+    ) -> tuple[CollaborationScope, list[CollaborationMember] | None]:
+        previous = self.store.latest_for_parent(requested)
+        if previous is None:
+            return requested, None
+        if previous.status == "active":
+            # The active lookup and a concurrent ensure can cross. Reuse the
+            # winner instead of creating a second parent aggregate.
+            return previous.scope, None
+        if previous.status != "completed":
+            return requested, None
+
+        successor_id = requested.id
+
+        def reserve_successor(group: CollaborationGroup) -> None:
+            nonlocal successor_id
+            if group.status != "completed":
+                raise CollaborationConflict("collaboration changed; refresh its state")
+            if not group.successor_id:
+                group.successor_id = requested.id
+            successor_id = group.successor_id
+
+        self.store.change(previous.scope, reserve_successor)
+        members: list[CollaborationMember] = []
+        for original in previous.members or []:
+            if not original.runs:
+                continue
+            previous_run = deepcopy(original.runs[-1])
+            if _active(previous_run):
+                continue
+            member = deepcopy(original)
+            previous_run.inherited = True
+            previous_run.owner = ""
+            previous_run.lease = datetime.min.replace(tzinfo=timezone.utc)
+            previous_run.prompt_id = ""
+            previous_run.prompt = None
+            member.inherited = True
+            member.mail = []
+            member.runs = [previous_run]
+            members.append(member)
+        return replace(requested, id=successor_id), members
 
     def check_parent(self, scope: CollaborationScope, owner: str) -> None:
         group = self.store.read(scope)

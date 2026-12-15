@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -13,7 +15,7 @@ from rag_agentic.application.repository.agent_collaboration import (
     SQLAgentCollaborationStore,
 )
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.models.agent_collaboration import CollaborationScope
+from rag_agentic.models.agent_collaboration import CollaborationEvent, CollaborationScope
 
 
 class CollaborationTaskRuntimeTests(unittest.TestCase):
@@ -43,6 +45,131 @@ class CollaborationTaskRuntimeTests(unittest.TestCase):
         self.assertEqual(1, len(group.members))
         self.assertEqual(ids[0], group.members[0].id)
         self.assertEqual("queued", group.members[0].runs[0].state)
+
+    def test_parent_acquisition_continues_only_completed_children_in_a_fresh_group(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        member_id = self.runtime.spawn(
+            self.scope, "spawn", "novelist", "agent", "{}", "outline", parent_owner=parent.owner,
+        )
+        group = self.store.read(self.scope)
+        previous_run = group.members[0].runs[-1]
+        original_session = group.members[0].session_id
+
+        def complete(group):
+            member = group.members[0]
+            member.runs[-1].state = "succeeded"
+            member.runs[-1].result.answer = "choose A or B"
+            member.mail = [CollaborationEvent(99, "root", previous_run.id, "followup", "stale guidance")]
+            group.requests["old-request"] = previous_run.id
+            group.publish_run(member, member.runs[-1])
+
+        self.store.change(self.scope, complete, parent_owner=parent.owner)
+        group = self.store.read(self.scope)
+        self.assertTrue(self.runtime.finish(self.scope, group.next_sequence, parent_owner=parent.owner))
+
+        next_scope = replace(self.scope, id="next-human-message")
+        next_parent = self.runtime.acquire_parent(next_scope)
+        self.assertEqual(next_scope, next_parent.scope)
+        self.assertFalse(next_parent.recovered)
+        continued = self.store.read(next_scope)
+        self.assertEqual("next-human-message", continued.parent_message_id)
+        self.assertEqual([], continued.events or [])
+        self.assertEqual({}, continued.requests)
+        self.assertEqual(1, len(continued.members))
+        child = continued.members[0]
+        self.assertTrue(child.inherited)
+        self.assertEqual(original_session, child.session_id)
+        self.assertEqual([], child.mail)
+        self.assertTrue(child.runs[0].inherited)
+        self.assertEqual([], continued.status_view().tasks)
+
+        next_run = self.runtime.send(
+            next_scope, "continue", member_id, "write chapter one", previous_run.id, True,
+            parent_owner=next_parent.owner,
+        )
+        self.assertNotEqual(previous_run.id, next_run)
+        self.assertEqual(2, len(self.store.read(next_scope).members[0].runs))
+
+    def test_parent_acquisition_respects_latest_cancelled_group_barrier(self):
+        self.runtime.spawn(self.scope, "spawn", "old_child", "agent", "{}", "q")
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "status", "completed"),
+            setattr(group.members[0].runs[0], "state", "succeeded"),
+        ))
+        cancelled_scope = replace(self.scope, id="cancelled-later")
+        self.store.ensure(cancelled_scope)
+        self.runtime.cancel(cancelled_scope)
+
+        next_scope = replace(self.scope, id="new-turn")
+        self.runtime.acquire_parent(next_scope)
+        self.assertEqual([], self.store.read(next_scope).members or [])
+
+    def test_parent_acquisition_recovers_a_reserved_successor_after_crash(self):
+        self.runtime.spawn(self.scope, "spawn", "writer", "agent", "{}", "outline")
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "status", "completed"),
+            setattr(group, "successor_id", "successor-reserved-before-crash"),
+            setattr(group.members[0].runs[0], "state", "succeeded"),
+        ))
+
+        requested = replace(self.scope, id="new-message-after-crash")
+        binding = self.runtime.acquire_parent(requested)
+        self.assertEqual("successor-reserved-before-crash", binding.scope.id)
+        group = self.store.read(binding.scope)
+        self.assertEqual("new-message-after-crash", group.parent_message_id)
+        self.assertEqual(1, len(group.members))
+        self.assertTrue(group.members[0].inherited)
+
+    def test_parent_acquisition_takes_over_existing_active_group_after_lease_expiry(self):
+        first = self.runtime.claim_parent(self.scope)
+        self.store.change(self.scope, lambda group: setattr(
+            group, "parent_lease", datetime(2000, 1, 1, tzinfo=timezone.utc),
+        ))
+        requested = replace(self.scope, id="new-user-message")
+        recovered = self.runtime.acquire_parent(requested)
+        self.assertEqual(self.scope, recovered.scope)
+        self.assertTrue(recovered.recovered)
+        self.assertEqual("new-user-message", self.store.read(self.scope).parent_message_id)
+        with self.assertRaises(CollaborationConflict):
+            first.check()
+
+    def test_concurrent_parent_acquisition_reserves_one_successor(self):
+        self.runtime.spawn(self.scope, "spawn", "writer", "agent", "{}", "outline")
+        self.store.change(self.scope, lambda group: (
+            setattr(group, "status", "completed"),
+            setattr(group.members[0].runs[0], "state", "succeeded"),
+        ))
+
+        def acquire(index):
+            scope = replace(self.scope, id=f"human-{index}")
+            try:
+                return self.runtime.acquire_parent(scope)
+            except ValueError:  # a competing parent already owns the unique successor
+                return None
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            winners = [binding for binding in pool.map(acquire, range(12)) if binding is not None]
+        self.assertEqual(1, len(winners))
+        predecessor = self.store.read(self.scope)
+        self.assertEqual(winners[0].scope.id, predecessor.successor_id)
+        active = [scope for scope in self.store.pending() if self.store.read(scope).status == "active"]
+        self.assertEqual(1, len(active))
+
+    def test_concurrent_first_parent_acquisition_attaches_to_the_unique_active_group(self):
+        base_scope = replace(self.scope, session_id="first-turn-session", id="unused")
+
+        def acquire(index):
+            try:
+                return self.runtime.acquire_parent(replace(base_scope, id=f"message-{index}"))
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            winners = [binding for binding in pool.map(acquire, range(12)) if binding is not None]
+        self.assertEqual(1, len(winners))
+        active = self.store.active_for_parent(base_scope)
+        self.assertIsNotNone(active)
+        self.assertEqual(winners[0].scope, active)
 
     def test_spawn_validation_limits_and_turn_member_cap(self):
         with self.assertRaisesRegex(ValueError, "invalid task name"):
