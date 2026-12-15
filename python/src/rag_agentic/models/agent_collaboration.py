@@ -17,6 +17,10 @@ def _time_wire(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     rendered = value.isoformat()
+    if "." in rendered:
+        head, tail = rendered.split(".", 1)
+        fraction, suffix = tail[:6], tail[6:]
+        rendered = head + ("." + fraction.rstrip("0") if fraction.rstrip("0") else "") + suffix
     if value.utcoffset() == timezone.utc.utcoffset(value):
         rendered = rendered.removesuffix("+00:00") + "Z"
     return rendered
@@ -188,19 +192,28 @@ class CollaborationRun:
     user_message_id: str = ""
 
     def to_storage_wire(self) -> dict[str, Any]:
-        wire: dict[str, Any] = {
-            "run_id": self.id, "status": self.state, "query": self.query, "owner": self.owner,
+        wire: dict[str, Any] = {}
+        if self.inherited:
+            wire["inherited"] = True
+        if self.prompt is not None:
+            wire["prompt"] = self.prompt.to_wire()
+        if self.progress is not None:
+            wire["progress"] = self.progress.to_wire()
+        wire.update({
+            "run_id": self.id, "status": self.state, "query": self.query,
             "lease_until": _time_wire(self.lease), "attempt": self.attempt,
             "cancel_requested": self.cancel_requested, "result": self.result.to_wire(),
-        }
-        for name, value in (
-            ("inherited", self.inherited), ("prompt", self.prompt.to_wire() if self.prompt else None),
-            ("progress", self.progress.to_wire() if self.progress else None),
-            ("delivered_sequence", self.delivered_sequence), ("prompt_id", self.prompt_id),
-            ("message_id", self.message_id), ("user_message_id", self.user_message_id),
-        ):
-            if value:
-                wire[name] = value
+        })
+        if self.delivered_sequence:
+            wire["delivered_sequence"] = self.delivered_sequence
+        if self.prompt_id:
+            wire["prompt_id"] = self.prompt_id
+        if self.message_id:
+            wire["message_id"] = self.message_id
+        if self.user_message_id:
+            wire["user_message_id"] = self.user_message_id
+        # Go's custom MarshalJSON adds the private owner after the alias fields.
+        wire["owner"] = self.owner
         return wire
 
     @classmethod
@@ -230,13 +243,14 @@ class CollaborationMember:
     mail: list[CollaborationEvent] = field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
-        wire: dict[str, Any] = {
+        wire: dict[str, Any] = {}
+        if self.inherited:
+            wire["inherited"] = True
+        wire.update({
             "member_id": self.id, "task_name": self.name, "agent_id": self.agent_id,
             "session_id": self.session_id, "config_snapshot": self.config_snapshot,
             "runs": [run.to_storage_wire() for run in self.runs] if self.runs is not None else None,
-        }
-        if self.inherited:
-            wire["inherited"] = True
+        })
         if self.mail:
             wire["mail"] = [event.to_wire() for event in self.mail]
         return wire
