@@ -19,7 +19,7 @@ from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.models.agent import AgentStep
+from rag_agentic.models.agent import AgentStep, ToolResult
 from rag_agentic.models.agent_collaboration import CollaborationEvent, CollaborationScope
 from rag_agentic.models.api import Message
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -230,6 +230,46 @@ class CollaborationToolTests(unittest.TestCase):
         self.assertIn("<delegated_task>", system_input)
         self.assertNotIn("<agent_coordination>", system_input)
         self.assertEqual(1, self.store.read(self.scope).members[0].runs[-1].delivered_sequence)
+
+    def test_child_resume_restores_delegated_guidance_and_restricted_tools(self):
+        self.runtime.spawn(self.scope, "spawn-child", "research", "agent", "{}", "Find sources")
+        now = self.runtime._clock()
+
+        def start_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+
+        self.store.change(self.scope, start_child)
+        member = self.store.read(self.scope).members[0]
+        binding = CollaborationChildBinding(self.runtime, CollaborationWork(self.scope, member, member.runs[-1]))
+        snapshot = RunSnapshot(
+            query="Find sources",
+            pending_round=PendingRound(
+                step=AgentStep(iteration=0, thought="Approval resolved"),
+                calls=[PendingCall(id="approval-call", name="write_file")],
+                blocked_index=0,
+            ),
+        )
+        chat = FakeChat([[answer("The approved work is complete.")]])
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
+
+        result = loop.resume_turn(
+            snapshot,
+            [Message(role="system", content="Child task system prompt")],
+            answered_call_id="approval-call",
+            answered_result=ToolResult(success=True, output="approved"),
+            collaboration=binding,
+            session_id=member.session_id,
+            message_id=member.runs[-1].message_id,
+        )
+
+        self.assertEqual("The approved work is complete.", result.state.final_answer)
+        system_input = next(message.content for message in chat.calls[0][0] if message.role == "system")
+        self.assertIn("<delegated_task>", system_input)
+        self.assertIn("run_id", system_input)
+        self.assertEqual({"send_message"}, {tool.function.name for tool in chat.calls[0][1].tools})
 
     def test_wait_agent_persists_checkpoint_and_observes_events_committed_before_wait(self):
         member_id = self.runtime.spawn(

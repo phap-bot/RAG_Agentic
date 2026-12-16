@@ -510,7 +510,7 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
-        collaboration: CollaborationParentBinding | None = None,
+        collaboration: CollaborationParentBinding | CollaborationChildBinding | None = None,
         collaboration_resolver: Callable[[str], str] | None = None,
         session_id: str = "",
         message_id: str = "",
@@ -567,6 +567,8 @@ class AgentLoop:
             turn_image_urls=list(saved.image_urls),
         )
         conversation = list(base_messages)
+        if collaboration is not None:
+            conversation = self._add_collaboration_guidance(conversation, collaboration)
         conversation.append(Message(role="user", content=saved.query, images=list(saved.image_urls)))
         collaboration_deliveries = saved.collaboration_deliveries if collaboration is not None else []
         self._replay_steps(conversation, state.round_steps, saved, collaboration_deliveries)
