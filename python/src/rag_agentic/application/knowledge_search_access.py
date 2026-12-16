@@ -86,6 +86,31 @@ class TenantAPIKeySearchScope:
         return not self.is_restricted or knowledge_base_id in self.knowledge_base_ids
 
 
+@dataclass(frozen=True, slots=True)
+class KnowledgeSearchAuthorizationContext:
+    """Authenticated caller and request-local grants passed through search."""
+
+    caller: SearchCaller
+    grants: tuple[SearchReadGrant, ...] = ()
+    shared_agent_scope: SharedAgentSearchScope | None = None
+    api_key_scope: TenantAPIKeySearchScope | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "grants", tuple(self.grants))
+
+    def build_policy(
+        self,
+        share_lookup: KnowledgeBaseSharePermissionLookup | None = None,
+    ) -> KnowledgeSearchReadPolicy:
+        return KnowledgeSearchReadPolicy(
+            self.caller,
+            grants=self.grants,
+            shared_agent_scope=self.shared_agent_scope,
+            api_key_scope=self.api_key_scope,
+            share_lookup=share_lookup,
+        )
+
+
 class KnowledgeSearchReadPolicy:
     """Request-scoped Go policy for owner, grants, agent, and org-share access."""
 

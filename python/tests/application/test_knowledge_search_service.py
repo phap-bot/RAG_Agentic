@@ -1,6 +1,10 @@
 from dataclasses import replace
 
 from rag_agentic.application.knowledge_search import RetrievalConfig, RerankOptions, SearchParams
+from rag_agentic.application.knowledge_search_access import (
+    KnowledgeSearchAuthorizationContext,
+    SearchCaller,
+)
 from rag_agentic.application.knowledge_search_service import (
     KnowledgeSearchService,
     SearchHit,
@@ -46,10 +50,23 @@ class SearchBackendStub:
         return self.hits
 
     def process_search_results(
-        self, tenant_id, chunks, primary_limit, skip_enrichment, expected_revisions=None
+        self,
+        tenant_id,
+        chunks,
+        primary_limit,
+        skip_enrichment,
+        expected_revisions=None,
+        authorization_context=None,
     ):
         self.process_calls.append(
-            (tenant_id, tuple(chunks), primary_limit, skip_enrichment, expected_revisions)
+            (
+                tenant_id,
+                tuple(chunks),
+                primary_limit,
+                skip_enrichment,
+                expected_revisions,
+                authorization_context,
+            )
         )
         if expected_revisions is None:
             return [
@@ -98,6 +115,24 @@ def test_disabled_rerank_returns_hybrid_results_without_model_resolution():
     assert backend.candidate_calls[0][2].match_count == 4
     assert backend.process_calls[0][2:4] == (4, False)
     assert model_service.resolve_calls == []
+
+
+def test_authorization_context_reaches_candidate_hydration():
+    backend = SearchBackendStub([index_hit("a")])
+    service = KnowledgeSearchService(backend, ModelServiceStub())
+    authorization = KnowledgeSearchAuthorizationContext(SearchCaller(7, "caller", "viewer"))
+
+    service.search(
+        7,
+        "kb",
+        SearchParams(
+            query_text="question", match_count=1, rerank=RerankOptions(top_k=1)
+        ),
+        authorization_context=authorization,
+    )
+
+    assert len(backend.process_calls) == 2
+    assert [call[5] for call in backend.process_calls] == [authorization, authorization]
 
 
 def test_no_model_expands_candidates_and_enriches_only_selected_results():

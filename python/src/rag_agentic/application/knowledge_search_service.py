@@ -21,6 +21,9 @@ from rag_agentic.application.knowledge_search import (
     effective_rerank_threshold,
 )
 from rag_agentic.application.knowledge_search_fusion import SearchIndexHit
+from rag_agentic.application.knowledge_search_access import (
+    KnowledgeSearchAuthorizationContext,
+)
 from rag_agentic.application.model_service import ModelService
 from rag_agentic.application.reranking import (
     DEFAULT_FALLBACK_MIN_SCORE,
@@ -82,6 +85,7 @@ class KnowledgeSearchBackend(Protocol):
         primary_limit: int,
         skip_enrichment: bool,
         expected_revisions: Mapping[str, int] | None = None,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
     ) -> Sequence[SearchHit]: ...
 
     def read_chunk_image(
@@ -134,6 +138,7 @@ class KnowledgeSearchService:
         retrieval_config: RetrievalConfig | None = None,
         model_tenant_id: int | None = None,
         cancellation_event: Event | None = None,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
     ) -> KnowledgeSearchResult:
         """Run a hybrid search; explicit disabled rerank returns raw recall rows.
 
@@ -147,7 +152,11 @@ class KnowledgeSearchService:
         normalized = params.with_normalized_match_count()
         if options is None or not options.is_enabled():
             return self._search_without_rerank(
-                tenant_id, knowledge_base_id, normalized, options
+                tenant_id,
+                knowledge_base_id,
+                normalized,
+                options,
+                authorization_context,
             )
 
         top_k = options.top_k or normalized.match_count
@@ -188,6 +197,7 @@ class KnowledgeSearchService:
                 pool,
                 max(top_k, DEFAULT_RETRIEVAL_TOP_K),
                 True,
+                authorization_context=authorization_context,
             )
         )
         diagnostics = replace(diagnostics, candidate_count=len(candidates))
@@ -208,6 +218,7 @@ class KnowledgeSearchService:
                     outcome="no_model",
                     result_count=len(final),
                 ),
+                authorization_context,
             )
 
         try:
@@ -234,6 +245,7 @@ class KnowledgeSearchService:
                     result_count=len(final),
                     error=str(exc),
                 ),
+                authorization_context,
             )
 
         by_id = {candidate.id: candidate for candidate in candidates}
@@ -282,6 +294,7 @@ class KnowledgeSearchService:
             pool,
             final,
             mapped,
+            authorization_context,
         )
 
     def _search_without_rerank(
@@ -290,6 +303,7 @@ class KnowledgeSearchService:
         knowledge_base_id: str,
         params: SearchParams,
         options: SearchRerankOptions | None,
+        authorization_context: KnowledgeSearchAuthorizationContext | None,
     ) -> KnowledgeSearchResult:
         raw = self._backend.hybrid_search_candidates(
             tenant_id, knowledge_base_id, params
@@ -301,6 +315,7 @@ class KnowledgeSearchService:
                     raw,
                     params.match_count,
                     params.skip_context_enrichment,
+                    authorization_context=authorization_context,
                 )
             )
             if raw
@@ -324,6 +339,7 @@ class KnowledgeSearchService:
         pool: Sequence[SearchIndexHit],
         results: Sequence[SearchHit],
         diagnostics: SearchRerankDiagnostics,
+        authorization_context: KnowledgeSearchAuthorizationContext | None,
     ) -> KnowledgeSearchResult:
         if params.skip_context_enrichment or not results:
             return KnowledgeSearchResult(tuple(results), diagnostics)
@@ -345,6 +361,7 @@ class KnowledgeSearchService:
             len(primary),
             False,
             expected_revisions,
+            authorization_context,
         )
         restored = []
         for result in enriched:
