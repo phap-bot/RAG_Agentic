@@ -6,6 +6,7 @@ from dataclasses import replace
 import logging
 import os
 from threading import Event
+from time import monotonic
 from typing import Iterator
 
 from rag_agentic.models.api import (
@@ -45,6 +46,37 @@ def _timeout_from_env(name: str, fallback: int) -> int:
 
 DEFAULT_CHAT_TIMEOUT = _timeout_from_env("WEKNORA_LLM_CHAT_TIMEOUT_SECONDS", 300)
 DEFAULT_STREAM_TIMEOUT = _timeout_from_env("WEKNORA_LLM_STREAM_TIMEOUT_SECONDS", 600)
+
+
+class _StreamDeadline(Event):
+    """Combine caller cancellation with a total model-stream deadline."""
+
+    def __init__(self, parent: Event | None, timeout: float):
+        super().__init__()
+        self._parent = parent
+        self._deadline = monotonic() + max(0.0, timeout)
+
+    def is_set(self) -> bool:
+        return (
+            super().is_set()
+            or (self._parent is not None and self._parent.is_set())
+            or monotonic() >= self._deadline
+        )
+
+    def wait(self, timeout: float | None = None) -> bool:
+        wake_at = monotonic() + timeout if timeout is not None else None
+        while not self.is_set():
+            remaining = self._deadline - monotonic()
+            if wake_at is not None:
+                remaining = min(remaining, wake_at - monotonic())
+            if remaining <= 0:
+                return self.is_set()
+            remaining = min(remaining, 0.05)
+            if self._parent is not None:
+                self._parent.wait(remaining)
+            else:
+                super().wait(remaining)
+        return True
 
 
 class OpenAIResponsesClient:
@@ -95,12 +127,18 @@ class OpenAIResponsesClient:
         )
 
     def chat(
-        self, messages: list[Message], options: Options | None = None,
-        *, cancellation_event: Event | None = None,
+        self,
+        messages: list[Message],
+        options: Options | None = None,
+        *,
+        cancellation_event: Event | None = None,
     ) -> ChatResponse:
         try:
             response, _, _ = self._send_with_fallback(
-                messages, options, stream=False, timeout=self.chat_timeout,
+                messages,
+                options,
+                stream=False,
+                timeout=self.chat_timeout,
                 cancellation_event=cancellation_event,
             )
         except Exception as exc:
@@ -121,13 +159,20 @@ class OpenAIResponsesClient:
             response.close()
 
     def chat_stream(
-        self, messages: list[Message], options: Options | None = None,
-        *, cancellation_event: Event | None = None,
+        self,
+        messages: list[Message],
+        options: Options | None = None,
+        *,
+        cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
+        stream_cancellation = _StreamDeadline(cancellation_event, self.stream_timeout)
         try:
             response, request_body, _ = self._send_with_fallback(
-                messages, options, stream=True, timeout=self.stream_timeout,
-                cancellation_event=cancellation_event,
+                messages,
+                options,
+                stream=True,
+                timeout=self.stream_timeout,
+                cancellation_event=stream_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create response stream: {exc}") from exc
@@ -139,6 +184,7 @@ class OpenAIResponsesClient:
             yield from process_stream(
                 response,
                 model=self.endpoint.model,
+                is_cancelled=stream_cancellation.is_set,
                 on_packet=dumper.write_packet_raw,
                 on_usage=lambda usage: log_usage(self.endpoint.model, usage),
             )
@@ -160,7 +206,10 @@ class OpenAIResponsesClient:
     ):
         try:
             response, body = self._send(
-                messages, options, stream=stream, timeout=timeout,
+                messages,
+                options,
+                stream=stream,
+                timeout=timeout,
                 cancellation_event=cancellation_event,
             )
             return response, body, messages
@@ -169,7 +218,10 @@ class OpenAIResponsesClient:
                 raise
             effective_messages = _strip_images(messages)
             response, body = self._send(
-                effective_messages, options, stream=stream, timeout=timeout,
+                effective_messages,
+                options,
+                stream=stream,
+                timeout=timeout,
                 cancellation_event=cancellation_event,
             )
             return response, body, effective_messages

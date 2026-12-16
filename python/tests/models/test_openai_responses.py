@@ -1,6 +1,10 @@
 import json
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
+
+import pytest
 
 from rag_agentic.models.api import (
     FunctionDef,
@@ -297,6 +301,150 @@ def test_stream_recovers_terminal_function_call_and_replaces_partial_arguments()
     assert final.usage.total_tokens == 5
 
 
+def _stream_function_call(
+    city: str = "Paris",
+    *,
+    call_id: str = "call_1",
+    item_id: str | None = "fc_1",
+    arguments: str | None = None,
+):
+    call = {
+        "type": "function_call",
+        "call_id": call_id,
+        "name": "lookup",
+        "arguments": arguments
+        if arguments is not None
+        else json.dumps({"city": city}, separators=(",", ":")),
+    }
+    if item_id is not None:
+        call["id"] = item_id
+    return call
+
+
+def _stream_tool_item(event_type: str, item: dict, output_index: int = 0):
+    return {"type": event_type, "output_index": output_index, "item": item}
+
+
+def _stream_tool_delta(
+    arguments: str, *, output_index: int = 0, item_id: str | None = "fc_1"
+):
+    event = {
+        "type": "response.function_call_arguments.delta",
+        "output_index": output_index,
+        "delta": arguments,
+    }
+    if item_id is not None:
+        event["item_id"] = item_id
+    return event
+
+
+_PARIS_CALL = _stream_function_call()
+_ANNOUNCED_CALL = _stream_function_call(arguments="")
+_PARTIAL_DELTA = _stream_tool_delta('{"city":"Par')
+_PARIS_DELTA = _stream_tool_delta('{"city":"Paris"}')
+_TERMINAL_TOOL_CALL_CASES = [
+    ("terminal only", [], [_PARIS_CALL], False, ['{"city":"Paris"}']),
+    (
+        "terminal completes partial arguments",
+        [
+            _stream_tool_item("response.output_item.added", _ANNOUNCED_CALL),
+            _PARTIAL_DELTA,
+        ],
+        [_PARIS_CALL],
+        False,
+        ['{"city":"Paris"}'],
+    ),
+    (
+        "terminal corrects stale arguments",
+        [
+            _stream_tool_item("response.output_item.added", _ANNOUNCED_CALL),
+            _stream_tool_delta('{"city":"Lyon"}'),
+        ],
+        [_PARIS_CALL],
+        False,
+        ['{"city":"Paris"}'],
+    ),
+    (
+        "terminal recovers a missing parallel call",
+        [
+            _stream_tool_item("response.output_item.added", _ANNOUNCED_CALL),
+            _PARIS_DELTA,
+            _stream_tool_item("response.output_item.done", _PARIS_CALL),
+        ],
+        [_PARIS_CALL, _stream_function_call("Tokyo", call_id="call_2", item_id="fc_2")],
+        False,
+        ['{"city":"Paris"}', '{"city":"Tokyo"}'],
+    ),
+    (
+        "terminal item id completes index-only announcement",
+        [
+            _stream_tool_item(
+                "response.output_item.added",
+                _stream_function_call(item_id=None, arguments=""),
+            ),
+            _stream_tool_delta('{"city":"Paris"}', item_id=None),
+        ],
+        [_PARIS_CALL],
+        False,
+        ['{"city":"Paris"}'],
+    ),
+    (
+        "incomplete response keeps a tool call unexecutable",
+        [],
+        [_PARIS_CALL],
+        True,
+        ['{"city":"Paris"}'],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "intermediate", "output", "incomplete", "expected_arguments"),
+    _TERMINAL_TOOL_CALL_CASES,
+)
+def test_stream_terminal_tool_call_recovery_matrix(
+    name, intermediate, output, incomplete, expected_arguments
+):
+    terminal_type = "response.incomplete" if incomplete else "response.completed"
+    status = "incomplete" if incomplete else "completed"
+    terminal = {
+        "type": terminal_type,
+        "response": {
+            "status": status,
+            "output": output,
+            "usage": {"input_tokens": 3, "output_tokens": 7, "total_tokens": 10},
+        },
+    }
+    body = b"".join(
+        b"data: " + json.dumps(event).encode() + b"\n\n"
+        for event in [*intermediate, terminal]
+    )
+
+    events = list(process_stream(BytesIO(body), model="m"))
+
+    final = events[-1]
+    assert final.response_type == ResponseType.ANSWER, name
+    assert final.finish_reason == ("length" if incomplete else "tool_calls"), name
+    assert [
+        call.function.arguments for call in final.tool_calls
+    ] == expected_arguments, name
+    assert final.usage.total_tokens == 10
+
+
+def test_stream_rejects_malformed_terminal_tool_call():
+    body = (
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"function_call","call_id":"call_1",'
+        b'"name":"lookup","arguments":42}]}}\n\n'
+    )
+
+    events = list(process_stream(BytesIO(body), model="m"))
+
+    assert events[-1].response_type == ResponseType.ERROR
+    assert events[-1].finish_reason == "incomplete"
+    assert "output.arguments must be a string" in events[-1].content
+
+
 def test_stream_refusal_done_item_does_not_duplicate_refusal_deltas():
     refusal = "I cannot help with that request."
 
@@ -359,6 +507,109 @@ def test_stream_without_terminal_event_ends_in_incomplete_state():
         assert events[-1].done
         assert events[-1].finish_reason == "incomplete"
     finally:
+        api.close()
+
+
+def test_stream_cancellation_does_not_emit_a_spurious_error_chunk():
+    started = Event()
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+            )
+            self.wfile.flush()
+            started.set()
+            release.wait(timeout=2)
+            try:
+                self.wfile.write(
+                    b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                )
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    cancellation = Event()
+    stream = OpenAIResponsesClient(Endpoint(base_url=api.url, model="m")).chat_stream(
+        [Message(role="user", content="hi")],
+        cancellation_event=cancellation,
+    )
+    try:
+        first = next(stream)
+        assert first.response_type == ResponseType.ANSWER
+        assert first.content == "partial"
+        assert started.wait(timeout=2)
+
+        cancellation.set()
+        remaining = list(stream)
+
+        assert not any(event.response_type == ResponseType.ERROR for event in remaining)
+        assert not any(event.done for event in remaining)
+    finally:
+        release.set()
+        stream.close()
+        api.close()
+
+
+def test_stream_timeout_is_a_total_deadline_not_an_idle_timeout():
+    expected = "abcdefghijklmnopqrst"
+    body = (
+        b"".join(
+            b"data: "
+            + json.dumps({"type": "response.output_text.delta", "delta": char}).encode()
+            + b"\n\n"
+            for char in expected
+        )
+        + b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    stream = OpenAIResponsesClient(
+        Endpoint(base_url=api.url, model="m"), stream_timeout=0.5
+    ).chat_stream([Message(role="user", content="hi")])
+    try:
+        first = next(stream)
+        assert first.response_type == ResponseType.ANSWER
+        sleep(0.55)
+        events = [first, *stream]
+        answer = "".join(
+            event.content
+            for event in events
+            if event.response_type == ResponseType.ANSWER
+        )
+
+        assert answer
+        assert len(answer) < len(expected)
+        errors = [
+            event.content
+            for event in events
+            if event.response_type == ResponseType.ERROR
+        ]
+        assert not errors, errors
+        assert not events[-1].done
+    finally:
+        stream.close()
         api.close()
 
 

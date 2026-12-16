@@ -563,11 +563,12 @@ def process_stream(
     reader: BinaryIO,
     *,
     model: str,
+    is_cancelled: Callable[[], bool] | None = None,
     on_packet: Callable[[bytes], None] | None = None,
     on_usage: Callable[[TokenUsage], None] | None = None,
 ) -> Iterator[StreamResponse]:
     """Decode Responses SSE events and assemble neutral chat stream events."""
-    assembler = StreamAssembler(model)
+    assembler = StreamAssembler(model, is_cancelled=is_cancelled)
     sse = SSEReader(reader)
     state = _StreamState()
 
