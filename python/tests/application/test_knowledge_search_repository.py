@@ -7,6 +7,11 @@ from rag_agentic.application.knowledge_search_hydration import (
     ImageInfoEnrichment,
     KnowledgeSearchHydrator,
 )
+from rag_agentic.application.knowledge_search_access import (
+    KnowledgeSearchReadPolicy,
+    SearchCaller,
+    SearchReadGrant,
+)
 from rag_agentic.application.knowledge_search_fusion import SearchIndexHit
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.application.repository.knowledge_search import (
@@ -146,6 +151,32 @@ def test_hydrator_uses_sql_storage_for_authorized_shared_knowledge():
         assert results[0].knowledge_title == "doc"
         assert results[0].knowledge_base_id == "shared-kb"
         assert results[0].metadata == {"origin": "test"}
+    finally:
+        engine.dispose()
+
+
+def test_search_read_policy_is_the_sql_storage_authorizer():
+    engine, sessions = make_store()
+    try:
+        with sessions.begin() as session:
+            session.execute(
+                insert(search_knowledges), [knowledge_row("doc", 8, "shared-kb")]
+            )
+            session.execute(
+                insert(search_chunks), [chunk_row("chunk", 8, "shared-kb", "doc")]
+            )
+        caller = SearchCaller(7, "user-7", "contributor")
+        policy = KnowledgeSearchReadPolicy(
+            caller,
+            grants=(SearchReadGrant(caller, "shared-kb", 8, "viewer"),),
+        )
+        storage = SQLKnowledgeSearchHydrationStorage(sessions, policy)
+
+        results = KnowledgeSearchHydrator(storage).process(
+            7, [SearchIndexHit("chunk", "doc", "shared-kb", 0.8)], 1, True
+        )
+
+        assert [result.id for result in results] == ["chunk"]
     finally:
         engine.dispose()
 
