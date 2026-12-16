@@ -120,13 +120,17 @@ class HostActionRequest:
     workspace_root: str = ""
     reason: str = ""
     hidden: bool = False
+    allow_session: bool = False
+    session_rules: Sequence[str] = ()
     grant_path: str = ""
     grant_access: str = ""
     grant_kind: str = ""
     denial_snippet: str = ""
     first_attempt_ran: bool = False
+    file_path: str = ""
     write_mode: str = ""
     write_content: str = ""
+    write_bytes: int = 0
     edit_diff: str = ""
     targets: Sequence[TargetFact | Mapping[str, Any]] = ()
     targets_complete: bool = False

@@ -219,5 +219,3 @@ def test_transcript_split_truncates_only_earlier_messages_by_codepoint():
     assert current == ["current"]
     assert len(earlier[0]) == 2001
     assert earlier[0].endswith("…")
-
-\n

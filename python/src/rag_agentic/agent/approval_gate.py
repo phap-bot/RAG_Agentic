@@ -6,6 +6,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from threading import Event
 from typing import Any, Callable, Mapping, Protocol
 
 from rag_agentic.agent.mcp_risk import MCPApprovalPolicy, MCPTool, declared_risk
@@ -98,6 +99,9 @@ class PendingApprovalRequest:
     snapshot: Any = None
     snapshot_version: int = 0
     run_mode: str = "interactive"
+    approval_kind: str = ""
+    host: Mapping[str, Any] | None = None
+    cancellation_event: Event | None = None
 
 
 @dataclass
@@ -223,6 +227,10 @@ class ApprovalGate:
                 "tool_call_id": request.tool_call_id,
                 "request_id": request.request_id,
             }
+            if request.approval_kind:
+                payload["kind"] = request.approval_kind
+            if request.host is not None:
+                payload["host"] = dict(request.host)
             request.emit(_event(
                 raised.id + "-approval-required", "tool_approval_required",
                 request.session_id, payload, request.assistant_message_id, request.request_id,
@@ -235,7 +243,7 @@ class ApprovalGate:
             emit=emit,
             suspend=suspend,
             fallback_timeout=fallback,
-        ))
+        ), canceled=request.cancellation_event)
         if outcome.suspended:
             return _suspended_decision(outcome, PROMPT_KIND_TOOL_APPROVAL)
         decision = _tool_decision(outcome)
