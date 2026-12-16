@@ -19,6 +19,7 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "tldextract>=5.3,<6",
     "cryptography>=43,<47",
+    "PyYAML>=6.0,<7",
 ]
 
 [project.optional-dependencies]
