@@ -13,12 +13,17 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import Event, Thread
 from time import monotonic
 from typing import Any, Protocol
 
 from rag_agentic.models.api import ChatResponse, Message, Options, REASONING_OFF
+from rag_agentic.sandbox.command_approval import (
+    CommandApprovalRequest as HostActionRequest,
+    ScriptFact as ScriptFact,
+    TargetFact as TargetFact,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,64 +83,6 @@ class ReviewModel(Protocol):
 
 class UserMessageStore(Protocol):
     def get_recent_user_messages(self, session_id: str, limit: int) -> Sequence[Any]: ...
-
-
-@dataclass
-class TargetFact:
-    path: str = ""
-    type: str = ""
-    size: int = 0
-    entries: int = 0
-
-    def to_wire(self) -> dict[str, Any]:
-        wire: dict[str, Any] = {"path": self.path, "type": self.type}
-        if self.size:
-            wire["size"] = self.size
-        if self.entries:
-            wire["entries"] = self.entries
-        return wire
-
-
-@dataclass
-class ScriptFact:
-    path: str = ""
-    content: str = ""
-
-    def to_wire(self) -> dict[str, Any]:
-        return {"path": self.path, "content": self.content}
-
-
-@dataclass
-class HostActionRequest:
-    """The sandbox proposal and its bounded evidence, before user approval."""
-
-    session_id: str = ""
-    tool: str = ""
-    command: str = ""
-    stdin: str = ""
-    stdin_is_program: bool = False
-    env: Mapping[str, str] = field(default_factory=dict)
-    skill_name: str = ""
-    cwd: str = ""
-    workspace_root: str = ""
-    reason: str = ""
-    hidden: bool = False
-    allow_session: bool = False
-    session_rules: Sequence[str] = ()
-    grant_path: str = ""
-    grant_access: str = ""
-    grant_kind: str = ""
-    denial_snippet: str = ""
-    first_attempt_ran: bool = False
-    file_path: str = ""
-    write_mode: str = ""
-    write_content: str = ""
-    write_bytes: int = 0
-    edit_diff: str = ""
-    targets: Sequence[TargetFact | Mapping[str, Any]] = ()
-    targets_complete: bool = False
-    scripts: Sequence[ScriptFact | Mapping[str, Any]] = ()
-    scripts_incomplete: bool = False
 
 
 @dataclass(frozen=True)
