@@ -115,6 +115,7 @@ class AgentCollaborationExecutor:
         work: CollaborationWork,
         messages: Sequence[Message],
         *,
+        request_snapshot: Any = None,
         options: Options | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
@@ -126,6 +127,9 @@ class AgentCollaborationExecutor:
         persist a prompt through ``runtime.await_prompt``; an untracked suspension
         is rejected so the scheduler cannot mark it as resumable.
         """
+        if not isinstance(request_snapshot, Mapping):
+            raise TypeError("request_snapshot must be a JSON object")
+        json.dumps(dict(request_snapshot), ensure_ascii=False, separators=(",", ":"))
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
         turn = engine.run_turn(
@@ -134,6 +138,7 @@ class AgentCollaborationExecutor:
             on_event=on_event,
             cancellation_event=cancellation_event,
             collaboration=binding,
+            suspend_request=request_snapshot,
             session_id=work.member.session_id,
             message_id=work.run.message_id,
         )

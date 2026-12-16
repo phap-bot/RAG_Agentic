@@ -147,6 +147,28 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(5, saved.collaboration_cursor)
         self.assertEqual({"agent_id": "agent-1"}, saved.request)
 
+    def test_non_wait_collaboration_tools_receive_resume_snapshot(self):
+        chat = FakeChat([[answer(calls=[llm_call("approval-call", "write_file", '{"path":"a"}')])]])
+        handler = ContextAwareTool()
+
+        AgentRoundRunner(chat, {}).run_round(
+            [],
+            AgentState(),
+            extra_tool_handlers={"write_file": handler},
+            collaboration_snapshot=RunSnapshot(
+                query="Write a file",
+                collaboration_cursor=3,
+                request={"agent_id": "child-agent"},
+            ),
+            session_id="child-session",
+            message_id="child-message",
+        )
+
+        saved = RunSnapshot.from_wire(json.loads(handler.context.snapshot_bytes))
+        self.assertFalse(saved.collaboration_wait)
+        self.assertEqual(3, saved.collaboration_cursor)
+        self.assertEqual("write_file", saved.pending_round.calls[0].name)
+
     def test_provider_request_uses_sanitized_copy_not_mutated_agent_transcript(self):
         messages = [Message(role="user", content="summary"), Message(role="user", content="current question")]
         chat = FakeChat([[answer("answer")]])

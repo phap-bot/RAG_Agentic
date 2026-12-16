@@ -315,7 +315,7 @@ class AgentLoop:
                     tools=[*(round_options.tools if round_options is not None else []), *collaboration_tools.definitions],
                 )
             collaboration_snapshot = None
-            if is_parent and suspend_request is not None:
+            if collaboration is not None and suspend_request is not None:
                 collaboration_snapshot = RunSnapshot(
                     query=turn_state.turn_query,
                     completed_steps=deepcopy(turn_state.round_steps),
@@ -323,7 +323,7 @@ class AgentLoop:
                     turn_usage=replace(turn_state.turn_usage),
                     collaboration_deliveries=deepcopy(deliveries),
                     collaboration_cursor=collaboration.seen,
-                    collaboration_wait=True,
+                    collaboration_wait=is_parent,
                     request=suspend_request,
                     image_urls=list(turn_state.turn_image_urls),
                     user_messages=dict(turn_state.user_messages),

@@ -167,6 +167,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
             engine,
             work,
             [Message(role="user", content="Find a source")],
+            request_snapshot={"agent_id": "agent-1", "message_id": "child-message"},
         )
 
         self.assertEqual("The official source confirms it.", result.answer)

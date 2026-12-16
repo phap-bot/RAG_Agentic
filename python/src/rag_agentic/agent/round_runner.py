@@ -953,7 +953,7 @@ class AgentRoundRunner:
         blocked_index: int,
         messages: Sequence[Message],
     ) -> bytes | None:
-        if template is None or response.tool_calls[blocked_index].function.name != "wait_agent":
+        if template is None:
             return None
         pending_calls = [
             PendingCall(
@@ -972,6 +972,7 @@ class AgentRoundRunner:
             if current_user is not None
             else []
         )
+        collaboration_wait = response.tool_calls[blocked_index].function.name == "wait_agent"
         snapshot = replace(
             template,
             query=query,
@@ -981,7 +982,7 @@ class AgentRoundRunner:
             completed_steps=deepcopy(state.round_steps),
             current_round=state.current_round,
             turn_usage=replace(state.turn_usage),
-            collaboration_wait=True,
+            collaboration_wait=collaboration_wait,
             between_rounds=False,
             image_urls=image_urls,
             user_messages=dict(state.user_messages),
