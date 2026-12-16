@@ -777,12 +777,15 @@ def collect_stream(
     *,
     model: str = "",
     settings: AnthropicMessagesSettings | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> ChatResponse:
     """Fold a stream into one response when a proxy ignores stream=false."""
     result = ChatResponse()
     content: list[str] = []
     reasoning: list[str] = []
-    for event in process_stream(body, model=model, settings=settings):
+    for event in process_stream(
+        body, model=model, settings=settings, is_cancelled=is_cancelled
+    ):
         if event.response_type == ResponseType.ERROR:
             raise ValueError(event.content)
         if event.response_type == ResponseType.THINKING:

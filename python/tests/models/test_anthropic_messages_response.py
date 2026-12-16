@@ -254,6 +254,18 @@ def test_collect_stream_returns_chat_response_and_forwards_diagnostics():
     assert usage_log[-1].total_tokens == 6
 
 
+def test_collect_stream_stops_emitting_when_cancelled():
+    body = (
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"should not emit"}}\n\n'
+        b'data: {"type":"message_stop"}\n\n'
+    )
+
+    response = collect_stream(body, is_cancelled=lambda: True)
+
+    assert response.content == ""
+
+
 @pytest.mark.parametrize(
     ("reason", "tool_count", "incomplete", "expected"),
     [

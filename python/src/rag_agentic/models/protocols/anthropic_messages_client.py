@@ -10,6 +10,7 @@ from typing import Iterator
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from rag_agentic.models.api import ChatResponse, Message, Options
+from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.endpoint import Endpoint, HTTPError
 from rag_agentic.models.protocols.anthropic_messages import (
     AnthropicMessagesSettings,
@@ -103,17 +104,18 @@ class AnthropicMessagesClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
+        request_cancellation = DeadlineEvent(cancellation_event, self.chat_timeout)
         try:
             response, _, _ = self._send_with_fallback(
                 messages, options, stream=False, timeout=self.chat_timeout,
-                cancellation_event=cancellation_event,
+                cancellation_event=request_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create Anthropic Messages request: {exc}") from exc
         try:
             try:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise RuntimeError(f"read response: {exc}") from exc
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(
@@ -124,7 +126,10 @@ class AnthropicMessagesClient:
                 in _header_value(response.headers, "content-type").lower()
             ):
                 result = collect_stream(
-                    raw, model=self.endpoint.model, settings=self.settings
+                    raw,
+                    model=self.endpoint.model,
+                    settings=self.settings,
+                    is_cancelled=request_cancellation.is_set,
                 )
             else:
                 result = parse_response(raw, settings=self.settings)
@@ -137,10 +142,11 @@ class AnthropicMessagesClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
+        stream_cancellation = DeadlineEvent(cancellation_event, self.stream_timeout)
         try:
             response, request_body, _ = self._send_with_fallback(
                 messages, options, stream=True, timeout=self.stream_timeout,
-                cancellation_event=cancellation_event,
+                cancellation_event=stream_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create Anthropic Messages stream: {exc}") from exc
@@ -152,6 +158,7 @@ class AnthropicMessagesClient:
                 response,
                 model=self.endpoint.model,
                 settings=self.settings,
+                is_cancelled=stream_cancellation.is_set,
                 on_packet=dumper.write_packet_raw,
                 on_usage=lambda usage: log_usage(self.endpoint.model, usage),
             )

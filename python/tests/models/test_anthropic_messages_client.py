@@ -2,7 +2,10 @@ import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
+
+import pytest
 
 from rag_agentic.models.api import (
     ImageURL,
@@ -86,6 +89,40 @@ def test_chat_posts_messages_with_auth_version_and_composed_beta_header(caplog):
         api.close()
 
 
+def test_chat_timeout_is_a_total_deadline():
+    response_body = (
+        b'{"content":[{"type":"text","text":"ok"}],'
+        b'"stop_reason":"end_turn"}'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(response_body), 8):
+                    self.wfile.write(response_body[offset : offset + 8])
+                    self.wfile.flush()
+                    sleep(0.12)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        client = AnthropicMessagesClient(
+            Endpoint(base_url=api.url, model="m"), chat_timeout=0.3
+        )
+        with pytest.raises(RuntimeError):
+            client.chat([Message(role="user", content="hi")])
+    finally:
+        api.close()
+
+
 def test_chat_collects_sse_when_proxy_ignores_non_stream_request():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -151,6 +188,101 @@ def test_chat_stream_writes_opt_in_packet_dump_and_usage(tmp_path, monkeypatch, 
         assert records[0]["data"]["model"] == "m"
         assert records[1]["type"] == "content_block_delta"
     finally:
+        api.close()
+
+
+def test_chat_stream_stops_without_error_after_cancellation():
+    started = Event()
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"partial"}}\n\n'
+            )
+            self.wfile.flush()
+            started.set()
+            release.wait(timeout=2)
+            try:
+                self.wfile.write(b'data: {"type":"message_stop"}\n\n')
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    cancellation = Event()
+    stream = AnthropicMessagesClient(Endpoint(base_url=api.url, model="m")).chat_stream(
+        [Message(role="user", content="hi")], cancellation_event=cancellation
+    )
+    try:
+        first = next(stream)
+        assert first.content == "partial"
+        assert started.wait(timeout=2)
+        cancellation.set()
+        remaining = list(stream)
+        assert not any(event.response_type == ResponseType.ERROR for event in remaining)
+        assert not any(event.done for event in remaining)
+    finally:
+        release.set()
+        stream.close()
+        api.close()
+
+
+def test_chat_stream_timeout_is_a_total_deadline():
+    text = "abcdefghijklmnopqrst"
+    body = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": char},
+            }
+        ).encode()
+        + b"\n\n"
+        for char in text
+    ) + b'data: {"type":"message_stop"}\n\n'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    stream = AnthropicMessagesClient(
+        Endpoint(base_url=api.url, model="m"), stream_timeout=0.5
+    ).chat_stream([Message(role="user", content="hi")])
+    try:
+        first = next(stream)
+        assert first.response_type == ResponseType.ANSWER
+        sleep(0.55)
+        events = [first, *stream]
+        answer = "".join(
+            event.content
+            for event in events
+            if event.response_type == ResponseType.ANSWER
+        )
+        assert answer
+        assert len(answer) < len(text)
+        assert not any(event.response_type == ResponseType.ERROR for event in events)
+        assert not events[-1].done
+    finally:
+        stream.close()
         api.close()
 
 
