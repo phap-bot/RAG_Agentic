@@ -129,6 +129,44 @@ def test_truncate_for_debug_counts_unicode_code_points():
     assert StreamAssembler.truncate_for_debug("🙂漢字", 2) == "🙂漢...(3 chars)"
 
 
+def test_protocol_first_event_and_natural_stop_diagnostics(caplog):
+    assembler = StreamAssembler(model="m")
+
+    with caplog.at_level("INFO", logger="rag_agentic.models.api"):
+        apply(assembler, Delta(reasoning="考える"))
+        apply(assembler, Delta(reasoning="more"))
+        apply(assembler, Delta(content="answer🙂"))
+        apply(assembler, Delta(content="tail"))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("First reasoning chunk at protocol layer" in message for message in messages) == 1
+    assert sum("First content chunk at protocol layer" in message for message in messages) == 1
+    assert "len=9" in next(message for message in messages if "First reasoning chunk" in message)
+    assert "len=10" in next(message for message in messages if "First content chunk" in message)
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="rag_agentic.models.api"):
+        apply(assembler, Delta(finish_reason="stop"))
+        apply(assembler, Delta(finish_reason="stop"))
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("Natural-stop at protocol layer" in message for message in messages) == 1
+    assert "thinking_seen=True" in messages[0]
+    assert "first_content_seen=True" in messages[0]
+
+
+def test_first_tool_call_diagnostic_is_emitted_once(caplog):
+    assembler = StreamAssembler(model="m")
+    with caplog.at_level("INFO", logger="rag_agentic.models.api"):
+        apply(assembler, Delta(tool_calls=[ToolCallDelta(index=3, id="c3", name="search")]))
+        apply(assembler, Delta(tool_calls=[ToolCallDelta(index=3, arguments="{}")]))
+
+    messages = [record.getMessage() for record in caplog.records]
+    tool_logs = [message for message in messages if "First tool_calls delta at protocol layer" in message]
+    assert len(tool_logs) == 1
+    assert "first_id='c3'" in tool_logs[0]
+    assert "first_name='search'" in tool_logs[0]
+
+
 def test_thinking_tool_exposes_only_complete_thought_text_and_handles_surrogate_fragments():
     assembler = StreamAssembler()
     apply(assembler, Delta(tool_calls=[ToolCallDelta(index=0, id="think-1", name="thinking")]))

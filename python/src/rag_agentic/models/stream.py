@@ -10,9 +10,11 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
+import logging
+import time
 from typing import Any, Callable, Iterator, Mapping
 
-from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
+from rag_agentic.models.api import LLMToolCall, TokenUsage
 from rag_agentic.models.json_field_extractor import JSONFieldExtractor
 from rag_agentic.models.sandbox_file_progress import SandboxFileProgress, is_sandbox_mutation_tool
 
@@ -25,6 +27,7 @@ class ResponseType(str, Enum):
 
 
 FinishReasonIncomplete = "incomplete"
+logger = logging.getLogger("rag_agentic.models.api")
 
 
 @dataclass
@@ -79,6 +82,11 @@ class StreamAssembler:
         self.last_finish_reason = ""
         self.reasoning_signature = ""
         self.reasoning_metadata: dict[str, Any] = {}
+        self._first_tool_call_seen = False
+        self._no_tool_call_stop_logged = False
+        self._first_content_seen = False
+        self._first_reasoning_seen = False
+        self._started_at = time.monotonic()
 
     @property
     def aborted(self) -> bool:
@@ -142,6 +150,9 @@ class StreamAssembler:
             data["reasoning_metadata"] = deepcopy(self.reasoning_metadata)
         return data
 
+    def _elapsed_ms(self) -> int:
+        return max(0, int((time.monotonic() - self._started_at) * 1000))
+
     def process(self, delta: Delta) -> Iterator[StreamResponse]:
         if self._aborted:
             return
@@ -154,12 +165,48 @@ class StreamAssembler:
             if self._aborted:
                 return
 
+        if (
+            is_done
+            and delta.finish_reason == "stop"
+            and not self._first_tool_call_seen
+            and not self._no_tool_call_stop_logged
+        ):
+            logger.info(
+                "[LLM Stream] Natural-stop at protocol layer "
+                "(finish=stop, tool_calls never observed, thinking_seen=%s, "
+                "first_content_seen=%s, elapsed_ms=%d)",
+                self._first_reasoning_seen,
+                self._first_content_seen,
+                self._elapsed_ms(),
+            )
+            self._no_tool_call_stop_logged = True
+
         if delta.reasoning:
+            if not self._first_reasoning_seen:
+                self._first_reasoning_seen = True
+                logger.info(
+                    "[LLM Stream] First reasoning chunk at protocol layer "
+                    "(len=%d, preview=%r, elapsed_ms=%d)",
+                    len(delta.reasoning.encode("utf-8", errors="surrogatepass")),
+                    self.truncate_for_debug(delta.reasoning, 80),
+                    self._elapsed_ms(),
+                )
             yield from self._thinking_emit(delta.reasoning)
             if self._aborted:
                 return
 
         if delta.content:
+            if not self._first_content_seen:
+                self._first_content_seen = True
+                logger.info(
+                    "[LLM Stream] First content chunk at protocol layer "
+                    "(len=%d, preview=%r, tool_call_seen=%s, thinking_seen=%s, elapsed_ms=%d)",
+                    len(delta.content.encode("utf-8", errors="surrogatepass")),
+                    self.truncate_for_debug(delta.content, 80),
+                    self._first_tool_call_seen,
+                    self._first_reasoning_seen,
+                    self._elapsed_ms(),
+                )
             yield from self._thinking_finish()
             if self._aborted:
                 return
@@ -202,6 +249,28 @@ class StreamAssembler:
             )
 
     def _process_tool_calls(self, deltas: list[ToolCallDelta]) -> Iterator[StreamResponse]:
+        if not self._first_tool_call_seen and deltas:
+            self._first_tool_call_seen = True
+            first_id = ""
+            first_name = ""
+            for delta in deltas:
+                if delta.id:
+                    first_id = delta.id
+                if delta.name:
+                    first_name = delta.name
+                if first_id or first_name:
+                    break
+            logger.info(
+                "[LLM Stream] First tool_calls delta at protocol layer "
+                "(count=%d, first_id=%r, first_name=%r, first_content_seen=%s, "
+                "thinking_seen=%s, elapsed_ms=%d)",
+                len(deltas),
+                first_id,
+                first_name,
+                self._first_content_seen,
+                self._first_reasoning_seen,
+                self._elapsed_ms(),
+            )
         for delta in deltas:
             if self._aborted:
                 return
