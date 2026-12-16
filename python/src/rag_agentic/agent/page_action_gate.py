@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Any, Callable
 
 from rag_agentic.agent.prompt_broker import PromptBroker, PromptOutcome, PromptSpec
@@ -31,6 +32,7 @@ class PageActionRequest:
     action: PageActionPromptRequest
     emit: PageActionEmitter | None
     timeout: float = 0.0
+    cancellation_event: Event | None = None
 
 
 @dataclass
@@ -93,7 +95,7 @@ class PageActionGate:
             timeout=timeout,
             timeout_reason="the page did not respond",
             emit=emit,
-        ))
+        ), canceled=request.cancellation_event)
         return self._result(outcome)
 
     def _result(self, outcome: PromptOutcome) -> PageActionResult:

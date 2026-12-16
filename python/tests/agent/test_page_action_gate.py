@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -75,6 +76,15 @@ class PageActionGateTests(unittest.TestCase):
     def test_missing_emitter_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "event emitter"):
             self.gate.request_page_action(self.request(emit=None))
+
+    def test_cancellation_closes_the_pending_page_action(self):
+        canceled = Event()
+        canceled.set()
+
+        result = self.gate.request_page_action(self.request(cancellation_event=canceled))
+
+        self.assertTrue(result.canceled)
+        self.assertFalse(result.answered)
 
 
 if __name__ == "__main__":
