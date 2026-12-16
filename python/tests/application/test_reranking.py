@@ -3,10 +3,12 @@ import json
 import math
 from threading import Event
 
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from PIL import Image
 
 import pytest
 
+import rag_agentic.application.reranking as reranking_module
 from rag_agentic.application.reranking import (
     DEFAULT_FALLBACK_MIN_SCORE,
     DEFAULT_MMR_LAMBDA,
@@ -18,10 +20,12 @@ from rag_agentic.application.reranking import (
     pre_boost_score,
     rerank,
     select_mmr,
+    summarize_selection,
 )
 from rag_agentic.models.embedding_contracts import ImageInputLimits
 from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
 from rag_agentic.models.rerank_passage import PassageSource
+from rag_agentic.tracing.langfuse import LangfuseConfig, init
 
 
 class StubReranker:
@@ -528,3 +532,116 @@ def test_image_keep_ignores_malformed_metadata_and_uses_minimum_vector_score():
     assert image_keep_score_for(0.4) == 0.4
     assert output.results == []
     assert output.diagnostics.images_kept == 0
+
+
+def test_selection_diagnostics_explain_rejected_and_vector_protected_images():
+    source = [
+        image_hit("weak", "private image caption", 0.21),
+        image_hit("protected", "another private caption", 0.4),
+    ]
+    options = RerankOptions(
+        threshold=0.3,
+        fallback_min_score=0.15,
+        image_keep_score=0.25,
+    )
+    result = rerank(StubReranker([0.0, 0.0]), "q", source, options)
+    summary = summarize_selection(source, result, options)
+
+    assert summary["image_decision_counts"] == {
+        "rerank_rejected": 1,
+        "image_vector_fallback": 1,
+    }
+    assert summary["input_chunk_types"] == {"image_vector": 2}
+    assert summary["output_chunk_types"] == {"image_vector": 1}
+    samples = summary["image_samples"]
+    assert samples[0]["vector_score"] == "0.2100"
+    assert samples[0]["model_score"] == "0.0000"
+    assert samples[0]["scored_as"] == "text"
+    assert "private image caption" not in json.dumps(summary)
+
+
+def test_selection_diagnostics_mark_model_error_and_encode_nonfinite_thresholds():
+    source = [image_hit("image", "private caption", 0.3)]
+    options = RerankOptions(threshold=-math.inf, fallback_min_score=-math.inf)
+    result = rerank(StubReranker(error=RuntimeError("offline")), "q", source, options)
+    summary = summarize_selection(source, result, options)
+
+    assert summary["image_decision_counts"] == {"model_error_fallback": 1}
+    assert summary["threshold"] == "-Inf"
+    assert summary["fallback_min_score"] == "-Inf"
+    json.dumps(summary, allow_nan=False)
+
+
+def test_selection_diagnostics_distinguish_top_k_from_model_rejection():
+    source = [
+        image_hit("first", "first", 0.4),
+        image_hit("second", "second", 0.3),
+    ]
+    options = RerankOptions(threshold=0.3, top_k=1)
+    result = rerank(
+        VisionReranker(image_score=0.9),
+        "q",
+        source,
+        RerankOptions(
+            threshold=options.threshold,
+            top_k=options.top_k,
+            load_image=lambda _row, _event: png_bytes(),
+        ),
+    )
+    summary = summarize_selection(source, result, options)
+
+    assert summary["image_decision_counts"] == {
+        "kept": 1,
+        "top_k_mmr_cut": 1,
+    }
+    assert summary["image_samples"][0]["scored_as"] == "image"
+
+
+def test_rerank_records_selection_log_and_langfuse_span_on_model_error(
+    monkeypatch, caplog
+):
+    exporter = InMemorySpanExporter()
+    manager, error = init(
+        LangfuseConfig(
+            enabled=True,
+            host="http://localhost",
+            public_key="pk",
+            secret_key="sk",
+            _test_exporter=exporter,
+        )
+    )
+    assert error is None
+    monkeypatch.setattr(reranking_module, "get_manager", lambda: manager)
+    caplog.set_level("INFO", logger="rag_agentic.application.reranking")
+    source = [image_hit("image", "private sentinel caption", 0.3)]
+
+    try:
+        result = rerank(
+            StubReranker(error=RuntimeError("offline")),
+            "q",
+            source,
+            RerankOptions(threshold=0.3),
+        )
+
+        assert result.diagnostics.outcome == "model_error"
+        assert "diagnostics.rerank.selection" in caplog.text
+        span = next(
+            span
+            for span in exporter.get_finished_spans()
+            if span.name == "diagnostics.rerank.selection"
+            and span.attributes.get("langfuse.observation.type") == "span"
+        )
+        payload = json.loads(span.attributes["langfuse.observation.output"])
+        metadata = json.loads(span.attributes["langfuse.observation.metadata"])
+        assert payload["outcome"] == "model_error"
+        assert payload["image_decision_counts"] == {"model_error_fallback": 1}
+        assert metadata == {
+            "observation_kind": "diagnostic",
+            "sample_scope": "image_vectors",
+        }
+        assert "private sentinel caption" not in span.attributes[
+            "langfuse.observation.output"
+        ]
+    finally:
+        manager.shutdown()
+        init(LangfuseConfig(enabled=False))

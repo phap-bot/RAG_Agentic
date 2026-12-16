@@ -16,6 +16,7 @@ from threading import Event
 from typing import Callable, Protocol, Sequence
 
 import jieba
+from opentelemetry import context as otel_context
 
 from rag_agentic.models.rerank_contracts import RankResult
 from rag_agentic.models.embedding_contracts import EmbeddingImage
@@ -26,6 +27,7 @@ from rag_agentic.models.rerank_passage import (
     model_passage,
     validate_image_info,
 )
+from rag_agentic.tracing.langfuse import SpanOptions, get_manager
 
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ class RerankDocument:
     score: float
     match_type: int = 0
     vector_score: float = 0.0
+    knowledge_id: str = ""
     knowledge_source: str = ""
     metadata: dict[str, str] | None = None
 
@@ -110,6 +113,7 @@ class RerankResultSet:
     passages: list[str] = field(default_factory=list)
     model_scores: list[RankResult] = field(default_factory=list)
     scored: list[RerankDocument] = field(default_factory=list)
+    scored_as_image: set[int] = field(default_factory=set, repr=False)
 
 
 def fallback_min_score(explicit_scope: bool) -> float:
@@ -140,6 +144,22 @@ def rerank(
             effective_threshold=options.threshold,
         )
     )
+    try:
+        return _rerank_impl(
+            model, query, results, options, cancellation_event, output
+        )
+    finally:
+        _record_selection(results, output, options)
+
+
+def _rerank_impl(
+    model: Reranker,
+    query: str,
+    results: Sequence[RerankDocument | None],
+    options: RerankOptions,
+    cancellation_event: Event | None,
+    output: RerankResultSet,
+) -> RerankResultSet:
     candidate_indices: list[int] = []
     for input_index, result in enumerate(results):
         if result is None:
@@ -197,6 +217,7 @@ def rerank(
         return output
 
     output.diagnostics.images_scored = len(scored_as_image)
+    output.scored_as_image = scored_as_image
 
     output.model_scores = [
         score
@@ -254,7 +275,7 @@ def rerank(
         )
         if image_result.metadata is None:
             image_result.metadata = {}
-        image_result.metadata["kept_by"] = "image_vector"
+        image_result.metadata[_IMAGE_KEEP_METADATA_KEY] = _IMAGE_KEEP_REASON
         output.results.append(image_result)
         output.indices.append(candidate_indices[score.index])
         output.diagnostics.images_kept += 1
@@ -270,6 +291,161 @@ def rerank(
         output.diagnostics.top_score,
     )
     return output
+
+
+def summarize_selection(
+    input_results: Sequence[RerankDocument | None],
+    result: RerankResultSet,
+    options: RerankOptions,
+) -> dict[str, object]:
+    """Summarize selection outcomes without including passage contents."""
+    candidate_positions = {
+        id(candidate): position for position, candidate in enumerate(result.candidates)
+    }
+    returned = {
+        input_index: row
+        for input_index, row in zip(result.indices, result.results)
+    }
+    model_scores = {
+        score.index: score.relevance_score for score in result.model_scores
+    }
+    passed = {row.id for row in result.scored}
+
+    input_types: dict[str, int] = {}
+    candidate_types: dict[str, int] = {}
+    output_types: dict[str, int] = {}
+    for row in input_results:
+        if row is not None:
+            _increment(input_types, row.chunk_type)
+    for row in result.candidates:
+        _increment(candidate_types, row.chunk_type)
+    for row in result.results:
+        if row is not None:
+            _increment(output_types, row.chunk_type)
+
+    image_samples: list[dict[str, object]] = []
+    decisions: dict[str, int] = {}
+    image_count = 0
+    for input_index, row in enumerate(input_results):
+        if row is None:
+            continue
+        if row.chunk_type != _IMAGE_VECTOR_CHUNK_TYPE:
+            continue
+        image_count += 1
+        candidate_position = candidate_positions.get(id(row))
+        is_candidate = candidate_position is not None
+        has_score = is_candidate and candidate_position in model_scores
+        score = model_scores.get(candidate_position) if is_candidate else None
+
+        decision = "candidate_cap_or_empty_passage"
+        if input_index in returned:
+            decision = "kept"
+            kept_result = returned[input_index]
+            if result.diagnostics.outcome == "model_error":
+                decision = "model_error_fallback"
+            elif (
+                kept_result is not None
+                and kept_result.metadata is not None
+                and kept_result.metadata.get(_IMAGE_KEEP_METADATA_KEY)
+                == _IMAGE_KEEP_REASON
+            ):
+                decision = "image_vector_fallback"
+        elif is_candidate:
+            if not has_score:
+                decision = "no_model_score"
+            elif row.id in passed:
+                decision = "top_k_mmr_cut"
+            else:
+                decision = "rerank_rejected"
+        _increment(decisions, decision)
+
+        if len(image_samples) >= 10:
+            continue
+        sample: dict[str, object] = {
+            "input_rank": input_index + 1,
+            "chunk_id": row.id,
+            "knowledge_id": row.knowledge_id,
+            "vector_score": _format_float(row.vector_score),
+            "retrieval_score": _format_float(row.score),
+            "decision": decision,
+        }
+        if is_candidate and has_score:
+            sample["model_score"] = _format_float(score)  # type: ignore[arg-type]
+            sample["scored_as"] = (
+                "image"
+                if candidate_position in result.scored_as_image
+                else "text"
+            )
+        image_samples.append(sample)
+
+    return {
+        "input_count": len(input_results),
+        "candidate_count": len(result.candidates),
+        "output_count": len(result.results),
+        "input_chunk_types": input_types,
+        "candidate_chunk_types": candidate_types,
+        "output_chunk_types": output_types,
+        "outcome": result.diagnostics.outcome,
+        "images_scored": result.diagnostics.images_scored,
+        "images_kept_by_vector": result.diagnostics.images_kept,
+        "image_decision_counts": decisions,
+        "image_samples": image_samples,
+        "image_samples_truncated": image_count - len(image_samples),
+        "threshold": _format_general_float(options.threshold),
+        "effective_threshold": _format_general_float(
+            result.diagnostics.effective_threshold
+        ),
+        "fallback_min_score": _format_general_float(options.fallback_min_score),
+        "image_keep_score": _format_general_float(options.image_keep_score),
+        "max_candidates": options.max_candidates,
+        "top_k": options.top_k,
+        "top_model_score": _format_general_float(result.diagnostics.top_score),
+    }
+
+
+def _increment(counts: dict[str, int], key: str) -> None:
+    counts[key] = counts.get(key, 0) + 1
+
+
+def _format_general_float(value: float) -> str:
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    rendered = repr(value)
+    return rendered[:-2] if rendered.endswith(".0") else rendered
+
+
+def _record_selection(
+    input_results: Sequence[RerankDocument | None],
+    result: RerankResultSet,
+    options: RerankOptions,
+) -> None:
+    try:
+        summary = summarize_selection(input_results, result, options)
+    except Exception:
+        logger.warning("[Rerank] Failed to summarize selection", exc_info=True)
+        return
+
+    name = "diagnostics.rerank.selection"
+    logger.info(name, extra={"fields": summary})
+    manager = get_manager()
+    if manager is None:
+        return
+    try:
+        _, span = manager.start_span(
+            otel_context.get_current(),
+            SpanOptions(
+                name=name,
+                metadata={
+                    "observation_kind": "diagnostic",
+                    "sample_scope": "image_vectors",
+                },
+            ),
+        )
+        span.finish(summary)
+    except Exception:
+        logger.warning("[Rerank] Failed to record selection span", exc_info=True)
 
 
 def _top_by_score(
@@ -676,4 +852,5 @@ __all__ = [
     "pre_boost_score",
     "rerank",
     "select_mmr",
+    "summarize_selection",
 ]
