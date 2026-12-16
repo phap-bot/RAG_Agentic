@@ -65,6 +65,7 @@ class SearchHit:
     matched_content: str = ""
     knowledge_base_id: str = ""
     source_locators: tuple[Mapping[str, object], ...] = ()
+    matched_images: tuple[Mapping[str, str], ...] = ()
 
 
 class KnowledgeSearchBackend(Protocol):

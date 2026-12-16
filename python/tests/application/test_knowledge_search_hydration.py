@@ -18,18 +18,19 @@ class StorageStub:
         self.enrichment_calls = []
         self.fail_enrichment = fail_enrichment
 
-    def fetch_knowledge_by_ids(self, ids):
-        self.knowledge_calls.append(tuple(ids))
+    def fetch_knowledge_by_ids(self, tenant_id, ids):
+        self.knowledge_calls.append((tenant_id, tuple(ids)))
         return [self.knowledge[item] for item in ids if item in self.knowledge]
 
-    def fetch_chunks_by_ids(self, ids):
-        self.chunk_calls.append(tuple(ids))
+    def fetch_chunks_by_ids(self, tenant_id, ids):
+        self.chunk_calls.append((tenant_id, tuple(ids)))
         return [self.chunks[item] for item in ids if item in self.chunks]
 
     def enrich_image_info_only(self, results):
         self.enrichment_calls.append(tuple(result.id for result in results))
         if self.fail_enrichment:
             raise RuntimeError("image repository unavailable")
+        return {}
 
 
 def hit(chunk_id, *, score=0.7, content="matched", revision=0):
@@ -62,6 +63,7 @@ def test_revision_mismatch_does_not_spend_primary_slot_and_duplicate_is_removed(
     hydrator = KnowledgeSearchHydrator(storage)
 
     results = hydrator.process(
+        7,
         [hit("old"), hit("good", score=0.9), hit("good", score=0.8)],
         1,
         True,
@@ -87,6 +89,7 @@ def test_cancelled_missing_disabled_unready_and_unsupported_rows_are_filtered():
     )
 
     results = KnowledgeSearchHydrator(storage).process(
+        7,
         [
             hit("cancelled", score=0.99),
             hit("missing"),
@@ -101,7 +104,7 @@ def test_cancelled_missing_disabled_unready_and_unsupported_rows_are_filtered():
     )
 
     assert [result.id for result in results] == ["valid"]
-    assert storage.knowledge_calls == [("knowledge-cancelled", "knowledge-missing", "knowledge-disabled", "knowledge-processing", "knowledge-failed", "knowledge-parent", "knowledge-ok")]
+    assert storage.knowledge_calls == [(7, ("knowledge-cancelled", "knowledge-missing", "knowledge-disabled", "knowledge-processing", "knowledge-failed", "knowledge-parent", "knowledge-ok"))]
 
 
 def test_parent_related_and_text_neighbors_are_returned_after_primary_with_scores():
@@ -124,12 +127,12 @@ def test_parent_related_and_text_neighbors_are_returned_after_primary_with_score
         ],
     )
 
-    results = KnowledgeSearchHydrator(storage).process([hit("primary")], 1, False)
+    results = KnowledgeSearchHydrator(storage).process(7, [hit("primary")], 1, False)
 
     assert [result.id for result in results] == ["primary", "parent", "related", "next", "prev"]
     assert [result.match_type for result in results] == [0, MATCH_PARENT, MATCH_RELATION, MATCH_NEARBY, MATCH_NEARBY]
     assert [result.score for result in results] == [0.7, 0.7, 0.0, 0.0, 0.0]
-    assert storage.chunk_calls == [("primary",), ("parent", "related", "next", "prev")]
+    assert storage.chunk_calls == [(7, ("primary",)), (7, ("parent", "related", "next", "prev"))]
 
 
 def test_image_child_fetches_second_parent_level_and_enrichment_errors_are_best_effort():
@@ -149,12 +152,12 @@ def test_image_child_fetches_second_parent_level_and_enrichment_errors_are_best_
         fail_enrichment=True,
     )
 
-    results = KnowledgeSearchHydrator(storage).process([hit("image")], 1, False)
+    results = KnowledgeSearchHydrator(storage).process(7, [hit("image")], 1, False)
 
     assert [result.id for result in results] == ["image", "text-parent", "document"]
     assert [result.match_type for result in results] == [0, MATCH_PARENT, MATCH_PARENT]
     assert [result.score for result in results] == [0.7, 0.7, 0.7]
-    assert storage.chunk_calls == [("image",), ("text-parent",), ("document",)]
+    assert storage.chunk_calls == [(7, ("image",)), (7, ("text-parent",)), (7, ("document",))]
     assert storage.enrichment_calls == [("image", "text-parent", "document")]
 
 
@@ -164,10 +167,10 @@ def test_skip_enrichment_does_not_fetch_context_but_still_enriches_image_info():
         [ChunkRecord("main", "knowledge-main", "body", next_chunk_id="next")],
     )
 
-    results = KnowledgeSearchHydrator(storage).process([hit("main")], 1, True)
+    results = KnowledgeSearchHydrator(storage).process(7, [hit("main")], 1, True)
 
     assert [result.id for result in results] == ["main"]
-    assert storage.chunk_calls == [("main",)]
+    assert storage.chunk_calls == [(7, ("main",))]
     assert storage.enrichment_calls == [("main",)]
 
 
@@ -207,7 +210,7 @@ def test_hydration_preserves_go_search_result_fields_and_metadata_order():
     )
 
     result = KnowledgeSearchHydrator(storage).process(
-        [hit("doc", content="matched question")], 1, True
+        7, [hit("doc", content="matched question")], 1, True
     )[0]
 
     assert result.id == "doc"
@@ -224,4 +227,5 @@ def test_hydration_preserves_go_search_result_fields_and_metadata_order():
     assert result.matched_content == "matched question"
     assert result.chunk_metadata_json == '{"questions":["question"]}'
     assert result.image_info_json == "[]"
+    assert result.matched_images == ()
     assert result.source_locators == ({"type": "pdf", "page": 2},)

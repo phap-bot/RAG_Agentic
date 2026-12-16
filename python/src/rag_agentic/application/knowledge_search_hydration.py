@@ -7,7 +7,7 @@ checks stay with the repository adapter.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 from typing import Iterable, Mapping, Protocol, Sequence
@@ -52,6 +52,7 @@ class KnowledgeRecord:
     filename: str = ""
     metadata_json: str | bytes | Mapping[str, object] | None = None
     custom_metadata_json: str | bytes | Mapping[str, object] | None = None
+    tenant_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,16 +78,31 @@ class ChunkRecord:
     image_info_json: str = ""
     context_header: str = ""
     source_locators: tuple[Mapping[str, object], ...] = ()
+    tenant_id: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ImageInfoEnrichment:
+    """Image metadata and scanned-page quote updates for one result."""
+
+    image_info_json: str = ""
+    source_locators: tuple[Mapping[str, object], ...] = ()
 
 
 class KnowledgeSearchHydrationStorage(Protocol):
     """Batch-read boundary; adapters enforce tenant and shared-KB access."""
 
-    def fetch_knowledge_by_ids(self, ids: Sequence[str]) -> Sequence[KnowledgeRecord]: ...
+    def fetch_knowledge_by_ids(
+        self, tenant_id: int, ids: Sequence[str]
+    ) -> Sequence[KnowledgeRecord]: ...
 
-    def fetch_chunks_by_ids(self, ids: Sequence[str]) -> Sequence[ChunkRecord]: ...
+    def fetch_chunks_by_ids(
+        self, tenant_id: int, ids: Sequence[str]
+    ) -> Sequence[ChunkRecord]: ...
 
-    def enrich_image_info_only(self, results: Sequence[SearchHit]) -> None: ...
+    def enrich_image_info_only(
+        self, results: Sequence[SearchHit]
+    ) -> Mapping[str, ImageInfoEnrichment]: ...
 
 
 class KnowledgeSearchHydrator:
@@ -97,17 +113,20 @@ class KnowledgeSearchHydrator:
 
     def process(
         self,
+        tenant_id: int,
         candidates: Sequence[SearchIndexHit],
         primary_limit: int,
         skip_enrichment: bool,
         expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[SearchHit, ...]:
+        if tenant_id <= 0:
+            raise ValueError("tenant_id must be positive")
         if not candidates or primary_limit <= 0:
             return ()
 
         pool = tuple(candidates[:MAX_RETRIEVAL_POOL_SIZE])
         knowledge_ids = _unique(hit.knowledge_id for hit in pool)
-        knowledge_rows = self._storage.fetch_knowledge_by_ids(knowledge_ids)
+        knowledge_rows = self._storage.fetch_knowledge_by_ids(tenant_id, knowledge_ids)
         knowledge = {row.id: row for row in knowledge_rows}
         valid_candidates = tuple(
             hit
@@ -119,7 +138,7 @@ class KnowledgeSearchHydrator:
             return ()
 
         chunk_rows = self._storage.fetch_chunks_by_ids(
-            _unique(hit.chunk_id for hit in valid_candidates)
+            tenant_id, _unique(hit.chunk_id for hit in valid_candidates)
         )
         chunk_by_id = {row.id: row for row in chunk_rows}
         selected: list[SearchIndexHit] = []
@@ -159,7 +178,7 @@ class KnowledgeSearchHydrator:
             )
             if additional_ids:
                 try:
-                    additional = self._storage.fetch_chunks_by_ids(additional_ids)
+                    additional = self._storage.fetch_chunks_by_ids(tenant_id, additional_ids)
                 except Exception:
                     logger.warning("failed to fetch search context chunks", exc_info=True)
                 else:
@@ -171,7 +190,7 @@ class KnowledgeSearchHydrator:
                         )
                         if parent_ids:
                             try:
-                                parents = self._storage.fetch_chunks_by_ids(parent_ids)
+                                parents = self._storage.fetch_chunks_by_ids(tenant_id, parent_ids)
                             except Exception:
                                 logger.warning(
                                     "failed to fetch second-level search parents",
@@ -226,9 +245,27 @@ class KnowledgeSearchHydrator:
                 )
 
         try:
-            self._storage.enrich_image_info_only(results)
+            image_info = self._storage.enrich_image_info_only(results)
         except Exception:
             logger.warning("failed to enrich search image info", exc_info=True)
+        else:
+            updated: list[SearchHit] = []
+            for result in results:
+                enrichment = image_info.get(result.id)
+                if enrichment is None:
+                    updated.append(result)
+                    continue
+                image_json = result.image_info_json or enrichment.image_info_json
+                locators = enrichment.source_locators or result.source_locators
+                updated.append(
+                    replace(
+                        result,
+                        image_info_json=image_json,
+                        passage=replace(result.passage, image_info_json=image_json),
+                        source_locators=locators,
+                    )
+                )
+            results = updated
         return tuple(results)
 
 
@@ -345,7 +382,35 @@ def _build_search_hit(
         matched_content=matched_content,
         knowledge_base_id=knowledge.knowledge_base_id or chunk.knowledge_base_id,
         source_locators=chunk.source_locators,
+        matched_images=_matched_image_refs(
+            chunk.id,
+            knowledge.knowledge_base_id or chunk.knowledge_base_id,
+            chunk.chunk_type,
+            match_type,
+            chunk.image_info_json,
+        ),
     )
+
+
+def _matched_image_refs(
+    chunk_id: str,
+    knowledge_base_id: str,
+    chunk_type: str,
+    match_type: int,
+    image_info: str,
+) -> tuple[Mapping[str, str], ...]:
+    if chunk_type != "image_vector" or match_type == 3 or not image_info:
+        return ()
+    try:
+        infos = json.loads(image_info)
+    except (json.JSONDecodeError, TypeError):
+        return ()
+    if not isinstance(infos, list) or not infos or not isinstance(infos[0], Mapping):
+        return ()
+    url = infos[0].get("url") or infos[0].get("original_url")
+    if not isinstance(url, str) or not url.strip():
+        return ()
+    return ({"chunk_id": chunk_id, "knowledge_base_id": knowledge_base_id, "url": url.strip()},)
 
 
 def _metadata_map(value: str | bytes | Mapping[str, object] | None) -> Mapping[str, str] | None:
@@ -391,7 +456,9 @@ def _go_string(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, dict):
-        entries = " ".join(f"{key}:{_go_string(item)}" for key, item in value.items())
+        entries = " ".join(
+            f"{key}:{_go_string(value[key])}" for key in sorted(value)
+        )
         return f"map[{entries}]"
     if isinstance(value, list):
         return "[" + " ".join(_go_string(item) for item in value) + "]"
