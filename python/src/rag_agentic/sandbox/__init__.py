@@ -5,9 +5,11 @@ from rag_agentic.sandbox.policy import NetworkMode, Policy, WritableRoot
 from rag_agentic.sandbox.policy_builder import Access, ApprovalMode, Grant, PolicyBuilder, Workspace
 from rag_agentic.sandbox.denial import Denial, DenialReason, ExitStatus
 from rag_agentic.sandbox.workspace import DirLayout, WorkspaceError, WorkspaceResolver, sanitize_segment
+from rag_agentic.sandbox.environment import build_command_env, env_slice, filter_inherited_env
 
 __all__ = [
     "Access", "ApprovalMode", "Denial", "DenialReason", "ExitStatus", "Grant", "NetworkMode",
     "PathDeniedError", "PathGuard", "Policy", "PolicyBuilder", "Workspace", "WritableRoot",
     "DirLayout", "WorkspaceError", "WorkspaceResolver", "sanitize_segment",
+    "build_command_env", "env_slice", "filter_inherited_env",
 ]
