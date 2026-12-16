@@ -4,8 +4,10 @@ from rag_agentic.sandbox.path_guard import PathDeniedError, PathGuard
 from rag_agentic.sandbox.policy import NetworkMode, Policy, WritableRoot
 from rag_agentic.sandbox.policy_builder import Access, ApprovalMode, Grant, PolicyBuilder, Workspace
 from rag_agentic.sandbox.denial import Denial, DenialReason, ExitStatus
+from rag_agentic.sandbox.workspace import DirLayout, WorkspaceError, WorkspaceResolver, sanitize_segment
 
 __all__ = [
     "Access", "ApprovalMode", "Denial", "DenialReason", "ExitStatus", "Grant", "NetworkMode",
     "PathDeniedError", "PathGuard", "Policy", "PolicyBuilder", "Workspace", "WritableRoot",
+    "DirLayout", "WorkspaceError", "WorkspaceResolver", "sanitize_segment",
 ]
