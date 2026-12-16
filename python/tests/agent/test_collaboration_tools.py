@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +7,11 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.agent.collaboration_runtime import (
+    CollaborationChildBinding,
+    CollaborationTaskRuntime,
+    CollaborationWork,
+)
 from rag_agentic.agent.collaboration_tools import CollaborationToolSet
 from rag_agentic.agent.engine import AgentLoop
 from rag_agentic.agent.round_runner import AgentRoundRunner
@@ -147,6 +152,84 @@ class CollaborationToolTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("resolver unavailable", result.error)
         self.assertFalse(self.store.read(self.scope).members)
+
+    def test_child_has_only_parent_message_tool_with_root_only_target(self):
+        self.runtime.spawn(self.scope, "spawn-child", "research", "agent", "{}", "Find sources")
+        now = self.runtime._clock()
+
+        def start_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+            group.members[0].mail = [CollaborationEvent(1, "root", "parent-run", "message", "Check the official docs")]
+
+        self.store.change(self.scope, start_child)
+        group = self.store.read(self.scope)
+        member = group.members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+        child = CollaborationChildBinding(self.runtime, work)
+        tools = CollaborationToolSet(child)
+
+        self.assertEqual({"send_message"}, set(tools.handlers))
+        definition = tools.definitions[0].function
+        self.assertEqual(["/root"], definition.parameters["properties"]["target"]["enum"])
+        context = ToolCallContext("send-call", 1, "session-1", member.runs[-1].message_id)
+        sent = tools.handlers["send_message"].execute_with_context(
+            {"target": "/root", "message": "The official docs confirm this."}, context,
+        )
+        replayed = tools.handlers["send_message"].execute_with_context(
+            {"target": "/root", "message": "The official docs confirm this."}, context,
+        )
+        self.assertTrue(sent.success, sent.error)
+        self.assertTrue(replayed.success, replayed.error)
+        self.assertEqual(1, len(self.store.read(self.scope).events))
+
+        invalid_target = tools.handlers["send_message"].execute_with_context(
+            {"target": "/root/research", "message": "This must fail"},
+            ToolCallContext("bad-target", 1, "session-1", "message-1"),
+        )
+        extra_argument = tools.handlers["send_message"].execute_with_context(
+            {"target": "/root", "message": "This must fail", "expected_run_id": "run"},
+            ToolCallContext("extra-argument", 1, "session-1", "message-1"),
+        )
+        self.assertFalse(invalid_target.success)
+        self.assertFalse(extra_argument.success)
+
+    def test_child_loop_injects_mail_and_uses_child_guidance(self):
+        self.runtime.spawn(self.scope, "spawn-child", "research", "agent", "{}", "Find sources")
+        now = self.runtime._clock()
+
+        def start_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+            group.members[0].mail = [CollaborationEvent(1, "root", "parent-run", "message", "Check the official docs")]
+
+        self.store.change(self.scope, start_child)
+        member = self.store.read(self.scope).members[0]
+        binding = CollaborationChildBinding(
+            self.runtime, CollaborationWork(self.scope, member, member.runs[-1]),
+        )
+        chat = FakeChat([[answer("The docs confirm it.")]])
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
+
+        result = loop.run_turn(
+            [Message(role="user", content="Find sources")],
+            collaboration=binding,
+            session_id=member.session_id,
+            message_id=member.runs[-1].message_id,
+        )
+
+        self.assertEqual("The docs confirm it.", result.state.final_answer)
+        self.assertEqual({"send_message"}, {tool.function.name for tool in chat.calls[0][1].tools})
+        user_input = "\n".join(message.content for message in chat.calls[0][0] if message.role == "user")
+        system_input = "\n".join(message.content for message in chat.calls[0][0] if message.role == "system")
+        self.assertIn("Check the official docs", user_input)
+        self.assertIn("<delegated_task>", system_input)
+        self.assertNotIn("<agent_coordination>", system_input)
+        self.assertEqual(1, self.store.read(self.scope).members[0].runs[-1].delivered_sequence)
 
     def test_wait_agent_persists_checkpoint_and_observes_events_committed_before_wait(self):
         member_id = self.runtime.spawn(

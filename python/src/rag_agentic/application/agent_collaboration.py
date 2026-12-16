@@ -8,12 +8,16 @@ from threading import Event, Thread
 from typing import Any, Protocol
 
 from rag_agentic.agent.background import BackgroundRun
-from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.agent.collaboration_runtime import (
+    CollaborationChildBinding,
+    CollaborationTaskRuntime,
+    CollaborationWork,
+)
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
 from rag_agentic.agent.steer import SteerSink
 from rag_agentic.models.agent import AgentState
-from rag_agentic.models.agent_collaboration import CollaborationScope
+from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
 from rag_agentic.models.api import Message, Options
 
 
@@ -104,3 +108,82 @@ class AgentCollaborationExecutor:
             monitor_stop.set()
             monitor.join()
             stop_heartbeat()
+
+    def run_child_turn(
+        self,
+        engine: _AgentTurnRunner | AgentLoop,
+        work: CollaborationWork,
+        messages: Sequence[Message],
+        *,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+    ) -> CollaborationResult:
+        """Run one lease-fenced child turn through the regular agent engine.
+
+        Session/configuration authorization and prompt persistence belong to the
+        hosting application. If the engine suspends, that integration must first
+        persist a prompt through ``runtime.await_prompt``; an untracked suspension
+        is rejected so the scheduler cannot mark it as resumable.
+        """
+        binding = CollaborationChildBinding(self.runtime, work)
+        binding.check()
+        turn = engine.run_turn(
+            messages,
+            options=options,
+            on_event=on_event,
+            cancellation_event=cancellation_event,
+            collaboration=binding,
+            session_id=work.member.session_id,
+            message_id=work.run.message_id,
+        )
+        suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
+        if suspended:
+            group = self.runtime.store.read(work.scope)
+            member = next((item for item in group.members or [] if item.id == work.member.id), None)
+            current = member.runs[-1] if member is not None and member.runs else None
+            if (
+                current is None or current.id != work.run.id or current.owner != work.run.owner
+                or current.state != "running" or not current.prompt_id
+            ):
+                raise RuntimeError("child turn suspended without a durable prompt")
+
+        state = turn.state
+        steps = [*state.round_steps]
+        if state.suspended_step is not None:
+            steps.append(state.suspended_step)
+        evidence: list[str] = []
+        evidence_size = 0
+        for step in steps:
+            for call in step.tool_calls:
+                success = call.result is not None and call.result.success
+                line = f"tool {call.name}: success={str(success).lower()}\n"
+                if evidence_size > 6000:
+                    break
+                evidence.append(line)
+                evidence_size += len(line)
+        references = 0
+        for reference in state.knowledge_refs:
+            if references >= 10:
+                break
+            title = getattr(reference, "knowledge_title", "")
+            knowledge_id = getattr(reference, "knowledge_id", "")
+            chunk_index = getattr(reference, "chunk_index", 0)
+            if not isinstance(reference, dict):
+                to_wire = getattr(reference, "to_wire", None)
+                reference = to_wire() if callable(to_wire) else {}
+            if isinstance(reference, dict):
+                title = reference.get("knowledge_title", title)
+                knowledge_id = reference.get("knowledge_id", knowledge_id)
+                chunk_index = reference.get("chunk_index", chunk_index)
+            evidence.append(f"reference: {title} (document {knowledge_id}, chunk {chunk_index})\n")
+            references += 1
+
+        return CollaborationResult(
+            answer=state.final_answer,
+            truncated=bool(steps and steps[-1].truncated),
+            evidence="".join(evidence),
+            message_id=work.run.message_id,
+            consumed_sequence=binding.seen or 0,
+            suspended=suspended,
+        )

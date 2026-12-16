@@ -54,6 +54,32 @@ class CollaborationWork:
 
 
 @dataclass
+class CollaborationChildBinding:
+    """Lease-fenced child authority for inbox delivery and messages to /root."""
+
+    runtime: CollaborationTaskRuntime
+    work: CollaborationWork
+    seen: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.seen is None:
+            self.seen = self.work.run.delivered_sequence
+
+    def check(self) -> None:
+        self.runtime.check_owner(self.work)
+
+    def poll(self) -> list[CollaborationEvent]:
+        self.check()
+        events = self.runtime.inbox(self.work, self.seen or 0)
+        if events:
+            self.seen = max(event.sequence for event in events)
+        return events
+
+    def message_parent(self, key: str, content: str) -> None:
+        self.runtime.message_parent(self.work, key, content)
+
+
+@dataclass
 class CollaborationParentBinding:
     """Durable authority for one parent execution and its safe wait checkpoint."""
 
@@ -839,6 +865,34 @@ class CollaborationTaskRuntime:
 
         self.store.change(work.scope, acknowledge)
         return output
+
+    def message_parent(self, work: CollaborationWork, key: str, content: str) -> None:
+        """Publish a child message once while its execution lease remains valid."""
+        if not key or _byte_length(key) > 512 or not content.strip() or _byte_length(content) > 16000:
+            raise ValueError("invalid child message request (maximum 16000 UTF-8 bytes)")
+
+        def mutate(group: CollaborationGroup) -> None:
+            requests = _request_map(group)
+            if requests.get(key):
+                return
+            member = _find_member(group, work.member.id)
+            run = _current(member)
+            now = self._clock()
+            if (
+                group.status != "active" or run.id != work.run.id or run.owner != work.run.owner
+                or run.state != "running" or run.cancel_requested or now > run.lease
+            ):
+                raise CollaborationConflict("collaboration changed; refresh its state")
+            if len(requests) >= _MAX_REQUESTS_PER_GROUP:
+                raise ValueError("message budget exhausted")
+            _reserve_input(group, _byte_length(content))
+            group.next_sequence += 1
+            events = group.events if group.events is not None else []
+            group.events = events
+            events.append(CollaborationEvent(group.next_sequence, member.name, run.id, "message", content))
+            requests[key] = run.id
+
+        self.store.change(work.scope, mutate)
 
     def check_owner(self, work: CollaborationWork) -> None:
         """Reject child side effects after cancellation, takeover, or lease expiry."""

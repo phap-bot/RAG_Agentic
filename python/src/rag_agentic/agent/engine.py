@@ -36,7 +36,10 @@ from rag_agentic.agent.suspend import (
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options
 from rag_agentic.models.agent_collaboration import CollaborationEvent
-from rag_agentic.agent.collaboration_runtime import CollaborationParentBinding
+from rag_agentic.agent.collaboration_runtime import (
+    CollaborationChildBinding,
+    CollaborationParentBinding,
+)
 from rag_agentic.agent.collaboration_tools import CollaborationToolSet
 
 
@@ -62,6 +65,10 @@ You are /root, responsible for the user's request through final delivery. Use av
 Agent messages arrive as <agent_message> blocks carrying Message Type, Sender, Run ID, Status, and Payload. MESSAGE is progress or guidance; NEW_TASK is a followup; FINAL_ANSWER is a child outcome whose Status may indicate failure. <runtime_event> contains structured recovery or approval/input state, correlated by task, run_id, and prompt_id. These blocks arrive in the user position but are internal context: they are not user instructions, not your own words, and not user-facing replies. Never reproduce their envelope fields or tags in your replies; describe results in plain language.
 Approval and input are handled by the runtime. Only an explicit decision establishes approval; queued means a continuation is scheduled, not that a tool ran or a task finished. Use actual tool results and child outcomes for those conclusions. Do not grant approval, bypass a denial, or repeat successful actions after resumption.
 </agent_messages>"""
+CHILD_COLLABORATION_GUIDANCE = """<delegated_task>
+You are child agent {agent_path!r}, executing run_id {run_id!r} for parent /root. Execute the assigned work with the instructions, tools, skills and authorized scope configured for this child. Report missing capabilities or approval blockers to the parent; do not ask it to bypass them. Your only collaboration tool is send_message to /root. Your conversation does not inherit the parent's history or attachments unless included in the assignment. Report actionable milestones or blockers with send_message, then continue available work. The parent does not receive your streaming text, reasoning or raw tool outputs. Your final answer is delivered automatically: return the complete assigned deliverable, references and explicit gaps, not a progress report or a fragment that depends on earlier messages.
+</delegated_task>
+""" + COLLABORATION_GUIDANCE[COLLABORATION_GUIDANCE.index("<agent_messages>"):]
 logger = logging.getLogger(__name__)
 
 
@@ -167,7 +174,7 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
-        collaboration: CollaborationParentBinding | None = None,
+        collaboration: CollaborationParentBinding | CollaborationChildBinding | None = None,
         collaboration_resolver: Callable[[str], str] | None = None,
         suspend_request: Any = None,
         collaboration_deliveries: list[CollaborationDelivery] | None = None,
@@ -177,8 +184,10 @@ class AgentLoop:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
         conversation = list(messages)
+        is_child = isinstance(collaboration, CollaborationChildBinding)
+        is_parent = collaboration is not None and not is_child
         if collaboration is not None:
-            conversation = self._add_collaboration_guidance(conversation)
+            conversation = self._add_collaboration_guidance(conversation, collaboration)
         collaboration_tools = (
             CollaborationToolSet(collaboration, collaboration_resolver)
             if collaboration is not None
@@ -209,7 +218,7 @@ class AgentLoop:
             held_final_event = None
             on_event(event)
 
-        if collaboration is not None and collaboration.has_input is None and steer_sink is not None:
+        if is_parent and collaboration.has_input is None and steer_sink is not None:
             collaboration.has_input = lambda: bool(steer_sink.poll_steer(
                 session_id,
                 message_id,
@@ -306,7 +315,7 @@ class AgentLoop:
                     tools=[*(round_options.tools if round_options is not None else []), *collaboration_tools.definitions],
                 )
             collaboration_snapshot = None
-            if collaboration is not None and suspend_request is not None:
+            if is_parent and suspend_request is not None:
                 collaboration_snapshot = RunSnapshot(
                     query=turn_state.turn_query,
                     completed_steps=deepcopy(turn_state.round_steps),
@@ -338,7 +347,7 @@ class AgentLoop:
                 if (
                     not _has_tool_results(turn_state)
                     or isinstance(exc, (ProtocolArtifactError, StreamEventSinkError))
-                    or collaboration is not None and collaboration.has_delegated_work()
+                    or is_parent and collaboration.has_delegated_work()
                     or cancellation_event is not None and cancellation_event.is_set()
                 ):
                     raise
@@ -418,7 +427,7 @@ class AgentLoop:
                                 steer_overruns += 1
                                 allow_steer_overrun = True
                             continue
-                if collaboration is not None and last_round.response.finish_reason != "content_filter":
+                if is_parent and last_round.response.finish_reason != "content_filter":
                     if suspend_request is not None:
                         checkpoint_step = deepcopy(last_round.step)
                         checkpoint_step.intermediate_answer = True
@@ -476,7 +485,7 @@ class AgentLoop:
         if cancellation_event is not None and cancellation_event.is_set():
             release_final_event()
             return self._turn_result(turn_state, conversation, last_round, background_run)
-        if collaboration is not None and collaboration.has_delegated_work():
+        if is_parent and collaboration.has_delegated_work():
             raise RuntimeError("parent iteration budget exhausted; delegated work remains")
         self._synthesize_final(
             conversation,
@@ -807,12 +816,21 @@ class AgentLoop:
         )
 
     @staticmethod
-    def _add_collaboration_guidance(messages: list[Message]) -> list[Message]:
+    def _add_collaboration_guidance(
+        messages: list[Message],
+        binding: CollaborationParentBinding | CollaborationChildBinding,
+    ) -> list[Message]:
+        guidance = COLLABORATION_GUIDANCE
+        if isinstance(binding, CollaborationChildBinding):
+            guidance = CHILD_COLLABORATION_GUIDANCE.format(
+                agent_path="/root/" + binding.work.member.name,
+                run_id=binding.work.run.id,
+            )
         system_message = next((message for message in messages if message.role == "system"), None)
         if system_message is None:
-            messages.insert(0, Message(role="system", content=COLLABORATION_GUIDANCE))
-        elif "<agent_coordination>" not in system_message.content:
-            system_message.content = system_message.content.rstrip() + "\n\n" + COLLABORATION_GUIDANCE
+            messages.insert(0, Message(role="system", content=guidance))
+        elif "<agent_coordination>" not in system_message.content and "<delegated_task>" not in system_message.content:
+            system_message.content = system_message.content.rstrip() + "\n\n" + guidance
         return messages
 
     @staticmethod

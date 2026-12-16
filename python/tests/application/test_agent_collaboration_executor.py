@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ import json
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, CollaborationWork
 from rag_agentic.agent.engine import AgentLoop
 from rag_agentic.application.agent_collaboration import AgentCollaborationExecutor
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
@@ -141,6 +141,39 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         )
 
         self.assertTrue(engine.kwargs["cancellation_event"].is_set())
+
+    def test_child_turn_uses_agent_loop_and_returns_durable_result_metadata(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find a source",
+            parent_owner=parent.owner,
+        )
+        now = datetime.now(timezone.utc)
+
+        def claim_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+            run.message_id = "child-message"
+
+        self.store.change(self.scope, claim_child, parent_owner=parent.owner)
+        member = self.store.read(self.scope).members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+        chat = FakeChat([[answer("The official source confirms it.")]])
+        engine = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
+
+        result = self.executor.run_child_turn(
+            engine,
+            work,
+            [Message(role="user", content="Find a source")],
+        )
+
+        self.assertEqual("The official source confirms it.", result.answer)
+        self.assertEqual("child-message", result.message_id)
+        self.assertFalse(result.suspended)
+        self.assertIn("<delegated_task>", chat.calls[0][0][0].content)
+        self.assertIn("/root/research", chat.calls[0][0][0].content)
 
     def test_parent_loop_exposes_tools_spawns_child_and_waits_for_its_result(self):
         self.runtime.runner = lambda _cancel, _work: CollaborationResult(answer="child evidence")

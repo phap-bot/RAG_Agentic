@@ -7,7 +7,10 @@ from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
-from rag_agentic.agent.collaboration_runtime import CollaborationParentBinding
+from rag_agentic.agent.collaboration_runtime import (
+    CollaborationChildBinding,
+    CollaborationParentBinding,
+)
 from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
@@ -66,6 +69,20 @@ _TOOL_SPECS: tuple[tuple[str, str, dict[str, Any], tuple[str, ...]], ...] = (
         (),
     ),
 )
+_CHILD_TOOL_SPECS: tuple[tuple[str, str, dict[str, Any], tuple[str, ...]], ...] = (
+    (
+        "send_message",
+        "Queue a message to your parent assistant at /root. The runtime wakes a pending "
+        "parent wait and delivers it before the next model call. Success acknowledges "
+        "queuing, not a reply or completion; your turn continues. Cancelled or "
+        "superseded runs cannot send messages. This does not resolve approval/input requests.",
+        {
+            "target": {"type": "string", "enum": ["/root"], "description": "Your parent assistant. Always /root."},
+            "message": {"type": "string", "description": "Progress, finding or blocker; maximum 16000 UTF-8 bytes."},
+        },
+        ("target", "message"),
+    ),
+)
 
 
 class CollaborationToolHandler:
@@ -74,12 +91,13 @@ class CollaborationToolHandler:
     def __init__(
         self,
         name: str,
-        binding: CollaborationParentBinding,
+        binding: CollaborationParentBinding | CollaborationChildBinding,
         resolve_agent: Callable[[str], str] | None,
     ) -> None:
         self.name = name
         self.binding = binding
         self.resolve_agent = resolve_agent
+        self.specs = _CHILD_TOOL_SPECS if isinstance(binding, CollaborationChildBinding) else _TOOL_SPECS
 
     def execute_with_context(
         self, arguments: Mapping[str, Any], context: ToolCallContext,
@@ -87,6 +105,12 @@ class CollaborationToolHandler:
         try:
             self._validate_arguments(arguments)
             key = self._request_key(context)
+            if isinstance(self.binding, CollaborationChildBinding):
+                if self.name != "send_message" or self._string(arguments, "target") != "/root":
+                    raise ValueError("child agents may only send messages to /root")
+                content = self._string(arguments, "message")
+                self.binding.message_parent(key, content)
+                return self._success({"queued": True})
             if self.name == "spawn_agent":
                 return self._spawn(key, arguments)
             if self.name == "list_agents":
@@ -159,13 +183,18 @@ class CollaborationToolHandler:
 
     def _request_key(self, context: ToolCallContext) -> str:
         call_id = context.tool_call_id.strip()
-        message_id = context.message_id.strip() or self.binding.scope.id
+        fallback_message_id = (
+            self.binding.scope.id
+            if isinstance(self.binding, CollaborationParentBinding)
+            else self.binding.work.run.message_id
+        )
+        message_id = context.message_id.strip() or fallback_message_id
         if not call_id:
             raise ValueError("collaboration tool call is missing its stable call ID")
         return f"{message_id}:{context.iteration}:{call_id}:{self.name}"
 
     def _validate_arguments(self, arguments: Mapping[str, Any]) -> None:
-        spec = next((item for item in _TOOL_SPECS if item[0] == self.name), None)
+        spec = next((item for item in self.specs if item[0] == self.name), None)
         if spec is None:
             raise ValueError(f"unknown collaboration tool: {self.name}")
         _, _, properties, required = spec
@@ -206,12 +235,13 @@ class CollaborationToolSet:
 
     def __init__(
         self,
-        binding: CollaborationParentBinding,
+        binding: CollaborationParentBinding | CollaborationChildBinding,
         resolve_agent: Callable[[str], str] | None = None,
     ) -> None:
+        specs = _CHILD_TOOL_SPECS if isinstance(binding, CollaborationChildBinding) else _TOOL_SPECS
         self.handlers = {
             name: CollaborationToolHandler(name, binding, resolve_agent)
-            for name, *_ in _TOOL_SPECS
+            for name, *_ in specs
         }
         self.definitions = [
             Tool(
@@ -227,5 +257,5 @@ class CollaborationToolSet:
                     },
                 ),
             )
-            for name, description, properties, required in _TOOL_SPECS
+            for name, description, properties, required in specs
         ]
