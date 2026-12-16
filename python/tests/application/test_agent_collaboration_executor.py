@@ -13,12 +13,15 @@ from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, Co
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.application.agent_collaboration import (
     AgentCollaborationExecutor,
-    DelegatedTranscript,
 )
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
 from rag_agentic.application.repository.agent_prompt import metadata
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
-from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+from rag_agentic.models.agent_collaboration import (
+    CollaborationResult,
+    CollaborationScope,
+    DelegatedTranscript,
+)
 from rag_agentic.models.agent import AgentState, AgentStep, ToolResult
 from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message
@@ -211,7 +214,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
             def resume_turn(self, _work):
                 raise AssertionError("new turn must not resume")
 
-            def finish_turn(self, transcript, turn, *, suspended, error=""):
+            def finish_turn(self, _work, transcript, turn, *, suspended, error="", duration_ms=0):
                 self.calls.append(("finish", transcript, turn, suspended, error))
                 return [{"url": "res://child/report.csv", "file_name": "report.csv"}]
 
@@ -274,7 +277,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
             def resume_turn(self, _work):
                 raise AssertionError("new turn must not resume")
 
-            def finish_turn(self, _transcript, turn, *, suspended, error=""):
+            def finish_turn(self, _work, _transcript, turn, *, suspended, error="", duration_ms=0):
                 self.saved_error = error
                 self.saved_turn = turn
                 self.suspended = suspended
@@ -344,7 +347,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                     current_work.run.message_id,
                 )
 
-            def finish_turn(self, transcript, turn, *, suspended, error=""):
+            def finish_turn(self, _work, transcript, turn, *, suspended, error="", duration_ms=0):
                 self.finished = (transcript, turn, suspended, error)
                 return []
 

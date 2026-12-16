@@ -150,6 +150,15 @@ class CollaborationResult:
         )
 
 
+@dataclass(frozen=True)
+class DelegatedTranscript:
+    """Persistent IDs for a delegated run's user and assistant messages."""
+
+    session_id: str
+    user_message_id: str
+    assistant_message_id: str
+
+
 @dataclass
 class CollaborationEvent:
     sequence: int = 0

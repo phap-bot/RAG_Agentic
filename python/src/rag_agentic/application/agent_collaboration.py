@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from threading import Event, Thread
+from time import monotonic
 from typing import Any, Protocol
 
 from rag_agentic.agent.background import BackgroundRun
@@ -24,6 +24,7 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationPromptState,
     CollaborationResult,
     CollaborationScope,
+    DelegatedTranscript,
 )
 from rag_agentic.models.api import Message, Options
 from rag_agentic.models.agent_prompt import (
@@ -39,15 +40,6 @@ from rag_agentic.models.agent_prompt import (
 
 class _AgentTurnRunner(Protocol):
     def run_turn(self, messages: Sequence[Message], **kwargs: Any) -> AgentTurnResult: ...
-
-
-@dataclass(frozen=True)
-class DelegatedTranscript:
-    """Persistent IDs for the user/assistant messages that make up a child turn."""
-
-    session_id: str
-    user_message_id: str
-    assistant_message_id: str
 
 
 class DelegatedTranscriptStore(Protocol):
@@ -68,11 +60,13 @@ class DelegatedTranscriptStore(Protocol):
 
     def finish_turn(
         self,
+        work: CollaborationWork,
         transcript: DelegatedTranscript,
         turn: AgentTurnResult | None,
         *,
         suspended: bool,
         error: str = "",
+        duration_ms: int = 0,
     ) -> Sequence[Mapping[str, Any]]: ...
 
 
@@ -247,6 +241,7 @@ class AgentCollaborationExecutor:
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
         transcript = self._begin_child_transcript(work)
+        started_at = monotonic()
         def register_prompt(prompt) -> None:
             if (
                 prompt.tenant_id != work.scope.tenant_id
@@ -279,6 +274,7 @@ class AgentCollaborationExecutor:
         except BaseException as exc:
             self._finish_child_transcript(binding, transcript, None, suspended=False, error=str(exc))
             raise
+        duration_ms = max(0, round((monotonic() - started_at) * 1000))
         suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
         if suspended:
             group = self.runtime.store.read(work.scope)
@@ -290,7 +286,9 @@ class AgentCollaborationExecutor:
             ):
                 raise RuntimeError("child turn suspended without a durable prompt")
 
-        artifacts = self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
+        artifacts = self._finish_child_transcript(
+            binding, transcript, turn, suspended=suspended, duration_ms=duration_ms
+        )
         return self._child_result(turn, work, binding, suspended, artifacts=artifacts)
 
     def resume_child_turn(
@@ -329,6 +327,7 @@ class AgentCollaborationExecutor:
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
         transcript = self._resume_child_transcript(work)
+        started_at = monotonic()
         try:
             with prompt_delegation(PromptDelegation(check=binding.check)):
                 turn = engine.resume_turn(
@@ -357,7 +356,10 @@ class AgentCollaborationExecutor:
                 or current.state != "running" or not current.prompt_id
             ):
                 raise RuntimeError("resumed child turn suspended without a durable prompt")
-        artifacts = self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
+        duration_ms = max(0, round((monotonic() - started_at) * 1000))
+        artifacts = self._finish_child_transcript(
+            binding, transcript, turn, suspended=suspended, duration_ms=duration_ms
+        )
         return self._child_result(turn, work, binding, suspended, artifacts=artifacts)
 
     def _begin_child_transcript(self, work: CollaborationWork) -> DelegatedTranscript | None:
@@ -406,13 +408,21 @@ class AgentCollaborationExecutor:
         *,
         suspended: bool,
         error: str = "",
+        duration_ms: int = 0,
     ) -> list[Mapping[str, Any]]:
         if transcript is None or self.transcripts is None:
             return []
         # Match Go's ownership fence immediately before persisting the completed
         # transcript; a canceled or replaced worker must not overwrite it.
         binding.check()
-        artifacts = self.transcripts.finish_turn(transcript, turn, suspended=suspended, error=error)
+        artifacts = self.transcripts.finish_turn(
+            binding.work,
+            transcript,
+            turn,
+            suspended=suspended,
+            error=error,
+            duration_ms=duration_ms,
+        )
         if not isinstance(artifacts, Sequence) or isinstance(artifacts, (str, bytes)):
             raise TypeError("transcript store must return a sequence of live artifacts")
         if any(not isinstance(artifact, Mapping) for artifact in artifacts):
