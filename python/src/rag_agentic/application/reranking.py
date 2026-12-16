@@ -1,0 +1,441 @@
+"""Shared reranking and result selection.
+
+Ports the text-scoring path of ``internal/reranking/rerank.go`` and MMR
+selection from ``internal/reranking/mmr.go`` (Tencent/WeKnora; see LICENSE).
+Multimodal image scoring and selection tracing remain separate units.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import logging
+import math
+import unicodedata
+from typing import Protocol, Sequence
+
+import jieba
+
+from rag_agentic.models.rerank_contracts import RankResult
+from rag_agentic.models.rerank_passage import (
+    PassageSource,
+    enriched_passage,
+    model_passage,
+)
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_THRESHOLD = 0.2
+DEFAULT_FALLBACK_MIN_SCORE = 0.15
+DEFAULT_MAX_CANDIDATES = 200
+DEFAULT_MMR_LAMBDA = 0.7
+_DEGRADE_FLOOR = 0.3
+_DEGRADE_FACTOR = 0.7
+_COMPOSITE_SCORE_KEY = "composite_score"
+_GRAPH_MATCH_TYPE = 6
+
+
+class Reranker(Protocol):
+    def rerank(self, query: str, documents: list[str]) -> list[RankResult]: ...
+
+
+@dataclass
+class RerankDocument:
+    """Rerank input fields mapped from Go ``types.SearchResult``."""
+
+    id: str
+    passage: PassageSource
+    score: float
+    match_type: int = 0
+    knowledge_source: str = ""
+    metadata: dict[str, str] | None = None
+
+    @property
+    def chunk_type(self) -> str:
+        return self.passage.chunk_type
+
+
+@dataclass(frozen=True)
+class RerankOptions:
+    threshold: float = 0.0
+    top_k: int = 0
+    fallback_min_score: float = 0.0
+    max_candidates: int = 0
+    faq_score_boost: float = 0.0
+
+
+@dataclass
+class RerankDiagnostics:
+    applied: bool = False
+    outcome: str = ""
+    threshold: float = 0.0
+    effective_threshold: float = 0.0
+    top_score: float = 0.0
+    candidate_count: int = 0
+    result_count: int = 0
+    error: str = ""
+
+
+@dataclass
+class RerankResultSet:
+    results: list[RerankDocument | None] = field(default_factory=list)
+    indices: list[int] = field(default_factory=list)
+    diagnostics: RerankDiagnostics = field(default_factory=RerankDiagnostics)
+    candidates: list[RerankDocument] = field(default_factory=list)
+    passages: list[str] = field(default_factory=list)
+    model_scores: list[RankResult] = field(default_factory=list)
+    scored: list[RerankDocument] = field(default_factory=list)
+
+
+def fallback_min_score(explicit_scope: bool) -> float:
+    """Allow scoped searches to keep their top result even for negative scores."""
+    return -math.inf if explicit_scope else DEFAULT_FALLBACK_MIN_SCORE
+
+
+def rerank(
+    model: Reranker,
+    query: str,
+    results: Sequence[RerankDocument | None],
+    options: RerankOptions = RerankOptions(),
+) -> RerankResultSet:
+    """Score candidates, degrade an all-rejecting threshold, and select results.
+
+    Provider failures return the original rows in retrieval order, matching the
+    Go caller contract. Result copies carry scores; inputs are never mutated.
+    """
+    output = RerankResultSet(
+        diagnostics=RerankDiagnostics(
+            threshold=options.threshold,
+            effective_threshold=options.threshold,
+        )
+    )
+    candidate_indices: list[int] = []
+    for input_index, result in enumerate(results):
+        if result is None:
+            continue
+        passage = model_passage(result.passage)
+        if not passage.strip():
+            continue
+        candidate_indices.append(input_index)
+        output.candidates.append(result)
+        output.passages.append(passage)
+
+    keep = _top_by_score(output.candidates, options.max_candidates)
+    if keep is not None:
+        kept_candidates: list[RerankDocument] = []
+        kept_passages: list[str] = []
+        kept_indices: list[int] = []
+        for index, candidate in enumerate(output.candidates):
+            if index not in keep:
+                continue
+            kept_candidates.append(candidate)
+            kept_passages.append(output.passages[index])
+            kept_indices.append(candidate_indices[index])
+        output.candidates = kept_candidates
+        output.passages = kept_passages
+        candidate_indices = kept_indices
+
+    output.diagnostics.candidate_count = len(output.candidates)
+    if not output.candidates:
+        output.diagnostics.outcome = "no_candidates"
+        return output
+
+    passage_limit = getattr(model, "max_passage_runes", None)
+    if callable(passage_limit):
+        _fit_passages(output.passages, passage_limit(query))
+
+    try:
+        model_scores = model.rerank(query, output.passages)
+    except Exception as exc:
+        logger.warning("[Rerank] Model call failed; keeping retrieval order: %s", exc)
+        output.diagnostics.outcome = "model_error"
+        output.diagnostics.error = str(exc)
+        output.results = list(results)
+        output.indices = list(range(len(results)))
+        output.diagnostics.result_count = len(results)
+        return output
+
+    output.model_scores = [
+        score
+        for score in model_scores
+        if 0 <= score.index < len(output.candidates)
+    ]
+    output.diagnostics.applied = True
+    top = _best_score(output.model_scores)
+    if top is not None:
+        output.diagnostics.top_score = top.relevance_score
+
+    passing, outcome, effective_threshold = _apply_threshold(
+        output.model_scores, options
+    )
+    output.diagnostics.outcome = outcome
+    output.diagnostics.effective_threshold = effective_threshold
+
+    scored_with_indices = [
+        (
+            _scored_copy(
+                output.candidates[item.index],
+                item.relevance_score,
+                options.faq_score_boost,
+            ),
+            candidate_indices[item.index],
+        )
+        for item in passing
+    ]
+    scored_with_indices.sort(
+        key=lambda pair: (-pair[0].score, -pre_boost_score(pair[0]))
+    )
+    output.scored = [row for row, _ in scored_with_indices]
+    scored_input_indices = [index for _, index in scored_with_indices]
+
+    picks = list(range(len(output.scored)))
+    if options.top_k > 0:
+        picks = select_mmr(
+            output.scored,
+            min(options.top_k, len(output.scored)),
+            DEFAULT_MMR_LAMBDA,
+        )
+    output.results = [output.scored[index] for index in picks]
+    output.indices = [scored_input_indices[index] for index in picks]
+    output.diagnostics.result_count = len(output.results)
+    logger.info(
+        "[Rerank] %d candidates -> %d results, outcome=%s threshold=%.3f "
+        "effective=%.3f top=%.4f",
+        len(output.candidates),
+        len(output.results),
+        outcome,
+        options.threshold,
+        effective_threshold,
+        output.diagnostics.top_score,
+    )
+    return output
+
+
+def _top_by_score(
+    results: Sequence[RerankDocument], limit: int
+) -> set[int] | None:
+    if limit <= 0 or len(results) <= limit:
+        return None
+    keep = {index for index, row in enumerate(results) if row.match_type == _GRAPH_MATCH_TYPE}
+    ordinary = [
+        index for index, row in enumerate(results) if row.match_type != _GRAPH_MATCH_TYPE
+    ]
+    if len(ordinary) <= limit:
+        return None
+    ordinary.sort(key=lambda index: -results[index].score)
+    keep.update(ordinary[:limit])
+    return keep
+
+
+def _fit_passages(passages: list[str], limit: int) -> None:
+    if limit <= 0:
+        return
+    trimmed = 0
+    for index, passage in enumerate(passages):
+        if len(passage) > limit:
+            passages[index] = passage[:limit]
+            trimmed += 1
+    if trimmed:
+        logger.info(
+            "[Rerank] Trimmed %d passages to the model's %d-character limit",
+            trimmed,
+            limit,
+        )
+
+
+def _apply_threshold(
+    scores: Sequence[RankResult], options: RerankOptions
+) -> tuple[list[RankResult], str, float]:
+    threshold = options.threshold
+    passing = _filter_scores(scores, threshold)
+    if passing:
+        return passing, "ok", threshold
+    if threshold > _DEGRADE_FLOOR:
+        threshold = max(threshold * _DEGRADE_FACTOR, _DEGRADE_FLOOR)
+        passing = _filter_scores(scores, threshold)
+        if passing:
+            return passing, "threshold_degraded", threshold
+    top = _best_score(scores)
+    if top is not None and top.relevance_score >= options.fallback_min_score:
+        return [top], "fallback_top1", threshold
+    return [], "all_below_threshold", threshold
+
+
+def _filter_scores(
+    scores: Sequence[RankResult], threshold: float
+) -> list[RankResult]:
+    return [score for score in scores if score.relevance_score >= threshold]
+
+
+def _best_score(scores: Sequence[RankResult]) -> RankResult | None:
+    if not scores:
+        return None
+    best = scores[0]
+    for score in scores[1:]:
+        if score.relevance_score > best.relevance_score:
+            best = score
+    return best
+
+
+def _scored_copy(
+    result: RerankDocument, model_score: float, faq_boost: float
+) -> RerankDocument:
+    metadata = dict(result.metadata) if result.metadata is not None else {}
+    base_score = result.score
+    copy = replace(result, metadata=metadata)
+    metadata["base_score"] = _format_float(base_score)
+    metadata["model_score"] = _format_float(model_score)
+    copy.score = composite_score(copy, model_score, base_score)
+    metadata[_COMPOSITE_SCORE_KEY] = _format_float(copy.score)
+    if faq_boost > 1.0 and copy.chunk_type == "faq":
+        metadata["faq_boosted"] = "true"
+        metadata["faq_original_score"] = _format_float(copy.score)
+        copy.score = min(copy.score * faq_boost, 1.0)
+    return copy
+
+
+def composite_score(
+    result: RerankDocument, model_score: float, base_score: float
+) -> float:
+    source_weight = 0.95 if result.knowledge_source.lower() == "web_search" else 1.0
+    if result.match_type == _GRAPH_MATCH_TYPE:
+        base_score = model_score
+    composite = 0.6 * model_score + 0.3 * base_score + 0.1 * source_weight
+    return min(max(composite, 0.0), 1.0)
+
+
+def pre_boost_score(result: RerankDocument | None) -> float:
+    if result is None:
+        return 0.0
+    if result.metadata is not None:
+        raw_score = result.metadata.get(_COMPOSITE_SCORE_KEY)
+        if raw_score is not None:
+            try:
+                return float(raw_score)
+            except ValueError:
+                pass
+    return result.score
+
+
+def select_mmr(
+    results: Sequence[RerankDocument], k: int, lambda_: float
+) -> list[int]:
+    """Select by score minus maximum Jaccard redundancy; ties keep input order."""
+    if k <= 0 or not results:
+        return []
+    if k == 1:
+        best, best_score = 0, -math.inf
+        for index, result in enumerate(results):
+            score = lambda_ * result.score
+            if score > best_score:
+                best, best_score = index, score
+        return [best]
+
+    tokens = [
+        _tokenize_simple(enriched_passage(result.passage)) for result in results
+    ]
+    term_ids: dict[str, int] = {}
+    token_ids: list[list[int]] = []
+    postings: list[list[int]] = []
+    for row_index, row_tokens in enumerate(tokens):
+        ids = []
+        for token in sorted(row_tokens):
+            term_id = term_ids.get(token)
+            if term_id is None:
+                term_id = len(postings)
+                term_ids[token] = term_id
+                postings.append([])
+            postings[term_id].append(row_index)
+            ids.append(term_id)
+        token_ids.append(ids)
+
+    remaining = list(range(len(results)))
+    selected: list[int] = []
+    max_redundancy = [0.0] * len(results)
+    taken = [False] * len(results)
+    intersections = [0] * len(results)
+    while len(selected) < min(k, len(results)) and remaining:
+        best_pos = 0
+        best_score = -math.inf
+        for position, index in enumerate(remaining):
+            mmr_score = (
+                lambda_ * results[index].score
+                - (1.0 - lambda_) * max_redundancy[index]
+            )
+            if mmr_score > best_score:
+                best_pos, best_score = position, mmr_score
+        chosen = remaining.pop(best_pos)
+        selected.append(chosen)
+        taken[chosen] = True
+        if len(selected) == k or not remaining:
+            break
+
+        touched: list[int] = []
+        for term_id in token_ids[chosen]:
+            for index in postings[term_id]:
+                if taken[index]:
+                    continue
+                if intersections[index] == 0:
+                    touched.append(index)
+                intersections[index] += 1
+        for index in touched:
+            intersection = intersections[index]
+            union = len(tokens[index]) + len(tokens[chosen]) - intersection
+            redundancy = intersection / union if union else 0.0
+            max_redundancy[index] = max(max_redundancy[index], redundancy)
+            intersections[index] = 0
+    return selected
+
+
+def _tokenize_simple(text: str) -> set[str]:
+    text = text.strip().lower()
+    if not text:
+        return set()
+    words = (
+        jieba.cut_for_search(text, HMM=True)
+        if any(_is_han(character) for character in text)
+        else text.split()
+    )
+    return {
+        word
+        for raw_word in words
+        if (word := raw_word.strip())
+        and len(word) > 1
+        and not all(
+            character.isspace()
+            or unicodedata.category(character)[0] in {"P", "S", "Z"}
+            for character in word
+        )
+    }
+
+
+def _is_han(character: str) -> bool:
+    if character in {"々", "〇"}:
+        return True
+    name = unicodedata.name(character, "")
+    return "CJK UNIFIED IDEOGRAPH" in name or "CJK COMPATIBILITY IDEOGRAPH" in name
+
+
+def _format_float(value: float) -> str:
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return f"{value:.4f}"
+
+
+__all__ = [
+    "DEFAULT_FALLBACK_MIN_SCORE",
+    "DEFAULT_MAX_CANDIDATES",
+    "DEFAULT_MMR_LAMBDA",
+    "DEFAULT_THRESHOLD",
+    "RerankDiagnostics",
+    "RerankDocument",
+    "RerankOptions",
+    "RerankResultSet",
+    "composite_score",
+    "fallback_min_score",
+    "pre_boost_score",
+    "rerank",
+    "select_mmr",
+]
