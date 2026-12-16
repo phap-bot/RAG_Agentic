@@ -20,6 +20,7 @@ from rag_agentic.application.knowledge_search import (
     SearchParams,
     effective_rerank_threshold,
 )
+from rag_agentic.application.knowledge_search_fusion import SearchIndexHit
 from rag_agentic.application.model_service import ModelService
 from rag_agentic.application.reranking import (
     DEFAULT_FALLBACK_MIN_SCORE,
@@ -32,19 +33,6 @@ from rag_agentic.application.reranking import (
 from rag_agentic.models.rerank_passage import PassageSource
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class SearchIndexHit:
-    """Candidate hit returned by a vector/keyword fusion backend."""
-
-    chunk_id: str
-    knowledge_id: str
-    knowledge_base_id: str
-    score: float
-    vector_score: float = 0.0
-    match_type: int = 0
-    content: str = ""
 
 
 @dataclass(frozen=True, slots=True)
