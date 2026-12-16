@@ -125,6 +125,134 @@ def test_resolve_rerank_model_auto_detection_failure_is_best_effort(caplog):
     assert "failed to auto-detect rerank model" in caplog.text
 
 
+def test_get_rerank_model_maps_tenant_row_and_resolves_cloud_credentials():
+    row = {
+        "id": "rerank-row",
+        "name": "rerank-model",
+        "source": "remote",
+        "type": "Rerank",
+        "status": "active",
+        "parameters": {
+            "base_url": "https://rerank.example.test/v1",
+            "api_key": "model-key",
+            "provider": "weknoracloud",
+            "app_id": "model-app",
+            "app_secret": "encrypted-secret",
+            "extra_config": {"remote_model_name": "deployment-reranker"},
+            "custom_headers": {"X-Tenant": "workspace"},
+            "spec": {"protocol": "weknoracloud-rerank"},
+        },
+    }
+    repository = ModelRepository(row)
+    configs = []
+    credentials_calls = []
+    reranker = object()
+    service = ModelService(
+        repository,
+        reranker_factory=lambda config: configs.append(config) or reranker,
+        secret_decryptor=lambda value: f"decrypted:{value}",
+        cloud_credentials_resolver=lambda tenant_id, parameters: (
+            credentials_calls.append((tenant_id, parameters))
+            or ("workspace-app", "workspace-secret")
+        ),
+    )
+
+    assert service.get_rerank_model(42, "rerank-row") is reranker
+    assert repository.calls == [(42, "rerank-row")]
+    assert configs[0].model_id == "rerank-row"
+    assert configs[0].model_name == "rerank-model"
+    assert configs[0].source == "remote"
+    assert configs[0].base_url == "https://rerank.example.test/v1"
+    assert configs[0].api_key == "model-key"
+    assert configs[0].provider == "weknoracloud"
+    assert configs[0].extra_config == {"remote_model_name": "deployment-reranker"}
+    assert configs[0].custom_headers == {"X-Tenant": "workspace"}
+    assert configs[0].spec == {"protocol": "weknoracloud-rerank"}
+    assert configs[0].app_id == "model-app"
+    assert configs[0].app_secret == "decrypted:encrypted-secret"
+    assert credentials_calls == []  # row credentials take precedence
+
+
+def test_get_rerank_model_uses_tenant_cloud_credentials_when_row_is_unset():
+    row = {
+        "id": "cloud-rerank",
+        "name": "rerank-model",
+        "source": "remote",
+        "status": "active",
+        "parameters": {"provider": "weknoracloud"},
+    }
+    configs = []
+    service = ModelService(
+        ModelRepository(row),
+        reranker_factory=lambda config: configs.append(config) or object(),
+        cloud_credentials_resolver=lambda _tenant_id, _parameters: (
+            "workspace-app",
+            "workspace-secret",
+        ),
+    )
+
+    service.get_rerank_model(7, "cloud-rerank")
+
+    assert configs[0].app_id == "workspace-app"
+    assert configs[0].app_secret == "workspace-secret"
+
+
+def test_get_rerank_model_rejects_empty_missing_and_inactive_models():
+    repository = ModelRepository(
+        {"id": "inactive", "status": "downloading", "parameters": {}}
+    )
+    service = ModelService(repository, reranker_factory=lambda _config: object())
+
+    with pytest.raises(ValueError, match="model ID cannot be empty"):
+        service.get_rerank_model(42, "")
+    assert repository.calls == []
+
+    with pytest.raises(ValueError, match="not active"):
+        service.get_rerank_model(42, "inactive")
+
+    service = ModelService(ModelRepository())
+    with pytest.raises(ModelNotFoundError, match="model not found"):
+        service.get_rerank_model(42, "missing")
+
+
+def test_get_rerank_model_propagates_repository_and_factory_failures():
+    repository_error = RuntimeError("database unavailable")
+    service = ModelService(ModelRepository(error=repository_error))
+    with pytest.raises(RuntimeError, match="database unavailable") as caught:
+        service.get_rerank_model(42, "rerank-row")
+    assert caught.value is repository_error
+
+    row = {"id": "rerank-row", "name": "model", "status": "active", "parameters": {}}
+    factory_error = RuntimeError("unsupported protocol")
+    service = ModelService(
+        ModelRepository(row),
+        reranker_factory=lambda _config: (_ for _ in ()).throw(factory_error),
+    )
+    with pytest.raises(RuntimeError, match="unsupported protocol") as caught:
+        service.get_rerank_model(42, "rerank-row")
+    assert caught.value is factory_error
+
+
+@pytest.mark.parametrize(
+    "parameters, message",
+    [
+        (["invalid"], "parameters must be an object"),
+        ({"extra_config": {"region": 1}}, "extra_config must contain string values"),
+        ({"custom_headers": {"X-Model": 2}}, "custom_headers must contain string values"),
+        ({"spec": []}, "spec must be an object"),
+        ({"provider": 17}, "provider must be a string"),
+    ],
+)
+def test_get_rerank_model_rejects_malformed_persisted_configuration(parameters, message):
+    row = {"id": "rerank-row", "status": "active", "parameters": parameters}
+    service = ModelService(
+        ModelRepository(row), reranker_factory=lambda _config: object()
+    )
+
+    with pytest.raises(ValueError, match=message):
+        service.get_rerank_model(42, "rerank-row")
+
+
 class FakeTranscriber:
     def __init__(self, result):
         self.result = result

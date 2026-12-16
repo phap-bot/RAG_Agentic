@@ -12,6 +12,7 @@ from rag_agentic.models.transcription_runtime import (
     config_from_model,
     create_remote_transcriber,
 )
+from rag_agentic.models.rerank_runtime import RerankConfig, create_remote_reranker
 from rag_agentic.models.tool_images import ToolImageDescriber, adapt_vlm_tool_image_describer
 from rag_agentic.models.vlm_runtime import VLMConfig, create_vlm
 
@@ -69,6 +70,7 @@ def _pick_default_rerank_model(
 
 
 TranscriberFactory = Callable[[TranscriptionConfig], Transcriber]
+RerankerFactory = Callable[[RerankConfig], Any]
 VLMFactory = Callable[[VLMConfig], Any]
 VLMCloudCredentialsResolver = Callable[[int, Mapping[str, Any]], tuple[str, str] | None]
 VLMSecretDecryptor = Callable[[str], str]
@@ -82,15 +84,23 @@ class ModelService:
         repository: ModelRepository,
         *,
         transcriber_factory: TranscriberFactory | None = None,
+        reranker_factory: RerankerFactory | None = None,
         vlm_factory: VLMFactory | None = None,
+        cloud_credentials_resolver: VLMCloudCredentialsResolver | None = None,
+        secret_decryptor: VLMSecretDecryptor | None = None,
         vlm_cloud_credentials_resolver: VLMCloudCredentialsResolver | None = None,
         vlm_secret_decryptor: VLMSecretDecryptor | None = None,
     ) -> None:
         self._repository = repository
         self._transcriber_factory = transcriber_factory or create_remote_transcriber
+        self._reranker_factory = reranker_factory or create_remote_reranker
         self._vlm_factory = vlm_factory or create_vlm
-        self._vlm_cloud_credentials_resolver = vlm_cloud_credentials_resolver
-        self._vlm_secret_decryptor = vlm_secret_decryptor or (lambda value: value)
+        self._cloud_credentials_resolver = (
+            cloud_credentials_resolver or vlm_cloud_credentials_resolver
+        )
+        self._secret_decryptor = (
+            secret_decryptor or vlm_secret_decryptor or (lambda value: value)
+        )
 
     def resolve_rerank_model(
         self,
@@ -226,13 +236,13 @@ class ModelService:
         app_id = parameters.get("app_id", "")
         app_secret = parameters.get("app_secret", "")
         if app_secret:
-            app_secret = self._vlm_secret_decryptor(app_secret)
+            app_secret = self._secret_decryptor(app_secret)
         if (
             parameters.get("provider", "").lower() in {"weknoracloud", "weknora-cloud"}
             and (not app_id or not app_secret)
-            and self._vlm_cloud_credentials_resolver is not None
+            and self._cloud_credentials_resolver is not None
         ):
-            credentials = self._vlm_cloud_credentials_resolver(tenant_id, parameters)
+            credentials = self._cloud_credentials_resolver(tenant_id, parameters)
             if credentials is not None:
                 app_id = app_id or credentials[0]
                 app_secret = app_secret or credentials[1]
@@ -265,3 +275,100 @@ class ModelService:
     def get_tool_image_describer(self, tenant_id: int, model_id: str) -> ToolImageDescriber:
         """Resolve a tenant VLM as the Agent round runner's image fallback."""
         return adapt_vlm_tool_image_describer(self.get_vlm_model(tenant_id, model_id))
+
+    def get_rerank_model(self, tenant_id: int, model_id: str):
+        """Build a reranker from the active model row visible to this tenant.
+
+        This mirrors Go's ``GetRerankModel`` boundary: the service validates
+        the tenant-scoped active row and resolves workspace cloud credentials;
+        the runtime owns protocol selection and client construction.
+        """
+        if not model_id:
+            raise ValueError("model ID cannot be empty")
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load rerank model model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+        if model is None:
+            logger.error(
+                "rerank model not found model_id=%s tenant_id=%s", model_id, tenant_id
+            )
+            raise ModelNotFoundError()
+        if model.get("status") != "active":
+            raise ValueError(f"rerank model {model_id!r} is not active")
+
+        parameters = model.get("parameters") or {}
+        if not isinstance(parameters, Mapping):
+            raise ValueError("model parameters must be an object")
+        extra = parameters.get("extra_config") or {}
+        headers = parameters.get("custom_headers") or {}
+        spec = parameters.get("spec")
+        if not isinstance(extra, Mapping) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in extra.items()
+        ):
+            raise ValueError("rerank model extra_config must contain string values")
+        if not isinstance(headers, Mapping) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in headers.items()
+        ):
+            raise ValueError("rerank model custom_headers must contain string values")
+        if spec is not None and not isinstance(spec, Mapping):
+            raise ValueError("rerank model spec must be an object")
+
+        def string_field(value: Any, field_name: str) -> str:
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise ValueError(f"rerank model {field_name} must be a string")
+            return value
+
+        provider = string_field(parameters.get("provider"), "provider")
+        app_id = string_field(parameters.get("app_id"), "app_id")
+        app_secret = string_field(parameters.get("app_secret"), "app_secret")
+        if app_secret:
+            app_secret = self._secret_decryptor(app_secret)
+        if (
+            isinstance(provider, str)
+            and provider.strip().casefold() in {"weknoracloud", "weknora-cloud"}
+            and (not app_id or not app_secret)
+            and self._cloud_credentials_resolver is not None
+        ):
+            credentials = self._cloud_credentials_resolver(tenant_id, parameters)
+            if credentials is not None:
+                app_id = app_id or credentials[0]
+                app_secret = app_secret or credentials[1]
+
+        config = RerankConfig(
+            source=string_field(model.get("source"), "source"),
+            base_url=string_field(parameters.get("base_url"), "base_url"),
+            model_name=string_field(model.get("name"), "name"),
+            api_key=string_field(parameters.get("api_key"), "api_key"),
+            model_id=string_field(model.get("id"), "id") or model_id,
+            provider=provider,
+            spec=spec,
+            extra_config=dict(extra),
+            custom_headers=dict(headers),
+            app_id=app_id,
+            app_secret=app_secret,
+        )
+        logger.info(
+            "initializing rerank model model_id=%s name=%s source=%s",
+            config.model_id,
+            config.model_name,
+            config.source,
+        )
+        try:
+            return self._reranker_factory(config)
+        except Exception:
+            logger.exception(
+                "failed to initialize rerank model model_id=%s name=%s",
+                model_id,
+                config.model_name,
+            )
+            raise
