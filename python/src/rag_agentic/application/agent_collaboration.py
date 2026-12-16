@@ -16,7 +16,7 @@ from rag_agentic.agent.collaboration_runtime import (
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
 from rag_agentic.agent.prompt_broker import PromptDelegation, prompt_delegation
-from rag_agentic.agent.prompt_broker import PromptStore
+from rag_agentic.agent.prompt_broker import PromptStore, SuspensionStore
 from rag_agentic.agent.steer import SteerSink
 from rag_agentic.models.agent import AgentState, ToolResult
 from rag_agentic.models.agent_collaboration import (
@@ -25,7 +25,15 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationScope,
 )
 from rag_agentic.models.api import Message, Options
-from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
+from rag_agentic.models.agent_prompt import (
+    PROMPT_ANSWERED,
+    PROMPT_CANCELED,
+    PROMPT_PENDING,
+    PROMPT_SUSPENDED,
+    AgentPrompt,
+    AgentPromptTransition,
+    AgentRunSuspension,
+)
 
 
 class _AgentTurnRunner(Protocol):
@@ -49,7 +57,12 @@ class AgentCollaborationExecutor:
         self.runtime = runtime
         self.resolve_agent = resolve_agent
 
-    def reconcile_child_prompts(self, scope: CollaborationScope, prompts: PromptStore) -> None:
+    def reconcile_child_prompts(
+        self,
+        scope: CollaborationScope,
+        prompts: PromptStore,
+        suspensions: SuspensionStore | None = None,
+    ) -> None:
         """Reconcile durable child runs against prompt-store state after restarts.
 
         Wire this method as ``CollaborationTaskRuntime.reconcile`` with the
@@ -65,6 +78,28 @@ class AgentCollaborationExecutor:
                 continue
             prompt = prompts.get(run.prompt_id)
             if prompt is None:
+                if group.status != "active" or run.cancel_requested:
+                    if suspensions is not None:
+                        suspensions.delete(run.message_id, run.prompt_id)
+                    work = CollaborationWork(scope, member, run)
+                    self.runtime.clear_cancelled_prompt(work)
+                continue
+            if (
+                prompt.tenant_id != scope.tenant_id
+                or prompt.user_id != scope.user_id
+                or prompt.session_id != member.session_id
+                or prompt.assistant_message_id != run.message_id
+            ):
+                raise ValueError("child prompt is outside the delegated run scope")
+            if group.status != "active" or run.cancel_requested:
+                prompts.transition(prompt.id, AgentPromptTransition(
+                    from_statuses=[PROMPT_PENDING, PROMPT_SUSPENDED, PROMPT_ANSWERED],
+                    to_status=PROMPT_CANCELED,
+                    close_reason="delegated task canceled",
+                ))
+                if suspensions is not None:
+                    suspensions.delete(prompt.assistant_message_id, prompt.id)
+                self.runtime.clear_cancelled_prompt(CollaborationWork(scope, member, run))
                 continue
             request = prompt.request if isinstance(prompt.request, Mapping) else {}
             response = prompt.response if isinstance(prompt.response, Mapping) else {}
@@ -78,7 +113,7 @@ class AgentCollaborationExecutor:
                 tool_call_id=prompt.tool_call_id,
                 service=str(request.get("service_name", request.get("service", ""))),
                 tool=str(request.get("mcp_tool_name", request.get("tool", ""))),
-                decision=str(decision),
+                decision=str(decision) if not prompt.is_open() else "",
             )
             work = CollaborationWork(scope, member, run)
             self.runtime.reconcile_prompt(work, state)
