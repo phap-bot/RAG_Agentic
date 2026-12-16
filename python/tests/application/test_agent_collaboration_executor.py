@@ -234,6 +234,42 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                 answered_result=ToolResult(success=True),
             )
 
+    def test_scheduler_reconciles_answered_child_prompt_from_prompt_store(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find a source",
+            parent_owner=parent.owner,
+        )
+
+        def wait_for_prompt(group):
+            run = group.members[0].runs[-1]
+            run.state = "waiting"
+            run.prompt_id = "prompt-child"
+            run.prompt = None
+            run.message_id = "child-message"
+            group.publish_prompt_state(group.members[0], run, "waiting")
+
+        self.store.change(self.scope, wait_for_prompt, parent_owner=parent.owner)
+        member = self.store.read(self.scope).members[0]
+        prompt = AgentPrompt(
+            id="prompt-child", tenant_id=7, user_id="user-1", session_id=member.session_id,
+            assistant_message_id="child-message", tool_call_id="approval-call", kind="tool_approval",
+            request={"service_name": "Drive", "mcp_tool_name": "write"},
+            response={"approved": True}, status=PROMPT_ANSWERED,
+        )
+
+        class PromptStore:
+            def get(self, prompt_id):
+                return prompt if prompt_id == prompt.id else None
+
+        self.executor.reconcile_child_prompts(self.scope, PromptStore())
+
+        group = self.store.read(self.scope)
+        run = group.members[0].runs[-1]
+        self.assertEqual("queued", run.state)
+        self.assertEqual("approved", run.prompt.decision)
+        self.assertEqual(["waiting", "resumed"], [event.kind for event in group.events])
+
     def test_parent_loop_exposes_tools_spawns_child_and_waits_for_its_result(self):
         self.runtime.runner = lambda _cancel, _work: CollaborationResult(answer="child evidence")
         self.runtime.start()

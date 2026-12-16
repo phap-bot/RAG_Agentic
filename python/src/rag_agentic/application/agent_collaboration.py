@@ -16,6 +16,7 @@ from rag_agentic.agent.collaboration_runtime import (
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
 from rag_agentic.agent.prompt_broker import PromptDelegation, prompt_delegation
+from rag_agentic.agent.prompt_broker import PromptStore
 from rag_agentic.agent.steer import SteerSink
 from rag_agentic.models.agent import AgentState, ToolResult
 from rag_agentic.models.agent_collaboration import (
@@ -47,6 +48,40 @@ class AgentCollaborationExecutor:
     ) -> None:
         self.runtime = runtime
         self.resolve_agent = resolve_agent
+
+    def reconcile_child_prompts(self, scope: CollaborationScope, prompts: PromptStore) -> None:
+        """Reconcile durable child runs against prompt-store state after restarts.
+
+        Wire this method as ``CollaborationTaskRuntime.reconcile`` with the
+        application's prompt store. Prompt reads happen outside collaboration
+        transactions; each observed transition is then committed by the runtime.
+        """
+        group = self.runtime.store.read(scope)
+        for member in group.members or []:
+            if not member.runs:
+                continue
+            run = member.runs[-1]
+            if not run.prompt_id:
+                continue
+            prompt = prompts.get(run.prompt_id)
+            if prompt is None:
+                continue
+            request = prompt.request if isinstance(prompt.request, Mapping) else {}
+            response = prompt.response if isinstance(prompt.response, Mapping) else {}
+            decision = response.get("decision", "")
+            if not decision and isinstance(response.get("approved"), bool):
+                decision = "approved" if response["approved"] else "rejected"
+            state = CollaborationPromptState(
+                id=prompt.id,
+                kind=prompt.kind,
+                status=prompt.status,
+                tool_call_id=prompt.tool_call_id,
+                service=str(request.get("service_name", request.get("service", ""))),
+                tool=str(request.get("mcp_tool_name", request.get("tool", ""))),
+                decision=str(decision),
+            )
+            work = CollaborationWork(scope, member, run)
+            self.runtime.reconcile_prompt(work, state)
 
     def run_parent_turn(
         self,
