@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from threading import Event, Thread
 from typing import Any, Protocol
 
@@ -40,6 +41,40 @@ class _AgentTurnRunner(Protocol):
     def run_turn(self, messages: Sequence[Message], **kwargs: Any) -> AgentTurnResult: ...
 
 
+@dataclass(frozen=True)
+class DelegatedTranscript:
+    """Persistent IDs for the user/assistant messages that make up a child turn."""
+
+    session_id: str
+    user_message_id: str
+    assistant_message_id: str
+
+
+class DelegatedTranscriptStore(Protocol):
+    """Host-owned persistence boundary for delegated chat sessions.
+
+    ``begin_turn`` creates a user message and an empty assistant message in the
+    member's delegated session. ``resume_turn`` loads those existing messages
+    using the run's persisted IDs. ``finish_turn`` updates the assistant row
+    with answer, steps, references and usage, marking it complete unless the
+    engine suspended on a durable prompt. The host remains responsible for
+    session authorization and mapping these operations to its own repositories.
+    """
+
+    def begin_turn(self, work: CollaborationWork) -> DelegatedTranscript: ...
+
+    def resume_turn(self, work: CollaborationWork) -> DelegatedTranscript: ...
+
+    def finish_turn(
+        self,
+        transcript: DelegatedTranscript,
+        turn: AgentTurnResult | None,
+        *,
+        suspended: bool,
+        error: str = "",
+    ) -> None: ...
+
+
 class AgentCollaborationExecutor:
     """Own parent lease, cancellation propagation, and cleanup for one turn.
 
@@ -53,9 +88,11 @@ class AgentCollaborationExecutor:
         runtime: CollaborationTaskRuntime,
         *,
         resolve_agent: Callable[[str], str] | None = None,
+        transcripts: DelegatedTranscriptStore | None = None,
     ) -> None:
         self.runtime = runtime
         self.resolve_agent = resolve_agent
+        self.transcripts = transcripts
 
     def reconcile_child_prompts(
         self,
@@ -208,11 +245,12 @@ class AgentCollaborationExecutor:
         json.dumps(dict(request_snapshot), ensure_ascii=False, separators=(",", ":"))
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
+        transcript = self._begin_child_transcript(work)
         def register_prompt(prompt) -> None:
             if (
                 prompt.tenant_id != work.scope.tenant_id
                 or prompt.session_id != work.member.session_id
-                or prompt.assistant_message_id != work.run.message_id
+                or prompt.assistant_message_id != self._message_id(work)
             ):
                 raise ValueError("child prompt is outside the delegated run scope")
             binding.check()
@@ -225,17 +263,21 @@ class AgentCollaborationExecutor:
                 if isinstance(prompt.response, Mapping) else "",
             ))
 
-        with prompt_delegation(PromptDelegation(register=register_prompt, check=binding.check)):
-            turn = engine.run_turn(
-                messages,
-                options=options,
-                on_event=on_event,
-                cancellation_event=cancellation_event,
-                collaboration=binding,
-                suspend_request=request_snapshot,
-                session_id=work.member.session_id,
-                message_id=work.run.message_id,
-            )
+        try:
+            with prompt_delegation(PromptDelegation(register=register_prompt, check=binding.check)):
+                turn = engine.run_turn(
+                    messages,
+                    options=options,
+                    on_event=on_event,
+                    cancellation_event=cancellation_event,
+                    collaboration=binding,
+                    suspend_request=request_snapshot,
+                    session_id=work.member.session_id,
+                    message_id=self._message_id(work),
+                )
+        except BaseException as exc:
+            self._finish_child_transcript(binding, transcript, None, suspended=False, error=str(exc))
+            raise
         suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
         if suspended:
             group = self.runtime.store.read(work.scope)
@@ -247,6 +289,7 @@ class AgentCollaborationExecutor:
             ):
                 raise RuntimeError("child turn suspended without a durable prompt")
 
+        self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
         return self._child_result(turn, work, binding, suspended)
 
     def resume_child_turn(
@@ -284,20 +327,25 @@ class AgentCollaborationExecutor:
             raise ValueError("child approval snapshot is missing or outside the delegated run")
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
-        with prompt_delegation(PromptDelegation(check=binding.check)):
-            turn = engine.resume_turn(
-                suspension.snapshot,
-                messages,
-                answered_call_id=prompt.tool_call_id,
-                answered_result=answered_result,
-                resume_blocked_tool=resume_blocked_tool,
-                options=options,
-                on_event=on_event,
-                cancellation_event=cancellation_event,
-                collaboration=binding,
-                session_id=work.member.session_id,
-                message_id=work.run.message_id,
-            )
+        transcript = self._resume_child_transcript(work)
+        try:
+            with prompt_delegation(PromptDelegation(check=binding.check)):
+                turn = engine.resume_turn(
+                    suspension.snapshot,
+                    messages,
+                    answered_call_id=prompt.tool_call_id,
+                    answered_result=answered_result,
+                    resume_blocked_tool=resume_blocked_tool,
+                    options=options,
+                    on_event=on_event,
+                    cancellation_event=cancellation_event,
+                    collaboration=binding,
+                    session_id=work.member.session_id,
+                    message_id=self._message_id(work),
+                )
+        except BaseException as exc:
+            self._finish_child_transcript(binding, transcript, None, suspended=False, error=str(exc))
+            raise
         suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
         if suspended:
             group = self.runtime.store.read(work.scope)
@@ -308,7 +356,66 @@ class AgentCollaborationExecutor:
                 or current.state != "running" or not current.prompt_id
             ):
                 raise RuntimeError("resumed child turn suspended without a durable prompt")
+        self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
         return self._child_result(turn, work, binding, suspended)
+
+    def _begin_child_transcript(self, work: CollaborationWork) -> DelegatedTranscript | None:
+        if self.transcripts is None:
+            return None
+        if work.run.message_id or work.run.user_message_id:
+            raise ValueError("new child turn already has transcript message IDs")
+        transcript = self.transcripts.begin_turn(work)
+        self._validate_transcript(work, transcript)
+        self.runtime.set_run_messages(work, transcript.user_message_id, transcript.assistant_message_id)
+        # The worker's copy predates SetRunMessages; keep result and prompt
+        # checks aligned with the IDs now persisted in the leased run.
+        work.run.user_message_id = transcript.user_message_id
+        work.run.message_id = transcript.assistant_message_id
+        return transcript
+
+    def _resume_child_transcript(self, work: CollaborationWork) -> DelegatedTranscript | None:
+        if self.transcripts is None:
+            return None
+        if not work.run.message_id or not work.run.user_message_id:
+            raise ValueError("resumed child run has no persisted transcript IDs")
+        transcript = self.transcripts.resume_turn(work)
+        self._validate_transcript(work, transcript)
+        if (
+            transcript.assistant_message_id != work.run.message_id
+            or transcript.user_message_id != work.run.user_message_id
+        ):
+            raise ValueError("child transcript IDs do not match the delegated run")
+        return transcript
+
+    @staticmethod
+    def _validate_transcript(work: CollaborationWork, transcript: DelegatedTranscript) -> None:
+        if (
+            transcript.session_id != work.member.session_id
+            or not transcript.user_message_id
+            or not transcript.assistant_message_id
+            or transcript.user_message_id == transcript.assistant_message_id
+        ):
+            raise ValueError("child transcript is outside the delegated session")
+
+    def _finish_child_transcript(
+        self,
+        binding: CollaborationChildBinding,
+        transcript: DelegatedTranscript | None,
+        turn: AgentTurnResult | None,
+        *,
+        suspended: bool,
+        error: str = "",
+    ) -> None:
+        if transcript is None or self.transcripts is None:
+            return
+        # Match Go's ownership fence immediately before persisting the completed
+        # transcript; a canceled or replaced worker must not overwrite it.
+        binding.check()
+        self.transcripts.finish_turn(transcript, turn, suspended=suspended, error=error)
+
+    @staticmethod
+    def _message_id(work: CollaborationWork) -> str:
+        return work.run.message_id
 
     @staticmethod
     def _child_result(turn, work: CollaborationWork, binding: CollaborationChildBinding, suspended: bool):

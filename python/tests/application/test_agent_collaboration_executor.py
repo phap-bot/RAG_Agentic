@@ -10,13 +10,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, CollaborationWork
-from rag_agentic.agent.engine import AgentLoop
-from rag_agentic.application.agent_collaboration import AgentCollaborationExecutor
+from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
+from rag_agentic.application.agent_collaboration import (
+    AgentCollaborationExecutor,
+    DelegatedTranscript,
+)
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
 from rag_agentic.application.repository.agent_prompt import metadata
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
-from rag_agentic.models.agent import AgentStep, ToolResult
+from rag_agentic.models.agent import AgentState, AgentStep, ToolResult
 from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -179,6 +182,110 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         self.assertIn("<delegated_task>", chat.calls[0][0][0].content)
         self.assertIn("/root/research", chat.calls[0][0][0].content)
 
+    def test_child_turn_persists_transcript_before_returning_result(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find a source",
+            parent_owner=parent.owner,
+        )
+        now = datetime.now(timezone.utc)
+
+        def claim_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+
+        self.store.change(self.scope, claim_child, parent_owner=parent.owner)
+        member = self.store.read(self.scope).members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+
+        class Transcripts:
+            def __init__(self):
+                self.calls = []
+
+            def begin_turn(self, current_work):
+                self.calls.append(("begin", current_work.run.id))
+                return DelegatedTranscript(current_work.member.session_id, "user-message", "assistant-message")
+
+            def resume_turn(self, _work):
+                raise AssertionError("new turn must not resume")
+
+            def finish_turn(self, transcript, turn, *, suspended, error=""):
+                self.calls.append(("finish", transcript, turn, suspended, error))
+
+        transcripts = Transcripts()
+
+        class TurnEngine:
+            def run_turn(self, _messages, **kwargs):
+                self.kwargs = kwargs
+                return AgentTurnResult(
+                    state=AgentState(final_answer="Child answer", is_complete=True),
+                    messages=[],
+                    last_round=SimpleNamespace(action=RoundAction.FINISH),
+                )
+
+        engine = TurnEngine()
+        executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
+        result = executor.run_child_turn(
+            engine, work, [Message(role="user", content="Find a source")],
+            request_snapshot={"agent_id": "agent-1"},
+        )
+
+        self.assertEqual("assistant-message", engine.kwargs["message_id"])
+        stored_run = self.store.read(self.scope).members[0].runs[-1]
+        self.assertEqual("user-message", stored_run.user_message_id)
+        self.assertEqual("assistant-message", stored_run.message_id)
+        self.assertEqual("Child answer", result.answer)
+        self.assertEqual(["begin", "finish"], [call[0] for call in transcripts.calls])
+        self.assertIsNotNone(transcripts.calls[-1][2])
+        self.assertEqual("Child answer", transcripts.calls[-1][2].state.final_answer)
+        self.assertFalse(transcripts.calls[-1][3])
+
+    def test_child_engine_error_is_saved_as_transcript_failure(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find a source",
+            parent_owner=parent.owner,
+        )
+        now = datetime.now(timezone.utc)
+
+        def claim_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+
+        self.store.change(self.scope, claim_child, parent_owner=parent.owner)
+        member = self.store.read(self.scope).members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+
+        class Transcripts:
+            saved_error = ""
+
+            def begin_turn(self, current_work):
+                return DelegatedTranscript(current_work.member.session_id, "user-message", "assistant-message")
+
+            def resume_turn(self, _work):
+                raise AssertionError("new turn must not resume")
+
+            def finish_turn(self, _transcript, turn, *, suspended, error=""):
+                self.saved_error = error
+                self.saved_turn = turn
+                self.suspended = suspended
+
+        transcripts = Transcripts()
+        executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
+        with self.assertRaisesRegex(RuntimeError, "engine failed"):
+            executor.run_child_turn(
+                FakeEngine(RoundAction.FINISH, error=RuntimeError("engine failed")),
+                work, [], request_snapshot={"agent_id": "agent-1"},
+            )
+
+        self.assertEqual("engine failed", transcripts.saved_error)
+        self.assertIsNone(transcripts.saved_turn)
+        self.assertFalse(transcripts.suspended)
+
     def test_child_resume_requires_matching_answered_prompt_snapshot(self):
         parent = self.runtime.acquire_parent(self.scope)
         self.runtime.spawn(
@@ -193,6 +300,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
             run.owner = "worker-owner"
             run.lease = now + timedelta(minutes=1)
             run.message_id = "child-message"
+            run.user_message_id = "child-user-message"
             run.prompt_id = "prompt-child"
 
         self.store.change(self.scope, claim_child, parent_owner=parent.owner)
@@ -217,19 +325,41 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         chat = FakeChat([[answer("The approved action completed.")]])
         engine = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
 
-        result = self.executor.resume_child_turn(
+        class Transcripts:
+            finished = None
+
+            def begin_turn(self, _work):
+                raise AssertionError("resumed turn must reuse its transcript")
+
+            def resume_turn(self, current_work):
+                return DelegatedTranscript(
+                    current_work.member.session_id,
+                    current_work.run.user_message_id,
+                    current_work.run.message_id,
+                )
+
+            def finish_turn(self, transcript, turn, *, suspended, error=""):
+                self.finished = (transcript, turn, suspended, error)
+
+        transcripts = Transcripts()
+        executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
+
+        result = executor.resume_child_turn(
             engine, work, [Message(role="system", content="Child system")],
             prompt=prompt, suspension=suspension,
             answered_result=ToolResult(success=True, output="approved"),
         )
 
         self.assertEqual("The approved action completed.", result.answer)
+        self.assertEqual("child-message", transcripts.finished[0].assistant_message_id)
+        self.assertFalse(transcripts.finished[2])
+        self.assertEqual("", transcripts.finished[3])
         self.assertIn("<delegated_task>", chat.calls[0][0][0].content)
         self.assertEqual({"send_message"}, {tool.function.name for tool in chat.calls[0][1].tools})
 
         prompt.id = "other-prompt"
         with self.assertRaisesRegex(ValueError, "no longer resumable"):
-            self.executor.resume_child_turn(
+            executor.resume_child_turn(
                 engine, work, [], prompt=prompt, suspension=suspension,
                 answered_result=ToolResult(success=True),
             )
