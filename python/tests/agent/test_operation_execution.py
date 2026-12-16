@@ -12,6 +12,8 @@ from rag_agentic.agent.operation_execution import (
     _parse_input,
 )
 from rag_agentic.agent.round_runner import ToolCallContext
+from rag_agentic.agent.approval_gate import ApprovalDecision
+from rag_agentic.models.agent_prompt import AgentPrompt, PROMPT_KIND_TOOL_APPROVAL
 from rag_agentic.operations import (
     Access,
     Catalog,
@@ -39,18 +41,28 @@ class FakeDispatcher:
 class FakeApprovalGate:
     approved: bool = True
     modified_args: dict[str, Any] | None = None
+    resume_approved: bool = True
+    resume_modified_args: dict[str, Any] | None = None
     requested: list[Any] = field(default_factory=list)
     executed: list[str] = field(default_factory=list)
+    resumed: list[AgentPrompt] = field(default_factory=list)
 
     def request_builtin_approval(self, request):
         self.requested.append(request)
-        from rag_agentic.agent.approval_gate import ApprovalDecision
-
         return ApprovalDecision(
             pending_id="pending-1",
             approved=self.approved,
             modified_args=self.modified_args,
             reason="declined" if not self.approved else "",
+        )
+
+    def resume_decision(self, prompt, emit):
+        self.resumed.append(prompt)
+        return ApprovalDecision(
+            pending_id="pending-2",
+            approved=self.resume_approved,
+            modified_args=self.resume_modified_args,
+            reason="declined" if not self.resume_approved else "",
         )
 
     def mark_executed(self, pending_id):
@@ -257,6 +269,57 @@ def test_edited_approval_args_are_revalidated_and_operation_cannot_change():
     assert not result.success and "cannot be changed" in result.error
     assert len(dispatcher.calls) == 1
     assert gate.executed == ["pending-1"]
+
+
+def test_resumed_approval_remains_gated_and_runs_the_edited_request():
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"id":"doc-1"}')])
+    gate = FakeApprovalGate(
+        resume_modified_args={
+            "operation": "knowledge.update",
+            "params": {"knowledge_id": "doc-1", "content": "approved edit"},
+        }
+    )
+    tool_set_value = tool_set(
+        dispatcher, access="auto_write", gate=gate, operation=write_operation()
+    )
+    prompt = AgentPrompt(kind=PROMPT_KIND_TOOL_APPROVAL, id="answered-prompt")
+    tool_set_value.handlers["run_operation"].tool_set.context.answered_prompt = prompt
+
+    result = execute(
+        tool_set_value,
+        {
+            "operation": "knowledge.update",
+            "params": {"knowledge_id": "doc-1", "content": "original"},
+        },
+    )
+
+    assert result.success
+    assert dispatcher.calls[0][1].body == b'{"content":"approved edit"}'
+    assert gate.requested == []
+    assert gate.resumed == [prompt]
+    assert gate.executed == ["pending-2"]
+
+
+def test_resumed_decline_still_blocks_write_after_access_becomes_auto_write():
+    dispatcher = FakeDispatcher([])
+    gate = FakeApprovalGate(resume_approved=False)
+    tool_set_value = tool_set(
+        dispatcher, access="auto_write", gate=gate, operation=write_operation()
+    )
+    prompt = AgentPrompt(kind=PROMPT_KIND_TOOL_APPROVAL, id="answered-prompt")
+    tool_set_value.handlers["run_operation"].tool_set.context.answered_prompt = prompt
+
+    result = execute(
+        tool_set_value,
+        {
+            "operation": "knowledge.update",
+            "params": {"knowledge_id": "doc-1", "content": "original"},
+        },
+    )
+
+    assert not result.success and "declined" in result.error
+    assert dispatcher.calls == []
+    assert gate.resumed == [prompt]
 
 
 def test_require_complete_refuses_truncated_target_before_mutation():
