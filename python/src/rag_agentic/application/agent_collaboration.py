@@ -56,9 +56,10 @@ class DelegatedTranscriptStore(Protocol):
     ``begin_turn`` creates a user message and an empty assistant message in the
     member's delegated session. ``resume_turn`` loads those existing messages
     using the run's persisted IDs. ``finish_turn`` updates the assistant row
-    with answer, steps, references and usage, marking it complete unless the
-    engine suspended on a durable prompt. The host remains responsible for
-    session authorization and mapping these operations to its own repositories.
+    with answer, steps, references and usage, marks it complete unless the
+    engine suspended on a durable prompt, and returns its live artifacts. The
+    host remains responsible for session authorization and mapping these
+    operations to its own repositories.
     """
 
     def begin_turn(self, work: CollaborationWork) -> DelegatedTranscript: ...
@@ -72,7 +73,7 @@ class DelegatedTranscriptStore(Protocol):
         *,
         suspended: bool,
         error: str = "",
-    ) -> None: ...
+    ) -> Sequence[Mapping[str, Any]]: ...
 
 
 class AgentCollaborationExecutor:
@@ -289,8 +290,8 @@ class AgentCollaborationExecutor:
             ):
                 raise RuntimeError("child turn suspended without a durable prompt")
 
-        self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
-        return self._child_result(turn, work, binding, suspended)
+        artifacts = self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
+        return self._child_result(turn, work, binding, suspended, artifacts=artifacts)
 
     def resume_child_turn(
         self,
@@ -356,8 +357,8 @@ class AgentCollaborationExecutor:
                 or current.state != "running" or not current.prompt_id
             ):
                 raise RuntimeError("resumed child turn suspended without a durable prompt")
-        self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
-        return self._child_result(turn, work, binding, suspended)
+        artifacts = self._finish_child_transcript(binding, transcript, turn, suspended=suspended)
+        return self._child_result(turn, work, binding, suspended, artifacts=artifacts)
 
     def _begin_child_transcript(self, work: CollaborationWork) -> DelegatedTranscript | None:
         if self.transcripts is None:
@@ -405,20 +406,32 @@ class AgentCollaborationExecutor:
         *,
         suspended: bool,
         error: str = "",
-    ) -> None:
+    ) -> list[Mapping[str, Any]]:
         if transcript is None or self.transcripts is None:
-            return
+            return []
         # Match Go's ownership fence immediately before persisting the completed
         # transcript; a canceled or replaced worker must not overwrite it.
         binding.check()
-        self.transcripts.finish_turn(transcript, turn, suspended=suspended, error=error)
+        artifacts = self.transcripts.finish_turn(transcript, turn, suspended=suspended, error=error)
+        if not isinstance(artifacts, Sequence) or isinstance(artifacts, (str, bytes)):
+            raise TypeError("transcript store must return a sequence of live artifacts")
+        if any(not isinstance(artifact, Mapping) for artifact in artifacts):
+            raise TypeError("transcript store artifacts must be objects")
+        return [dict(artifact) for artifact in artifacts]
 
     @staticmethod
     def _message_id(work: CollaborationWork) -> str:
         return work.run.message_id
 
     @staticmethod
-    def _child_result(turn, work: CollaborationWork, binding: CollaborationChildBinding, suspended: bool):
+    def _child_result(
+        turn,
+        work: CollaborationWork,
+        binding: CollaborationChildBinding,
+        suspended: bool,
+        *,
+        artifacts: Sequence[Mapping[str, Any]] = (),
+    ):
         state = turn.state
         steps = [*state.round_steps]
         if state.suspended_step is not None:
@@ -452,6 +465,7 @@ class AgentCollaborationExecutor:
 
         return CollaborationResult(
             answer=state.final_answer,
+            artifacts=[dict(artifact) for artifact in artifacts],
             truncated=bool(steps and steps[-1].truncated),
             evidence="".join(evidence),
             message_id=work.run.message_id,

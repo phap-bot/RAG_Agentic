@@ -213,6 +213,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
 
             def finish_turn(self, transcript, turn, *, suspended, error=""):
                 self.calls.append(("finish", transcript, turn, suspended, error))
+                return [{"url": "res://child/report.csv", "file_name": "report.csv"}]
 
         transcripts = Transcripts()
 
@@ -237,6 +238,10 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         self.assertEqual("user-message", stored_run.user_message_id)
         self.assertEqual("assistant-message", stored_run.message_id)
         self.assertEqual("Child answer", result.answer)
+        self.assertEqual(
+            [{"url": "res://child/report.csv", "file_name": "report.csv"}],
+            result.artifacts,
+        )
         self.assertEqual(["begin", "finish"], [call[0] for call in transcripts.calls])
         self.assertIsNotNone(transcripts.calls[-1][2])
         self.assertEqual("Child answer", transcripts.calls[-1][2].state.final_answer)
@@ -273,6 +278,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                 self.saved_error = error
                 self.saved_turn = turn
                 self.suspended = suspended
+                return []
 
         transcripts = Transcripts()
         executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
@@ -340,6 +346,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
 
             def finish_turn(self, transcript, turn, *, suspended, error=""):
                 self.finished = (transcript, turn, suspended, error)
+                return []
 
         transcripts = Transcripts()
         executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
