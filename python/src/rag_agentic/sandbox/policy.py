@@ -246,7 +246,12 @@ def _reject_resolved_grant(policy: Policy, path: str) -> None:
 
 
 def _check_absolute(path: str) -> None:
-    if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
+    normalized = os.path.normpath(path) if path else ""
+    # Keep portable POSIX roots (for example /usr/lib) in policies built on
+    # Windows. Go's filepath APIs treat rooted slash paths as absolute too;
+    # Windows PathGuard simply cannot match them to a drive-letter workspace.
+    windows_root = os.name == "nt" and normalized.replace("\\", "/") == path
+    if not path or (not os.path.isabs(path) and not windows_root) or (normalized != path and not windows_root):
         raise RelativePolicyPath(f"policy path must be absolute and normalized: {path!r}")
 
 
