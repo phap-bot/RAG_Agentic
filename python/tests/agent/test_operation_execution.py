@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from time import sleep
 from typing import Any
 
 from rag_agentic.agent.operation_execution import (
@@ -31,9 +32,11 @@ from rag_agentic.operations import (
 class FakeDispatcher:
     responses: list[DispatchResponse]
     calls: list[tuple[OperationIdentity, Any]] = field(default_factory=list)
+    cancellation_events: list[Any] = field(default_factory=list)
 
     def dispatch(self, identity, call, *, cancellation_event=None):
         self.calls.append((identity, call))
+        self.cancellation_events.append(cancellation_event)
         return self.responses.pop(0)
 
 
@@ -43,12 +46,15 @@ class FakeApprovalGate:
     modified_args: dict[str, Any] | None = None
     resume_approved: bool = True
     resume_modified_args: dict[str, Any] | None = None
+    delay_seconds: float = 0.0
     requested: list[Any] = field(default_factory=list)
     executed: list[str] = field(default_factory=list)
     resumed: list[AgentPrompt] = field(default_factory=list)
 
     def request_builtin_approval(self, request):
         self.requested.append(request)
+        if self.delay_seconds:
+            sleep(self.delay_seconds)
         return ApprovalDecision(
             pending_id="pending-1",
             approved=self.approved,
@@ -146,7 +152,9 @@ def tool_set(
 def execute(tool_set, args):
     return tool_set.handlers["run_operation"].execute_with_context(
         args,
-        ToolCallContext("call-1", 0, session_id="session-1", message_id="message-1"),
+        ToolCallContext(
+            "call-1", 0, session_id="session-1", message_id="message-1"
+        ).fresh_execution_scope(),
     )
 
 
@@ -228,6 +236,46 @@ def test_write_requires_approval_resolves_target_then_dispatches_and_marks_decis
     assert "Content (3 characters): new" in gate.requested[0].description
     assert gate.executed == ["pending-1"]
     assert dispatcher.calls[-1][1].body == b'{"content":"new"}'
+    assert dispatcher.cancellation_events[0] is not dispatcher.cancellation_events[1]
+    assert not dispatcher.cancellation_events[1].is_set()
+    assert gate.requested[0].cancellation_event is None
+
+
+def test_approval_wait_outliving_initial_budget_gets_a_fresh_mutation_window():
+    create_agent = Operation(
+        id="agent.create",
+        method="POST",
+        route="/api/v1/agents",
+        params=[
+            Param("name", "body", "string", required=True, description="Agent name."),
+        ],
+        summary="Create an agent",
+        risk="write",
+        label_param="name",
+        result=Result(fields=[Field("id")]),
+    )
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"id":"agent-1"}')])
+    gate = FakeApprovalGate(delay_seconds=0.03)
+    tool_set_value = tool_set(dispatcher, gate=gate, operation=create_agent)
+    call_context = ToolCallContext(
+        "call-1",
+        0,
+        session_id="session-1",
+        message_id="message-1",
+        execution_timeout_seconds=0.01,
+    ).fresh_execution_scope()
+
+    result = tool_set_value.handlers["run_operation"].execute_with_context(
+        {"operation": "agent.create", "params": {"name": "Research"}},
+        call_context,
+    )
+
+    assert result.success
+    assert call_context.cancellation_event.timed_out
+    assert call_context.cancellation_event.rebudgeted
+    assert len(dispatcher.calls) == 1
+    assert dispatcher.cancellation_events[0] is not call_context.cancellation_event
+    assert not dispatcher.cancellation_events[0].is_set()
 
 
 def test_declined_write_never_dispatches_mutation():

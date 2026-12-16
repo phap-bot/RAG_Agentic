@@ -1,12 +1,15 @@
 import unittest
 import json
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
+from time import sleep
+from unittest.mock import patch
 
 from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
     IncompleteLLMStreamError,
     RoundAction,
     StreamEventSinkError,
+    ToolCallContext,
     TRUNCATED_ANSWER_FALLBACK,
     normalize_tool_call_id,
 )
@@ -146,6 +149,70 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(0, saved.pending_round.blocked_index)
         self.assertEqual(5, saved.collaboration_cursor)
         self.assertEqual({"agent_id": "agent-1"}, saved.request)
+
+    def test_tool_deadline_signals_contextual_handler_and_marks_late_result_failed(self):
+        class SlowTool:
+            execution_timeout = 0.02
+
+            def execute_with_context(self, _arguments, context):
+                self.context = context
+                context.cancellation_event.wait(timeout=1)
+                return ToolResult(success=True, output="late result")
+
+        chat = FakeChat([[answer(calls=[llm_call(name="slow_tool")])]])
+        handler = SlowTool()
+        state = AgentState()
+        with patch(
+            "rag_agentic.agent.round_runner.tool_execution_timeout",
+            return_value=0.02,
+        ):
+            AgentRoundRunner(chat, {}).run_round(
+                [], state, extra_tool_handlers={"slow_tool": handler}
+            )
+
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertFalse(result.success)
+        self.assertIn("timed out after 0.02 seconds", result.error)
+        self.assertTrue(handler.context.cancellation_event.timed_out)
+        self.assertIsNone(handler.context.approval_cancellation_event)
+
+    def test_fresh_execution_window_resets_deadline_but_keeps_parent_cancellation(self):
+        parent = Event()
+        original = ToolCallContext(
+            "call", 0, approval_cancellation_event=parent,
+            execution_timeout_seconds=0.01,
+        )
+        expired = original.fresh_execution_scope()
+        sleep(0.02)
+        renewed = expired.fresh_execution_scope(after_approval=True)
+
+        self.assertTrue(expired.cancellation_event.timed_out)
+        self.assertFalse(renewed.cancellation_event.is_set())
+        self.assertIs(parent, renewed.approval_event())
+        parent.set()
+        self.assertTrue(renewed.cancellation_event.is_set())
+        self.assertFalse(renewed.cancellation_event.timed_out)
+
+    def test_approved_handler_can_return_after_original_tool_deadline(self):
+        class ApprovedTool:
+            def execute_with_context(self, _arguments, context):
+                sleep(0.02)
+                context.fresh_execution_scope(after_approval=True)
+                return ToolResult(success=True, output="completed")
+
+        chat = FakeChat([[answer(calls=[llm_call(name="approved_tool")])]])
+        state = AgentState()
+        with patch(
+            "rag_agentic.agent.round_runner.tool_execution_timeout",
+            return_value=0.01,
+        ):
+            AgentRoundRunner(chat, {}).run_round(
+                [], state, extra_tool_handlers={"approved_tool": ApprovedTool()}
+            )
+
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertTrue(result.success)
+        self.assertEqual("completed", result.output)
 
     def test_non_wait_collaboration_tools_receive_resume_snapshot(self):
         chat = FakeChat([[answer(calls=[llm_call("approval-call", "write_file", '{"path":"a"}')])]])

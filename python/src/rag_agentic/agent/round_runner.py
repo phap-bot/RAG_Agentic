@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from threading import Event
-from time import perf_counter, sleep
+from time import monotonic, perf_counter, sleep
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -45,6 +45,7 @@ from rag_agentic.agent.response_policy import (
 from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
+from rag_agentic.agent.tool_timeouts import DEFAULT_TOOL_EXECUTION_TIMEOUT, tool_execution_timeout
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
 from rag_agentic.models.agent import (
@@ -142,6 +143,70 @@ class ToolCallContext:
     message_id: str = ""
     snapshot_bytes: bytes | None = None
     cancellation_event: Event | None = None
+    approval_cancellation_event: Event | None = None
+    execution_timeout_seconds: float = DEFAULT_TOOL_EXECUTION_TIMEOUT
+
+    def fresh_execution_scope(self, *, after_approval: bool = False) -> ToolCallContext:
+        """Give approved work a fresh window rooted at turn cancellation."""
+        parent = self.approval_event()
+        if after_approval and isinstance(self.cancellation_event, _DeadlineCancellationEvent):
+            self.cancellation_event.authorize_rebudget()
+        return replace(
+            self,
+            cancellation_event=_DeadlineCancellationEvent(
+                parent, self.execution_timeout_seconds
+            ),
+            approval_cancellation_event=parent,
+        )
+
+    def approval_event(self) -> Event | None:
+        """Return request cancellation without this tool call's deadline."""
+        if self.approval_cancellation_event is not None:
+            return self.approval_cancellation_event
+        if isinstance(self.cancellation_event, _DeadlineCancellationEvent):
+            return self.cancellation_event.parent
+        return self.cancellation_event
+
+
+class _DeadlineCancellationEvent(Event):
+    """Event-compatible signal combining request cancellation and a deadline."""
+
+    def __init__(self, parent: Event | None, timeout_seconds: float) -> None:
+        super().__init__()
+        self.parent = parent
+        self.deadline = monotonic() + max(timeout_seconds, 0.0)
+        self.rebudgeted = False
+
+    def authorize_rebudget(self) -> None:
+        self.rebudgeted = True
+
+    def is_set(self) -> bool:
+        if super().is_set():
+            return True
+        if self.parent is not None and self.parent.is_set():
+            super().set()
+            return True
+        if monotonic() >= self.deadline:
+            super().set()
+            return True
+        return False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        caller_deadline = None if timeout is None else monotonic() + max(timeout, 0.0)
+        while not self.is_set():
+            remaining = self.deadline - monotonic()
+            if caller_deadline is not None:
+                remaining = min(remaining, caller_deadline - monotonic())
+            if remaining <= 0:
+                return self.is_set()
+            super().wait(min(remaining, 0.05))
+        return True
+
+    @property
+    def timed_out(self) -> bool:
+        return monotonic() >= self.deadline and not (
+            self.parent is not None and self.parent.is_set()
+        )
 
 
 class ContextualToolHandler(Protocol):
@@ -975,22 +1040,53 @@ class AgentRoundRunner:
             result = ToolResult(success=False, error=f"Unknown tool: {name}")
         else:
             args = arguments
+            execution_context: ToolCallContext | None = None
+            timeout_seconds = DEFAULT_TOOL_EXECUTION_TIMEOUT
             try:
                 handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
+                timeout_seconds = _handler_execution_timeout(name, arguments, handler)
+                execution_context = ToolCallContext(
+                    tool_call_id=call_id,
+                    iteration=iteration,
+                    session_id=session_id,
+                    message_id=message_id,
+                    snapshot_bytes=snapshot_bytes,
+                    cancellation_event=_DeadlineCancellationEvent(
+                        cancellation_event, timeout_seconds
+                    ),
+                    approval_cancellation_event=cancellation_event,
+                    execution_timeout_seconds=timeout_seconds,
+                )
                 if hasattr(handler, "execute_with_context"):
-                    result = handler.execute_with_context(
-                        arguments,
-                        ToolCallContext(
-                            call_id, iteration, session_id, message_id,
-                            snapshot_bytes, cancellation_event,
-                        ),
-                    )
+                    result = handler.execute_with_context(arguments, execution_context)
                 else:
                     result = handler(arguments)
                 if not isinstance(result, ToolResult):
                     raise TypeError("tool handler must return ToolResult")
+                signal = execution_context.cancellation_event
+                if (
+                    result.success
+                    and isinstance(signal, _DeadlineCancellationEvent)
+                    and signal.timed_out
+                    and not signal.rebudgeted
+                ):
+                    result = ToolResult(
+                        success=False,
+                        error=f"tool execution timed out after {timeout_seconds:g} seconds",
+                    )
             except Exception as exc:  # Tool errors are observations for the model to recover from.
-                result = ToolResult(success=False, error=str(exc))
+                signal = (
+                    execution_context.cancellation_event
+                    if execution_context is not None
+                    else None
+                )
+                if isinstance(signal, _DeadlineCancellationEvent) and signal.timed_out:
+                    result = ToolResult(
+                        success=False,
+                        error=f"tool execution timed out after {timeout_seconds:g} seconds",
+                    )
+                else:
+                    result = ToolResult(success=False, error=str(exc))
 
         return AgentToolCall(
             id=call_id,
@@ -1196,6 +1292,28 @@ def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:
     if not isinstance(decoded, dict):
         return {}, "tool arguments must be a JSON object"
     return decoded, ""
+
+
+def _handler_execution_timeout(
+    name: str, arguments: Mapping[str, Any], handler: Any
+) -> float:
+    """Honor a handler's longer declared window over the engine default."""
+    timeout = tool_execution_timeout(name, arguments)
+    if handler is None:
+        return timeout
+    try:
+        declared = getattr(handler, "execution_timeout", None)
+        if declared is None:
+            declared = getattr(handler, "ExecutionTimeout", None)
+        if callable(declared):
+            declared = declared()
+    except Exception:
+        return timeout
+    if isinstance(declared, bool) or not isinstance(declared, (int, float)):
+        return timeout
+    if declared > timeout and declared < float("inf"):
+        return float(declared)
+    return timeout
 
 
 def _web_fetch_validates_references(call: LLMToolCall) -> bool:

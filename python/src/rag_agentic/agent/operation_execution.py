@@ -174,6 +174,10 @@ class _RunOperationHandler:
             if not approved:
                 return _failure(f"{operation.id} was not run: the user declined")
             approved_pending_id = pending_id
+            # The approval wait is allowed to outlive the original tool
+            # window. Give the post-approval reads and mutation their own
+            # full budget, still linked to request cancellation.
+            call_context = call_context.fresh_execution_scope(after_approval=True)
             if confirmed_call is not None:
                 call = confirmed_call
         elif operation.target and operation.target.require_complete:
@@ -192,6 +196,11 @@ class _RunOperationHandler:
         finally:
             if approved_pending_id and context.approval_gate is not None:
                 context.approval_gate.mark_executed(approved_pending_id)
+        if _tool_timed_out(call_context.cancellation_event):
+            return _failure(
+                f"{operation.id} could not be run: tool execution timed out after "
+                f"{call_context.execution_timeout_seconds:g} seconds"
+            )
         if len(response.body) > MAX_OPERATION_RESPONSE_BYTES:
             return _failure(
                 f"{operation.id} could not be run: operation response is too large"
@@ -303,7 +312,7 @@ class _RunOperationHandler:
                 snapshot=snapshot,
                 snapshot_version=RUN_SNAPSHOT_VERSION if snapshot is not None else 0,
                 run_mode=context.run_mode,
-                cancellation_event=call_context.cancellation_event,
+                cancellation_event=call_context.approval_event(),
             )
             try:
                 decision = gate.request_builtin_approval(request)
@@ -370,8 +379,9 @@ class _RunOperationHandler:
                 )
 
         if operation.target and operation.target.require_complete:
+            check_context = call_context.fresh_execution_scope(after_approval=True)
             _, _, blocked = self._describe_target(
-                operation, confirmed_params, identity, call_context
+                operation, confirmed_params, identity, check_context
             )
             if blocked is not None:
                 gate.mark_executed(decision.pending_id)
@@ -451,6 +461,11 @@ class _RunOperationHandler:
             )
         except Exception as exc:
             return Projected(), _failure(f"{target.id} could not be run: {exc}")
+        if _tool_timed_out(call_context.cancellation_event):
+            return Projected(), _failure(
+                f"{target.id} could not be run: tool execution timed out after "
+                f"{call_context.execution_timeout_seconds:g} seconds"
+            )
         if len(response.body) > MAX_OPERATION_RESPONSE_BYTES:
             return Projected(), _failure(
                 f"{target.id} could not be run: operation response is too large"
@@ -501,6 +516,10 @@ def _parse_input(arguments: Any) -> tuple[str, Mapping[str, Any]]:
 
 def _failure(message: str) -> ToolResult:
     return ToolResult(success=False, error=message)
+
+
+def _tool_timed_out(event: Any) -> bool:
+    return bool(getattr(event, "timed_out", False))
 
 
 def _empty_result():
