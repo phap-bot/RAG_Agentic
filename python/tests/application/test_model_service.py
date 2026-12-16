@@ -3,7 +3,14 @@ from threading import Event
 import pytest
 
 from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
-from rag_agentic.application.model_service import ModelNotFoundError, ModelService
+from rag_agentic.application.model_service import (
+    InvalidRerankModelError,
+    ModelNotFoundError,
+    ModelService,
+    RERANK_MODEL_SOURCE_AUTO,
+    RERANK_MODEL_SOURCE_REQUEST,
+    RERANK_MODEL_SOURCE_TENANT,
+)
 from rag_agentic.models.transcription_contracts import (
     TranscriptionResult,
     TranscriptionSegment,
@@ -11,16 +18,111 @@ from rag_agentic.models.transcription_contracts import (
 
 
 class ModelRepository:
-    def __init__(self, model=None, error=None):
+    def __init__(self, model=None, error=None, models=None, list_error=None):
         self.model = model
         self.error = error
+        self.models = models or []
+        self.list_error = list_error
         self.calls = []
+        self.list_calls = []
 
     def get_by_id(self, tenant_id, model_id):
         self.calls.append((tenant_id, model_id))
         if self.error:
             raise self.error
         return self.model
+
+    def list_for_tenant(self, tenant_id):
+        self.list_calls.append(tenant_id)
+        if self.list_error:
+            raise self.list_error
+        return self.models
+
+
+def test_resolve_rerank_model_prefers_valid_request_and_checks_tenant_row():
+    repository = ModelRepository(
+        {"id": "rerank-row", "type": "Rerank", "status": "active"}
+    )
+    service = ModelService(repository)
+
+    selection = service.resolve_rerank_model(42, "rerank-row", "pinned-rerank")
+
+    assert (selection.model_id, selection.source) == (
+        "rerank-row",
+        RERANK_MODEL_SOURCE_REQUEST,
+    )
+    assert repository.calls == [(42, "rerank-row")]
+    assert repository.list_calls == []
+
+
+@pytest.mark.parametrize(
+    "row, requested, message",
+    [
+        (None, "missing", "not found or not active"),
+        ({"id": "inactive", "type": "Rerank", "status": "downloading"}, "inactive", "not found or not active"),
+        ({"id": "chat", "type": "KnowledgeQA", "status": "active"}, "chat", "KnowledgeQA model, not a rerank model"),
+    ],
+)
+def test_resolve_rerank_model_rejects_invalid_explicit_model(row, requested, message):
+    service = ModelService(ModelRepository(row))
+
+    with pytest.raises(InvalidRerankModelError, match=message):
+        service.resolve_rerank_model(42, requested, "pinned-rerank")
+
+
+def test_resolve_rerank_model_returns_tenant_pin_without_repository_lookup():
+    repository = ModelRepository()
+    selection = ModelService(repository).resolve_rerank_model(
+        42, configured_model_id="stale-legacy-pin"
+    )
+
+    assert (selection.model_id, selection.source) == (
+        "stale-legacy-pin",
+        RERANK_MODEL_SOURCE_TENANT,
+    )
+    assert repository.calls == []
+    assert repository.list_calls == []
+
+
+def test_resolve_rerank_model_uses_go_default_priority_and_skips_unusable_models():
+    repository = ModelRepository(
+        models=[
+            {"id": "wrong-type", "type": "KnowledgeQA", "status": "active", "default_for": ["Rerank"]},
+            {"id": "inactive", "type": "Rerank", "status": "downloading", "is_default": True},
+            {"id": "first", "type": "Rerank", "status": "active"},
+            {"id": "deployment", "type": "Rerank", "status": "active", "is_default": True},
+            {"id": "workspace", "type": "Rerank", "status": "active", "default_for": ["Rerank"]},
+        ]
+    )
+    service = ModelService(repository)
+
+    selection = service.resolve_rerank_model(42)
+
+    assert (selection.model_id, selection.source) == (
+        "workspace",
+        RERANK_MODEL_SOURCE_AUTO,
+    )
+    assert repository.list_calls == [42]
+
+
+def test_resolve_rerank_model_falls_back_to_deployment_default_then_first_active():
+    models = [
+        {"id": "first", "type": "Rerank", "status": "active"},
+        {"id": "deployment", "type": "Rerank", "status": "active", "is_default": True},
+    ]
+    repository = ModelRepository(models=models)
+    assert ModelService(repository).resolve_rerank_model(42).model_id == "deployment"
+
+    repository.models = models[:1]
+    assert ModelService(repository).resolve_rerank_model(42).model_id == "first"
+
+
+def test_resolve_rerank_model_auto_detection_failure_is_best_effort(caplog):
+    repository = ModelRepository(list_error=RuntimeError("database unavailable"))
+    selection = ModelService(repository).resolve_rerank_model(42)
+
+    assert (selection.model_id, selection.source) == ("", "")
+    assert "failed to auto-detect rerank model" in caplog.text
 
 
 class FakeTranscriber:
