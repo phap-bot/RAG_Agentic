@@ -9,6 +9,7 @@ from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from rag_agentic.models.api import ChatResponse, Message, Options, StorageImageReader, ThinkingLevelMap
+from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.endpoint import Endpoint
 from rag_agentic.models.protocols.google_generative_ai import (
     GoogleGenerativeAISettings,
@@ -117,17 +118,18 @@ class GoogleGenerativeAIClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
+        request_cancellation = DeadlineEvent(cancellation_event, self.chat_timeout)
         try:
             response, _ = self._send_with_fallback(
                 messages, options, stream=False, timeout=self.chat_timeout,
-                cancellation_event=cancellation_event,
+                cancellation_event=request_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create chat completion: {exc}") from exc
         try:
             try:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise RuntimeError(f"read response: {exc}") from exc
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds maximum size ({MAX_RESPONSE_BYTES} bytes)")
@@ -141,10 +143,11 @@ class GoogleGenerativeAIClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
+        stream_cancellation = DeadlineEvent(cancellation_event, self.stream_timeout)
         try:
             response, request_body = self._send_with_fallback(
                 messages, options, stream=True, timeout=self.stream_timeout,
-                cancellation_event=cancellation_event,
+                cancellation_event=stream_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create chat completion stream: {exc}") from exc
@@ -156,6 +159,7 @@ class GoogleGenerativeAIClient:
                 response,
                 model=self.endpoint.model,
                 settings=self.settings,
+                is_cancelled=stream_cancellation.is_set,
                 on_packet=dumper.write_packet_raw,
             ):
                 if event.done and event.usage is not None:

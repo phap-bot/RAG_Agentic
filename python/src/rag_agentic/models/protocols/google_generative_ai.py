@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import json
 import mimetypes
 import secrets
-from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from rag_agentic.models.api import (
@@ -630,10 +630,11 @@ def process_stream(
     *,
     model: str = "",
     settings: GoogleGenerativeAISettings | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
     on_packet=None,
 ) -> Iterator[StreamResponse]:
     settings = settings or GoogleGenerativeAISettings()
-    assembler = StreamAssembler(model)
+    assembler = StreamAssembler(model, is_cancelled=is_cancelled)
     sse = SSEReader(reader)
     tool_index = 0
     while not assembler.aborted:

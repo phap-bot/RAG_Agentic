@@ -1,6 +1,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
 
 import pytest
 
@@ -34,6 +35,20 @@ from rag_agentic.models.stream import ResponseType
 
 def _json(value):
     return json.loads(json.dumps(value))
+
+
+class LocalAPI:
+    def __init__(self, handler):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        set_ssrf_whitelist_from_raw("127.0.0.1")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
 
 
 def test_build_request_body_preserves_gemini_messages_tools_and_signatures():
@@ -378,6 +393,40 @@ def test_google_client_chat_posts_native_url_and_key_header():
         thread.join(timeout=2)
 
 
+def test_google_chat_timeout_is_a_total_deadline():
+    response_body = (
+        b'{"candidates":[{"content":{"parts":[{"text":"ok"}]},'
+        b'"finishReason":"STOP"}]}'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(response_body), 8):
+                    self.wfile.write(response_body[offset : offset + 8])
+                    self.wfile.flush()
+                    sleep(0.12)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        client = GoogleGenerativeAIClient(
+            Endpoint(base_url=api.url, model="m"), chat_timeout=0.3
+        )
+        with pytest.raises(RuntimeError):
+            client.chat([Message(role="user", content="hi")])
+    finally:
+        api.close()
+
+
 def test_google_client_chat_stream_uses_stream_method_and_emits_terminal_answer():
     observed = {}
 
@@ -417,3 +466,95 @@ def test_google_client_chat_stream_uses_stream_method_and_emits_terminal_answer(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_google_stream_stops_without_error_after_cancellation():
+    started = Event()
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}\n\n'
+            )
+            self.wfile.flush()
+            started.set()
+            release.wait(timeout=2)
+            try:
+                self.wfile.write(
+                    b'data: {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}\n\n'
+                )
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    cancellation = Event()
+    stream = GoogleGenerativeAIClient(Endpoint(base_url=api.url, model="m")).chat_stream(
+        [Message(role="user", content="hi")], cancellation_event=cancellation
+    )
+    try:
+        first = next(stream)
+        assert first.content == "partial"
+        assert started.wait(timeout=2)
+        cancellation.set()
+        remaining = list(stream)
+        assert not any(event.response_type == ResponseType.ERROR for event in remaining)
+        assert not any(event.done for event in remaining)
+    finally:
+        release.set()
+        stream.close()
+        api.close()
+
+
+def test_google_stream_timeout_is_a_total_deadline():
+    text = "abcdefghijklmnopqrst"
+    body = b"".join(
+        b"data: "
+        + json.dumps(
+            {"candidates": [{"content": {"parts": [{"text": char}]}}]}
+        ).encode()
+        + b"\n\n"
+        for char in text
+    ) + b'data: {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}\n\n'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    stream = GoogleGenerativeAIClient(
+        Endpoint(base_url=api.url, model="m"), stream_timeout=0.5
+    ).chat_stream([Message(role="user", content="hi")])
+    try:
+        first = next(stream)
+        assert first.response_type == ResponseType.ANSWER
+        sleep(0.55)
+        events = [first, *stream]
+        answer = "".join(
+            event.content
+            for event in events
+            if event.response_type == ResponseType.ANSWER
+        )
+        assert answer
+        assert len(answer) < len(text)
+        assert not any(event.response_type == ResponseType.ERROR for event in events)
+        assert not events[-1].done
+    finally:
+        stream.close()
+        api.close()
