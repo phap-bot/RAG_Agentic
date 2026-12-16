@@ -15,9 +15,14 @@ from rag_agentic.agent.collaboration_runtime import (
 )
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
+from rag_agentic.agent.prompt_broker import PromptDelegation, prompt_delegation
 from rag_agentic.agent.steer import SteerSink
 from rag_agentic.models.agent import AgentState
-from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+from rag_agentic.models.agent_collaboration import (
+    CollaborationPromptState,
+    CollaborationResult,
+    CollaborationScope,
+)
 from rag_agentic.models.api import Message, Options
 
 
@@ -132,16 +137,34 @@ class AgentCollaborationExecutor:
         json.dumps(dict(request_snapshot), ensure_ascii=False, separators=(",", ":"))
         binding = CollaborationChildBinding(self.runtime, work)
         binding.check()
-        turn = engine.run_turn(
-            messages,
-            options=options,
-            on_event=on_event,
-            cancellation_event=cancellation_event,
-            collaboration=binding,
-            suspend_request=request_snapshot,
-            session_id=work.member.session_id,
-            message_id=work.run.message_id,
-        )
+        def register_prompt(prompt) -> None:
+            if (
+                prompt.tenant_id != work.scope.tenant_id
+                or prompt.session_id != work.member.session_id
+                or prompt.assistant_message_id != work.run.message_id
+            ):
+                raise ValueError("child prompt is outside the delegated run scope")
+            binding.check()
+            self.runtime.await_prompt(work, CollaborationPromptState(
+                id=prompt.id,
+                kind=prompt.kind,
+                status=prompt.status,
+                tool_call_id=prompt.tool_call_id,
+                decision=str((prompt.response or {}).get("decision", ""))
+                if isinstance(prompt.response, Mapping) else "",
+            ))
+
+        with prompt_delegation(PromptDelegation(register=register_prompt, check=binding.check)):
+            turn = engine.run_turn(
+                messages,
+                options=options,
+                on_event=on_event,
+                cancellation_event=cancellation_event,
+                collaboration=binding,
+                suspend_request=request_snapshot,
+                session_id=work.member.session_id,
+                message_id=work.run.message_id,
+            )
         suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
         if suspended:
             group = self.runtime.store.read(work.scope)

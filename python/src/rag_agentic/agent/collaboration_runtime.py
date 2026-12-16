@@ -24,6 +24,7 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationEvent,
     CollaborationGroup,
     CollaborationMember,
+    CollaborationPromptState,
     CollaborationResult,
     CollaborationRun,
     CollaborationScope,
@@ -904,6 +905,35 @@ class CollaborationTaskRuntime:
             or run.id != work.run.id or run.owner != work.run.owner or self._clock() > run.lease
         ):
             raise CollaborationConflict("collaboration changed; refresh its state")
+
+    def set_run_messages(self, work: CollaborationWork, user_message_id: str, message_id: str) -> None:
+        """Persist child transcript identity while the execution lease is held."""
+        self._change_work(work, lambda _group, run: (
+            setattr(run, "user_message_id", user_message_id),
+            setattr(run, "message_id", message_id),
+        ))
+
+    def await_prompt(self, work: CollaborationWork, prompt: CollaborationPromptState) -> None:
+        """Fence prompt registration to the current child run before UI delivery."""
+        if not prompt.id:
+            raise ValueError("child prompt requires an ID")
+        self._change_work(work, lambda _group, run: (
+            setattr(run, "prompt_id", prompt.id),
+            setattr(run, "prompt", prompt),
+        ))
+
+    def _change_work(self, work: CollaborationWork, mutate: Callable) -> None:
+        def change(group: CollaborationGroup) -> None:
+            member = _find_member(group, work.member.id)
+            run = _current(member)
+            if (
+                group.status != "active" or run.id != work.run.id or run.state != "running"
+                or run.owner != work.run.owner or run.cancel_requested or self._clock() > run.lease
+            ):
+                raise CollaborationConflict("collaboration changed; refresh its state")
+            mutate(group, run)
+
+        self.store.change(work.scope, change)
 
     def tick(self, cancellation_event: Event | None = None) -> None:
         """Recover expired leases and atomically claim queued runs for execution."""

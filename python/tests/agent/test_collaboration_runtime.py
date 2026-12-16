@@ -2,20 +2,24 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime
+from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, CollaborationWork
 from rag_agentic.application.repository.agent_collaboration import (
     CollaborationClosed,
     CollaborationConflict,
     SQLAgentCollaborationStore,
 )
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.models.agent_collaboration import CollaborationEvent, CollaborationScope
+from rag_agentic.models.agent_collaboration import (
+    CollaborationEvent,
+    CollaborationPromptState,
+    CollaborationScope,
+)
 
 
 class CollaborationTaskRuntimeTests(unittest.TestCase):
@@ -45,6 +49,34 @@ class CollaborationTaskRuntimeTests(unittest.TestCase):
         self.assertEqual(1, len(group.members))
         self.assertEqual(ids[0], group.members[0].id)
         self.assertEqual("queued", group.members[0].runs[0].state)
+
+    def test_child_prompt_registration_is_fenced_to_active_run(self):
+        self.runtime.spawn(self.scope, "spawn", "research", "agent", "{}", "Find sources")
+        now = self.runtime._clock()
+
+        def claim(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+
+        self.store.change(self.scope, claim)
+        group = self.store.read(self.scope)
+        member = group.members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+        prompt = CollaborationPromptState(
+            id="prompt-1", kind="tool_approval", status="pending", tool_call_id="tool-call",
+        )
+
+        self.runtime.await_prompt(work, prompt)
+
+        saved = self.store.read(self.scope).members[0].runs[-1]
+        self.assertEqual("prompt-1", saved.prompt_id)
+        self.assertEqual(prompt, saved.prompt)
+
+        stale = replace(work, run=replace(work.run, owner="other-worker"))
+        with self.assertRaises(CollaborationConflict):
+            self.runtime.await_prompt(stale, CollaborationPromptState(id="prompt-2"))
 
     def test_parent_acquisition_continues_only_completed_children_in_a_fresh_group(self):
         parent = self.runtime.acquire_parent(self.scope)
