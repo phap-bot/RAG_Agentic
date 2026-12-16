@@ -62,6 +62,30 @@ class QueryEmbeddingDimensionError(ValueError):
     """The model returned a vector incompatible with its configured index."""
 
 
+class StoreBindingForbiddenError(PermissionError):
+    """The caller cannot use the vector store bound to a requested KB."""
+
+
+class StoreBindingNotFoundError(LookupError):
+    """The configured vector store binding no longer resolves to a store."""
+
+
+class StoreBindingUnavailableError(RuntimeError):
+    """The configured vector store cannot currently be reached."""
+
+
+class StoreOwnerTenantMissingError(RuntimeError):
+    """Store resolution lacks the KB owner's tenant context."""
+
+
+class KnowledgeSearchStoreBindingInvalidError(RuntimeError):
+    """The KB's vector-store binding is invalid or not available to its owner."""
+
+
+class KnowledgeSearchStoreUnavailableError(RuntimeError):
+    """A bound vector store is temporarily unavailable."""
+
+
 class KnowledgeBaseCatalog(Protocol):
     """Load requested KB metadata without applying execution-tenant filtering."""
 
@@ -210,7 +234,7 @@ class KnowledgeSearchCandidateCoordinator:
             remaining = resolve_deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError("store engine resolution timed out")
-            engine = self._engine_resolver.resolve(
+            engine = self._resolve_engine(
                 group.owner_tenant_id,
                 group.store_id,
                 timeout_seconds=remaining,
@@ -261,6 +285,38 @@ class KnowledgeSearchCandidateCoordinator:
             else None
         )
         return fuse_retrieval_results(retrieval_batches, retrieval_config)
+
+    def _resolve_engine(
+        self,
+        owner_tenant_id: int,
+        store_id: str,
+        *,
+        timeout_seconds: float,
+        cancellation_event: Event | None,
+    ) -> ResolvedKnowledgeSearchEngine:
+        try:
+            return self._engine_resolver.resolve(
+                owner_tenant_id,
+                store_id,
+                timeout_seconds=timeout_seconds,
+                cancellation_event=cancellation_event,
+            )
+        except StoreBindingForbiddenError as exc:
+            raise KnowledgeSearchStoreBindingInvalidError(
+                "vector store bound to the knowledge base is not available"
+            ) from exc
+        except StoreOwnerTenantMissingError as exc:
+            raise KnowledgeSearchStoreBindingInvalidError(
+                "tenant information missing in context"
+            ) from exc
+        except (
+            StoreBindingNotFoundError,
+            StoreBindingUnavailableError,
+            TimeoutError,
+        ) as exc:
+            raise KnowledgeSearchStoreUnavailableError(
+                "vector store is currently unavailable"
+            ) from exc
 
     def read_chunk_image(
         self,
@@ -351,8 +407,14 @@ __all__ = [
     "KnowledgeSearchAccessDeniedError",
     "KnowledgeSearchCandidateCoordinator",
     "KnowledgeSearchEngineResolver",
+    "KnowledgeSearchStoreBindingInvalidError",
+    "KnowledgeSearchStoreUnavailableError",
     "QueryEmbeddingDimensionError",
     "QueryEmbeddingProvider",
     "ResolvedKnowledgeSearchEngine",
     "STORE_RESOLVE_TIMEOUT_SECONDS",
+    "StoreBindingForbiddenError",
+    "StoreBindingNotFoundError",
+    "StoreBindingUnavailableError",
+    "StoreOwnerTenantMissingError",
 ]

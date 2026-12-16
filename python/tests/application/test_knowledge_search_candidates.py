@@ -12,8 +12,14 @@ from rag_agentic.application.knowledge_search_candidates import (
     IncompatibleEmbeddingModelsError,
     KnowledgeSearchAccessDeniedError,
     KnowledgeSearchCandidateCoordinator,
+    KnowledgeSearchStoreBindingInvalidError,
+    KnowledgeSearchStoreUnavailableError,
     QueryEmbeddingDimensionError,
     ResolvedKnowledgeSearchEngine,
+    StoreBindingForbiddenError,
+    StoreBindingNotFoundError,
+    StoreBindingUnavailableError,
+    StoreOwnerTenantMissingError,
 )
 from rag_agentic.application.knowledge_search_fanout import GroupRetrieveOutcome
 from rag_agentic.application.knowledge_search_fanout import RetrievalCancelledError
@@ -87,8 +93,9 @@ class RetrieverStub:
 
 
 class EngineResolverStub:
-    def __init__(self, engines):
+    def __init__(self, engines, error=None):
         self.engines = engines
+        self.error = error
         self.calls = []
         self.timeouts = []
         self.cancellation_events = []
@@ -104,6 +111,8 @@ class EngineResolverStub:
         self.calls.append((owner_tenant_id, store_id))
         self.timeouts.append(timeout_seconds)
         self.cancellation_events.append(cancellation_event)
+        if self.error is not None:
+            raise self.error
         return self.engines[(owner_tenant_id, store_id)]
 
 
@@ -325,6 +334,57 @@ def test_primary_must_be_present_and_vector_dimension_must_match():
 
     assert resolver.calls == []
     assert embedding.embed_calls == [(7, "kb", "question", None)]
+
+
+@pytest.mark.parametrize(
+    "source_error, expected_error, expected_message",
+    [
+        (
+            StoreBindingForbiddenError("private-store-id"),
+            KnowledgeSearchStoreBindingInvalidError,
+            "vector store bound to the knowledge base is not available",
+        ),
+        (
+            StoreOwnerTenantMissingError("private-store-id"),
+            KnowledgeSearchStoreBindingInvalidError,
+            "tenant information missing in context",
+        ),
+        (
+            StoreBindingNotFoundError("private-store-id"),
+            KnowledgeSearchStoreUnavailableError,
+            "vector store is currently unavailable",
+        ),
+        (
+            StoreBindingUnavailableError("private-store-id"),
+            KnowledgeSearchStoreUnavailableError,
+            "vector store is currently unavailable",
+        ),
+        (
+            TimeoutError("private-store-id"),
+            KnowledgeSearchStoreUnavailableError,
+            "vector store is currently unavailable",
+        ),
+    ],
+)
+def test_store_resolution_errors_are_mapped_without_store_details(
+    source_error, expected_error, expected_message
+):
+    coordinator, _ = make_coordinator(
+        [make_kb("kb")], EngineResolverStub({}, error=source_error)
+    )
+
+    with pytest.raises(expected_error) as raised:
+        coordinator.hybrid_search_candidates(
+            7,
+            "kb",
+            SearchParams(query_text="question"),
+            authorization_context=KnowledgeSearchAuthorizationContext(
+                SearchCaller(7, "caller", "viewer")
+            ),
+        )
+
+    assert str(raised.value) == expected_message
+    assert raised.value.__cause__ is source_error
 
 
 def test_precomputed_embedding_is_reused_and_unretrievable_scope_returns_empty():
