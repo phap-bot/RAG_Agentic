@@ -1,6 +1,11 @@
 import pytest
 
-from rag_agentic.models.rerank_passage import clean_passage
+from rag_agentic.models.rerank_passage import (
+    PassageSource,
+    clean_passage,
+    enriched_passage,
+    model_passage,
+)
 
 
 @pytest.mark.parametrize(
@@ -57,6 +62,11 @@ from rag_agentic.models.rerank_passage import clean_passage
         ),
         ("| --- | --- |", ""),
         ("   \n\n   ", ""),
+        (
+            "a URL https://example.com/path\u00a0following-text",
+            "a URL",
+        ),
+        ("##\u00a0Title\n-\u00a0item", "##\u00a0Title\n-\u00a0item"),
     ],
 )
 def test_clean_passage_removes_prose_markup_but_preserves_meaning(text, expected):
@@ -114,3 +124,132 @@ def test_clean_passage_removes_prose_markup_but_preserves_meaning(text, expected
 )
 def test_clean_passage_preserves_fenced_code(text, expected):
     assert clean_passage(text) == expected
+
+
+def test_enriched_passage_combines_distinct_image_text_and_generated_questions():
+    source = PassageSource(
+        content="A policy covers refunds.",
+        image_info_json=(
+            '[{"caption":"Refund policy chart","ocr_text":"Within 7 days"}]'
+        ),
+        chunk_metadata_json=(
+            '{"generated_questions":[{"id":"q1",'
+            '"question":"When can I request a refund?"}]}'
+        ),
+    )
+
+    assert enriched_passage(source) == (
+        "A policy covers refunds.\n\n"
+        "Refund policy chart\nWithin 7 days\n"
+        "When can I request a refund?"
+    )
+
+
+def test_enriched_passage_does_not_duplicate_image_body():
+    source = PassageSource(
+        content="OCR text",
+        image_info_json='[{"caption":"OCR text","ocr_text":"OCR text"}]',
+    )
+
+    assert enriched_passage(source) == "OCR text"
+
+
+def test_enriched_passage_tolerates_null_struct_entries_like_go_json_decode():
+    source = PassageSource(
+        content="body",
+        image_info_json='[null,{"caption":"visual detail"}]',
+        chunk_metadata_json=(
+            '{"generated_questions":[null,{"question":"related question"}]}'
+        ),
+    )
+
+    assert enriched_passage(source) == "body\n\nvisual detail\n; related question"
+
+
+def test_enriched_passage_omits_generated_questions_when_disabled():
+    source = PassageSource(
+        content="chunk body",
+        chunk_metadata_json=(
+            '{"generated_questions":[{"id":"q1",'
+            '"question":"stale question"}]}'
+        ),
+        skip_generated_questions=True,
+    )
+
+    assert enriched_passage(source) == "chunk body"
+
+
+def test_enriched_passage_keeps_questions_generated_for_earlier_revision():
+    source = PassageSource(
+        content="edited chunk body",
+        chunk_metadata_json=(
+            '{"generated_questions_revision":1,"generated_questions":['
+            '{"id":"old","question":"question from before the edit"}]}'
+        ),
+    )
+
+    assert "question from before the edit" in enriched_passage(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        PassageSource(content="```go\nfunc answer() int { return 42 }\n```"),
+        PassageSource(content="$$\nE = mc^2\n$$"),
+    ],
+)
+def test_enriched_passage_keeps_code_and_math_candidates(source):
+    assert clean_passage(enriched_passage(source))
+
+
+def test_model_passage_adds_title_then_heading_breadcrumb():
+    source = PassageSource(
+        content="7 天内可申请",
+        knowledge_title="售后手册",
+        context_header="退款政策 > 申请条件",
+    )
+
+    assert model_passage(source) == "售后手册\n\n退款政策 > 申请条件\n\n7 天内可申请"
+
+
+def test_model_passage_keeps_faq_question_without_document_title():
+    source = PassageSource(
+        content="How do I reset my password?",
+        knowledge_title="Account help",
+        context_header="Credentials",
+        chunk_type="faq",
+    )
+
+    assert model_passage(source) == "How do I reset my password?"
+
+
+def test_model_passage_does_not_return_title_without_evidence():
+    source = PassageSource(content=" \n", knowledge_title="A useful looking title")
+
+    assert model_passage(source) == ""
+
+
+def test_enriched_passage_ignores_invalid_optional_metadata(caplog):
+    source = PassageSource(
+        content="body",
+        image_info_json="not-json",
+        chunk_metadata_json='{"generated_questions":"wrong-shape"}',
+    )
+
+    assert enriched_passage(source) == "body"
+    assert "Failed to parse image info" in caplog.text
+    assert "Failed to parse chunk metadata" in caplog.text
+
+
+def test_enriched_passage_rejects_metadata_integer_overflow_like_go(caplog):
+    source = PassageSource(
+        content="body",
+        image_info_json='[{"start_pos":9223372036854775808}]',
+        chunk_metadata_json=(
+            '{"generated_questions":[{"content_revision":9223372036854775808}]}'
+        ),
+    )
+
+    assert enriched_passage(source) == "body"
+    assert "Failed to parse image info" in caplog.text
+    assert "Failed to parse chunk metadata" in caplog.text
