@@ -134,7 +134,7 @@ class SkillManager:
             return "", False
         try:
             directory = source.get_skill_base_path(skill_name).strip()
-        except (OSError, LookupError, ValueError):
+        except Exception:
             return "", False
         return directory, bool(directory)
 
@@ -144,7 +144,7 @@ class SkillManager:
         skill = source.load_skill_instructions(skill_name)
         try:
             files = source.list_skill_files(skill_name)
-        except (OSError, LookupError, ValueError):
+        except Exception:
             files = []
         return SkillInfo(
             name=skill.name,
@@ -175,4 +175,3 @@ class SkillManager:
             raise RuntimeError("skills are not enabled")
         if not self._is_skill_allowed(skill_name):
             raise PermissionError(f"skill not allowed: {skill_name}")
-
