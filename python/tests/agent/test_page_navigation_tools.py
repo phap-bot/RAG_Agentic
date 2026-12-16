@@ -216,7 +216,6 @@ def test_view_page_navigates_with_checked_target_and_returns_quoted_snapshot():
 @pytest.mark.parametrize(
     ("gate", "context", "message"),
     [
-        (None, OpenPageToolContext(tenant_id=1, user_id="u", session_id="s", attended=True, emit=lambda _: None), "cannot be reached"),
         (FakePageGate(PageActionResult(reason="the page did not respond", timed_out=True)), OpenPageToolContext(tenant_id=1, user_id="u", session_id="s", attended=True, emit=lambda _: None), "did not answer"),
         (FakePageGate(PageActionResult(answered=True, response=PageActionPromptResponse(declined=True))), OpenPageToolContext(tenant_id=1, user_id="u", session_id="s", attended=True, emit=lambda _: None), "could not be opened"),
         (FakePageGate(PageActionResult(answered=True, response=PageActionPromptResponse(stayed=True))), OpenPageToolContext(tenant_id=1, user_id="u", session_id="s", attended=True, emit=lambda _: None), "unsaved changes"),
@@ -233,7 +232,7 @@ def test_view_page_failure_still_offers_checked_link(gate, context, message):
 
 
 def test_view_schema_removes_drafts_note_and_rejects_them_at_runtime():
-    tools = bind_page_navigation_tools(None, OpenPageToolContext(tenant_id=1, user_id="u", session_id="s"))
+    tools = bind_page_navigation_tools(FakePageGate(), OpenPageToolContext(tenant_id=1, user_id="u", session_id="s"))
     definitions = {item.function.name: item.function.parameters for item in tools.definitions}
     assert set(tools.handlers) == {TOOL_OPEN_PAGE, TOOL_VIEW_PAGE}
     assert "note" not in definitions[TOOL_VIEW_PAGE]["properties"]
@@ -246,6 +245,12 @@ def test_view_schema_removes_drafts_note_and_rejects_them_at_runtime():
         result = tools.handlers[TOOL_VIEW_PAGE].execute_with_context(args, call_context())
         assert result.success is False
         assert "takes no draft or note" in result.error
+
+
+def test_view_page_is_not_registered_without_a_browser_actor():
+    tools = bind_page_navigation_tools(None, OpenPageToolContext(tenant_id=1, user_id="u", session_id="s"))
+    assert set(tools.handlers) == {TOOL_OPEN_PAGE}
+    assert [tool.function.name for tool in tools.definitions] == [TOOL_OPEN_PAGE]
 
 
 def test_chinese_page_labels_use_context_language():

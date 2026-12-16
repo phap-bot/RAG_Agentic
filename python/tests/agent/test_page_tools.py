@@ -209,5 +209,18 @@ def test_timeout_and_failed_fill_are_returned_as_tool_failures():
 
 
 def test_definitions_expose_all_three_page_actions():
-    tools = bind_page_tools(None, PageToolContext(tenant_id=1, user_id="u", session_id="s"))
+    tools = bind_page_tools(FakePageGate(), PageToolContext(tenant_id=1, user_id="u", session_id="s"))
     assert [item.function.name for item in tools.definitions] == ["read_page", "fill_page", "select_tab"]
+
+
+def test_page_tools_are_withheld_without_browser_actor_and_fill_is_withheld_read_only():
+    missing_actor = bind_page_tools(None, PageToolContext(tenant_id=1, user_id="u", session_id="s"))
+    assert missing_actor.definitions == []
+    assert missing_actor.handlers == {}
+
+    read_only = bind_page_tools(
+        FakePageGate(),
+        PageToolContext(tenant_id=1, user_id="u", session_id="s", read_only=True),
+    )
+    assert [tool.function.name for tool in read_only.definitions] == ["read_page", "select_tab"]
+    assert set(read_only.handlers) == {"read_page", "select_tab"}

@@ -130,6 +130,7 @@ class PageToolContext:
     assistant_message_id: str = ""
     request_id: str = ""
     attended: bool = False
+    read_only: bool = False
     emit: Callable[[dict[str, Any]], None] | None = None
 
 
@@ -141,10 +142,17 @@ class PageToolSet:
         self.context = context
         self.handlers = {
             TOOL_READ_PAGE: _ReadPageTool(self),
-            TOOL_FILL_PAGE: _FillPageTool(self),
             TOOL_SELECT_TAB: _SelectTabTool(self),
         }
-        self.definitions = page_tool_definitions()
+        self.definitions = [
+            tool for tool in page_tool_definitions()
+            if tool.function.name != TOOL_FILL_PAGE or not context.read_only
+        ]
+        if gate is not None and not context.read_only:
+            self.handlers[TOOL_FILL_PAGE] = _FillPageTool(self)
+        if gate is None:
+            self.handlers.clear()
+            self.definitions.clear()
 
 
 def bind_page_tools(gate: PageActionGate | None, context: PageToolContext) -> PageToolSet:

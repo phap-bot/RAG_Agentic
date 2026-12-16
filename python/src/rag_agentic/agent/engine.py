@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 from threading import Event
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 from rag_agentic.agent.background import BackgroundRun, background_notices_content
@@ -34,7 +34,7 @@ from rag_agentic.agent.suspend import (
     decode_run_snapshot,
 )
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
-from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options
+from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options, Tool
 from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.agent.collaboration_runtime import (
     CollaborationChildBinding,
@@ -70,6 +70,13 @@ You are child agent {agent_path!r}, executing run_id {run_id!r} for parent /root
 </delegated_task>
 """ + COLLABORATION_GUIDANCE[COLLABORATION_GUIDANCE.index("<agent_messages>"):]
 logger = logging.getLogger(__name__)
+
+
+class RuntimeToolSet(Protocol):
+    """Per-turn tools whose definitions and executable handlers travel together."""
+
+    definitions: Sequence[Tool]
+    handlers: Mapping[str, Any]
 
 
 def format_collaboration_event(event: CollaborationEvent) -> str:
@@ -151,6 +158,39 @@ class AgentTurnResult:
     completion_steps: list[AgentStep] = field(default_factory=list)
 
 
+def _compose_runtime_tool_sets(
+    tool_sets: Sequence[RuntimeToolSet],
+    *,
+    base_handlers: Mapping[str, Any],
+    configured_tools: Sequence[Tool],
+    additional_handlers: Mapping[str, Any],
+    additional_definitions: Sequence[Tool],
+) -> tuple[list[Tool], dict[str, Any]]:
+    """Merge per-turn tools while refusing ambiguous model or handler names."""
+    occupied = set(base_handlers) | set(additional_handlers)
+    occupied.update(tool.function.name for tool in configured_tools)
+    occupied.update(tool.function.name for tool in additional_definitions)
+    definitions: list[Tool] = []
+    handlers: dict[str, Any] = {}
+
+    for tool_set in tool_sets:
+        current_definitions = list(tool_set.definitions)
+        current_handlers = dict(tool_set.handlers)
+        names = [tool.function.name for tool in current_definitions]
+        if len(names) != len(set(names)):
+            raise ValueError("runtime tool set contains duplicate definitions")
+        if set(names) != set(current_handlers):
+            raise ValueError("runtime tool definitions and handlers must have matching names")
+        collisions = occupied.intersection(set(names) | set(current_handlers))
+        if collisions:
+            raise ValueError("runtime tool names are already registered: " + ", ".join(sorted(collisions)))
+        occupied.update(names)
+        definitions.extend(current_definitions)
+        handlers.update(current_handlers)
+
+    return definitions, handlers
+
+
 class AgentLoop:
     """Drive ReAct rounds until a final answer, cancellation, or round budget.
 
@@ -178,6 +218,7 @@ class AgentLoop:
         collaboration_resolver: Callable[[str], str] | None = None,
         suspend_request: Any = None,
         collaboration_deliveries: list[CollaborationDelivery] | None = None,
+        runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -198,6 +239,16 @@ class AgentLoop:
             collisions = definition_names.intersection(self.runner.tool_handlers)
             if collisions:
                 raise ValueError("collaboration tool names are already registered: " + ", ".join(sorted(collisions)))
+        runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
+            runtime_tool_sets,
+            base_handlers=self.runner.tool_handlers,
+            configured_tools=options.tools if options is not None else (),
+            additional_handlers=collaboration_tools.handlers if collaboration_tools is not None else {},
+            additional_definitions=collaboration_tools.definitions if collaboration_tools is not None else (),
+        )
+        turn_tool_handlers = dict(runtime_handlers)
+        if collaboration_tools is not None:
+            turn_tool_handlers.update(collaboration_tools.handlers)
         deliveries = list(collaboration_deliveries or [])
         held_final_event: AgentStreamEvent | None = None
 
@@ -303,16 +354,20 @@ class AgentLoop:
                     else Options(runtime_notice=combined_notice)
                 )
                 pending_runtime_notice = ""
+            additional_definitions = [*runtime_definitions]
             if collaboration_tools is not None:
-                names = {tool.function.name for tool in collaboration_tools.definitions}
-                collisions = names.intersection(
+                additional_definitions.extend(collaboration_tools.definitions)
+            if additional_definitions:
+                configured_names = {
                     tool.function.name for tool in (round_options.tools if round_options is not None else [])
-                )
+                }
+                names = {tool.function.name for tool in additional_definitions}
+                collisions = names.intersection(configured_names)
                 if collisions:
-                    raise ValueError("collaboration tool names are already defined: " + ", ".join(sorted(collisions)))
+                    raise ValueError("runtime tool names are already defined: " + ", ".join(sorted(collisions)))
                 round_options = replace(
                     round_options or Options(),
-                    tools=[*(round_options.tools if round_options is not None else []), *collaboration_tools.definitions],
+                    tools=[*(round_options.tools if round_options is not None else []), *additional_definitions],
                 )
             collaboration_snapshot = None
             if collaboration is not None and suspend_request is not None:
@@ -338,7 +393,7 @@ class AgentLoop:
                     cancellation_event=cancellation_event,
                     before_model_request=before_model_request,
                     background_run=background_run,
-                    extra_tool_handlers=collaboration_tools.handlers if collaboration_tools is not None else None,
+                    extra_tool_handlers=turn_tool_handlers or None,
                     collaboration_snapshot=collaboration_snapshot,
                     session_id=session_id,
                     message_id=message_id,

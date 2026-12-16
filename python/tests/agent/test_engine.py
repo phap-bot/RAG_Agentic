@@ -10,6 +10,8 @@ from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
 from rag_agentic.agent.token import Estimator
+from rag_agentic.agent.page_navigation_tools import OpenPageToolContext, bind_page_navigation_tools
+from rag_agentic.agent.page_tools import PageToolContext, bind_page_tools
 from rag_agentic.agent.engine import (
     FINAL_SYNTHESIS_NOTICE,
     MAX_ITERATIONS_FALLBACK,
@@ -18,7 +20,7 @@ from rag_agentic.agent.engine import (
 from rag_agentic.agent.suspend import CollaborationDelivery, PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
-from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
+from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, TokenUsage, Tool
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -30,6 +32,11 @@ class FakeChat:
     def chat_stream(self, messages, options=None, *, cancellation_event=None):
         self.calls.append((list(messages), options, cancellation_event))
         yield from self.responses.pop(0)
+
+
+class StubPageGate:
+    def request_page_action(self, _request):
+        raise AssertionError("this test does not request a browser action")
 
 
 class FakeBackgroundRun:
@@ -338,6 +345,74 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("the page is ready", result.state.final_answer)
         self.assertEqual(2, len(chat.calls))
         self.assertEqual("Let me check the page", result.state.round_steps[0].thought)
+
+    def test_run_turn_composes_page_tool_definitions_and_handlers_per_turn(self):
+        page_call = LLMToolCall(
+            id="page-call",
+            type="function",
+            function=FunctionCall(name="open_page", arguments='{"page":"settings"}'),
+        )
+        chat = FakeChat([[answer("Open settings", calls=[page_call], finish="tool_calls")]])
+        navigation = bind_page_navigation_tools(
+            None,
+            OpenPageToolContext(tenant_id=1, user_id="u1", session_id="s1"),
+        )
+        current_page = bind_page_tools(
+            None,
+            PageToolContext(tenant_id=1, user_id="u1", session_id="s1"),
+        )
+        # Tools that need browser access are withheld; open_page remains available.
+        runtime_sets = [navigation, current_page]
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
+
+        result = loop.run_turn(
+            [Message(role="user", content="Open settings")], runtime_tool_sets=runtime_sets,
+        )
+
+        self.assertEqual("Open settings", result.state.final_answer)
+        self.assertEqual(1, len(chat.calls))
+        self.assertEqual(["open_page"], [tool.function.name for tool in chat.calls[0][1].tools])
+        self.assertEqual({}, loop.runner.tool_handlers)
+
+    def test_runtime_page_tools_respect_read_only_registration(self):
+        chat = FakeChat([[answer("ready")]])
+        gate = StubPageGate()
+        navigation = bind_page_navigation_tools(
+            gate,
+            OpenPageToolContext(tenant_id=1, user_id="u1", session_id="s1"),
+        )
+        current_page = bind_page_tools(
+            gate,
+            PageToolContext(tenant_id=1, user_id="u1", session_id="s1", read_only=True),
+        )
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1)
+
+        loop.run_turn(
+            [Message(role="user", content="Check settings")],
+            runtime_tool_sets=[navigation, current_page],
+        )
+
+        names = [tool.function.name for tool in chat.calls[0][1].tools]
+        self.assertEqual(["open_page", "view_page", "read_page", "select_tab"], names)
+        self.assertNotIn("fill_page", current_page.handlers)
+
+    def test_runtime_tool_collisions_fail_before_calling_the_model(self):
+        navigation = bind_page_navigation_tools(
+            None,
+            OpenPageToolContext(tenant_id=1, user_id="u1", session_id="s1"),
+        )
+        for runner, options, sets in (
+            (AgentRoundRunner(FakeChat([]), {"open_page": lambda _: ToolResult(success=True)}), None, [navigation]),
+            (AgentRoundRunner(FakeChat([]), {}), Options(tools=[Tool(type="function", function=FunctionDef(name="open_page"))]), [navigation]),
+            (AgentRoundRunner(FakeChat([]), {}), None, [navigation, navigation]),
+        ):
+            with self.subTest(options=options, tool_sets=len(sets)):
+                with self.assertRaisesRegex(ValueError, "runtime tool names are already registered"):
+                    AgentLoop(runner).run_turn(
+                        [Message(role="user", content="Open settings")], options=options,
+                        runtime_tool_sets=sets,
+                    )
+                self.assertEqual([], runner.chat.calls)
 
     def test_turn_returns_on_suspension_without_final_synthesis(self):
         suspension = {"prompt_id": "prompt-1"}

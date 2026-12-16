@@ -370,8 +370,11 @@ def bind_page_navigation_tools(
     tool_set = OpenPageToolSet(gate=gate, context=context, handlers={}, definitions=page_navigation_tool_definitions())
     tool_set.handlers = {
         TOOL_OPEN_PAGE: _PageNavigationHandler(tool_set, view=False),
-        TOOL_VIEW_PAGE: _PageNavigationHandler(tool_set, view=True),
     }
+    tool_set.definitions = [tool for tool in tool_set.definitions if tool.function.name != TOOL_VIEW_PAGE]
+    if gate is not None:
+        tool_set.handlers[TOOL_VIEW_PAGE] = _PageNavigationHandler(tool_set, view=True)
+        tool_set.definitions = page_navigation_tool_definitions()
     return tool_set
 
 
