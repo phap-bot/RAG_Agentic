@@ -16,8 +16,11 @@ from rag_agentic.application.repository.agent_collaboration import SQLAgentColla
 from rag_agentic.application.repository.agent_prompt import metadata
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.models.agent_collaboration import CollaborationResult, CollaborationScope
+from rag_agentic.models.agent import AgentStep, ToolResult
+from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
 from rag_agentic.models.api import FunctionCall, LLMToolCall, Message
 from rag_agentic.models.stream import ResponseType, StreamResponse
+from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
 
 
 class FakeChat:
@@ -175,6 +178,61 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         self.assertFalse(result.suspended)
         self.assertIn("<delegated_task>", chat.calls[0][0][0].content)
         self.assertIn("/root/research", chat.calls[0][0][0].content)
+
+    def test_child_resume_requires_matching_answered_prompt_snapshot(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find a source",
+            parent_owner=parent.owner,
+        )
+        now = datetime.now(timezone.utc)
+
+        def claim_child(group):
+            run = group.members[0].runs[-1]
+            run.state = "running"
+            run.owner = "worker-owner"
+            run.lease = now + timedelta(minutes=1)
+            run.message_id = "child-message"
+            run.prompt_id = "prompt-child"
+
+        self.store.change(self.scope, claim_child, parent_owner=parent.owner)
+        member = self.store.read(self.scope).members[0]
+        work = CollaborationWork(self.scope, member, member.runs[-1])
+        prompt = AgentPrompt(
+            id="prompt-child", tenant_id=7, user_id="user-1", session_id=member.session_id,
+            assistant_message_id="child-message", tool_call_id="approval-call", status=PROMPT_ANSWERED,
+        )
+        snapshot = RunSnapshot(
+            query="Find a source",
+            pending_round=PendingRound(
+                step=AgentStep(iteration=0, thought="Waiting for approval"),
+                calls=[PendingCall(id="approval-call", name="write_file")],
+                blocked_index=0,
+            ),
+        )
+        suspension = AgentRunSuspension(
+            assistant_message_id="child-message", tenant_id=7, session_id=member.session_id,
+            prompt_id="prompt-child", snapshot_version=1, snapshot=snapshot.to_wire(),
+        )
+        chat = FakeChat([[answer("The approved action completed.")]])
+        engine = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=2)
+
+        result = self.executor.resume_child_turn(
+            engine, work, [Message(role="system", content="Child system")],
+            prompt=prompt, suspension=suspension,
+            answered_result=ToolResult(success=True, output="approved"),
+        )
+
+        self.assertEqual("The approved action completed.", result.answer)
+        self.assertIn("<delegated_task>", chat.calls[0][0][0].content)
+        self.assertEqual({"send_message"}, {tool.function.name for tool in chat.calls[0][1].tools})
+
+        prompt.id = "other-prompt"
+        with self.assertRaisesRegex(ValueError, "no longer resumable"):
+            self.executor.resume_child_turn(
+                engine, work, [], prompt=prompt, suspension=suspension,
+                answered_result=ToolResult(success=True),
+            )
 
     def test_parent_loop_exposes_tools_spawns_child_and_waits_for_its_result(self):
         self.runtime.runner = lambda _cancel, _work: CollaborationResult(answer="child evidence")

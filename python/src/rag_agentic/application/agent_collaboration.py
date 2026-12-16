@@ -17,13 +17,14 @@ from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
 from rag_agentic.agent.prompt_broker import PromptDelegation, prompt_delegation
 from rag_agentic.agent.steer import SteerSink
-from rag_agentic.models.agent import AgentState
+from rag_agentic.models.agent import AgentState, ToolResult
 from rag_agentic.models.agent_collaboration import (
     CollaborationPromptState,
     CollaborationResult,
     CollaborationScope,
 )
 from rag_agentic.models.api import Message, Options
+from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
 
 
 class _AgentTurnRunner(Protocol):
@@ -176,6 +177,71 @@ class AgentCollaborationExecutor:
             ):
                 raise RuntimeError("child turn suspended without a durable prompt")
 
+        return self._child_result(turn, work, binding, suspended)
+
+    def resume_child_turn(
+        self,
+        engine: AgentLoop,
+        work: CollaborationWork,
+        messages: Sequence[Message],
+        *,
+        prompt: AgentPrompt,
+        suspension: AgentRunSuspension,
+        answered_result: ToolResult,
+        resume_blocked_tool: Callable[[Any, ToolResult], ToolResult] | None = None,
+        options: Options | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        cancellation_event: Event | None = None,
+    ) -> CollaborationResult:
+        """Resume a child only from its matching answered prompt and snapshot."""
+        if (
+            prompt.status != PROMPT_ANSWERED
+            or prompt.id != work.run.prompt_id
+            or prompt.tenant_id != work.scope.tenant_id
+            or prompt.user_id != work.scope.user_id
+            or prompt.session_id != work.member.session_id
+            or prompt.assistant_message_id != work.run.message_id
+            or prompt.tool_call_id == ""
+        ):
+            raise ValueError("child approval is no longer resumable")
+        if (
+            suspension.assistant_message_id != work.run.message_id
+            or suspension.tenant_id != work.scope.tenant_id
+            or suspension.session_id != work.member.session_id
+            or suspension.prompt_id != prompt.id
+            or suspension.snapshot is None
+        ):
+            raise ValueError("child approval snapshot is missing or outside the delegated run")
+        binding = CollaborationChildBinding(self.runtime, work)
+        binding.check()
+        with prompt_delegation(PromptDelegation(check=binding.check)):
+            turn = engine.resume_turn(
+                suspension.snapshot,
+                messages,
+                answered_call_id=prompt.tool_call_id,
+                answered_result=answered_result,
+                resume_blocked_tool=resume_blocked_tool,
+                options=options,
+                on_event=on_event,
+                cancellation_event=cancellation_event,
+                collaboration=binding,
+                session_id=work.member.session_id,
+                message_id=work.run.message_id,
+            )
+        suspended = turn.last_round is not None and turn.last_round.action is RoundAction.SUSPENDED
+        if suspended:
+            group = self.runtime.store.read(work.scope)
+            member = next((item for item in group.members or [] if item.id == work.member.id), None)
+            current = member.runs[-1] if member is not None and member.runs else None
+            if (
+                current is None or current.id != work.run.id or current.owner != work.run.owner
+                or current.state != "running" or not current.prompt_id
+            ):
+                raise RuntimeError("resumed child turn suspended without a durable prompt")
+        return self._child_result(turn, work, binding, suspended)
+
+    @staticmethod
+    def _child_result(turn, work: CollaborationWork, binding: CollaborationChildBinding, suspended: bool):
         state = turn.state
         steps = [*state.round_steps]
         if state.suspended_step is not None:
