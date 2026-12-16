@@ -1,9 +1,9 @@
 """Knowledge-search request contracts and deterministic retrieval policy.
 
-Ports the boundary rules from ``internal/types/search.go``,
+Ports request boundary rules from ``internal/types/search.go``,
 ``internal/types/rerank.go``, ``internal/types/retrieval_config.go`` and the
 Go knowledge-search service. Storage and vector-engine execution are injected
-by the search service added in the next migration unit.
+through the application service's backend protocol.
 """
 
 from __future__ import annotations
