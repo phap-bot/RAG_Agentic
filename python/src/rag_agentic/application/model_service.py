@@ -12,6 +12,13 @@ from rag_agentic.models.transcription_runtime import (
     config_from_model,
     create_remote_transcriber,
 )
+from rag_agentic.models.embedding_runtime import (
+    EmbeddingConfig,
+    config_from_model as embedding_config_from_model,
+    create_local_ollama_embedder,
+    create_remote_embedder,
+)
+from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.rerank_runtime import RerankConfig, create_remote_reranker
 from rag_agentic.models.tool_images import ToolImageDescriber, adapt_vlm_tool_image_describer
 from rag_agentic.models.vlm_runtime import VLMConfig, create_vlm
@@ -74,10 +81,42 @@ RerankerFactory = Callable[[RerankConfig], Any]
 VLMFactory = Callable[[VLMConfig], Any]
 VLMCloudCredentialsResolver = Callable[[int, Mapping[str, Any]], tuple[str, str] | None]
 VLMSecretDecryptor = Callable[[str], str]
+EmbeddingFactory = Callable[[EmbeddingConfig], Any]
+
+
+def _model_parameters(model: Mapping[str, Any]) -> Mapping[str, Any]:
+    parameters = model.get("parameters") or {}
+    if not isinstance(parameters, Mapping):
+        raise ValueError("model parameters must be an object")
+    return parameters
+
+
+def _model_string(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    return value
+
+
+def _model_integer(value: Any, field_name: str) -> int:
+    if value is None:
+        return 0
+    if type(value) is not int or not -(1 << 63) <= value <= (1 << 63) - 1:
+        raise ValueError(f"{field_name} must be an integer")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingModelIdentity:
+    """Resolved embedding identity and configured output dimension."""
+
+    key: str
+    dimension: int
 
 
 class ModelService:
-    """Resolve persisted model rows and construct their ASR clients."""
+    """Resolve tenant-scoped model rows and construct provider runtimes."""
 
     def __init__(
         self,
@@ -90,6 +129,8 @@ class ModelService:
         secret_decryptor: VLMSecretDecryptor | None = None,
         vlm_cloud_credentials_resolver: VLMCloudCredentialsResolver | None = None,
         vlm_secret_decryptor: VLMSecretDecryptor | None = None,
+        embedding_factory: EmbeddingFactory | None = None,
+        ollama_service: OllamaService | None = None,
     ) -> None:
         self._repository = repository
         self._transcriber_factory = transcriber_factory or create_remote_transcriber
@@ -101,6 +142,8 @@ class ModelService:
         self._secret_decryptor = (
             secret_decryptor or vlm_secret_decryptor or (lambda value: value)
         )
+        self._embedding_factory = embedding_factory
+        self._ollama_service = ollama_service or OllamaService()
 
     def resolve_rerank_model(
         self,
@@ -181,6 +224,7 @@ class ModelService:
                 tenant_id,
             )
             raise
+
         if model is None:
             logger.error(
                 "ASR model not found model_id=%s tenant_id=%s", model_id, tenant_id
@@ -200,6 +244,88 @@ class ModelService:
                 config.model_name,
             )
             raise
+
+    def resolve_embedding_identity(
+        self, tenant_id: int, model_id: str
+    ) -> EmbeddingModelIdentity:
+        """Return Go's comparable name, endpoint, and configured dimension key."""
+        model = self._get_active_model(tenant_id, model_id)
+        parameters = _model_parameters(model)
+        embedding = parameters.get("embedding_parameters") or {}
+        if not isinstance(embedding, Mapping):
+            raise ValueError("embedding parameters must be an object")
+        dimension = _model_integer(embedding.get("dimension", 0), "embedding dimension")
+        name = _model_string(model.get("name"), "model name")
+        base_url = _model_string(parameters.get("base_url"), "model base_url")
+        return EmbeddingModelIdentity(
+            f"{name}|{base_url}|{dimension}", dimension
+        )
+
+    def get_embedding_model(self, tenant_id: int, model_id: str):
+        """Build the active tenant-visible embedder used by search queries."""
+        model = self._get_active_model(tenant_id, model_id)
+        parameters = _model_parameters(model)
+        app_id = _model_string(parameters.get("app_id"), "model app_id")
+        app_secret = _model_string(parameters.get("app_secret"), "model app_secret")
+        if app_secret:
+            app_secret = self._secret_decryptor(app_secret)
+        provider = str(parameters.get("provider") or "").strip().casefold()
+        if (
+            provider in {"weknoracloud", "weknora-cloud"}
+            and (not app_id or not app_secret)
+            and self._cloud_credentials_resolver is not None
+        ):
+            credentials = self._cloud_credentials_resolver(tenant_id, parameters)
+            if credentials is not None:
+                app_id = app_id or credentials[0]
+                app_secret = app_secret or credentials[1]
+
+        config = embedding_config_from_model(model, app_id, app_secret)
+        logger.info(
+            "initializing embedding model model_id=%s tenant_id=%s source=%s",
+            model_id,
+            tenant_id,
+            config.source,
+        )
+        factory = self._embedding_factory or self._create_embedding_model
+        try:
+            return factory(config)
+        except Exception:
+            logger.exception(
+                "failed to initialize embedding model model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+
+    def get_embedding_model_for_tenant(self, tenant_id: int, model_id: str):
+        """Resolve a shared KB's embedding model under its owning tenant."""
+        return self.get_embedding_model(tenant_id, model_id)
+
+    def _get_active_model(self, tenant_id: int, model_id: str) -> Mapping[str, Any]:
+        if not model_id:
+            raise ValueError("model ID cannot be empty")
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load embedding model model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+        if model is None:
+            raise ModelNotFoundError()
+        if model.get("status") != "active":
+            raise ValueError("model is not active")
+        return model
+
+    def _create_embedding_model(self, config: EmbeddingConfig):
+        if config.source.casefold() == "local":
+            return create_local_ollama_embedder(
+                config, service=self._ollama_service
+            )
+        return create_remote_embedder(config)
 
     def get_vlm_model(self, tenant_id: int, model_id: str):
         """Build a vision model from the tenant-visible model row."""

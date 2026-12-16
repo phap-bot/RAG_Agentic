@@ -304,6 +304,26 @@ def test_incompatible_embedding_identity_is_rejected_before_external_calls():
     assert embedding.embed_calls == []
 
 
+def test_identity_validation_includes_configured_models_when_vector_is_disabled():
+    document = make_kb("doc", identity="model-a|url|2", vector=False)
+    faq = make_kb("faq", identity="model-b|url|2", kind=FAQ_KNOWLEDGE_TYPE)
+    resolver = EngineResolverStub({})
+    coordinator, embedding = make_coordinator([document, faq], resolver)
+
+    with pytest.raises(IncompatibleEmbeddingModelsError):
+        coordinator.hybrid_search_candidates(
+            7,
+            "doc",
+            SearchParams(query_text="question", knowledge_base_ids=("doc", "faq")),
+            authorization_context=KnowledgeSearchAuthorizationContext(
+                SearchCaller(7, "caller", "viewer")
+            ),
+        )
+
+    assert resolver.calls == []
+    assert embedding.embed_calls == []
+
+
 def test_primary_must_be_present_and_vector_dimension_must_match():
     kb = make_kb("kb")
     retriever = RetrieverStub("postgres")

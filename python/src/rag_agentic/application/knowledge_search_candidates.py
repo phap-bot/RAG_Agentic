@@ -44,6 +44,9 @@ from rag_agentic.application.knowledge_search_plan import (
     RetrieverCapabilities,
     build_retrieval_requests,
 )
+from rag_agentic.application.model_service import ModelService
+from rag_agentic.models.embedding_context import using_embed_input_type
+from rag_agentic.models.embedding_contracts import EmbedInputType
 from rag_agentic.application.knowledge_search_service import SearchHit
 
 logger = logging.getLogger(__name__)
@@ -113,6 +116,54 @@ class QueryEmbeddingProvider(Protocol):
         knowledge_base: KnowledgeBaseSearchInfo,
         cancellation_event: Event | None = None,
     ) -> bool: ...
+
+    def resolve_embedding_identity(
+        self, owner_tenant_id: int, knowledge_base: KnowledgeBaseSearchInfo
+    ) -> tuple[str, int]: ...
+
+
+class ModelServiceQueryEmbeddingProvider:
+    """Adapt tenant-scoped model construction to the search embedding port."""
+
+    def __init__(self, model_service: ModelService) -> None:
+        self._model_service = model_service
+
+    def embed_query(
+        self,
+        owner_tenant_id: int,
+        knowledge_base: KnowledgeBaseSearchInfo,
+        query: str,
+        cancellation_event: Event | None = None,
+    ) -> Sequence[float]:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RetrievalCancelledError("embedding was cancelled")
+        embedder = self._model_service.get_embedding_model_for_tenant(
+            owner_tenant_id, knowledge_base.embedding_model_id
+        )
+        with using_embed_input_type(EmbedInputType.QUERY):
+            return tuple(
+                embedder.embed(query, cancellation_event=cancellation_event)
+            )
+
+    def accepts_images(
+        self,
+        knowledge_base: KnowledgeBaseSearchInfo,
+        cancellation_event: Event | None = None,
+    ) -> bool:
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise RetrievalCancelledError("image capability lookup was cancelled")
+        embedder = self._model_service.get_embedding_model_for_tenant(
+            knowledge_base.tenant_id, knowledge_base.embedding_model_id
+        )
+        return bool(embedder.accepts_images())
+
+    def resolve_embedding_identity(
+        self, owner_tenant_id: int, knowledge_base: KnowledgeBaseSearchInfo
+    ) -> tuple[str, int]:
+        identity = self._model_service.resolve_embedding_identity(
+            owner_tenant_id, knowledge_base.embedding_model_id
+        )
+        return identity.key, identity.dimension
 
 
 class ChunkImageReader(Protocol):
@@ -204,6 +255,9 @@ class KnowledgeSearchCandidateCoordinator:
         if primary is None:
             raise LookupError("knowledge base not found")
 
+        knowledge_bases = self._resolve_embedding_identities(
+            knowledge_bases, cancellation_event
+        )
         self._validate_embedding_identity(knowledge_bases)
         depth = initial_retrieval_depth(params.match_count, len(search_ids))
         effective_params = self._with_query_embedding(
@@ -331,6 +385,44 @@ class KnowledgeSearchCandidateCoordinator:
             tenant_id, result, cancellation_event
         )
 
+    def _resolve_embedding_identities(
+        self,
+        knowledge_bases: Sequence[KnowledgeBaseSearchInfo],
+        cancellation_event: Event | None,
+    ) -> tuple[KnowledgeBaseSearchInfo, ...]:
+        resolver = getattr(self._embedding_provider, "resolve_embedding_identity", None)
+        if resolver is None:
+            return tuple(knowledge_bases)
+        resolved = []
+        cache: dict[tuple[int, str], tuple[str, int]] = {}
+        for kb in knowledge_bases:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RetrievalCancelledError("retrieval was cancelled")
+            if not kb.embedding_model_id:
+                resolved.append(kb)
+                continue
+            ref = (kb.tenant_id, kb.embedding_model_id)
+            if ref not in cache:
+                try:
+                    cache[ref] = resolver(kb.tenant_id, kb)
+                except Exception:
+                    logger.warning(
+                        "failed to resolve KB embedding identity tenant_id=%s model_id=%s",
+                        kb.tenant_id,
+                        kb.embedding_model_id,
+                        exc_info=True,
+                    )
+                    cache[ref] = (kb.embedding_model_id, 0)
+            identity, dimension = cache[ref]
+            resolved.append(
+                replace(
+                    kb,
+                    embedding_identity=identity or kb.embedding_model_id,
+                    embedding_dimension=dimension,
+                )
+            )
+        return tuple(resolved)
+
     @staticmethod
     def _validate_embedding_identity(
         knowledge_bases: Sequence[KnowledgeBaseSearchInfo],
@@ -338,7 +430,7 @@ class KnowledgeSearchCandidateCoordinator:
         identities = {
             (kb.embedding_identity or kb.embedding_model_id)
             for kb in knowledge_bases
-            if kb.has_embedding()
+            if kb.embedding_model_id
         }
         if len(identities) > 1:
             raise IncompatibleEmbeddingModelsError(
@@ -409,6 +501,7 @@ __all__ = [
     "KnowledgeSearchEngineResolver",
     "KnowledgeSearchStoreBindingInvalidError",
     "KnowledgeSearchStoreUnavailableError",
+    "ModelServiceQueryEmbeddingProvider",
     "QueryEmbeddingDimensionError",
     "QueryEmbeddingProvider",
     "ResolvedKnowledgeSearchEngine",

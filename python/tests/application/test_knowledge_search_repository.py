@@ -13,10 +13,13 @@ from rag_agentic.application.knowledge_search_access import (
     SearchReadGrant,
 )
 from rag_agentic.application.knowledge_search_fusion import SearchIndexHit
+from rag_agentic.application.knowledge_search_plan import KnowledgeBaseSearchInfo
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.application.repository.knowledge_search import (
+    SQLKnowledgeBaseSearchCatalog,
     SQLKnowledgeSearchHydrationStorage,
     metadata,
+    knowledge_bases,
     search_chunks,
     search_knowledges,
 )
@@ -257,3 +260,109 @@ def test_image_vector_hit_captures_its_image_reference():
         )
     finally:
         engine.dispose()
+
+
+def test_kb_catalog_loads_shared_metadata_and_skips_deleted_rows():
+    engine, sessions = make_store()
+    try:
+        with sessions.begin() as session:
+            session.execute(
+                insert(knowledge_bases),
+                [
+                    {
+                        "id": "owner-kb",
+                        "tenant_id": 8,
+                        "type": "faq",
+                        "embedding_model_id": "embed-1",
+                        "indexing_strategy": {"vector_enabled": True, "keyword_enabled": False},
+                        "question_generation_config": {"enabled": True},
+                        "vector_store_id": "store-1",
+                        "image_processing_config": {"image_vector_enabled": True},
+                        "deleted_at": None,
+                    },
+                    {
+                        "id": "deleted-kb",
+                        "tenant_id": 8,
+                        "type": "document",
+                        "embedding_model_id": "embed-2",
+                        "indexing_strategy": None,
+                        "question_generation_config": None,
+                        "vector_store_id": None,
+                        "image_processing_config": None,
+                        "deleted_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    },
+                ],
+            )
+
+        catalog = SQLKnowledgeBaseSearchCatalog(sessions)
+        rows = catalog.get_by_ids(["owner-kb", "deleted-kb"])
+
+        assert rows == (
+            KnowledgeBaseSearchInfo(
+                id="owner-kb",
+                tenant_id=8,
+                knowledge_type="faq",
+                embedding_model_id="embed-1",
+                vector_enabled=True,
+                keyword_enabled=False,
+                question_generation_enabled=True,
+                vector_store_id="store-1",
+                embedding_identity="embed-1",
+                image_vector_enabled=True,
+            ),
+        )
+        assert catalog.get_by_ids([]) == ()
+    finally:
+        engine.dispose()
+
+
+def test_kb_catalog_applies_go_defaults_for_null_and_invalid_indexing_strategy():
+    engine, sessions = make_store()
+    try:
+        with sessions.begin() as session:
+            session.execute(
+                insert(knowledge_bases),
+                [
+                    {
+                        "id": "null-strategy",
+                        "tenant_id": 7,
+                        "indexing_strategy": None,
+                    },
+                    {
+                        "id": "empty-strategy",
+                        "tenant_id": 7,
+                        "indexing_strategy": {},
+                    },
+                ],
+            )
+
+        rows = SQLKnowledgeBaseSearchCatalog(sessions).get_by_ids(
+            ["null-strategy", "empty-strategy"]
+        )
+
+        policies = {
+            row.id: (row.vector_enabled, row.keyword_enabled) for row in rows
+        }
+        assert policies == {
+            "null-strategy": (True, True),
+            "empty-strategy": (False, False),
+        }
+    finally:
+        engine.dispose()
+
+
+def test_kb_catalog_honors_cancellation_before_database_access():
+    from threading import Event
+
+    import pytest
+
+    from rag_agentic.application.repository.knowledge_search import (
+        KnowledgeSearchCatalogCancelledError,
+    )
+
+    event = Event()
+    event.set()
+    with pytest.raises(KnowledgeSearchCatalogCancelledError):
+        SQLKnowledgeBaseSearchCatalog(lambda: None).get_by_ids(
+            ["kb"], cancellation_event=event
+        )

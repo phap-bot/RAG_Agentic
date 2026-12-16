@@ -20,6 +20,7 @@ from rag_agentic.application.knowledge_search_hydration import (
     KnowledgeRecord,
 )
 from rag_agentic.application.knowledge_search_service import SearchHit
+from rag_agentic.application.knowledge_search_plan import KnowledgeBaseSearchInfo
 
 logger = logging.getLogger(__name__)
 metadata = MetaData()
@@ -68,6 +69,20 @@ search_chunks = Table(
     Column("deleted_at", DateTime(timezone=True)),
 )
 
+knowledge_bases = Table(
+    "knowledge_bases",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("type", String(32)),
+    Column("embedding_model_id", String(64)),
+    Column("indexing_strategy", _json_type),
+    Column("question_generation_config", _json_type),
+    Column("vector_store_id", String(36)),
+    Column("image_processing_config", _json_type),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+
 
 class KnowledgeSearchReadAuthorizer(Protocol):
     """Caller-bound KB read check; implementations must enforce exact grants."""
@@ -77,6 +92,153 @@ class KnowledgeSearchReadAuthorizer(Protocol):
 
 class KnowledgeSearchStorageError(RuntimeError):
     """A batch read failed while hydrating search results."""
+
+
+class KnowledgeSearchCatalogCancelledError(InterruptedError):
+    """The caller cancelled a KB catalog read before it completed."""
+
+
+class SQLKnowledgeBaseSearchCatalog:
+    """Load tenant-agnostic KB search metadata before caller authorization.
+
+    The query intentionally does not filter by tenant so organization-shared
+    KBs can be loaded. The candidate coordinator must authorize every row
+    before it resolves a model or vector store.
+    """
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+    ) -> None:
+        self._sessions = sessions
+
+    def get_by_ids(
+        self,
+        knowledge_base_ids: Sequence[str],
+        *,
+        cancellation_event=None,
+    ) -> tuple[KnowledgeBaseSearchInfo, ...]:
+        if not knowledge_base_ids:
+            return ()
+        _raise_catalog_cancelled(cancellation_event)
+        try:
+            with self._sessions() as session:
+                rows = (
+                    session.execute(
+                        select(knowledge_bases).where(
+                            knowledge_bases.c.id.in_(tuple(dict.fromkeys(knowledge_base_ids))),
+                            knowledge_bases.c.deleted_at.is_(None),
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+        except Exception as exc:
+            raise KnowledgeSearchStorageError("load knowledge-base search metadata") from exc
+        _raise_catalog_cancelled(cancellation_event)
+
+        output = []
+        for row in rows:
+            indexing = _indexing_strategy_object(row["indexing_strategy"])
+            question_generation = _search_config_object(
+                row["question_generation_config"], "question_generation_config"
+            )
+            image_processing = _search_config_object(
+                row["image_processing_config"], "image_processing_config"
+            )
+            model_id = str(row["embedding_model_id"] or "")
+            output.append(
+                KnowledgeBaseSearchInfo(
+                    id=str(row["id"]),
+                    tenant_id=int(row["tenant_id"]),
+                    knowledge_type=str(row["type"] or "document"),
+                    embedding_model_id=model_id,
+                    vector_enabled=_search_config_bool(
+                        indexing, "vector_enabled", "indexing_strategy"
+                    ),
+                    keyword_enabled=_search_config_bool(
+                        indexing, "keyword_enabled", "indexing_strategy"
+                    ),
+                    question_generation_enabled=_search_config_bool(
+                        question_generation,
+                        "enabled",
+                        "question_generation_config",
+                    ),
+                    vector_store_id=row["vector_store_id"] or None,
+                    embedding_identity=model_id,
+                    embedding_dimension=0,
+                    image_vector_enabled=_search_config_bool(
+                        image_processing,
+                        "image_vector_enabled",
+                        "image_processing_config",
+                    ),
+                )
+            )
+        return tuple(output)
+
+
+def _search_config_object(
+    value: object,
+    field_name: str,
+    *,
+    default: Mapping[str, object] | None = None,
+    invalid_uses_default: bool = False,
+) -> Mapping[str, object]:
+    if value is None:
+        return default or {}
+    if isinstance(value, Mapping):
+        return value
+    try:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        decoded = json.loads(value) if isinstance(value, str) else value
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        if invalid_uses_default:
+            return default or {}
+        raise KnowledgeSearchStorageError(f"invalid {field_name} JSON")
+    if isinstance(decoded, Mapping):
+        return decoded
+    if invalid_uses_default:
+        return default or {}
+    raise KnowledgeSearchStorageError(f"{field_name} must be a JSON object")
+
+
+def _search_config_bool(
+    config: Mapping[str, object], key: str, field_name: str
+) -> bool:
+    value = config.get(key, False)
+    if type(value) is not bool:
+        raise KnowledgeSearchStorageError(
+            f"{field_name}.{key} must be a boolean"
+        )
+    return value
+
+
+def _indexing_strategy_object(value: object) -> Mapping[str, object]:
+    default = {"vector_enabled": True, "keyword_enabled": True}
+    try:
+        parsed = _search_config_object(
+            value,
+            "indexing_strategy",
+            default=default,
+            invalid_uses_default=True,
+        )
+        for key in (
+            "vector_enabled",
+            "keyword_enabled",
+            "wiki_enabled",
+            "graph_enabled",
+        ):
+            if key in parsed and type(parsed[key]) is not bool:
+                return default
+        return parsed
+    except KnowledgeSearchStorageError:
+        return default
+
+
+def _raise_catalog_cancelled(cancellation_event) -> None:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise KnowledgeSearchCatalogCancelledError("knowledge-base catalog lookup cancelled")
 
 
 class SQLKnowledgeSearchHydrationStorage:

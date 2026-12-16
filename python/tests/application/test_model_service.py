@@ -457,3 +457,116 @@ def test_get_vlm_model_resolves_missing_tenant_cloud_credentials():
     assert resolved == [(17, {"provider": "weknoracloud"})]
     assert configs[0].app_id == "app"
     assert configs[0].app_secret == "secret"
+
+
+def test_embedding_model_identity_uses_name_endpoint_and_dimension():
+    row = {
+        "id": "embed-row",
+        "name": "text-embedding-3-small",
+        "source": "remote",
+        "status": "active",
+        "parameters": {
+            "base_url": "https://embedding.example.test/v1",
+            "embedding_parameters": {"dimension": 1536},
+        },
+    }
+    repository = ModelRepository(row)
+    identity = ModelService(repository).resolve_embedding_identity(18, "embed-row")
+
+    assert identity.key == "text-embedding-3-small|https://embedding.example.test/v1|1536"
+    assert identity.dimension == 1536
+    assert repository.calls == [(18, "embed-row")]
+
+
+def test_get_embedding_model_maps_config_and_resolves_cloud_secret():
+    row = {
+        "id": "embed-row",
+        "name": "embedding-deployment",
+        "source": "remote",
+        "status": "active",
+        "parameters": {
+            "base_url": "https://embedding.example.test/v1",
+            "api_key": "token",
+            "provider": "weknoracloud",
+            "app_secret": "encrypted",
+            "embedding_parameters": {
+                "dimension": 768,
+                "truncate_prompt_tokens": 32,
+                "supports_dimension_override": True,
+            },
+        },
+    }
+    repository = ModelRepository(row)
+    configs = []
+    model = object()
+    service = ModelService(
+        repository,
+        embedding_factory=lambda config: configs.append(config) or model,
+        secret_decryptor=lambda value: f"decrypted:{value}",
+        cloud_credentials_resolver=lambda _tenant_id, _parameters: (
+            "workspace-app",
+            "workspace-secret",
+        ),
+    )
+
+    assert service.get_embedding_model_for_tenant(18, "embed-row") is model
+    assert repository.calls == [(18, "embed-row")]
+    assert configs[0].model_id == "embed-row"
+    assert configs[0].model_name == "embedding-deployment"
+    assert configs[0].base_url == "https://embedding.example.test/v1"
+    assert configs[0].dimensions == 768
+    assert configs[0].truncate_prompt_tokens == 32
+    assert configs[0].supports_dimension_override is True
+    assert configs[0].app_id == "workspace-app"
+    assert configs[0].app_secret == "decrypted:encrypted"
+
+
+@pytest.mark.parametrize(
+    "row, model_id, error, message",
+    [
+        (None, "missing", ModelNotFoundError, "model not found"),
+        ({"id": "inactive", "status": "downloading"}, "inactive", ValueError, "not active"),
+    ],
+)
+def test_embedding_model_requires_active_tenant_visible_model(row, model_id, error, message):
+    repository = ModelRepository(row)
+    service = ModelService(repository)
+
+    with pytest.raises(error, match=message):
+        service.get_embedding_model(18, model_id)
+
+    assert repository.calls == [(18, model_id)]
+
+
+def test_embedding_query_adapter_marks_query_context_and_checks_cancellation():
+    from rag_agentic.application.knowledge_search_candidates import (
+        ModelServiceQueryEmbeddingProvider,
+    )
+    from rag_agentic.application.knowledge_search_plan import KnowledgeBaseSearchInfo
+    from rag_agentic.models.embedding_context import current_embed_input_type
+    from rag_agentic.models.embedding_contracts import EmbedInputType
+
+    class Embedder:
+        def embed(self, _text, *, cancellation_event=None):
+            return [1.0, 2.0]
+
+        def accepts_images(self):
+            return True
+
+    class Service:
+        def get_embedding_model_for_tenant(self, tenant_id, model_id):
+            assert (tenant_id, model_id) == (19, "embed")
+            return Embedder()
+
+    provider = ModelServiceQueryEmbeddingProvider(Service())
+    kb = KnowledgeBaseSearchInfo("kb", 19, embedding_model_id="embed")
+    assert provider.embed_query(19, kb, "query") == (1.0, 2.0)
+    assert current_embed_input_type() == EmbedInputType.DOCUMENT
+    assert provider.accepts_images(kb)
+
+    event = Event()
+    event.set()
+    from rag_agentic.application.knowledge_search_fanout import RetrievalCancelledError
+
+    with pytest.raises(RetrievalCancelledError, match="cancelled"):
+        provider.embed_query(19, kb, "query", event)
