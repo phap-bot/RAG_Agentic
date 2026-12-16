@@ -6,6 +6,7 @@ Ported from ``internal/models/api/endpoint.go`` (see the repository LICENSE).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import http.client
 import json
 import posixpath
 import time
@@ -326,7 +327,8 @@ class Endpoint:
                 try:
                     try:
                         raw = read_response_capped(response)
-                    except OSError as exc:
+                        _validate_response_length(response, raw)
+                    except (OSError, http.client.IncompleteRead) as exc:
                         raise TransportError("read response", exc) from exc
                 finally:
                     try:
@@ -357,6 +359,27 @@ class Endpoint:
 
         assert last_error is not None
         raise TransportError(label, last_error) from last_error
+
+
+def _validate_response_length(response: HTTPResponse, body: bytes) -> None:
+    """Reject a silently truncated body when the server declared its size."""
+    headers = getattr(response, "headers", {})
+    content_length = next(
+        (
+            value
+            for name, value in headers.items()
+            if name.lower() == "content-length"
+        ),
+        None,
+    )
+    if content_length is None:
+        return
+    try:
+        expected = int(content_length)
+    except (TypeError, ValueError):
+        return
+    if expected >= 0 and len(body) < expected:
+        raise http.client.IncompleteRead(body, expected - len(body))
 
 
 def bearer_auth(api_key: str) -> AuthFunc:

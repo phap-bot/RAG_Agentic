@@ -46,6 +46,56 @@ def test_post_json_with_retry_retries_only_transport_failures(monkeypatch):
     assert responses[0].closed
 
 
+def test_post_json_with_retry_retries_reply_cut_off_while_reading(monkeypatch):
+    import rag_agentic.models.endpoint as endpoint_module
+    import rag_agentic.models.http_transport as transport_module
+
+    monkeypatch.setattr(endpoint_module, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(transport_module.security, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(transport_module.security, "is_whitelisted", lambda _host: True)
+    attempts = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal attempts
+            self.rfile.read(int(self.headers["Content-Length"]))
+            attempts += 1
+            if attempts == 1:
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"data":')
+                self.wfile.flush()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data": []}')
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    endpoint = Endpoint(base_url=f"http://127.0.0.1:{server.server_port}")
+    try:
+        decoded = endpoint.post_json_with_retry(
+            "/embeddings",
+            {"model": "m"},
+            retry=RetryPolicy(
+                max_retries=1, base_delay_seconds=0, max_delay_seconds=0
+            ),
+            label="embedding",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+    assert decoded == {"data": []}
+    assert attempts == 2
+
+
 def test_post_json_with_retry_can_retry_selected_vendor_statuses(monkeypatch):
     endpoint = Endpoint(base_url="https://api.example/v1")
     attempts = 0
