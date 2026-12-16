@@ -48,6 +48,23 @@ class SearchHit:
     knowledge_source: str = ""
     metadata: Mapping[str, str] | None = None
     content_revision: int = 0
+    chunk_index: int = 0
+    start_at: int = 0
+    end_at: int = 0
+    seq: int = 0
+    knowledge_title: str = ""
+    knowledge_filename: str = ""
+    knowledge_channel: str = ""
+    knowledge_description: str = ""
+    knowledge_custom_metadata: str = ""
+    chunk_type: str = ""
+    parent_chunk_id: str = ""
+    image_info_json: str = ""
+    chunk_metadata_json: str = ""
+    context_header: str = ""
+    matched_content: str = ""
+    knowledge_base_id: str = ""
+    source_locators: tuple[Mapping[str, object], ...] = ()
 
 
 class KnowledgeSearchBackend(Protocol):
