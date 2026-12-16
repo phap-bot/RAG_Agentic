@@ -11,6 +11,7 @@ from rag_agentic.application.knowledge_search_fanout import (
     retrieve_from_store_groups,
 )
 from rag_agentic.application.knowledge_search_groups import StoreGroup
+from rag_agentic.application.knowledge_search_groups import ImageRecall
 from rag_agentic.application.knowledge_search_normalization import RetrieverResultBatch
 from rag_agentic.application.knowledge_search_plan import (
     KnowledgeBaseSearchInfo,
@@ -107,6 +108,73 @@ def test_partial_error_with_results_is_retained_and_warned(caplog):
 
     assert {batch.hits[0].chunk_id for batch in output} == {"partial", "healthy"}
     assert "partial results" in caplog.text
+
+
+def test_fanout_refills_image_rows_then_filters_stale_images_before_return():
+    calls = []
+    initial = GroupRetrieveOutcome(
+        (
+            RetrieverResultBatch(
+                "postgres",
+                "vector",
+                (SearchIndexHit("image-1", "knowledge", "kb-0", 0.9, source_type=3),
+                 SearchIndexHit("image-2", "knowledge", "kb-0", 0.8, source_type=3)),
+            ),
+        )
+    )
+    expanded = GroupRetrieveOutcome(
+        (
+            RetrieverResultBatch(
+                "postgres",
+                "vector",
+                (
+                    SearchIndexHit("image-1", "knowledge", "kb-0", 0.9, source_type=3),
+                    SearchIndexHit("image-2", "knowledge", "kb-0", 0.8, source_type=3),
+                    SearchIndexHit("text-1", "knowledge", "kb-0", 0.7),
+                    SearchIndexHit("text-2", "knowledge", "kb-0", 0.6),
+                ),
+            ),
+        )
+    )
+
+    def answer(requests, _timeout, _cancel):
+        calls.append(requests[0].top_k)
+        return initial if requests[0].top_k == 2 else expanded
+
+    executable = group(0, RetrieverStub(callback=answer), top_k=2)
+    output = retrieve_from_store_groups([executable])
+
+    assert calls == [2, 4]
+    assert [hit.chunk_id for hit in output[0].hits] == ["text-1", "text-2"]
+    assert [hit.vector_score for hit in output[0].hits] == [0.7, 0.6]
+
+
+def test_opted_in_image_vectors_survive_and_keep_raw_vector_score():
+    image_result = RetrieverResultBatch(
+        "postgres",
+        "vector",
+        (
+            SearchIndexHit("image", "knowledge", "kb-0", 0.25, source_type=3),
+            SearchIndexHit("text", "knowledge", "kb-0", 0.31),
+        ),
+    )
+    executable = group(
+        0,
+        RetrieverStub(GroupRetrieveOutcome((image_result,))),
+        top_k=2,
+    )
+    executable = ExecutableStoreGroup(
+        executable.group,
+        executable.base_requests,
+        executable.retriever,
+        ImageRecall(frozenset({"kb-0"}), vector_threshold=0.3),
+        top_k=2,
+    )
+
+    output = retrieve_from_store_groups([executable])
+
+    assert [hit.chunk_id for hit in output[0].hits] == ["image", "text"]
+    assert [hit.vector_score for hit in output[0].hits] == [0.25, 0.31]
 
 
 def test_empty_result_error_fails_whole_fanout_with_stable_message():

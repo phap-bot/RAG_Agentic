@@ -16,6 +16,7 @@ from rag_agentic.application.knowledge_search import RetrievalConfig
 
 
 VECTOR_RETRIEVER = "vector"
+IMAGE_SOURCE_TYPE = 3  # Mirrors types.ImageSourceType (Chunk=0, Passage=1, Summary=2).
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class SearchIndexHit:
     vector_score: float = 0.0
     match_type: int = 0
     content: str = ""
+    source_type: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +183,7 @@ def _score_sort_key(hit: SearchIndexHit) -> tuple[float, str]:
 
 __all__ = [
     "RetrievalBatch",
+    "IMAGE_SOURCE_TYPE",
     "SearchIndexHit",
     "best_ranks",
     "classify_retrieval_results",

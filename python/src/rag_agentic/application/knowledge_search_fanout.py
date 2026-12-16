@@ -8,13 +8,17 @@ retrievers must honor their timeout and cancellation event in I/O operations.
 from __future__ import annotations
 
 from concurrent.futures import Future, FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from threading import Event, Lock
 import time
 from typing import Protocol, Sequence
 
 from rag_agentic.application.knowledge_search_groups import ImageRecall, StoreGroup, params_with_top_k
+from rag_agentic.application.knowledge_search_image_recall import (
+    filter_image_hits,
+    refill_dropped_image_rows,
+)
 from rag_agentic.application.knowledge_search_normalization import (
     RetrieverResultBatch,
     normalize_multi_store_scores,
@@ -182,15 +186,49 @@ def _retrieve_one(
 ) -> GroupRetrieveOutcome:
     if cancellation_event.is_set():
         return GroupRetrieveOutcome(error=RetrievalCancelledError("retrieval was cancelled"))
+    deadline = time.monotonic() + timeout_seconds
     try:
+        requests = group.requests(top_k)
         outcome = group.retriever.retrieve(
-            group.requests(top_k),
+            requests,
             timeout_seconds=timeout_seconds,
             cancellation_event=cancellation_event,
         )
         if not isinstance(outcome, GroupRetrieveOutcome):
             raise TypeError("retriever must return GroupRetrieveOutcome")
-        return outcome
+        if not outcome.results:
+            return outcome
+
+        def refill(request: RetrievalRequest) -> RetrieverResultBatch | None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StoreGroupTimeoutError("store group deadline expired during image refill")
+            expanded = group.retriever.retrieve(
+                (request,),
+                timeout_seconds=remaining,
+                cancellation_event=cancellation_event,
+            )
+            if not isinstance(expanded, GroupRetrieveOutcome):
+                raise TypeError("retriever must return GroupRetrieveOutcome")
+            if expanded.error is not None:
+                raise expanded.error
+            if len(expanded.results) != 1 or expanded.results[0] is None:
+                raise RuntimeError(
+                    f"expected one refill result set, got {len(expanded.results)}"
+                )
+            return expanded.results[0]
+
+        refilled = refill_dropped_image_rows(
+            requests,
+            outcome.results,
+            group.image_recall,
+            refill,
+        )
+        admitted = filter_image_hits(refilled, group.image_recall)
+        error = outcome.error
+        if time.monotonic() > deadline:
+            error = error or StoreGroupTimeoutError("store group retrieval deadline expired")
+        return replace(outcome, results=admitted, error=error)
     except Exception as exc:
         return GroupRetrieveOutcome(error=exc)
 
