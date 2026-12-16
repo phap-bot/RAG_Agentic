@@ -46,10 +46,17 @@ class SearchBackendStub:
         self.enriched = None
 
     def hybrid_search_candidates(
-        self, tenant_id, knowledge_base_id, params, *, authorization_context=None
+        self,
+        tenant_id,
+        knowledge_base_id,
+        params,
+        *,
+        authorization_context=None,
+        cancellation_event=None,
     ):
         self.candidate_calls.append((tenant_id, knowledge_base_id, params))
         self.candidate_authorization_context = authorization_context
+        self.candidate_cancellation_event = cancellation_event
         return self.hits
 
     def process_search_results(

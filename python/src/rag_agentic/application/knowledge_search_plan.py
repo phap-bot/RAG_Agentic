@@ -20,7 +20,13 @@ KEYWORD_RETRIEVER = "keywords"
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeBaseSearchInfo:
-    """Only KB fields that affect retrieval planning, loaded by the caller."""
+    """KB metadata used for authorization and retrieval planning.
+
+    ``embedding_identity`` is the resolved name, endpoint, and configured
+    vector dimension used to compare cross-tenant models. Adapters should set
+    it from the model service; the model ID is the Go-compatible fallback
+    when resolution fails.
+    """
 
     id: str
     tenant_id: int
@@ -29,6 +35,10 @@ class KnowledgeBaseSearchInfo:
     vector_enabled: bool = False
     keyword_enabled: bool = False
     question_generation_enabled: bool = False
+    vector_store_id: str | None = None
+    embedding_identity: str = ""
+    embedding_dimension: int = 0
+    image_vector_enabled: bool = False
 
     def has_embedding(self) -> bool:
         return self.vector_enabled and bool(self.embedding_model_id)

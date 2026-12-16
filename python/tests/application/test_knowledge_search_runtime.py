@@ -32,10 +32,17 @@ class RetrievalBackendStub:
         self.image_calls = []
 
     def hybrid_search_candidates(
-        self, tenant_id, knowledge_base_id, params, *, authorization_context=None
+        self,
+        tenant_id,
+        knowledge_base_id,
+        params,
+        *,
+        authorization_context=None,
+        cancellation_event=None,
     ):
         self.candidate_calls.append((tenant_id, knowledge_base_id, params))
         self.candidate_authorization_context = authorization_context
+        self.candidate_cancellation_event = cancellation_event
         return [SearchIndexHit("chunk", "doc", knowledge_base_id, 0.8)]
 
     def read_chunk_image(self, tenant_id, result, cancellation_event):

@@ -34,6 +34,7 @@ class KnowledgeSearchRetrievalBackend(Protocol):
         params: SearchParams,
         *,
         authorization_context: KnowledgeSearchAuthorizationContext | None = None,
+        cancellation_event: Event | None = None,
     ) -> Sequence[SearchIndexHit]: ...
 
     def read_chunk_image(
@@ -95,12 +96,14 @@ class AuthorizedSQLKnowledgeSearchBackend:
         params: SearchParams,
         *,
         authorization_context: KnowledgeSearchAuthorizationContext | None = None,
+        cancellation_event: Event | None = None,
     ) -> Sequence[SearchIndexHit]:
         return self._retrieval.hybrid_search_candidates(
             tenant_id,
             knowledge_base_id,
             params,
             authorization_context=authorization_context,
+            cancellation_event=cancellation_event,
         )
 
     def process_search_results(

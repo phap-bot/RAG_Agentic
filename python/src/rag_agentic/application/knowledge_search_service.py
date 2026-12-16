@@ -81,6 +81,7 @@ class KnowledgeSearchBackend(Protocol):
         params: SearchParams,
         *,
         authorization_context: KnowledgeSearchAuthorizationContext | None = None,
+        cancellation_event: Event | None = None,
     ) -> Sequence[SearchIndexHit]: ...
 
     def process_search_results(
@@ -162,6 +163,7 @@ class KnowledgeSearchService:
                 normalized,
                 options,
                 authorization_context,
+                cancellation_event,
             )
 
         top_k = options.top_k or normalized.match_count
@@ -192,6 +194,7 @@ class KnowledgeSearchService:
             knowledge_base_id,
             candidate_params,
             authorization_context=authorization_context,
+            cancellation_event=cancellation_event,
         )
         if not raw_candidates:
             return KnowledgeSearchResult(
@@ -312,12 +315,14 @@ class KnowledgeSearchService:
         params: SearchParams,
         options: SearchRerankOptions | None,
         authorization_context: KnowledgeSearchAuthorizationContext | None,
+        cancellation_event: Event | None,
     ) -> KnowledgeSearchResult:
         raw = self._backend.hybrid_search_candidates(
             tenant_id,
             knowledge_base_id,
             params,
             authorization_context=authorization_context,
+            cancellation_event=cancellation_event,
         )
         results = (
             tuple(
