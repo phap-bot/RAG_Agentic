@@ -150,5 +150,3 @@ def test_mutation_is_withheld_when_its_approval_read_is_unavailable() -> None:
     catalog = Catalog([target, mutation])
     reason = catalog.withheld(Access("confirm", role="viewer", enforce_role=True), mutation)
     assert reason is not None and reason.role == "admin"
-
-\n
