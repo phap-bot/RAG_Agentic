@@ -78,6 +78,42 @@ class CollaborationTaskRuntimeTests(unittest.TestCase):
         with self.assertRaises(CollaborationConflict):
             self.runtime.await_prompt(stale, CollaborationPromptState(id="prompt-2"))
 
+    def test_prompt_reconciliation_transitions_waiting_runs_once(self):
+        for status, expected in (
+            ("pending", "waiting"),
+            ("suspended", "waiting"),
+            ("answered", "queued"),
+            ("expired", "interrupted"),
+            ("executing", "needs_attention"),
+        ):
+            with self.subTest(status=status):
+                self.runtime.spawn(self.scope, f"spawn-{status}", f"worker_{status}", "agent", "{}", "task")
+                now = self.runtime._clock()
+
+                def prepare(group):
+                    run = group.members[-1].runs[-1]
+                    run.state = "waiting"
+                    run.owner = ""
+                    run.prompt_id = f"prompt-{status}"
+                    run.prompt = CollaborationPromptState(id=run.prompt_id, kind="tool_approval", status="pending")
+                    run.lease = now - timedelta(seconds=1)
+
+                self.store.change(self.scope, prepare)
+                group = self.store.read(self.scope)
+                member = group.members[-1]
+                work = CollaborationWork(self.scope, member, member.runs[-1])
+                prompt = CollaborationPromptState(
+                    id=work.run.prompt_id, kind="tool_approval", status=status, decision="approved",
+                )
+
+                self.runtime.reconcile_prompt(work, prompt)
+                event_count = len(self.store.read(self.scope).events or [])
+                self.runtime.reconcile_prompt(work, prompt)
+                current_group = self.store.read(self.scope)
+                current = current_group.members[-1].runs[-1]
+                self.assertEqual(expected, current.state)
+                self.assertEqual(event_count, len(current_group.events or []))
+
     def test_parent_acquisition_continues_only_completed_children_in_a_fresh_group(self):
         parent = self.runtime.acquire_parent(self.scope)
         member_id = self.runtime.spawn(

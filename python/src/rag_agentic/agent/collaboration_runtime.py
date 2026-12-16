@@ -935,6 +935,105 @@ class CollaborationTaskRuntime:
 
         self.store.change(work.scope, change)
 
+    def reconcile_prompt(self, work: CollaborationWork, prompt: CollaborationPromptState) -> None:
+        """Apply an observed broker transition once, without replaying in-flight tools."""
+        def change(group: CollaborationGroup) -> None:
+            member = next((item for item in group.members or [] if item.id == work.member.id), None)
+            if member is None or not member.runs:
+                return
+            run = member.runs[-1]
+            if run.id != work.run.id or run.prompt_id != work.run.prompt_id or not run.prompt_id:
+                return
+            if prompt.id != run.prompt_id:
+                return
+            now = self._clock()
+            if run.state != "waiting" and not (run.state == "running" and now > run.lease):
+                return
+            if group.status != "active" or run.cancel_requested:
+                run.state = "cancelled"
+                group.publish_run(member, run)
+                self._settle(group)
+                return
+            run.prompt = prompt
+            if prompt.status in {"pending", "suspended"}:
+                if run.state != "waiting":
+                    group.publish_prompt_state(member, run, "waiting")
+                run.state = "waiting"
+                run.owner = ""
+            elif prompt.status == "answered":
+                run.state = "queued"
+                run.owner = ""
+                group.publish_prompt_state(member, run, "resumed")
+            else:
+                self._close_child_run(group, member, run, prompt.status)
+
+        self.store.change(work.scope, change)
+
+    def close_child_prompt(
+        self, scope: CollaborationScope, session_id: str, message_id: str, prompt_id: str, status: str,
+    ) -> None:
+        if not session_id or (not message_id and not prompt_id):
+            return
+
+        def change(group: CollaborationGroup) -> None:
+            for member in group.members or []:
+                if member.session_id != session_id:
+                    continue
+                for run in member.runs or []:
+                    if run.prompt_id != prompt_id and (not message_id or run.message_id != message_id):
+                        continue
+                    if not _active(run) and not run.prompt_id and run.state != "needs_attention":
+                        return
+                    self._close_child_run(group, member, run, status)
+                    return
+
+        self.store.change(scope, change)
+
+    def clear_cancelled_prompt(self, work: CollaborationWork) -> None:
+        def change(group: CollaborationGroup) -> None:
+            member = next((item for item in group.members or [] if item.id == work.member.id), None)
+            if member is None:
+                return
+            run = next((item for item in member.runs or [] if item.id == work.run.id), None)
+            if (
+                run is None or run.prompt_id != work.run.prompt_id
+                or (group.status == "active" and not run.cancel_requested)
+            ):
+                return
+            run.prompt_id = ""
+            run.prompt = None
+            self._settle(group)
+
+        self.store.change(work.scope, change)
+
+    def record_progress(self, work: CollaborationWork, progress) -> None:
+        progress.tool_name = progress.tool_name[:128]
+        progress.tool_call_id = progress.tool_call_id[:128]
+        progress.updated_at = self._clock()
+        self._change_work(work, lambda _group, run: setattr(run, "progress", progress))
+
+    def _close_child_run(
+        self,
+        group: CollaborationGroup, member: CollaborationMember, run: CollaborationRun, status: str,
+    ) -> None:
+        closed_before_execution = status in {"expired", "canceled", "superseded"} and run.state != "running"
+        if closed_before_execution:
+            if run.state != "interrupted":
+                run.state = "interrupted"
+                run.owner = ""
+                run.cancel_requested = False
+                run.result.error = "child prompt closed before the tool ran; followup_task can continue this child"
+                group.publish_run(member, run)
+        elif _active(run) or run.state == "needs_attention":
+            if run.state != "needs_attention":
+                run.state = "needs_attention"
+                run.owner = ""
+                run.result.error = "child prompt closed or execution outcome uncertain; not replayed"
+                group.publish_run(member, run)
+        run.prompt_id = ""
+        run.prompt = None
+        self._settle(group)
+
     def tick(self, cancellation_event: Event | None = None) -> None:
         """Recover expired leases and atomically claim queued runs for execution."""
         if cancellation_event is not None and cancellation_event.is_set():
