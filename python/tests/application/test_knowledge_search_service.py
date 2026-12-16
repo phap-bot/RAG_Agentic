@@ -45,8 +45,11 @@ class SearchBackendStub:
         self.images = []
         self.enriched = None
 
-    def hybrid_search_candidates(self, tenant_id, knowledge_base_id, params):
+    def hybrid_search_candidates(
+        self, tenant_id, knowledge_base_id, params, *, authorization_context=None
+    ):
         self.candidate_calls.append((tenant_id, knowledge_base_id, params))
+        self.candidate_authorization_context = authorization_context
         return self.hits
 
     def process_search_results(
@@ -117,7 +120,7 @@ def test_disabled_rerank_returns_hybrid_results_without_model_resolution():
     assert model_service.resolve_calls == []
 
 
-def test_authorization_context_reaches_candidate_hydration():
+def test_authorization_context_reaches_candidate_retrieval_and_hydration():
     backend = SearchBackendStub([index_hit("a")])
     service = KnowledgeSearchService(backend, ModelServiceStub())
     authorization = KnowledgeSearchAuthorizationContext(SearchCaller(7, "caller", "viewer"))
@@ -131,6 +134,7 @@ def test_authorization_context_reaches_candidate_hydration():
         authorization_context=authorization,
     )
 
+    assert backend.candidate_authorization_context is authorization
     assert len(backend.process_calls) == 2
     assert [call[5] for call in backend.process_calls] == [authorization, authorization]
 

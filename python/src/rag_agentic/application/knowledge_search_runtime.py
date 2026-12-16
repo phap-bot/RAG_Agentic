@@ -28,7 +28,12 @@ class KnowledgeSearchRetrievalBackend(Protocol):
     """The independently migrated vector/keyword candidate and image path."""
 
     def hybrid_search_candidates(
-        self, tenant_id: int, knowledge_base_id: str, params: SearchParams
+        self,
+        tenant_id: int,
+        knowledge_base_id: str,
+        params: SearchParams,
+        *,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
     ) -> Sequence[SearchIndexHit]: ...
 
     def read_chunk_image(
@@ -84,10 +89,18 @@ class AuthorizedSQLKnowledgeSearchBackend:
         self._processor = result_processor
 
     def hybrid_search_candidates(
-        self, tenant_id: int, knowledge_base_id: str, params: SearchParams
+        self,
+        tenant_id: int,
+        knowledge_base_id: str,
+        params: SearchParams,
+        *,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
     ) -> Sequence[SearchIndexHit]:
         return self._retrieval.hybrid_search_candidates(
-            tenant_id, knowledge_base_id, params
+            tenant_id,
+            knowledge_base_id,
+            params,
+            authorization_context=authorization_context,
         )
 
     def process_search_results(

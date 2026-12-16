@@ -75,7 +75,12 @@ class KnowledgeSearchBackend(Protocol):
     """Storage and retrieval operations used by the application orchestrator."""
 
     def hybrid_search_candidates(
-        self, tenant_id: int, knowledge_base_id: str, params: SearchParams
+        self,
+        tenant_id: int,
+        knowledge_base_id: str,
+        params: SearchParams,
+        *,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
     ) -> Sequence[SearchIndexHit]: ...
 
     def process_search_results(
@@ -183,7 +188,10 @@ class KnowledgeSearchService:
             normalized, match_count=max(normalized.match_count, top_k)
         )
         raw_candidates = self._backend.hybrid_search_candidates(
-            tenant_id, knowledge_base_id, candidate_params
+            tenant_id,
+            knowledge_base_id,
+            candidate_params,
+            authorization_context=authorization_context,
         )
         if not raw_candidates:
             return KnowledgeSearchResult(
@@ -306,7 +314,10 @@ class KnowledgeSearchService:
         authorization_context: KnowledgeSearchAuthorizationContext | None,
     ) -> KnowledgeSearchResult:
         raw = self._backend.hybrid_search_candidates(
-            tenant_id, knowledge_base_id, params
+            tenant_id,
+            knowledge_base_id,
+            params,
+            authorization_context=authorization_context,
         )
         results = (
             tuple(

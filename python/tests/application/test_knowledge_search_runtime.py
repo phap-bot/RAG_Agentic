@@ -31,8 +31,11 @@ class RetrievalBackendStub:
         self.candidate_calls = []
         self.image_calls = []
 
-    def hybrid_search_candidates(self, tenant_id, knowledge_base_id, params):
+    def hybrid_search_candidates(
+        self, tenant_id, knowledge_base_id, params, *, authorization_context=None
+    ):
         self.candidate_calls.append((tenant_id, knowledge_base_id, params))
+        self.candidate_authorization_context = authorization_context
         return [SearchIndexHit("chunk", "doc", knowledge_base_id, 0.8)]
 
     def read_chunk_image(self, tenant_id, result, cancellation_event):
@@ -145,6 +148,9 @@ def test_search_service_threads_auth_context_through_sql_hydration():
         assert allowed.results[0].passage.content == "authorized search body"
         assert allowed.results[0].knowledge_base_id == "shared-kb"
         assert len(retrieval.candidate_calls) == 2
+        assert retrieval.candidate_authorization_context == KnowledgeSearchAuthorizationContext(
+            SearchCaller(7, "user-7", "viewer")
+        )
     finally:
         engine.dispose()
 
