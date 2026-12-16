@@ -30,9 +30,9 @@ from rag_agentic.models.protocols.openai_completions import (
     parse_response,
     process_stream,
 )
+from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
-from rag_agentic.models.stream_control import StreamDeadline
 from rag_agentic.models.usage_log import log_usage
 
 
@@ -104,23 +104,24 @@ class OpenAICompletionsClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> ChatResponse:
+        request_cancellation = DeadlineEvent(cancellation_event, self.chat_timeout)
         try:
             response = self._send(messages, options, stream=False, timeout=self.chat_timeout,
-                                  cancellation_event=cancellation_event)
+                                  cancellation_event=request_cancellation)
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion: {exc}") from exc
             try:
                 response = self._send(
                     _strip_images(messages), options, stream=False, timeout=self.chat_timeout,
-                    cancellation_event=cancellation_event,
+                    cancellation_event=request_cancellation,
                 )
             except Exception as retry_error:
                 raise RuntimeError(f"create chat completion: {retry_error}") from retry_error
         try:
             try:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise RuntimeError(f"read response: {exc}") from exc
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds maximum size ({MAX_RESPONSE_BYTES} bytes)")
@@ -134,7 +135,7 @@ class OpenAICompletionsClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
-        stream_cancellation = StreamDeadline(cancellation_event, self.stream_timeout)
+        stream_cancellation = DeadlineEvent(cancellation_event, self.stream_timeout)
         response, effective_messages = self._send_stream_with_fallback(
             messages, options, cancellation_event=stream_cancellation
         )

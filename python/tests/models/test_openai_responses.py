@@ -218,6 +218,40 @@ def test_client_posts_responses_request_with_auth_and_decodes_result():
         api.close()
 
 
+def test_responses_chat_timeout_is_a_total_deadline():
+    response_body = (
+        b'{"status":"completed","output":[{"type":"message",'
+        b'"content":[{"type":"output_text","text":"ok"}]}]}'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(response_body), 8):
+                    self.wfile.write(response_body[offset : offset + 8])
+                    self.wfile.flush()
+                    sleep(0.12)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        client = OpenAIResponsesClient(
+            Endpoint(base_url=api.url, model="m"), chat_timeout=0.3
+        )
+        with pytest.raises(RuntimeError):
+            client.chat([Message(role="user", content="hi")])
+    finally:
+        api.close()
+
+
 def test_client_streams_response_deltas_and_terminal_usage():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):

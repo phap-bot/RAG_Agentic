@@ -16,6 +16,7 @@ from rag_agentic.models.api import (
     clamp_prompt_cache_key,
 )
 from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.protocols.openai_completions_client import (
     _multimodal_not_supported,
     _strip_images,
@@ -28,7 +29,6 @@ from rag_agentic.models.protocols.openai_responses import (
 )
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
-from rag_agentic.models.stream_control import StreamDeadline
 from rag_agentic.models.usage_log import log_usage
 
 
@@ -102,20 +102,21 @@ class OpenAIResponsesClient:
         *,
         cancellation_event: Event | None = None,
     ) -> ChatResponse:
+        request_cancellation = DeadlineEvent(cancellation_event, self.chat_timeout)
         try:
             response, _, _ = self._send_with_fallback(
                 messages,
                 options,
                 stream=False,
                 timeout=self.chat_timeout,
-                cancellation_event=cancellation_event,
+                cancellation_event=request_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"create response: {exc}") from exc
         try:
             try:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise RuntimeError(f"read response: {exc}") from exc
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(
@@ -134,7 +135,7 @@ class OpenAIResponsesClient:
         *,
         cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
-        stream_cancellation = StreamDeadline(cancellation_event, self.stream_timeout)
+        stream_cancellation = DeadlineEvent(cancellation_event, self.stream_timeout)
         try:
             response, request_body, _ = self._send_with_fallback(
                 messages,

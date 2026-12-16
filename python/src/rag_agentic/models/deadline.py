@@ -1,4 +1,4 @@
-"""Cancellation controls for model streams."""
+"""Deadline-aware cancellation events for outbound model operations."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ from threading import Event
 from time import monotonic
 
 
-class StreamDeadline(Event):
-    """Combine caller cancellation with a total stream deadline.
+class DeadlineEvent(Event):
+    """Combine caller cancellation with a total operation deadline.
 
-    The object is an ``Event`` so transports can interrupt socket reads when
-    either the caller cancels or the stream's overall deadline expires.
+    The object is an ``Event`` so transports can interrupt socket operations
+    when either the caller cancels or the operation's overall deadline expires.
     """
 
     def __init__(self, parent: Event | None, timeout: float):

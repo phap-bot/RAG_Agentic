@@ -6,6 +6,8 @@ from pathlib import Path
 from threading import Event, Thread
 from time import sleep
 
+import pytest
+
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart
 from rag_agentic.models.endpoint import Endpoint, bearer_auth
 from rag_agentic.models.protocols.openai_completions import RequestSettings
@@ -141,7 +143,44 @@ def test_chat_passes_cancellation_event_to_http_transport():
 
     client.endpoint.do = do
     assert client.chat([], cancellation_event=cancellation).content == "ok"
-    assert seen["cancellation_event"] is cancellation
+    assert seen["cancellation_event"] is not None
+    assert seen["cancellation_event"].is_set() is False
+    cancellation.set()
+    assert seen["cancellation_event"].is_set() is True
+
+
+def test_chat_timeout_is_a_total_deadline():
+    response_body = (
+        b'{"choices":[{"message":{"role":"assistant","content":"ok"},'
+        b'"finish_reason":"stop"}]}'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(response_body), 8):
+                    self.wfile.write(response_body[offset : offset + 8])
+                    self.wfile.flush()
+                    sleep(0.12)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        client = OpenAICompletionsClient(
+            Endpoint(base_url=api.url, model="m"), chat_timeout=0.3
+        )
+        with pytest.raises(RuntimeError):
+            client.chat([Message(role="user", content="hi")])
+    finally:
+        api.close()
 
 
 def test_chat_retries_once_without_images_when_provider_rejects_multimodal():
