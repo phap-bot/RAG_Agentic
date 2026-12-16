@@ -10,6 +10,12 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 
+RISK_READ = "read"
+RISK_PROBE = "probe"
+RISK_WRITE = "write"
+RISK_DESTRUCTIVE = "destructive"
+
+
 @dataclass
 class Param:
     """One model-facing request parameter and its validation constraints."""
@@ -40,6 +46,15 @@ class Operation:
     method: str
     route: str
     params: list[Param] = field(default_factory=list)
+    summary: str = ""
+    description: str = ""
+    risk: str = RISK_READ
+    result: Result | None = None
+    target: Target | None = None
+    label_param: str = ""
+    role: str = ""
+    system_admin: bool = False
+    always_confirm: bool = False
 
     def param(self, name: str) -> Param | None:
         return next((param for param in self.params if param.name == name), None)
@@ -47,6 +62,30 @@ class Operation:
     @property
     def has_body(self) -> bool:
         return any(param.location == "body" for param in self.params)
+
+    @property
+    def domain(self) -> str:
+        return self.id.partition(".")[0]
+
+
+@dataclass
+class ItemTarget:
+    """Read operation used to name each member of a batch mutation."""
+
+    param: str
+    operation: str
+    as_name: str
+    label: str
+
+
+@dataclass
+class Target:
+    """Read operation that describes a mutation's subject for approval."""
+
+    operation: str
+    label: str
+    items: ItemTarget | None = None
+    require_complete: bool = False
 
 
 @dataclass
