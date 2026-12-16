@@ -175,22 +175,33 @@ class _OpenPageLink:
 
 
 _OPEN_DESCRIPTION = (
-    "Show a button for a checked destination in this application. Use it after writing the complete answer; "
-    "the user's next reply should already be complete. "
-    "Targets include knowledge bases and documents, Wiki pages, agent editors, model and MCP settings, "
-    "settings sections, toolbox tabs, and the main lists. Use view_page to inspect a destination yourself. "
-    "Drafts can prefill non-secret model or MCP fields; never request credentials in chat. The user enters "
-    "credentials, reviews, and saves. Nothing is saved by this tool."
+    "Show the user a button that opens a page in this application: a knowledge base or one of its documents, "
+    "a Wiki page, an agent editor tab, model settings, MCP services, a settings section, a toolbox tab, or "
+    "the agent, knowledge base, shared space, or automation lists. The settings system-global section can "
+    "also take a panel to open a tab such as user management directly. Once the user opens a page, read_page "
+    "can read it. To inspect a page yourself, use view_page. This tool can open an existing model or MCP "
+    "service for editing, or prefill a new form with model_draft or mcp_service_draft. Use it when the next "
+    "step is for the user to inspect or finish something, or when they ask where it is, instead of describing "
+    "the way there. Never ask for an API key, token, or password in chat; drafts do not accept credentials. "
+    "Offer one button per target after the related work is done, and write the complete answer in the same "
+    "reply. The turn ends there. Do not offer a button for the page the user already has open. The user "
+    "reviews and saves any form; this tool never saves, and the page opens only when the user clicks. Name "
+    "what they still need to fill in."
 )
 _VIEW_DESCRIPTION = (
-    "Open a checked destination in the user's browser and read what it shows. Use this to inspect a page "
-    "the user does not already have open. If it has unsaved changes, the user stays on it and receives a "
-    "button instead; ask the user to open it and then use read_page. Use open_page when handing a page to the user."
+    "Open a checked page in the user's browser now and return what it shows, so you can answer about a page "
+    "they do not have open: a setting's current value, a settings section, or a list. It takes the same "
+    "targets as open_page, without drafts. The user can go back from the card. If their page has unsaved "
+    "changes, it is not left and they receive a button instead; ask them to open the page and then read it "
+    "with read_page. Use open_page when handing a page to the user."
 )
 _OPEN_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "page": {"type": "string", "enum": list(OPEN_PAGES), "description": "Destination route to open."},
+        "page": {
+            "type": "string", "enum": list(OPEN_PAGES),
+            "description": "Which page to open. Use settings_models or mcp_services to open a specific model or MCP service.",
+        },
         "knowledge_base_id": {"type": "string", "description": "Required for knowledge_base and wiki."},
         "knowledge_id": {"type": "string", "description": "knowledge_base only: open this document."},
         "wiki_slug": {"type": "string", "description": "wiki only: open this page; omit for Wiki home."},
@@ -199,14 +210,19 @@ _OPEN_PARAMETERS: dict[str, Any] = {
         "section": {
             "type": "string",
             "description": (
-                "agent_editor: basic, prompts, model, multimodal, conversation, suggestions, tools, mcp, skills, "
-                "knowledge, websearch, retrieval, share. settings: a settings section key. toolbox: skills, mcp, "
-                "browserconnection."
+                "The page section. agent_editor: basic, prompts, model, multimodal, conversation, suggestions, "
+                "tools, mcp, skills, knowledge, websearch, retrieval, share. settings: general, userprofile, "
+                "assistant, mymemory, envvars, tenant, members, chathistory, memory, models, ollama, "
+                "weknoracloud, websearch, vectorstore, parser, storage, sandbox, system, system-global, "
+                "model-catalog, runtime-queues, platform-api-keys, system-audit-log, integration-im, "
+                "integration-embed, integration-api, integration-mcpserver, integration-cli, "
+                "integration-chrome, integration-claw. A section the user cannot see opens their first one. "
+                "toolbox: skills, mcp, browserconnection."
             ),
         },
         "panel": {
             "type": "string", "enum": list(SYSTEM_SETTINGS_PANELS),
-            "description": "settings with section system-global only: select a system settings tab.",
+            "description": "settings with section system-global only: access, users, tenant, runtime, or security.",
         },
         "model_id": {"type": "string", "description": "settings_models only: open this model for editing."},
         "model_draft": {
