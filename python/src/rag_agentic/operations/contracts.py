@@ -1,4 +1,4 @@
-"""Response projection contracts for the agent operation catalog.
+"""Operation, request, and response contracts for the agent catalog.
 
 Ported from Tencent/WeKnora's ``internal/agent/operations/spec.go`` and
 ``projection.go``; see the repository LICENSE.
