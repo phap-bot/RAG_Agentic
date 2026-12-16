@@ -11,6 +11,45 @@ from typing import Any, Mapping
 
 
 @dataclass
+class Param:
+    """One model-facing request parameter and its validation constraints."""
+
+    name: str
+    location: str
+    type: str
+    key: str = ""
+    required: bool = False
+    allow_empty: bool = False
+    description: str = ""
+    enum: list[str] = field(default_factory=list)
+    minimum: int = 0
+    maximum: int = 0
+    max_items: int = 0
+    max_bytes: int = 0
+
+    @property
+    def wire_key(self) -> str:
+        return self.key or self.name
+
+
+@dataclass
+class Operation:
+    """HTTP operation definition used to validate and build a request."""
+
+    id: str
+    method: str
+    route: str
+    params: list[Param] = field(default_factory=list)
+
+    def param(self, name: str) -> Param | None:
+        return next((param for param in self.params if param.name == name), None)
+
+    @property
+    def has_body(self) -> bool:
+        return any(param.location == "body" for param in self.params)
+
+
+@dataclass
 class Field:
     """One explicitly allow-listed value in an operation response."""
 
