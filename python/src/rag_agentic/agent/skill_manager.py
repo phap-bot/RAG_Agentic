@@ -64,6 +64,8 @@ class SkillManager:
         self.tenant_source: SkillSource | None = None
         self._metadata_cache: list[SkillMetadata] = []
         self._lock = threading.RLock()
+        self._stage_lock = threading.Lock()
+        self._staged_skills: dict[str, str] = {}
 
     def is_enabled(self) -> bool:
         return self.enabled
@@ -76,6 +78,13 @@ class SkillManager:
     def with_skills_root(self, root: str) -> SkillManager:
         self.skills_root = root.strip()
         return self
+
+    def installed_skills_root(self) -> str:
+        if self.skills_root:
+            return self.skills_root
+        from rag_agentic.agent.skill_runtime import SKILLS_IMAGE_ROOT
+
+        return SKILLS_IMAGE_ROOT
 
     def _resolve_source(self) -> SkillSource:
         return self.tenant_source if self.tenant_source is not None else self.loader
@@ -166,6 +175,18 @@ class SkillManager:
     def cleanup(self) -> object | None:
         cleanup = getattr(self.sandbox_manager, "cleanup", None)
         return cleanup() if callable(cleanup) else None
+
+    def prepare_shell_environment(
+        self,
+        session_id: str,
+        skill_name: str,
+        command: str,
+        env: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """Stage host resources when needed and prepare a skill-aware shell."""
+        from rag_agentic.agent.skill_runtime import prepare_shell_environment
+
+        return prepare_shell_environment(self, session_id, skill_name, command, env)
 
     def _is_skill_allowed(self, skill_name: str) -> bool:
         return not self.allowed_skills or skill_name in self.allowed_skills

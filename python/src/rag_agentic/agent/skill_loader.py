@@ -197,4 +197,7 @@ class SkillLoader:
             raise SkillFileAccessError(f"file path outside skill directory: {file_path}")
         policy = Policy(readable_roots=[root], cwd=root)
         content = PathGuard(policy).read_file(os.path.join(root, relative))
-        return content.decode("utf-8")
+        # Go converts resource bytes directly to string. ``surrogateescape``
+        # preserves non-UTF-8 payloads so host skill staging can round-trip
+        # binary resources instead of corrupting or rejecting them.
+        return content.decode("utf-8", errors="surrogateescape")

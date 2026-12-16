@@ -56,6 +56,17 @@ def test_load_resource_and_list_skill_files(tmp_path) -> None:
     ]
 
 
+def test_binary_resources_round_trip_without_utf8_corruption(tmp_path) -> None:
+    skills = tmp_path / "skills"
+    skill_dir = _write_skill(skills)
+    original = b"\x00\xff\x80payload"
+    (skill_dir / "asset.bin").write_bytes(original)
+    loader = SkillLoader([str(skills)])
+    loader.discover_skills()
+    resource = loader.load_skill_file("demo", "asset.bin")
+    assert resource.content.encode("utf-8", errors="surrogateescape") == original
+
+
 @pytest.mark.parametrize("path", ["../outside.txt", "../../skills/demo/SKILL.md", "/etc/passwd", "C:\\Windows\\win.ini"])
 def test_resource_path_traversal_and_absolute_paths_are_rejected(tmp_path, path) -> None:
     skills = tmp_path / "skills"
