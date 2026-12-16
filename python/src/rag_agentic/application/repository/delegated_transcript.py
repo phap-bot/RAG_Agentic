@@ -69,6 +69,7 @@ messages = Table(
     Column("channel", String(50), nullable=False, default=""),
     Column("created_at", DateTime(timezone=True)),
     Column("updated_at", DateTime(timezone=True)),
+    Column("deleted_at", DateTime(timezone=True)),
 )
 
 message_artifacts = Table(
@@ -157,6 +158,23 @@ class SQLDelegatedTranscriptStore:
         ):
             raise ValueError("delegated transcript messages are missing or have invalid roles")
         return transcript
+
+    def get_recent_user_messages(self, session_id: str, limit: int) -> list[dict[str, str]]:
+        """Return the latest user messages oldest-first, matching Go history queries."""
+        if not session_id or limit <= 0:
+            return []
+        with self._session_factory() as db:
+            rows = db.execute(
+                select(messages.c.request_id, messages.c.content)
+                .where(
+                    messages.c.session_id == session_id,
+                    messages.c.role == "user",
+                    messages.c.deleted_at.is_(None),
+                )
+                .order_by(messages.c.created_at.desc())
+                .limit(limit)
+            ).mappings().all()
+        return [dict(row) for row in reversed(rows)]
 
     def finish_turn(
         self,

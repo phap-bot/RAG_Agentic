@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,6 +84,31 @@ class DelegatedTranscriptRepositoryTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "outside the member"):
             self.store.resume_turn(other_user)
+
+    def test_recent_user_message_query_filters_before_limit_and_returns_oldest_first(self):
+        transcript = self.begin_turn()
+        base = datetime.now(timezone.utc)
+        with self.session_factory.begin() as db:
+            for index in range(6):
+                db.execute(messages.insert().values(
+                    id=str(uuid.uuid4()),
+                    session_id=transcript.session_id,
+                    request_id=f"request-{index}",
+                    role="assistant" if index == 4 else "user",
+                    content=f"message-{index}",
+                    knowledge_references=[],
+                    is_completed=True,
+                    created_at=base + timedelta(seconds=index),
+                    updated_at=base + timedelta(seconds=index),
+                    deleted_at=base if index == 3 else None,
+                ))
+
+        recent = self.store.get_recent_user_messages(transcript.session_id, 3)
+
+        self.assertEqual(
+            ["message-1", "message-2", "message-5"],
+            [row["content"] for row in recent],
+        )
 
     def test_finish_turn_persists_agent_state_usage_and_live_artifacts(self):
         transcript = self.begin_turn()
