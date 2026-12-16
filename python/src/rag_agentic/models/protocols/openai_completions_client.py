@@ -32,6 +32,7 @@ from rag_agentic.models.protocols.openai_completions import (
 )
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
+from rag_agentic.models.stream_control import StreamDeadline
 from rag_agentic.models.usage_log import log_usage
 
 
@@ -133,8 +134,9 @@ class OpenAICompletionsClient:
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,
     ) -> Iterator[StreamResponse]:
+        stream_cancellation = StreamDeadline(cancellation_event, self.stream_timeout)
         response, effective_messages = self._send_stream_with_fallback(
-            messages, options, cancellation_event=cancellation_event
+            messages, options, cancellation_event=stream_cancellation
         )
         request_body = self.build_request_body(effective_messages, options, stream=True)
         dumper = StreamPacketDumper(self.endpoint.model, request_body)
@@ -146,6 +148,7 @@ class OpenAICompletionsClient:
                 model=self.endpoint.model,
                 options=options,
                 settings=self.response_settings,
+                is_cancelled=stream_cancellation.is_set,
                 on_packet=dumper.write_packet_raw,
                 on_usage=lambda usage: log_usage(self.endpoint.model, usage),
             )

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
+from time import sleep
 
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart
 from rag_agentic.models.endpoint import Endpoint, bearer_auth
@@ -220,6 +221,95 @@ def test_chat_stream_yields_assembled_response_and_closes_http_response():
         api.close()
 
 
+def test_chat_stream_stops_without_error_after_cancellation():
+    started = Event()
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+            self.wfile.flush()
+            started.set()
+            release.wait(timeout=2)
+            try:
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    cancellation = Event()
+    stream = OpenAICompletionsClient(
+        Endpoint(base_url=api.url, model="m")
+    ).chat_stream([Message(role="user", content="hi")], cancellation_event=cancellation)
+    try:
+        first = next(stream)
+        assert first.content == "partial"
+        assert started.wait(timeout=2)
+
+        cancellation.set()
+        remaining = list(stream)
+
+        assert not any(event.response_type == ResponseType.ERROR for event in remaining)
+        assert not any(event.done for event in remaining)
+    finally:
+        release.set()
+        stream.close()
+        api.close()
+
+
+def test_chat_stream_timeout_is_a_total_deadline():
+    expected = "abcdefghijklmnopqrst"
+    body = b"".join(
+        b"data: "
+        + json.dumps({"choices": [{"delta": {"content": char}}]}).encode()
+        + b"\n\n"
+        for char in expected
+    ) + b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    stream = OpenAICompletionsClient(
+        Endpoint(base_url=api.url, model="m"), stream_timeout=0.5
+    ).chat_stream([Message(role="user", content="hi")])
+    try:
+        first = next(stream)
+        assert first.response_type == ResponseType.ANSWER
+        sleep(0.55)
+        events = [first, *stream]
+        answer = "".join(
+            event.content
+            for event in events
+            if event.response_type == ResponseType.ANSWER
+        )
+
+        assert answer
+        assert len(answer) < len(expected)
+        assert not any(event.response_type == ResponseType.ERROR for event in events)
+        assert not events[-1].done
+    finally:
+        stream.close()
+        api.close()
+
+
 def test_chat_stream_raw_dump_records_request_and_provider_packets(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("WEKNORA_LLM_STREAM_RAW_DUMP_DIR", str(tmp_path))
@@ -239,7 +329,7 @@ def test_chat_stream_raw_dump_records_request_and_provider_packets(tmp_path, mon
     )
     set_ssrf_whitelist_from_raw("127.0.0.1")
     client = OpenAICompletionsClient(Endpoint(base_url="http://127.0.0.1", model="wire/model"))
-    client.endpoint.do = lambda _request, timeout=None: response
+    client.endpoint.do = lambda _request, timeout=None, cancellation_event=None: response
 
     events = list(client.chat_stream([Message(role="user", content="hi")]))
 
@@ -273,7 +363,7 @@ def test_chat_stream_close_after_first_event_closes_response(monkeypatch):
     )
     set_ssrf_whitelist_from_raw("127.0.0.1")
     client = OpenAICompletionsClient(Endpoint(base_url="http://127.0.0.1", model="m"))
-    client.endpoint.do = lambda _request, timeout=None: response
+    client.endpoint.do = lambda _request, timeout=None, cancellation_event=None: response
 
     stream = client.chat_stream([Message(role="user", content="hi")])
     assert next(stream).content == "partial"
