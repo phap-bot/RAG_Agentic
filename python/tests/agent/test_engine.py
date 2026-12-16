@@ -262,6 +262,83 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(2, len(chat.calls))
         self.assertEqual(RoundAction.FINISH, result.last_round.action)
 
+    def test_answer_with_successful_page_button_finishes_without_an_extra_llm_round(self):
+        page_call = LLMToolCall(
+            id="page-call",
+            type="function",
+            function=FunctionCall(name="open_page", arguments='{"page":"agents"}'),
+        )
+        chat = FakeChat([[answer("| agent | model |", calls=[page_call], finish="tool_calls")]])
+        opened = []
+        events = []
+        loop = AgentLoop(
+            AgentRoundRunner(chat, {"open_page": lambda args: opened.append(args) or ToolResult(success=True)}),
+            max_iterations=3,
+        )
+
+        result = loop.run_turn(
+            [Message(role="user", content="List the agents")], on_event=events.append,
+        )
+
+        self.assertEqual("| agent | model |", result.state.final_answer)
+        self.assertEqual(1, len(chat.calls))
+        self.assertEqual([{"page": "agents"}], opened)
+        self.assertEqual(1, len(result.state.round_steps))
+        self.assertEqual("", result.state.round_steps[0].thought)
+        self.assertEqual(1, len(result.state.round_steps[0].tool_calls))
+        self.assertFalse(any(event.kind == "progress" for event in events))
+
+    def test_failed_page_button_becomes_progress_and_model_can_repair_it(self):
+        page_call = LLMToolCall(
+            id="page-call",
+            type="function",
+            function=FunctionCall(name="open_page", arguments='{"page":"agents"}'),
+        )
+        chat = FakeChat([
+            [answer("the report", calls=[page_call], finish="tool_calls")],
+            [answer("the report after fixing the link")],
+        ])
+        events = []
+        loop = AgentLoop(
+            AgentRoundRunner(chat, {"open_page": lambda _: ToolResult(success=False, error="not found")}),
+            max_iterations=3,
+        )
+
+        result = loop.run_turn(
+            [Message(role="user", content="List the agents")], on_event=events.append,
+        )
+
+        self.assertEqual("the report after fixing the link", result.state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        first_step = result.state.round_steps[0]
+        self.assertEqual("the report", first_step.progress)
+        progress = [event for event in events if event.kind == "progress"]
+        self.assertEqual(1, len(progress))
+        self.assertEqual("the report", progress[0].content)
+        self.assertEqual(first_step.progress_event_id, progress[0].event_id)
+        self.assertEqual("not found", first_step.tool_calls[0].result.error)
+
+    def test_view_page_is_regular_tool_work_even_with_answer_text(self):
+        view_call = LLMToolCall(
+            id="view-call",
+            type="function",
+            function=FunctionCall(name="view_page", arguments='{"page":"agents"}'),
+        )
+        chat = FakeChat([
+            [answer("Let me check the page", calls=[view_call], finish="tool_calls")],
+            [answer("the page is ready")],
+        ])
+        loop = AgentLoop(
+            AgentRoundRunner(chat, {"view_page": lambda _: ToolResult(success=True, output="page content")}),
+            max_iterations=3,
+        )
+
+        result = loop.run_turn([Message(role="user", content="Check the page")])
+
+        self.assertEqual("the page is ready", result.state.final_answer)
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual("Let me check the page", result.state.round_steps[0].thought)
+
     def test_turn_returns_on_suspension_without_final_synthesis(self):
         suspension = {"prompt_id": "prompt-1"}
         chat = FakeChat([[answer("Waiting", calls=[llm_call()])]])

@@ -42,7 +42,7 @@ from rag_agentic.agent.response_policy import (
     analyze_response,
     is_length_finish_reason,
 )
-from rag_agentic.agent.think_stream import ThinkStreamSplitter
+from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
@@ -68,6 +68,7 @@ from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, Stre
 
 
 MAX_TOOL_CALL_ID_LENGTH = 64
+PAGE_BUTTON_TOOL_NAMES = frozenset({"open_page"})
 TRUNCATED_ARGUMENTS_ERROR = (
     "Tool call was not executed: the model output was cut off before the arguments "
     "finished, so they are incomplete rather than wrong. Re-issue the call with a "
@@ -104,6 +105,17 @@ def normalize_tool_call_id(call_id: str, tool_name: str, index: int) -> str:
         suffix = "_" + hashlib.sha256(original.encode()).digest()[:4].hex()
         normalized = normalized[: MAX_TOOL_CALL_ID_LENGTH - len(suffix)] + suffix
     return normalized
+
+
+def answers_with_page_buttons(response: ChatResponse) -> bool:
+    """Whether a response has visible answer text and only offers page buttons."""
+    if (
+        not response.tool_calls
+        or is_length_finish_reason(response.finish_reason)
+        or not strip_think_blocks(response.content).strip()
+    ):
+        return False
+    return all(call.function.name in PAGE_BUTTON_TOOL_NAMES for call in response.tool_calls)
 
 
 class ChatStreamClient(Protocol):
@@ -326,7 +338,46 @@ class AgentRoundRunner:
                 guard_reason=guard.reason,
             )
 
-        verdict = analyze_response(response)
+        buttons_ran = False
+        suspended_call = None
+        analyzed = response
+        if answers_with_page_buttons(response):
+            buttons_ran = True
+            suspended_call = self._execute_tool_calls(
+                response,
+                step,
+                extra_tool_handlers=extra_tool_handlers,
+                collaboration_snapshot=collaboration_snapshot,
+                session_id=session_id,
+                message_id=message_id,
+                state=state,
+                messages=conversation,
+                cancellation_event=cancellation_event,
+            )
+            buttons_succeeded = (
+                suspended_call is None
+                and len(step.tool_calls) == len(response.tool_calls)
+                and all(call.result is not None and call.result.success for call in step.tool_calls)
+            )
+            if buttons_succeeded:
+                analyzed = replace(response, tool_calls=[], finish_reason="stop")
+            else:
+                progress = strip_think_blocks(response.content)
+                if progress:
+                    step.progress = progress
+                    step.progress_event_id = response.answer_event_id or "progress-" + uuid4().hex
+                    if on_event is not None:
+                        try:
+                            on_event(AgentStreamEvent(
+                                kind="progress",
+                                content=progress,
+                                iteration=state.current_round,
+                                event_id=step.progress_event_id,
+                            ))
+                        except Exception as exc:
+                            raise StreamEventSinkError("stream event callback failed") from exc
+
+        verdict = analyze_response(analyzed)
         if verdict.empty_content:
             retry = self.empty_retry.record_empty_response()
             if retry.retry:
@@ -362,6 +413,10 @@ class AgentRoundRunner:
 
         if verdict.done:
             step.truncated = verdict.truncated
+            if buttons_ran:
+                # The answer streamed live is already user-facing; do not
+                # persist it as step thought and replay it on the next turn.
+                step.thought = ""
             state.round_steps.append(step)
             state.final_answer = verdict.final_answer
             state.is_complete = True
@@ -369,17 +424,18 @@ class AgentRoundRunner:
                 RoundAction.FINISH, state, conversation, response, step, verdict
             )
 
-        suspended_call = self._execute_tool_calls(
-            response,
-            step,
-            extra_tool_handlers=extra_tool_handlers,
-            collaboration_snapshot=collaboration_snapshot,
-            session_id=session_id,
-            message_id=message_id,
-            state=state,
-            messages=conversation,
-            cancellation_event=cancellation_event,
-        )
+        if suspended_call is None and not buttons_ran:
+            suspended_call = self._execute_tool_calls(
+                response,
+                step,
+                extra_tool_handlers=extra_tool_handlers,
+                collaboration_snapshot=collaboration_snapshot,
+                session_id=session_id,
+                message_id=message_id,
+                state=state,
+                messages=conversation,
+                cancellation_event=cancellation_event,
+            )
         if suspended_call is not None:
             state.suspended = suspended_call.result.suspend
             state.suspended_step = step
@@ -798,6 +854,7 @@ class AgentRoundRunner:
             tool_calls=calls,
             finish_reason=finish_reason,
             usage=usage if usage is not None else ChatResponse().usage,
+            answer_event_id=attempt_state["answer_event_id"],
             cancelled=cancelled,
         )
         self.model_context.decode_tool_calls(response.tool_calls)

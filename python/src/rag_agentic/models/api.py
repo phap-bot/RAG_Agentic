@@ -326,6 +326,8 @@ class ChatResponse:
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     finish_reason: str = ""
     usage: TokenUsage = field(default_factory=TokenUsage)
+    # Runtime-only identity for streamed answer events; never sent to a provider.
+    answer_event_id: str = ""
     # Runtime-only signal: a provider stream ended because its caller cancelled
     # the turn. This is intentionally excluded from wire/API serialization.
     cancelled: bool = False
