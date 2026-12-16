@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from rag_agentic.agent.operation_execution import (
+    OperationsToolSet,
+    OperationRunContext,
+    _parse_input,
+)
+from rag_agentic.agent.round_runner import ToolCallContext
+from rag_agentic.operations import (
+    Access,
+    Catalog,
+    DispatchResponse,
+    Field,
+    Operation,
+    OperationIdentity,
+    Param,
+    Result,
+    Target,
+)
+
+
+@dataclass
+class FakeDispatcher:
+    responses: list[DispatchResponse]
+    calls: list[tuple[OperationIdentity, Any]] = field(default_factory=list)
+
+    def dispatch(self, identity, call, *, cancellation_event=None):
+        self.calls.append((identity, call))
+        return self.responses.pop(0)
+
+
+@dataclass
+class FakeApprovalGate:
+    approved: bool = True
+    modified_args: dict[str, Any] | None = None
+    requested: list[Any] = field(default_factory=list)
+    executed: list[str] = field(default_factory=list)
+
+    def request_builtin_approval(self, request):
+        self.requested.append(request)
+        from rag_agentic.agent.approval_gate import ApprovalDecision
+
+        return ApprovalDecision(
+            pending_id="pending-1",
+            approved=self.approved,
+            modified_args=self.modified_args,
+            reason="declined" if not self.approved else "",
+        )
+
+    def mark_executed(self, pending_id):
+        self.executed.append(pending_id)
+
+
+def identity(**changes):
+    values = {
+        "user_id": "user-1",
+        "tenant_id": 7,
+        "verified_web_user": True,
+    }
+    values.update(changes)
+    return OperationIdentity(**values)
+
+
+def read_operation() -> Operation:
+    return Operation(
+        id="knowledge.get",
+        method="GET",
+        route="/api/v1/knowledge/:knowledge_id",
+        params=[Param("knowledge_id", "path", "string", required=True, description="Document id.")],
+        summary="Get a document",
+        result=Result(fields=[Field("id"), Field("title"), Field("content")]),
+    )
+
+
+def write_operation(*, require_complete: bool = False) -> Operation:
+    return Operation(
+        id="knowledge.update",
+        method="PUT",
+        route="/api/v1/knowledge/:knowledge_id",
+        params=[
+            Param("knowledge_id", "path", "string", required=True, description="Document id."),
+            Param("content", "body", "string", required=True, description="Replacement content."),
+        ],
+        summary="Replace a document",
+        risk="write",
+        target=Target("knowledge.get", "title", require_complete=require_complete),
+        result=Result(fields=[Field("id")]),
+    )
+
+
+def tool_set(dispatcher, *, access="confirm", gate=None, operation=None, identity_value=None):
+    ops = [read_operation()]
+    if operation is not None:
+        ops.append(operation)
+    context = OperationRunContext(
+        identity=identity_value or identity(),
+        access=Access(access),
+        dispatcher=dispatcher,
+        approval_gate=gate,
+        attended=gate is not None,
+        emit=(lambda _event: None) if gate is not None else None,
+    )
+    return OperationsToolSet(Catalog(ops), context)
+
+
+def execute(tool_set, args):
+    return tool_set.handlers["run_operation"].execute_with_context(
+        args, ToolCallContext("call-1", 0, session_id="session-1", message_id="message-1")
+    )
+
+
+def test_read_operation_dispatches_as_verified_user_and_projects_allowlisted_fields():
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"id":"doc-1","title":"Report","secret":"x"}')])
+    result = execute(tool_set(dispatcher), {"operation": "knowledge.get", "params": {"knowledge_id": "doc-1"}})
+
+    assert result.success
+    assert json.loads(result.output) == {
+        "operation": "knowledge.get",
+        "result": {"data": {"id": "doc-1", "title": "Report"}},
+    }
+    assert dispatcher.calls[0][0].user_id == "user-1"
+    assert dispatcher.calls[0][1].path == "/api/v1/knowledge/doc-1"
+
+
+def test_invalid_identity_withheld_write_and_invalid_params_never_dispatch():
+    dispatcher = FakeDispatcher([])
+    invalid = execute(
+        tool_set(dispatcher, identity_value=identity(verified_web_user=False)),
+        {"operation": "knowledge.get", "params": {"knowledge_id": "doc-1"}},
+    )
+    denied = execute(
+        tool_set(dispatcher, access="read_only", operation=write_operation()),
+        {"operation": "knowledge.update", "params": {"knowledge_id": "doc-1", "content": "x"}},
+    )
+    malformed = execute(
+        tool_set(dispatcher),
+        {"operation": "knowledge.get", "params": {"unknown": "value"}},
+    )
+
+    assert not invalid.success and "authenticated" in invalid.error
+    assert not denied.success and "read-only" in denied.error
+    assert not malformed.success and "unknown parameter" in malformed.error
+    assert dispatcher.calls == []
+
+
+def test_write_requires_approval_resolves_target_then_dispatches_and_marks_decision():
+    dispatcher = FakeDispatcher(
+        [
+            DispatchResponse(200, b'{"id":"doc-1","title":"Report","content":"old"}'),
+            DispatchResponse(200, b'{"id":"doc-1"}'),
+        ]
+    )
+    gate = FakeApprovalGate()
+    tool_set_value = tool_set(dispatcher, gate=gate, operation=write_operation())
+
+    result = execute(
+        tool_set_value,
+        {"operation": "knowledge.update", "params": {"knowledge_id": "doc-1", "content": "new"}},
+    )
+
+    assert result.success
+    assert result.data == {
+        "data_change": {"operation": "knowledge.update", "area": "knowledge", "ids": {"knowledge_id": ["doc-1"]}}
+    }
+    assert len(dispatcher.calls) == 2
+    assert "Report" in gate.requested[0].description
+    assert gate.executed == ["pending-1"]
+    assert dispatcher.calls[-1][1].body == b'{"content":"new"}'
+
+
+def test_declined_write_never_dispatches_mutation():
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"id":"doc-1","title":"Report"}')])
+    gate = FakeApprovalGate(approved=False)
+    result = execute(
+        tool_set(dispatcher, gate=gate, operation=write_operation()),
+        {"operation": "knowledge.update", "params": {"knowledge_id": "doc-1", "content": "new"}},
+    )
+
+    assert not result.success and "declined" in result.error
+    assert len(dispatcher.calls) == 1
+    assert gate.executed == []
+
+
+def test_edited_approval_args_are_revalidated_and_operation_cannot_change():
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"id":"doc-1","title":"Report"}')])
+    gate = FakeApprovalGate(modified_args={"operation": "knowledge.get", "params": {"knowledge_id": "doc-1"}})
+    result = execute(
+        tool_set(dispatcher, gate=gate, operation=write_operation()),
+        {"operation": "knowledge.update", "params": {"knowledge_id": "doc-1", "content": "new"}},
+    )
+
+    assert not result.success and "cannot be changed" in result.error
+    assert len(dispatcher.calls) == 1
+    assert gate.executed == ["pending-1"]
+
+
+def test_require_complete_refuses_truncated_target_before_mutation():
+    dispatcher = FakeDispatcher(
+        [
+            DispatchResponse(200, b'{"id":"doc-1","title":"Report","content":"' + b"x" * 2_100 + b'"}'),
+            DispatchResponse(200, b'{"id":"doc-1","title":"Report","content":"' + b"x" * 2_100 + b'"}'),
+        ]
+    )
+    gate = FakeApprovalGate()
+    result = execute(
+        tool_set(dispatcher, gate=gate, operation=write_operation(require_complete=True)),
+        {"operation": "knowledge.update", "params": {"knowledge_id": "doc-1", "content": "new"}},
+    )
+
+    assert not result.success and "truncated" in result.error
+    assert len(dispatcher.calls) == 1
+    assert gate.executed == []
+
+
+def test_probe_budget_is_per_tool_set_and_stops_at_ten():
+    probe = Operation(
+        id="knowledge.search",
+        method="POST",
+        route="/api/v1/knowledge/search",
+        summary="Search knowledge",
+        risk="probe",
+        result=Result(fields=[Field("count")]),
+    )
+    dispatcher = FakeDispatcher([DispatchResponse(200, b'{"count":0}') for _ in range(10)])
+    tool_set_value = tool_set(dispatcher, operation=probe)
+
+    results = [execute(tool_set_value, {"operation": "knowledge.search", "params": {}}) for _ in range(11)]
+
+    assert all(result.success for result in results[:10])
+    assert not results[10].success and "10 probe operations" in results[10].error
+    assert len(dispatcher.calls) == 10
+
+
+def test_non_success_and_oversized_responses_are_reported():
+    failed = execute(
+        tool_set(FakeDispatcher([DispatchResponse(403, b'{"error":"forbidden"}')])) ,
+        {"operation": "knowledge.get", "params": {"knowledge_id": "doc-1"}},
+    )
+    oversized = execute(
+        tool_set(FakeDispatcher([DispatchResponse(200, b"x" * (2 << 20 + 1))])),
+        {"operation": "knowledge.get", "params": {"knowledge_id": "doc-1"}},
+    )
+
+    assert not failed.success and "forbidden" in failed.error
+    assert not oversized.success and "too large" in oversized.error
+
+
+def test_input_parser_rejects_non_object_params_and_invalid_json():
+    for value in (
+        {"operation": "knowledge.get", "params": []},
+        "{invalid",
+    ):
+        try:
+            _parse_input(value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected invalid input to be rejected")
