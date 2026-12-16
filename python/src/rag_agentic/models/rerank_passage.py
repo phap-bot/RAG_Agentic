@@ -126,7 +126,7 @@ def enriched_passage(source: PassageSource) -> str:
                 if image is None:
                     image = {}
                 image = _object(image, "image info entry")
-                _validate_image_info(image)
+                validate_image_info(image)
                 for key in ("caption", "ocr_text"):
                     text = image.get(key) or ""
                     if text and text.strip() != body:
@@ -203,7 +203,8 @@ def _validate_int_fields(value: dict[str, Any], fields: tuple[str, ...]) -> None
             raise ValueError(f"{field} must be an integer or null")
 
 
-def _validate_image_info(image: dict[str, Any]) -> None:
+def validate_image_info(image: dict[str, Any]) -> None:
+    """Validate one image-info object against Go's ``types.ImageInfo`` shape."""
     _validate_string_fields(
         image, ("sha256", "url", "original_url", "caption", "ocr_text")
     )
@@ -266,4 +267,10 @@ def _clean_passage_prose(text: str) -> str:
     return _EXCESSIVE_NEWLINES.sub("\n\n", text)
 
 
-__all__ = ["PassageSource", "clean_passage", "enriched_passage", "model_passage"]
+__all__ = [
+    "PassageSource",
+    "clean_passage",
+    "enriched_passage",
+    "model_passage",
+    "validate_image_info",
+]

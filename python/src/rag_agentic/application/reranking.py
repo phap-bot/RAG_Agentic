@@ -1,25 +1,30 @@
 """Shared reranking and result selection.
 
-Ports the text-scoring path of ``internal/reranking/rerank.go`` and MMR
-selection from ``internal/reranking/mmr.go`` (Tencent/WeKnora; see LICENSE).
-Multimodal image scoring and selection tracing remain separate units.
+Ports ``internal/reranking/rerank.go``, ``image.go`` and ``mmr.go`` from
+Tencent/WeKnora (see LICENSE). Selection tracing remains a separate unit.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
+import json
 import logging
 import math
 import unicodedata
-from typing import Protocol, Sequence
+from threading import Event
+from typing import Callable, Protocol, Sequence
 
 import jieba
 
 from rag_agentic.models.rerank_contracts import RankResult
+from rag_agentic.models.embedding_contracts import EmbeddingImage
+from rag_agentic.models.imageprep import prepare_embedding_image
 from rag_agentic.models.rerank_passage import (
     PassageSource,
     enriched_passage,
     model_passage,
+    validate_image_info,
 )
 
 
@@ -33,10 +38,23 @@ _DEGRADE_FLOOR = 0.3
 _DEGRADE_FACTOR = 0.7
 _COMPOSITE_SCORE_KEY = "composite_score"
 _GRAPH_MATCH_TYPE = 6
+_IMAGE_VECTOR_CHUNK_TYPE = "image_vector"
+_IMAGE_KEEP_METADATA_KEY = "kept_by"
+_IMAGE_KEEP_REASON = "image_vector"
+_PICTORIAL_OCR_RUNES = 200
+_MAX_KEPT_IMAGES = 2
+_IMAGE_LOAD_CONCURRENCY = 4
+_MIN_IMAGE_KEEP_SCORE = 0.25
 
 
 class Reranker(Protocol):
-    def rerank(self, query: str, documents: list[str]) -> list[RankResult]: ...
+    def rerank(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> list[RankResult]: ...
 
 
 @dataclass
@@ -47,6 +65,7 @@ class RerankDocument:
     passage: PassageSource
     score: float
     match_type: int = 0
+    vector_score: float = 0.0
     knowledge_source: str = ""
     metadata: dict[str, str] | None = None
 
@@ -62,6 +81,10 @@ class RerankOptions:
     fallback_min_score: float = 0.0
     max_candidates: int = 0
     faq_score_boost: float = 0.0
+    load_image: Callable[[RerankDocument, Event | None], bytes] | None = field(
+        default=None, compare=False, repr=False
+    )
+    image_keep_score: float = 0.0
 
 
 @dataclass
@@ -73,6 +96,8 @@ class RerankDiagnostics:
     top_score: float = 0.0
     candidate_count: int = 0
     result_count: int = 0
+    images_scored: int = 0
+    images_kept: int = 0
     error: str = ""
 
 
@@ -92,11 +117,17 @@ def fallback_min_score(explicit_scope: bool) -> float:
     return -math.inf if explicit_scope else DEFAULT_FALLBACK_MIN_SCORE
 
 
+def image_keep_score_for(vector_threshold: float) -> float:
+    return max(vector_threshold, _MIN_IMAGE_KEEP_SCORE)
+
+
 def rerank(
     model: Reranker,
     query: str,
     results: Sequence[RerankDocument | None],
     options: RerankOptions = RerankOptions(),
+    *,
+    cancellation_event: Event | None = None,
 ) -> RerankResultSet:
     """Score candidates, degrade an all-rejecting threshold, and select results.
 
@@ -144,8 +175,18 @@ def rerank(
     if callable(passage_limit):
         _fit_passages(output.passages, passage_limit(query))
 
+    image_positions, images = _image_candidates(
+        model, output.candidates, options.load_image, cancellation_event
+    )
     try:
-        model_scores = model.rerank(query, output.passages)
+        model_scores, scored_as_image = _score_candidates(
+            model,
+            query,
+            output.passages,
+            image_positions,
+            images,
+            cancellation_event,
+        )
     except Exception as exc:
         logger.warning("[Rerank] Model call failed; keeping retrieval order: %s", exc)
         output.diagnostics.outcome = "model_error"
@@ -154,6 +195,8 @@ def rerank(
         output.indices = list(range(len(results)))
         output.diagnostics.result_count = len(results)
         return output
+
+    output.diagnostics.images_scored = len(scored_as_image)
 
     output.model_scores = [
         score
@@ -197,6 +240,24 @@ def rerank(
         )
     output.results = [output.scored[index] for index in picks]
     output.indices = [scored_input_indices[index] for index in picks]
+    for score in _kept_images(
+        output.candidates,
+        output.model_scores,
+        passing,
+        scored_as_image,
+        options,
+    ):
+        image_result = _scored_copy(
+            output.candidates[score.index],
+            score.relevance_score,
+            options.faq_score_boost,
+        )
+        if image_result.metadata is None:
+            image_result.metadata = {}
+        image_result.metadata["kept_by"] = "image_vector"
+        output.results.append(image_result)
+        output.indices.append(candidate_indices[score.index])
+        output.diagnostics.images_kept += 1
     output.diagnostics.result_count = len(output.results)
     logger.info(
         "[Rerank] %d candidates -> %d results, outcome=%s threshold=%.3f "
@@ -241,6 +302,182 @@ def _fit_passages(passages: list[str], limit: int) -> None:
             trimmed,
             limit,
         )
+
+
+def _image_candidates(
+    model: Reranker,
+    candidates: Sequence[RerankDocument],
+    load_image: Callable[[RerankDocument, Event | None], bytes] | None,
+    cancellation_event: Event | None,
+) -> tuple[list[int], list[EmbeddingImage]]:
+    accepts_images = getattr(model, "accepts_images", None)
+    image_limits = getattr(model, "image_limits", None)
+    if (
+        load_image is None
+        or not callable(accepts_images)
+        or not accepts_images()
+        or not callable(image_limits)
+    ):
+        return [], []
+
+    limits = image_limits()
+    prepared: list[EmbeddingImage | None] = [None] * len(candidates)
+
+    def prepare(index: int, result: RerankDocument) -> tuple[int, EmbeddingImage]:
+        data = load_image(result, cancellation_event)
+        image = prepare_embedding_image(data, limits)
+        return index, image
+
+    with ThreadPoolExecutor(max_workers=_IMAGE_LOAD_CONCURRENCY) as executor:
+        futures = {
+            executor.submit(prepare, index, result): (index, result)
+            for index, result in enumerate(candidates)
+            if result.chunk_type == _IMAGE_VECTOR_CHUNK_TYPE
+        }
+        for future in as_completed(futures):
+            index, result = futures[future]
+            try:
+                prepared[index] = future.result()[1]
+            except Exception as exc:
+                logger.warning(
+                    "[Rerank] Image of %s cannot be loaded or prepared; scoring its text: %s",
+                    result.id,
+                    exc,
+                )
+
+    positions = [index for index, image in enumerate(prepared) if image is not None]
+    return positions, [prepared[index] for index in positions]
+
+
+def _score_candidates(
+    model: Reranker,
+    query: str,
+    passages: Sequence[str],
+    image_positions: Sequence[int],
+    images: Sequence[EmbeddingImage],
+    cancellation_event: Event | None,
+) -> tuple[list[RankResult], set[int]]:
+    scored_as_image: set[int] = set()
+    scores: list[RankResult] = []
+    if images:
+        image_rerank = getattr(model, "rerank_images", None)
+        try:
+            if not callable(image_rerank):
+                raise TypeError("image reranker has no rerank_images method")
+            if cancellation_event is None:
+                image_scores = image_rerank(query, list(images))
+            else:
+                image_scores = image_rerank(
+                    query, list(images), cancellation_event=cancellation_event
+                )
+        except Exception as exc:
+            logger.warning(
+                "[Rerank] Image scoring failed; scoring those hits as text: %s", exc
+            )
+        else:
+            for score in image_scores:
+                if not 0 <= score.index < len(image_positions):
+                    continue
+                candidate_index = image_positions[score.index]
+                scored_as_image.add(candidate_index)
+                scores.append(replace(score, index=candidate_index))
+
+    text_positions = [
+        index for index in range(len(passages)) if index not in scored_as_image
+    ]
+    if not text_positions:
+        return scores, scored_as_image
+
+    text_passages = [passages[index] for index in text_positions]
+    if cancellation_event is None:
+        text_scores = model.rerank(query, text_passages)
+    else:
+        text_scores = model.rerank(
+            query, text_passages, cancellation_event=cancellation_event
+        )
+    for score in text_scores:
+        if not 0 <= score.index < len(text_positions):
+            continue
+        scores.append(replace(score, index=text_positions[score.index]))
+    scores.sort(key=lambda score: -score.relevance_score)
+    return scores, scored_as_image
+
+
+def _is_pictorial(result: RerankDocument) -> bool:
+    raw = result.passage.image_info_json
+    try:
+        image_infos = json.loads(raw, parse_constant=_reject_json_constant) if raw else None
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "[Rerank] Unreadable image info on image hit %s; treating it as text: %s",
+            result.id,
+            exc,
+        )
+        return False
+    if not isinstance(image_infos, list) or not image_infos:
+        logger.warning(
+            "[Rerank] Unreadable image info on image hit %s; treating it as text",
+            result.id,
+        )
+        return False
+
+    ocr_runes = 0
+    for image_info in image_infos:
+        if image_info is None:
+            continue
+        if not isinstance(image_info, dict):
+            logger.warning(
+                "[Rerank] Unreadable image info on image hit %s; treating it as text",
+                result.id,
+            )
+            return False
+        try:
+            validate_image_info(image_info)
+        except ValueError as exc:
+            logger.warning(
+                "[Rerank] Unreadable image info on image hit %s; treating it as text: %s",
+                result.id,
+                exc,
+            )
+            return False
+        ocr_text = image_info.get("ocr_text")
+        if ocr_text is None:
+            continue
+        if not isinstance(ocr_text, str):
+            logger.warning(
+                "[Rerank] Unreadable image info on image hit %s; treating it as text",
+                result.id,
+            )
+            return False
+        ocr_runes += len(ocr_text)
+    return ocr_runes < _PICTORIAL_OCR_RUNES
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _kept_images(
+    candidates: Sequence[RerankDocument],
+    scores: Sequence[RankResult],
+    passing: Sequence[RankResult],
+    scored_as_image: set[int],
+    options: RerankOptions,
+) -> list[RankResult]:
+    if options.image_keep_score <= 0:
+        return []
+    passed_indices = {score.index for score in passing}
+    kept = [
+        score
+        for score in scores
+        if score.index not in passed_indices
+        and score.index not in scored_as_image
+        and candidates[score.index].chunk_type == _IMAGE_VECTOR_CHUNK_TYPE
+        and candidates[score.index].vector_score >= options.image_keep_score
+        and _is_pictorial(candidates[score.index])
+    ]
+    kept.sort(key=lambda score: -candidates[score.index].vector_score)
+    return kept[:_MAX_KEPT_IMAGES]
 
 
 def _apply_threshold(
@@ -435,6 +672,7 @@ __all__ = [
     "RerankResultSet",
     "composite_score",
     "fallback_min_score",
+    "image_keep_score_for",
     "pre_boost_score",
     "rerank",
     "select_mmr",

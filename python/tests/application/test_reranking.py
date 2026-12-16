@@ -1,4 +1,9 @@
+from io import BytesIO
+import json
 import math
+from threading import Event
+
+from PIL import Image
 
 import pytest
 
@@ -9,10 +14,12 @@ from rag_agentic.application.reranking import (
     RerankOptions,
     composite_score,
     fallback_min_score,
+    image_keep_score_for,
     pre_boost_score,
     rerank,
     select_mmr,
 )
+from rag_agentic.models.embedding_contracts import ImageInputLimits
 from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
 from rag_agentic.models.rerank_passage import PassageSource
 
@@ -24,10 +31,12 @@ class StubReranker:
         self.passage_limit = passage_limit
         self.documents = []
         self.calls = 0
+        self.cancellation_event = None
 
-    def rerank(self, query, documents):
+    def rerank(self, query, documents, *, cancellation_event=None):
         self.calls += 1
         self.documents = list(documents)
+        self.cancellation_event = cancellation_event
         if self.error:
             raise self.error
         return [
@@ -39,6 +48,31 @@ class StubReranker:
         return self.passage_limit
 
 
+class VisionReranker(StubReranker):
+    def __init__(self, scores=None, image_score=0.9, image_error=None):
+        super().__init__(scores)
+        self.image_score = image_score
+        self.image_error = image_error
+        self.images = 0
+        self.image_cancellation_event = None
+
+    def accepts_images(self):
+        return True
+
+    def image_limits(self):
+        return ImageInputLimits()
+
+    def rerank_images(self, query, images, *, cancellation_event=None):
+        self.image_cancellation_event = cancellation_event
+        if self.image_error:
+            raise self.image_error
+        self.images += len(images)
+        return [
+            RankResult(i, DocumentInfo(""), self.image_score)
+            for i, _ in enumerate(images)
+        ]
+
+
 def rows(*contents):
     return [
         RerankDocument(
@@ -48,6 +82,33 @@ def rows(*contents):
         )
         for index, content in enumerate(contents)
     ]
+
+
+def image_hit(id, caption, vector_score, ocr_runes=0, *, image_info_json=None):
+    if image_info_json is None:
+        image_info_json = json.dumps(
+            [{"url": f"resource://{id}", "caption": caption, "ocr_text": "字" * ocr_runes}]
+        )
+    return RerankDocument(
+        id=id,
+        passage=PassageSource(
+            content=caption,
+            chunk_type="image_vector",
+            image_info_json=image_info_json,
+        ),
+        score=0.4,
+        vector_score=vector_score,
+    )
+
+
+def png_bytes():
+    output = BytesIO()
+    Image.new("RGBA", (4, 4)).save(output, format="PNG")
+    return output.getvalue()
+
+
+def fail_image_load(_result, _event):
+    raise OSError("gone")
 
 
 def ids(results):
@@ -286,3 +347,184 @@ def test_pre_boost_score_reads_metadata_and_falls_back(raw, expected):
     result.score = 0.7
     result.metadata = {"composite_score": raw}
     assert pre_boost_score(result) == expected
+
+
+def test_rerank_scores_image_vector_hits_by_image_for_a_vision_model():
+    model = VisionReranker([0.8], image_score=0.9)
+    source = [
+        rows("refund policy text")[0],
+        image_hit("img", "a red circle", 0.2),
+    ]
+    loaded = []
+
+    output = rerank(
+        model,
+        "q",
+        source,
+        RerankOptions(
+            threshold=0.5,
+            load_image=lambda result, _event: loaded.append(result.id) or png_bytes(),
+        ),
+    )
+
+    assert loaded == ["img"]
+    assert model.images == 1
+    assert "a red circle" not in model.documents
+    assert ids(output.results) == ["img", "c1"]
+    assert output.diagnostics.images_scored == 1
+
+
+def test_rerank_propagates_cancellation_to_image_loading_and_both_model_calls():
+    event = Event()
+    model = VisionReranker([0.8], image_score=0.9)
+    source = [rows("text evidence")[0], image_hit("img", "chart", 0.4)]
+    load_events = []
+
+    output = rerank(
+        model,
+        "q",
+        source,
+        RerankOptions(
+            threshold=0.1,
+            load_image=lambda _row, cancel: load_events.append(cancel) or png_bytes(),
+        ),
+        cancellation_event=event,
+    )
+
+    assert output.diagnostics.applied
+    assert load_events == [event]
+    assert model.image_cancellation_event is event
+    assert model.cancellation_event is event
+
+
+def test_cancelled_text_model_call_degrades_to_original_rows():
+    event = Event()
+    event.set()
+
+    class CancelledModel(StubReranker):
+        def rerank(self, query, documents, *, cancellation_event=None):
+            assert cancellation_event is event
+            raise RuntimeError("rerank canceled")
+
+    source = rows("first", "second")
+    output = rerank(
+        CancelledModel(),
+        "q",
+        source,
+        RerankOptions(threshold=0.2),
+        cancellation_event=event,
+    )
+
+    assert output.diagnostics.outcome == "model_error"
+    assert output.results == source
+    assert output.indices == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "loader,image_error",
+    [
+        (fail_image_load, None),
+        (lambda _result, _event: b"%PDF-1.7", None),
+        (lambda _result, _event: png_bytes(), RuntimeError("upstream 500")),
+    ],
+    ids=["unreadable", "not-image", "image-call-failed"],
+)
+def test_rerank_falls_back_to_text_when_image_path_fails(loader, image_error):
+    model = VisionReranker([0.7], image_score=0.1, image_error=image_error)
+    output = rerank(
+        model,
+        "q",
+        [image_hit("img", "a red circle", 0.2)],
+        RerankOptions(threshold=0.5, load_image=loader),
+    )
+
+    assert "a red circle" in model.documents
+    assert ids(output.results) == ["img"]
+    assert output.diagnostics.images_scored == 0
+
+
+def test_text_reranker_keeps_only_strong_pictorial_image_vectors():
+    source = [
+        rows("refund policy text")[0],
+        image_hit("weak", "a weak photo", 0.3),
+        image_hit("strong", "a strong photo", 0.55, 10),
+        image_hit("mid", "a mid photo", 0.45),
+        image_hit("below", "a weak vector", 0.1),
+        image_hit("screenshot", "mostly text", 0.9, 200),
+    ]
+    model = StubReranker([0.8, 0.1, 0.1, 0.1, 0.1, 0.1])
+
+    output = rerank(
+        model,
+        "q",
+        source,
+        RerankOptions(threshold=0.5, image_keep_score=0.2),
+    )
+
+    assert ids(output.results) == ["c1", "strong", "mid"]
+    assert [row.metadata["kept_by"] for row in output.results[1:]] == [
+        "image_vector",
+        "image_vector",
+    ]
+    assert output.indices == [0, 2, 3]
+    assert output.diagnostics.images_kept == 2
+
+
+def test_vector_can_keep_pictorial_image_when_no_text_result_passes():
+    model = StubReranker([0.1, 0.1])
+    output = rerank(
+        model,
+        "q",
+        [rows("unrelated")[0], image_hit("photo", "a photo", 0.6)],
+        RerankOptions(threshold=0.5, fallback_min_score=0.15, image_keep_score=0.3),
+    )
+
+    assert ids(output.results) == ["photo"]
+    assert output.diagnostics.outcome == "all_below_threshold"
+    assert output.diagnostics.images_kept == 1
+
+
+def test_image_vector_keep_is_opt_in_and_does_not_override_vision_scores():
+    source = [rows("relevant text")[0], image_hit("photo", "a photo", 0.9)]
+    text_output = rerank(
+        StubReranker([0.8, 0.1]),
+        "q",
+        source,
+        RerankOptions(threshold=0.5),
+    )
+    assert ids(text_output.results) == ["c1"]
+
+    vision_output = rerank(
+        VisionReranker([0.8], image_score=0.1),
+        "q",
+        source,
+        RerankOptions(
+            threshold=0.5,
+            image_keep_score=0.2,
+            load_image=lambda _result, _event: png_bytes(),
+        ),
+    )
+    assert ids(vision_output.results) == ["c1"]
+    assert vision_output.diagnostics.images_kept == 0
+
+
+def test_image_keep_ignores_malformed_metadata_and_uses_minimum_vector_score():
+    source = [
+        image_hit("broken", "an image", 0.9, image_info_json="not-json"),
+        image_hit("valid", "another image", 0.24),
+    ]
+    output = rerank(
+        StubReranker([0.1, 0.1]),
+        "q",
+        source,
+        RerankOptions(
+            threshold=0.5,
+            fallback_min_score=0.15,
+            image_keep_score=image_keep_score_for(0.2),
+        ),
+    )
+
+    assert image_keep_score_for(0.2) == 0.25
+    assert image_keep_score_for(0.4) == 0.4
+    assert output.results == []
+    assert output.diagnostics.images_kept == 0
