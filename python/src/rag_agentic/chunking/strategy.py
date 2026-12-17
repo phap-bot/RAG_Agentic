@@ -314,13 +314,15 @@ def split_with_diagnostics(
             from rag_agentic.chunking.heading_splitter import split_by_headings
 
             chunks = split_by_headings(text, config, profile)
+        elif tier == TIER_HEURISTIC:
+            from rag_agentic.chunking.heuristic_splitter import split_by_heuristics
+
+            chunks = split_by_heuristics(text, config)
         elif tier == TIER_LEGACY:
             from rag_agentic.chunking.legacy_splitter import split_text
 
             chunks = split_text(text, config)
         else:
-            # The heuristic tier is migrated separately. An empty result
-            # forces the configured chain to continue to its legacy fallback.
             chunks = []
         if budget > 0:
             chunks = enforce_chunk_budget(chunks, budget)
@@ -350,6 +352,10 @@ def split(text: str, config: SplitterConfig) -> list[Chunk]:
             from rag_agentic.chunking.heading_splitter import split_by_headings
 
             chunks = split_by_headings(text, config, profile)
+        elif tier == TIER_HEURISTIC:
+            from rag_agentic.chunking.heuristic_splitter import split_by_heuristics
+
+            chunks = split_by_heuristics(text, config)
         elif tier == TIER_LEGACY:
             from rag_agentic.chunking.legacy_splitter import split_text
 

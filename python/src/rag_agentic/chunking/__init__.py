@@ -52,6 +52,13 @@ from rag_agentic.chunking.heading_splitter import (
     common_heading_prefix,
     split_by_headings,
 )
+from rag_agentic.chunking.heuristic_splitter import (
+    Boundary,
+    apply_overlap_aligned,
+    drop_bounds_inside_spans,
+    find_heuristic_boundaries,
+    split_by_heuristics,
+)
 from rag_agentic.chunking.legacy_splitter import (
     build_units_with_protection,
     merge_units,
@@ -63,6 +70,7 @@ from rag_agentic.chunking.legacy_splitter import (
 __all__ = [
     "Chunk",
     "HeadingHierarchy",
+    "Boundary",
     "DEFAULT_CHUNK_OVERLAP",
     "DEFAULT_CHUNK_SIZE",
     "Diagnostics",
@@ -86,6 +94,7 @@ __all__ = [
     "ValidationResult",
     "approx_token_count",
     "approx_token_count_from_rune_len",
+    "apply_overlap_aligned",
     "build_units_with_protection",
     "chars_for_token_limit",
     "coalesce_tiny_chunks",
@@ -93,10 +102,12 @@ __all__ = [
     "detect_language",
     "derive_parent_child_configs",
     "default_config",
+    "drop_bounds_inside_spans",
     "ensure_defaults",
     "enforce_chunk_budget",
     "merge_breadcrumbs",
     "merge_units",
+    "find_heuristic_boundaries",
     "normalize_line_endings",
     "normalize_splitter_config",
     "profile_document",
@@ -106,6 +117,7 @@ __all__ = [
     "split_oversize_units",
     "split_by_separators",
     "split_by_headings",
+    "split_by_heuristics",
     "split",
     "split_with_diagnostics",
     "split_text",
