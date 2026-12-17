@@ -87,3 +87,60 @@ def test_embed_surfaces_dashscope_in_body_errors(monkeypatch):
 
     with pytest.raises(ValueError, match="DashScope embedding error InvalidParameter"):
         client.embed_batch(["a"], EmbedInputType.DOCUMENT)
+
+
+@pytest.mark.parametrize(
+    ("texts", "response", "message"),
+    [
+        ([], {"output": ""}, "output must be an object"),
+        ([], {"output": {"embeddings": ""}}, "embeddings must be an array"),
+        (
+            ["a"],
+            {"output": {"embeddings": [{"index": 0, "type": 0, "embedding": [1]}]}},
+            "embedding type must be a string",
+        ),
+        (
+            ["a"],
+            {"output": {"embeddings": [{"index": 1 << 63, "embedding": [1]}]}},
+            "index must be an integer",
+        ),
+        (
+            ["a"],
+            {"output": {"embeddings": [{"index": 0, "embedding": ""}]}},
+            "vector must be an array",
+        ),
+        ([], {"code": 0, "output": {"embeddings": []}}, "code must be a string"),
+        (
+            [],
+            {"message": [], "output": {"embeddings": []}},
+            "message must be a string",
+        ),
+    ],
+)
+def test_embed_rejects_malformed_falsey_and_out_of_range_fields(
+    monkeypatch, texts, response, message
+):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: response,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        client.embed_batch(texts, EmbedInputType.DOCUMENT)
+
+
+def test_embed_matches_go_null_zero_values(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "code": None,
+            "message": None,
+            "output": {"embeddings": [{"index": None, "type": None, "embedding": [1]}]},
+        },
+    )
+
+    assert client.embed_batch(["a"], EmbedInputType.DOCUMENT) == [[1.0]]

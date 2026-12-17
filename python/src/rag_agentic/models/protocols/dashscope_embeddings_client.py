@@ -149,7 +149,12 @@ class DashScopeEmbeddingsClient:
             label="embedding",
             cancellation_event=cancellation_event,
         )
-        code, message = decoded.get("code", ""), decoded.get("message", "")
+        code = decoded.get("code")
+        message = decoded.get("message")
+        if code is None:
+            code = ""
+        if message is None:
+            message = ""
         if not isinstance(code, str):
             raise ValueError("decode response: DashScope code must be a string")
         if not isinstance(message, str):
@@ -157,10 +162,14 @@ class DashScopeEmbeddingsClient:
         if code:
             raise ValueError(f"DashScope embedding error {code}: {message}")
 
-        output = decoded.get("output") or {}
+        output = decoded.get("output")
+        if output is None:
+            output = {}
         if not isinstance(output, dict):
             raise ValueError("decode response: DashScope output must be an object")
-        embeddings = output.get("embeddings") or []
+        embeddings = output.get("embeddings")
+        if embeddings is None:
+            embeddings = []
         if not isinstance(embeddings, list):
             raise ValueError("decode response: DashScope embeddings must be an array")
         indexed_vectors: list[tuple[int | None, list[float]]] = []
@@ -169,10 +178,17 @@ class DashScopeEmbeddingsClient:
                 raise ValueError(
                     "decode response: DashScope embedding item must be an object"
                 )
+            item_type = item.get("type")
+            if item_type is not None and not isinstance(item_type, str):
+                raise ValueError("decode response: DashScope embedding type must be a string")
             index = item.get("index", 0)
+            if index is None:
+                index = 0
             if type(index) is not int or not -(1 << 63) <= index <= (1 << 63) - 1:
                 raise ValueError("decode response: DashScope index must be an integer")
-            vector = item.get("embedding") or []
+            vector = item.get("embedding")
+            if vector is None:
+                vector = []
             if not isinstance(vector, list):
                 raise ValueError("decode response: DashScope vector must be an array")
             indexed_vectors.append((index, [_float32(value) for value in vector]))
