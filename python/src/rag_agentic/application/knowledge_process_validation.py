@@ -3,6 +3,10 @@
 Ports ``ValidateProcessOverrides``, ``ApplyKnowledgeProcessOverrides`` and the
 shared file-import gate from Go. Validation completes before knowledge metadata
 is mutated, so rejected overrides never become persistent task state.
+Source behavior comes from Tencent/WeKnora's
+``internal/application/service/knowledge_process_config.go`` and
+``internal/utils/import_filetypes.go``; attribution and license terms remain in
+the repository ``LICENSE``.
 """
 
 from __future__ import annotations
