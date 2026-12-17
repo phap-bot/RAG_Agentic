@@ -594,6 +594,41 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual([], state.round_steps)
         self.assertEqual(1, len(chat.calls))
 
+    def test_truncated_final_synthesis_is_recorded_as_a_truncated_step(self):
+        for finish_reason, truncated in (("length", True), ("max_tokens", True), ("stop", False)):
+            with self.subTest(finish_reason=finish_reason):
+                chat = FakeChat([[answer("Partial summary", finish=finish_reason)]])
+                prior = AgentStep(
+                    iteration=0,
+                    tool_calls=[
+                        AgentToolCall(
+                            id="call_search",
+                            name="search",
+                            args={"query": "q"},
+                            result=ToolResult(success=True, output="evidence"),
+                        )
+                    ],
+                )
+                state = AgentState(round_steps=[prior], current_round=1)
+                events = []
+
+                AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+                    [Message(role="user", content="Question")],
+                    state=state,
+                    on_event=events.append,
+                )
+
+                self.assertEqual("Partial summary", state.final_answer)
+                self.assertTrue(state.is_complete)
+                self.assertEqual(1 + int(truncated), len(state.round_steps))
+                self.assertIs(prior, state.round_steps[0])
+                if truncated:
+                    self.assertEqual(1, state.round_steps[1].iteration)
+                    self.assertEqual("Partial summary", state.round_steps[1].thought)
+                    self.assertTrue(state.round_steps[1].truncated)
+                terminal = next(event for event in events if event.kind == "answer" and event.done)
+                self.assertEqual(truncated, terminal.data.get("truncated", False))
+
     def test_empty_response_runtime_notice_reaches_only_retry_requests(self):
         chat = FakeChat([[answer()], [answer()], [answer("Recovered answer")]])
         state = AgentState()
@@ -930,6 +965,54 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("x", chat.calls[1][0][1].content)
         self.assertEqual(2_000, chat.calls[0][1].max_completion_tokens)
         self.assertEqual(20_900, state.turn_usage.total_tokens)
+
+    def test_final_synthesis_overflow_retry_keeps_partial_usage_without_total(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=20_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compactor = StubCompactor(
+            settings,
+            [CompactionResult(
+                messages=[Message(role="user", content="short")],
+                summary="short",
+                reason=CompactionReason.OVERFLOW,
+                tokens_before=12_000,
+                tokens_after=5_000,
+                messages_before=3,
+                messages_after=1,
+            )],
+        )
+        controller = ContextWindowController(
+            compactor, Estimator(), settings=settings, completion_budget=2_000
+        )
+        first = StreamResponse(
+            response_type=ResponseType.ANSWER,
+            content="partial",
+            usage=TokenUsage(prompt_tokens=19_900),
+            done=True,
+            finish_reason="length",
+        )
+        final = StreamResponse(
+            response_type=ResponseType.ANSWER,
+            content="complete summary",
+            usage=TokenUsage(prompt_tokens=5, total_tokens=5),
+            done=True,
+            finish_reason="stop",
+        )
+        chat = FakeChat([[first], [final]])
+        state = AgentState()
+
+        AgentLoop(
+            AgentRoundRunner(chat, {}, context_controller=controller),
+            max_iterations=0,
+        ).run_turn([Message(role="user", content="question " * 200)], state=state)
+
+        self.assertEqual("complete summary", state.final_answer)
+        self.assertEqual(19_905, state.turn_usage.prompt_tokens)
+        self.assertEqual(5, state.turn_usage.total_tokens)
 
     def test_final_synthesis_stops_after_one_unsuccessful_overflow_retry(self):
         settings = CompactionSettings(

@@ -713,7 +713,20 @@ class AgentRoundRunner:
 
             if self.context_controller is not None:
                 self.context_controller.record_usage(response.usage, len(messages))
-            if overflow_retry_usage.total_tokens > 0:
+            if any(
+                (
+                    overflow_retry_usage.prompt_tokens,
+                    overflow_retry_usage.completion_tokens,
+                    overflow_retry_usage.total_tokens,
+                    overflow_retry_usage.cached_tokens,
+                    overflow_retry_usage.cache_read_tokens,
+                    overflow_retry_usage.cache_write_tokens,
+                    overflow_retry_usage.cache_miss_tokens,
+                    overflow_retry_usage.cache_reported,
+                    overflow_retry_usage.cache_status,
+                    overflow_retry_usage.context_token_scale,
+                )
+            ):
                 response.usage.accumulate(overflow_retry_usage)
             return response
 

@@ -23,6 +23,7 @@ from rag_agentic.agent.round_runner import (
 )
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
+from rag_agentic.agent.response_policy import is_length_finish_reason
 from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.agent.suspend import (
@@ -1185,6 +1186,15 @@ class AgentLoop:
             answer = strip_think_blocks(response.content)
             if not answer:
                 raise RuntimeError("final answer synthesis returned no visible content")
+            if is_length_finish_reason(response.finish_reason):
+                state.round_steps.append(
+                    AgentStep(
+                        iteration=state.current_round,
+                        thought=answer,
+                        timestamp=datetime.now(timezone.utc),
+                        truncated=True,
+                    )
+                )
             state.final_answer = answer
             state.is_complete = True
         except Exception as exc:
