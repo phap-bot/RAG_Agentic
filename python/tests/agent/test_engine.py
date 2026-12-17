@@ -775,6 +775,37 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIsNone(result.last_round)
         self.assertEqual([], chat.calls)
 
+    def test_cancellation_with_prior_tool_calls_completes_without_synthesis(self):
+        chat = FakeChat([])
+        cancellation = Event()
+        cancellation.set()
+        state = AgentState(
+            round_steps=[
+                AgentStep(
+                    iteration=0,
+                    tool_calls=[
+                        AgentToolCall(
+                            id="call_search",
+                            name="search",
+                            args={"query": "q"},
+                            result=ToolResult(success=True, output="source"),
+                        )
+                    ],
+                )
+            ]
+        )
+
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=3).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            cancellation_event=cancellation,
+        )
+
+        self.assertTrue(state.is_complete)
+        self.assertEqual("", state.final_answer)
+        self.assertIsNone(result.last_round)
+        self.assertEqual([], chat.calls)
+
     def test_cancellation_during_stream_does_not_synthesize_or_complete(self):
         cancellation = Event()
 

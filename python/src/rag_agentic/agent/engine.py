@@ -340,6 +340,12 @@ class AgentLoop:
         ):
             allow_steer_overrun = False
             if cancellation_event is not None and cancellation_event.is_set():
+                # Match AgentEngine.executeLoop: if this turn already recorded
+                # tool calls, its cancellation exit is considered complete.
+                # Go attempts final synthesis here, but its final-answer path
+                # immediately returns the canceled-context error.
+                if _has_tool_results(turn_state):
+                    turn_state.is_complete = True
                 release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             round_options = options
