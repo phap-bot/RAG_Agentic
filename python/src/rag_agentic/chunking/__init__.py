@@ -44,6 +44,13 @@ from rag_agentic.chunking.strategy import (
     select_strategy,
     validate_chunks,
 )
+from rag_agentic.chunking.legacy_splitter import (
+    build_units_with_protection,
+    merge_units,
+    protected_spans,
+    split_by_separators,
+    split_text,
+)
 
 __all__ = [
     "Chunk",
@@ -70,6 +77,7 @@ __all__ = [
     "ValidationResult",
     "approx_token_count",
     "approx_token_count_from_rune_len",
+    "build_units_with_protection",
     "chars_for_token_limit",
     "detect_language",
     "derive_parent_child_configs",
@@ -77,12 +85,16 @@ __all__ = [
     "ensure_defaults",
     "enforce_chunk_budget",
     "merge_breadcrumbs",
+    "merge_units",
     "normalize_line_endings",
     "normalize_splitter_config",
     "profile_document",
+    "protected_spans",
     "resolve_chain_with_profile",
     "select_strategy",
     "split_oversize_units",
+    "split_by_separators",
+    "split_text",
     "token_budget_language",
     "token_rune_budget",
     "validate_chunks",
