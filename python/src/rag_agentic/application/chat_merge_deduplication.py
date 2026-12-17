@@ -14,6 +14,7 @@ import json
 
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.models.rerank_passage import validate_image_info
+from rag_agentic.application.search_text import token_overlap_ratio, tokenize_simple
 
 MATCH_TYPE_HISTORY = 3
 IMAGE_VECTOR_CHUNK_TYPE = "image_vector"
@@ -124,6 +125,82 @@ def deduplicate_chat_results(results: Sequence[SearchHit]) -> tuple[SearchHit, .
     return tuple(unique)
 
 
+def remove_partial_overlaps(results: Sequence[SearchHit]) -> tuple[SearchHit, ...]:
+    """Drop near duplicate passages while retaining independent facts and evidence.
+
+    This ports ``removePartialOverlaps``. Inputs are expected to have passed
+    ID/signature deduplication first, matching the Go chat merge pipeline.
+    """
+    if len(results) <= 1:
+        return tuple(results)
+
+    entries = [
+        {
+            "normalized": normalize_content(result.passage.content),
+            "result": result,
+            "tokens": None,
+        }
+        for result in results
+    ]
+    removed: set[int] = set()
+
+    def tokens_for(index: int) -> set[str]:
+        tokens = entries[index]["tokens"]
+        if tokens is None:
+            tokens = tokenize_simple(entries[index]["result"].passage.content)
+            entries[index]["tokens"] = tokens
+        return tokens
+
+    for i in range(len(entries)):
+        if i in removed:
+            continue
+        for j in range(i + 1, len(entries)):
+            if j in removed:
+                continue
+            short_index, long_index = i, j
+            if len(entries[i]["normalized"].encode("utf-8")) > len(
+                entries[j]["normalized"].encode("utf-8")
+            ):
+                short_index, long_index = j, i
+
+            short_text = entries[short_index]["normalized"]
+            long_text = entries[long_index]["normalized"]
+            contained = bool(short_text and long_text and short_text in long_text)
+            if not contained:
+                short_tokens, long_tokens = tokens_for(short_index), tokens_for(long_index)
+                small, large = min(len(short_tokens), len(long_tokens)), max(
+                    len(short_tokens), len(long_tokens)
+                )
+                if small * 3 < large or token_overlap_ratio(short_tokens, long_tokens) < 0.85:
+                    continue
+                if _shorter_only_fraction(short_tokens, long_tokens) > 0.02:
+                    continue
+
+            short_result = entries[short_index]["result"]
+            long_result = entries[long_index]["result"]
+            victim = long_index if short_result.score > long_result.score else short_index
+            removed.add(victim)
+            kept_index = j if victim == i else i
+            entries[kept_index]["result"] = inherit_image_evidence(
+                entries[kept_index]["result"], entries[victim]["result"]
+            )
+            if victim == i:
+                break
+
+    return tuple(entry["result"] for index, entry in enumerate(entries) if index not in removed)
+
+
+def normalize_content(content: str) -> str:
+    """Lowercase and collapse Unicode whitespace, matching Go NormalizeContent."""
+    return " ".join(content.lower().split())
+
+
+def _shorter_only_fraction(short: set[str], long: set[str]) -> float:
+    if not short:
+        return 1.0
+    return sum(token not in long for token in short) / len(short)
+
+
 __all__ = [
     "IMAGE_KEEP_METADATA_KEY",
     "IMAGE_KEEP_REASON",
@@ -135,4 +212,6 @@ __all__ = [
     "deduplicate_chat_results",
     "inherit_image_evidence",
     "is_image_evidence",
+    "normalize_content",
+    "remove_partial_overlaps",
 ]

@@ -6,6 +6,7 @@ from rag_agentic.application.chat_merge_deduplication import (
     capture_image_evidence,
     deduplicate_chat_results,
     is_image_evidence,
+    remove_partial_overlaps,
 )
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.models.rerank_passage import PassageSource
@@ -18,6 +19,7 @@ def hit(
     chunk_type="text",
     parent_chunk_id="",
     match_type=0,
+    score=0.5,
     image_info_json="",
     metadata=None,
     matched_images=(),
@@ -26,7 +28,7 @@ def hit(
     return SearchHit(
         identifier,
         PassageSource(content),
-        0.5,
+        score,
         match_type=match_type,
         knowledge_id="doc",
         knowledge_base_id=knowledge_base_id,
@@ -159,4 +161,64 @@ def test_id_duplicate_does_not_inherit_image_evidence():
     assert len(unique) == 1
     assert unique[0].matched_images == ()
     assert unique[0].metadata is None
+
+
+def test_partial_overlap_collapses_near_duplicate_by_score_and_keeps_tie_first():
+    short = hit("short", "renewal window two months borrowing", match_type=0)
+    long = hit("long", "the borrowing window is two months and permits one renewal")
+
+    assert [item.id for item in remove_partial_overlaps((short, long))] == ["long"]
+
+    first = hit("first", "borrowing lasts two months", match_type=0)
+    second = hit("second", "borrowing lasts two months and permits one one-month renewal")
+    assert [item.id for item in remove_partial_overlaps((first, second))] == ["second"]
+
+
+def test_partial_overlap_size_guard_and_distinct_facts():
+    short = hit("short", "alpha beta gamma delta epsilon zeta eta theta sigma")
+    page = hit(
+        "page",
+        ("alpha beta gamma delta epsilon zeta eta theta kappa lambda mu nu xi omicron pi rho filler " * 20)
+        + " word1 word2 word3 word4 word5 word6 word7 word8 word9 word10",
+    )
+    assert [item.id for item in remove_partial_overlaps((short, page))] == ["short", "page"]
+
+    signing = "产品 X 标准问题 是否满足签名速度 200000 适用场景 生产环境部署"
+    keygen = "产品 X 标准问题 是否满足密钥生成 300000 适用场景 生产环境部署"
+    assert len(remove_partial_overlaps((hit("sign", signing), hit("keygen", keygen)))) == 2
+
+
+def test_partial_overlap_kept_hit_inherits_image_vector_evidence():
+    caption = hit("caption", "borrowing lasts two months", score=0.9)
+    vector = hit(
+        "vector",
+        "borrowing lasts two months and permits one renewal",
+        chunk_type="image_vector",
+        image_info_json='[{"url":"resource://evidence"}]',
+        knowledge_base_id="image-kb",
+    )
+
+    kept = remove_partial_overlaps((caption, vector))[0]
+
+    assert kept.id == "caption"
+    assert kept.matched_images == (
+        {"chunk_id": "vector", "knowledge_base_id": "image-kb", "url": "resource://evidence"},
+    )
+    assert kept.metadata == {IMAGE_VECTOR_MATCH_METADATA_KEY: "true"}
+
+
+def test_partial_overlap_stops_comparing_removed_outer_hit():
+    combined = hit("combined", "alpha beta gamma", score=0.5)
+    first = hit("first", "alpha beta", score=0.9)
+    second = hit(
+        "second",
+        "beta gamma",
+        score=0.3,
+        chunk_type="image_vector",
+        image_info_json='[{"url":"resource://second"}]',
+    )
+
+    remaining = remove_partial_overlaps((combined, first, second))
+
+    assert {item.id for item in remaining} == {"first", "second"}
 
