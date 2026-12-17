@@ -1,8 +1,8 @@
 """Coordinate chunk persistence and vector/keyword indexing.
 
 This ports the deterministic persist → quota preflight → bounded indexing
-segment of Go ``knowledgeService.processChunks``. Knowledge status transitions,
-tenant storage accounting, graph cleanup, and async multimodal fan-out remain
+segment of Go ``knowledgeService.processChunks``, including successful state
+and tenant-storage reducers. Graph cleanup and async multimodal fan-out remain
 the responsibility of the worker-level use case.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from threading import Event
 from typing import Any, Callable, Protocol
 
@@ -18,6 +19,12 @@ from rag_agentic.application.knowledge_chunking import (
     PersistedKnowledgeChunk,
     build_knowledge_index_rows,
     materialize_knowledge_chunks,
+)
+from rag_agentic.application.knowledge_processing_state import (
+    KnowledgeProcessingState,
+    TenantStorageUpdate,
+    finalize_indexed_knowledge_state,
+    update_tenant_storage_usage,
 )
 
 
@@ -46,6 +53,10 @@ class KnowledgeChunkStore(Protocol):
     def delete_chunks_by_id_list(self, chunk_ids: Sequence[str]) -> None: ...
 
 
+class TenantStorageAccountant(Protocol):
+    def adjust_storage_used(self, tenant_id: int, delta: int) -> None: ...
+
+
 class QuotaExceededError(RuntimeError):
     def __init__(self, estimated_bytes: int, available_bytes: int):
         self.estimated_bytes = estimated_bytes
@@ -71,6 +82,9 @@ class KnowledgeIngestResult:
     chunks: tuple[PersistedKnowledgeChunk, ...]
     indexed_chunk_count: int
     estimated_storage_bytes: int
+    processing_state: KnowledgeProcessingState | None = None
+    tenant_storage: TenantStorageUpdate | None = None
+    storage_accounting_error: str = ""
 
 
 def ingest_knowledge_chunk_plan(
@@ -89,6 +103,12 @@ def ingest_knowledge_chunk_plan(
     index_window_size: int = _DEFAULT_INDEX_WINDOW_SIZE,
     id_factory: Callable[[], str] | None = None,
     cancellation_event: Event | None = None,
+    previous_document_storage: int = 0,
+    current_tenant_storage_used: int | None = None,
+    tenant_storage_accountant: TenantStorageAccountant | None = None,
+    knowledge_state: KnowledgeProcessingState | None = None,
+    has_pending_multimodal: bool = False,
+    now: datetime | None = None,
 ) -> KnowledgeIngestResult:
     """Persist one chunk plan and index its text children as bounded windows.
 
@@ -105,13 +125,17 @@ def ingest_knowledge_chunk_plan(
         raise ValueError("vector indexing requires an embedding model")
     if type(embedding_dimensions) is not int or embedding_dimensions < 0:
         raise ValueError("embedding dimensions must be a non-negative integer")
+    if tenant_storage_accountant is not None and current_tenant_storage_used is None:
+        raise ValueError("current tenant storage is required for accounting")
 
+    processed_at = now or datetime.now(timezone.utc)
     chunks = materialize_knowledge_chunks(
         plan,
         tenant_id=tenant_id,
         knowledge_id=knowledge_id,
         knowledge_base_id=knowledge_base_id,
         id_factory=id_factory,
+        now=processed_at,
     )
     index_rows = build_knowledge_index_rows(chunks, title)
     estimated_bytes = 0
@@ -141,6 +165,7 @@ def ingest_knowledge_chunk_plan(
                     index_rows[start : start + index_window_size],
                     selected_retrievers,
                 )
+        _raise_if_cancelled(cancellation_event)
     except Exception as cause:
         cleanup_errors: list[Exception] = []
         if index_started:
@@ -156,10 +181,41 @@ def ingest_knowledge_chunk_plan(
             raise KnowledgeIngestRollbackError(cause, cleanup_errors) from cause
         raise
 
+    tenant_storage = None
+    accounting_error = ""
+    if current_tenant_storage_used is not None:
+        tenant_storage = update_tenant_storage_usage(
+            current_tenant_storage_used,
+            previous_document_storage,
+            estimated_bytes,
+        )
+        if tenant_storage_accountant is not None and tenant_storage.delta:
+            try:
+                tenant_storage_accountant.adjust_storage_used(
+                    tenant_id, tenant_storage.delta
+                )
+            except Exception as exc:
+                # Go logs this failure without reversing successfully indexed
+                # chunks; expose it to the worker so it can log/repair usage.
+                accounting_error = str(exc)
+
+    processing_state = None
+    if knowledge_state is not None:
+        processing_state = finalize_indexed_knowledge_state(
+            knowledge_state,
+            total_storage_size=estimated_bytes,
+            text_chunk_count=sum(chunk.chunk_type == "text" for chunk in chunks),
+            has_pending_multimodal=has_pending_multimodal,
+            now=processed_at,
+        )
+
     return KnowledgeIngestResult(
         chunks=chunks,
         indexed_chunk_count=len(index_rows) if selected_retrievers else 0,
         estimated_storage_bytes=estimated_bytes,
+        processing_state=processing_state,
+        tenant_storage=tenant_storage,
+        storage_accounting_error=accounting_error,
     )
 
 
@@ -174,5 +230,6 @@ __all__ = [
     "KnowledgeIngestResult",
     "KnowledgeIngestRollbackError",
     "QuotaExceededError",
+    "TenantStorageAccountant",
     "ingest_knowledge_chunk_plan",
 ]

@@ -1,4 +1,5 @@
 from threading import Event
+from datetime import datetime, timezone
 
 import pytest
 
@@ -12,6 +13,10 @@ from rag_agentic.application.knowledge_ingest import (
     QuotaExceededError,
     ingest_knowledge_chunk_plan,
 )
+from rag_agentic.application.knowledge_processing_state import KnowledgeProcessingState
+
+
+NOW = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
 
 
 class RecordingChunkWriter:
@@ -53,6 +58,17 @@ class RecordingIndexer:
         self.deleted.append(tuple(chunk_ids))
         if self.fail_delete:
             raise RuntimeError("index rollback failed")
+
+
+class RecordingStorageAccountant:
+    def __init__(self, *, error=None):
+        self.adjustments = []
+        self.error = error
+
+    def adjust_storage_used(self, tenant_id, delta):
+        self.adjustments.append((tenant_id, delta))
+        if self.error is not None:
+            raise self.error
 
 
 def plan(count=3, *, parent_child=False):
@@ -174,6 +190,48 @@ def test_ingest_persists_chunks_without_index_rows_when_retrieval_is_disabled():
     assert indexer.windows == []
     assert result.indexed_chunk_count == 0
     assert result.estimated_storage_bytes == 0
+
+
+def test_success_finalizes_knowledge_state_and_adjusts_tenant_storage_delta():
+    accountant = RecordingStorageAccountant()
+    state = KnowledgeProcessingState(
+        parse_status="processing",
+        summary_status="completed",
+        error_message="prior attempt failed",
+    )
+
+    result, _, _ = execute(
+        tenant_storage_accountant=accountant,
+        current_tenant_storage_used=1000,
+        previous_document_storage=400,
+        knowledge_state=state,
+        now=NOW,
+    )
+
+    assert result.estimated_storage_bytes == 690
+    assert result.tenant_storage.storage_used == 1290
+    assert result.tenant_storage.delta == 290
+    assert accountant.adjustments == [(5, 290)]
+    assert result.processing_state.parse_status == "processing"
+    assert result.processing_state.summary_status == "none"
+    assert result.processing_state.error_message == "prior attempt failed"
+    assert result.processing_state.processed_at == NOW
+    assert result.processing_state.storage_size == 690
+
+
+def test_storage_accounting_failure_is_reported_without_reverting_indexed_chunks():
+    accountant = RecordingStorageAccountant(error=RuntimeError("tenant update failed"))
+
+    result, writer, indexer = execute(
+        tenant_storage_accountant=accountant,
+        current_tenant_storage_used=1000,
+        previous_document_storage=0,
+    )
+
+    assert len(writer.created) == 3
+    assert indexer.deleted == []
+    assert result.storage_accounting_error == "tenant update failed"
+    assert result.tenant_storage.storage_used == 1690
 
 
 def test_vector_ingest_requires_embedder_before_writing():
