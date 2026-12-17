@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from html import unescape
 import json
 import logging
@@ -23,6 +23,14 @@ from rag_agentic.models.parser_engine import (
 from rag_agentic.application.audio_transcription import (
     transcribe_temporary_document_audio,
 )
+from rag_agentic.chunking import (
+    STRATEGY_AUTO,
+    approx_token_count,
+    default_config,
+    detect_language,
+    normalize_line_endings,
+    split,
+)
 
 logger = logging.getLogger(__name__)
 _MAX_FILE_SIZE_ENV = re.compile(r"[+-]?\d+\Z")
@@ -33,6 +41,13 @@ _AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "flac", "ogg", "aac"}
 _IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp"}
 _IMAGE_MARKDOWN = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _HTML_TAG = re.compile(r"<[^>]+>")
+_FENCED_HTML = re.compile(r"(?s)(?:```|~~~)[^\n]*\n.*?(?:```|~~~)")
+_HTML_SPAN_ATTR = re.compile(
+    r"(?i)\b(?:row|col)span\s*=\s*[\"']?(?:[2-9]|\d{2,})"
+)
+_HTML_LAYOUT_ATTR = re.compile(
+    r"(?i)\s+(?:style|class|align|valign|width|height|bgcolor)\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)"
+)
 _CODE_FENCE = re.compile(r"(?s)^\s*```[a-zA-Z]*\s*\n(.*?)\n\s*```\s*$")
 _HTML_DOCUMENT = re.compile(r"(?i)^\s*(<!DOCTYPE|<html|<body|<div|<p[\s>]|<table|<h[1-6][\s>])")
 _MULTIPLE_NEWLINES = re.compile(r"\n{3,}")
@@ -125,11 +140,54 @@ class TemporaryDocumentImage:
 
 
 @dataclass(frozen=True)
+class TemporaryDocumentChunk:
+    seq: int
+    content: str
+    context_header: str
+    start: int
+    end: int
+    token_count: int
+
+
+@dataclass(frozen=True)
 class TemporaryDocumentParseResult:
     content: str
     image_refs: list[Any] | None
     metadata: dict[str, str]
     stored_images: list[TemporaryDocumentImage] | None = None
+    chunks: list[TemporaryDocumentChunk] = field(default_factory=list)
+    token_count: int = 0
+
+
+def _with_preview_chunks(result: TemporaryDocumentParseResult) -> TemporaryDocumentParseResult:
+    """Normalize parsed Markdown and attach the same chunks shown by Go preview."""
+    content = normalize_line_endings(result.content)
+    content = _normalize_inline_html_tables(content)
+    language = detect_language(content)
+    config = replace(
+        default_config(),
+        strategy=STRATEGY_AUTO,
+        chunk_size=1600,
+        chunk_overlap=160,
+    )
+    chunks: list[TemporaryDocumentChunk] = []
+    for chunk in split(content, config):
+        chunks.append(
+            TemporaryDocumentChunk(
+                seq=chunk.seq,
+                content=chunk.content,
+                context_header=chunk.context_header,
+                start=chunk.start,
+                end=chunk.end,
+                token_count=approx_token_count(chunk.embedding_content(), language),
+            )
+        )
+    return replace(
+        result,
+        content=content,
+        chunks=chunks,
+        token_count=approx_token_count(content, language),
+    )
 
 
 _RESOURCE_OWNER_TEMPORARY_DOCUMENT = "temporary_document"
@@ -244,10 +302,12 @@ def parse_temporary_document(
         engine = _resolve_chat_parser_engine(parser_engine_config, file_type)
 
     if file_type in _TEXT_EXTENSIONS and engine in ("", "auto"):
-        return TemporaryDocumentParseResult(
-            content=data.decode("utf-8", errors="replace"),
-            image_refs=None,
-            metadata={"parser": "plain_text"},
+        return _with_preview_chunks(
+            TemporaryDocumentParseResult(
+                content=data.decode("utf-8", errors="replace"),
+                image_refs=None,
+                metadata={"parser": "plain_text"},
+            )
         )
 
     if _audio_file_type(file_type):
@@ -263,7 +323,9 @@ def parse_temporary_document(
             data,
             file_name,
         )
-        return TemporaryDocumentParseResult(content, image_refs, metadata)
+        return _with_preview_chunks(
+            TemporaryDocumentParseResult(content, image_refs, metadata)
+        )
 
     engine = engine.strip()
     if engine == "auto":
@@ -350,11 +412,13 @@ def parse_temporary_document(
         if enriched:
             content = enriched
             metadata["image_understanding"] = "vlm"
-    return TemporaryDocumentParseResult(
-        content=content,
-        image_refs=result.image_refs,
-        metadata=metadata,
-        stored_images=stored_images,
+    return _with_preview_chunks(
+        TemporaryDocumentParseResult(
+            content=content,
+            image_refs=result.image_refs,
+            metadata=metadata,
+            stored_images=stored_images,
+        )
     )
 
 
@@ -511,6 +575,7 @@ def _normalize_ocr_text(raw: str) -> str:
 
 def _normalize_inline_html_tables(text: str) -> str:
     table_pattern = re.compile(r"(?is)<table\b[^>]*>(.*?)</table>")
+    fenced_ranges = [(match.start(), match.end()) for match in _FENCED_HTML.finditer(text)]
 
     def convert_table(match: re.Match[str]) -> str:
         rows = []
@@ -529,7 +594,32 @@ def _normalize_inline_html_tables(text: str) -> str:
         rendered.insert(1, "| " + " | ".join(["---"] * width) + " |")
         return "\n" + "\n".join(rendered) + "\n"
 
-    return table_pattern.sub(convert_table, text)
+    output = []
+    cursor = 0
+    for match in table_pattern.finditer(text):
+        prefix = text[cursor : match.start()]
+        if any(start <= match.start() < end for start, end in fenced_ranges):
+            output.extend((prefix, match.group(0)))
+            cursor = match.end()
+        elif _HTML_SPAN_ATTR.search(match.group(0)):
+            fallback = _HTML_LAYOUT_ATTR.sub("", match.group(0))
+            fallback = re.sub(r"(?i)<tr\b", "\n<tr", fallback)
+            output.extend((prefix.rstrip("\n"), "\n\n", fallback.strip("\n"), "\n\n"))
+            cursor = match.end()
+        else:
+            output.extend(
+                (
+                    prefix.rstrip("\n"),
+                    "\n\n",
+                    convert_table(match).strip("\n"),
+                    "\n\n",
+                )
+            )
+            cursor = match.end()
+            while cursor < len(text) and text[cursor] == "\n":
+                cursor += 1
+    output.append(text[cursor:])
+    return "".join(output)
 
 
 def _looks_like_html(text: str) -> bool:

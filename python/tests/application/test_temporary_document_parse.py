@@ -6,9 +6,13 @@ import pytest
 
 from rag_agentic.application.temporary_document_parse import (
     TemporaryDocumentImage,
+    TemporaryDocumentParseResult,
+    _normalize_inline_html_tables,
+    _with_preview_chunks,
     _validate_ocr_text,
     parse_temporary_document,
 )
+from rag_agentic.chunking import approx_token_count, detect_language
 
 
 class FileService:
@@ -50,6 +54,49 @@ def test_temporary_document_reads_capped_file_and_passes_through_plain_text():
     assert parsed.content == "abcd"  # Go reads the limit plus one byte.
     assert parsed.image_refs is None
     assert parsed.metadata == {"parser": "plain_text"}
+    assert parsed.token_count == approx_token_count(parsed.content, detect_language(parsed.content))
+    assert len(parsed.chunks) == 1
+    assert parsed.chunks[0].content == parsed.content
+    assert parsed.chunks[0].start == 0
+    assert parsed.chunks[0].end == len(parsed.content)
+
+
+def test_temporary_preview_uses_auto_chunking_and_embedding_token_counts():
+    paragraphs = [f"Section {index}. " + "body content " * 90 for index in range(8)]
+    raw = "\r\n\r\n".join(paragraphs)
+    result = _with_preview_chunks(
+        TemporaryDocumentParseResult(raw, None, {"parser": "plain_text"})
+    )
+    assert "\r" not in result.content
+    assert len(result.chunks) > 1
+    assert [chunk.seq for chunk in result.chunks] == list(range(len(result.chunks)))
+    for chunk in result.chunks:
+        assert result.content[chunk.start : chunk.end] == chunk.content
+        assert chunk.token_count == approx_token_count(
+            f"{chunk.context_header}\n\n{chunk.content}".strip(),
+            detect_language(result.content),
+        )
+    assert result.token_count == approx_token_count(
+        result.content, detect_language(result.content)
+    )
+
+
+def test_temporary_preview_converts_html_tables_but_leaves_fenced_examples_alone():
+    table = "<table><tr><th>Name</th><th>Age</th></tr><tr><td>Ada</td><td>37</td></tr></table>"
+    normalized = _normalize_inline_html_tables("Before\n" + table + "\nAfter")
+    assert "| Name | Age |" in normalized
+    assert "| --- | --- |" in normalized
+    assert "Before\n\n| Name" in normalized
+    assert normalized.endswith("| Ada | 37 |\n\nAfter")
+
+    fenced = _normalize_inline_html_tables("```html\n" + table + "\n```\n" + table)
+    assert fenced.startswith("```html\n" + table + "\n```\n")
+    assert "| Name | Age |" in fenced
+
+    merged_cells = "<table><tr><td rowspan='2'>A</td><td>B</td></tr></table>"
+    fallback = _normalize_inline_html_tables(merged_cells)
+    assert "rowspan='2'" in fallback
+    assert "| A |" not in fallback
 
 
 def test_temporary_document_resolves_engine_and_dispatches_docreader_request():
