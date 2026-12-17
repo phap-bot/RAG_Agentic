@@ -173,6 +173,56 @@ def test_get_model_by_id_maps_non_active_status_errors(status, message):
         service.get_model_by_id(12, "model")
 
 
+def test_list_models_projects_workspace_defaults_without_mutating_repository_rows():
+    stored = [
+        {"id": "chat-default", "type": "KnowledgeQA", "status": "active", "is_default": True},
+        {
+            "id": "chat-workspace",
+            "type": "KnowledgeQA",
+            "status": "active",
+            "is_default": False,
+            "parameters": {"supports_vision": True},
+        },
+        {"id": "utility", "type": "KnowledgeQA", "status": "active", "is_default": False},
+    ]
+    repository = ModelRepository(models=stored)
+    service = ModelService(
+        repository,
+        default_settings_resolver=lambda tenant_id: {
+            "chat_model_id": "chat-workspace",
+            "utility_model_id": "utility",
+            "vlm_model_id": "chat-workspace",
+        },
+    )
+
+    models = service.list_models(27)
+
+    assert repository.list_calls == [27]
+    assert models[0]["is_default"] is False
+    assert models[1]["is_default"] is True
+    assert models[1]["default_for"] == ["KnowledgeQA", "VLLM"]
+    assert models[2]["default_for"] == ["Utility"]
+    assert "default_for" not in stored[1]
+    assert stored[0]["is_default"] is True
+
+
+def test_list_models_ignores_unavailable_workspace_defaults_but_propagates_repo_error():
+    repository = ModelRepository(models=[{"id": "model", "type": "KnowledgeQA"}])
+    service = ModelService(
+        repository,
+        default_settings_resolver=lambda _tenant_id: (_ for _ in ()).throw(
+            RuntimeError("tenant unavailable")
+        ),
+    )
+    assert service.list_models(9)[0]["id"] == "model"
+
+    failure = RuntimeError("database unavailable")
+    failed_service = ModelService(ModelRepository(list_error=failure))
+    with pytest.raises(RuntimeError, match="database unavailable") as caught:
+        failed_service.list_models(9)
+    assert caught.value is failure
+
+
 def test_resolve_rerank_model_prefers_valid_request_and_checks_tenant_row():
     repository = ModelRepository(
         {"id": "rerank-row", "type": "Rerank", "status": "active"}

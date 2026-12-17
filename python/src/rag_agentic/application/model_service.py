@@ -18,6 +18,7 @@ from rag_agentic.models.chat_runtime import (
     config_from_model as chat_config_from_model,
     create_chat_model,
 )
+from rag_agentic.models.default_settings import DefaultSettings
 from rag_agentic.models.embedding_runtime import (
     EmbeddingConfig,
     config_from_model as embedding_config_from_model,
@@ -93,6 +94,9 @@ VLMCloudCredentialsResolver = Callable[[int, Mapping[str, Any]], tuple[str, str]
 VLMSecretDecryptor = Callable[[str], str]
 EmbeddingFactory = Callable[[EmbeddingConfig], Any]
 ChatModelFactory = Callable[[ChatConfig], Any]
+DefaultSettingsResolver = Callable[
+    [int], DefaultSettings | Mapping[str, Any] | None
+]
 
 
 def _model_parameters(model: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -142,6 +146,7 @@ class ModelService:
         vlm_secret_decryptor: VLMSecretDecryptor | None = None,
         embedding_factory: EmbeddingFactory | None = None,
         chat_model_factory: ChatModelFactory | None = None,
+        default_settings_resolver: DefaultSettingsResolver | None = None,
         ollama_service: OllamaService | None = None,
     ) -> None:
         self._repository = repository
@@ -155,6 +160,7 @@ class ModelService:
             secret_decryptor or vlm_secret_decryptor or (lambda value: value)
         )
         self._embedding_factory = embedding_factory
+        self._default_settings_resolver = default_settings_resolver
         self._ollama_service = ollama_service or OllamaService()
         self._chat_model_factory = chat_model_factory or (
             lambda config: create_chat_model(
@@ -228,6 +234,32 @@ class ModelService:
         if status == "download_failed":
             raise RuntimeError("model download failed")
         raise RuntimeError("abnormal model status")
+
+    def list_models(self, tenant_id: int) -> list[Mapping[str, Any]]:
+        """List tenant-visible models with non-persistent workspace defaults."""
+        try:
+            stored_models = self._repository.list_for_tenant(tenant_id)
+        except Exception:
+            logger.exception("failed to list models tenant_id=%s", tenant_id)
+            raise
+        models = [dict(model) for model in stored_models]
+        if self._default_settings_resolver is not None:
+            try:
+                settings = DefaultSettings.from_value(
+                    self._default_settings_resolver(tenant_id)
+                )
+            except Exception:
+                # Go treats workspace settings as an optional listing overlay;
+                # a tenant lookup/JSON error must not hide the model list.
+                logger.warning(
+                    "failed to resolve workspace model defaults tenant_id=%s",
+                    tenant_id,
+                    exc_info=True,
+                )
+                settings = None
+            if settings is not None:
+                settings.apply_model_defaults(models)
+        return models
 
     def get_chat_model(self, tenant_id: int, model_id: str):
         """Build a tenant-visible chat client, matching Go's GetChatModel.
