@@ -8,11 +8,13 @@ inside ``ModelService`` and never enter the returned request preview.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import time
 from typing import Any, Mapping
 
 from rag_agentic.application.model_service import ModelService
+from rag_agentic.application.temporary_document_parse import max_file_size_bytes
 from rag_agentic.models.api import (
     ImageURL,
     Message,
@@ -28,6 +30,7 @@ from rag_agentic.models.model_debug import (
     ModelDebugOptions,
     build_model_debug_preview,
     consume_model_debug_chat_stream,
+    parse_model_debug_options,
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime, ResolvedChatModel
 from rag_agentic.models.transcription_contracts import TranscriptionResult
@@ -48,6 +51,60 @@ class ModelDebugInput:
 
 
 ModelDebugChatInput = ModelDebugInput
+
+MODEL_DEBUG_MAX_INPUT_BYTES = 64 * 1024
+MODEL_DEBUG_MAX_DOCUMENTS = 100
+
+
+def parse_model_debug_request(
+    *,
+    tenant_id: int,
+    model_id: str,
+    input_text: str = "",
+    options_json: str = "",
+    documents_json: str = "",
+    file_bytes: bytes = b"",
+    file_name: str = "",
+    system_admin: bool = False,
+    max_file_bytes: int | None = None,
+) -> ModelDebugInput:
+    """Validate parsed multipart fields using Go's model-debug limits.
+
+    The HTTP adapter must still cap the request body while reading it; this
+    function validates the decoded field/file values before model execution.
+    """
+    if len(input_text.encode("utf-8")) > MODEL_DEBUG_MAX_INPUT_BYTES:
+        raise ValueError("input is too long")
+    options = parse_model_debug_options(options_json)
+    documents: list[str] = []
+    if documents_json.strip():
+        try:
+            raw_documents = json.loads(documents_json)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise ValueError("documents must be a JSON string array") from exc
+        if raw_documents is not None:
+            if not isinstance(raw_documents, list) or any(
+                not isinstance(item, str) for item in raw_documents
+            ):
+                raise ValueError("documents must be a JSON string array")
+            documents = raw_documents
+    if len(documents) > MODEL_DEBUG_MAX_DOCUMENTS:
+        raise ValueError("documents cannot exceed 100 items")
+
+    upload_limit = max_file_size_bytes() if max_file_bytes is None else max_file_bytes
+    if len(file_bytes) > upload_limit:
+        limit_mb = upload_limit // (1024 * 1024)
+        raise ValueError(f"file cannot exceed {limit_mb} MB")
+    return ModelDebugInput(
+        tenant_id=tenant_id,
+        model_id=model_id,
+        query=input_text,
+        options=options,
+        file_bytes=file_bytes,
+        file_name=file_name,
+        documents=tuple(documents),
+        system_admin=system_admin,
+    )
 
 
 def execute_model_debug_chat(
@@ -573,10 +630,13 @@ def _chat_observations(
 __all__ = [
     "ModelDebugChatInput",
     "ModelDebugInput",
+    "MODEL_DEBUG_MAX_INPUT_BYTES",
+    "MODEL_DEBUG_MAX_DOCUMENTS",
     "execute_model_debug_chat",
     "execute_model_debug_embedding",
     "execute_model_debug_embedding_similarity",
     "execute_model_debug_rerank",
     "execute_model_debug_vlm",
     "execute_model_debug_asr",
+    "parse_model_debug_request",
 ]

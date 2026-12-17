@@ -1,4 +1,5 @@
 from io import BytesIO
+import json
 
 from PIL import Image
 import pytest
@@ -11,6 +12,9 @@ from rag_agentic.application.model_debug_service import (
     execute_model_debug_rerank,
     execute_model_debug_vlm,
     execute_model_debug_asr,
+    MODEL_DEBUG_MAX_DOCUMENTS,
+    MODEL_DEBUG_MAX_INPUT_BYTES,
+    parse_model_debug_request,
 )
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.embedding_context import current_embed_input_type
@@ -39,6 +43,61 @@ def model_row(**parameter_updates):
         "status": "active",
         "parameters": parameters,
     }
+
+
+def test_parse_model_debug_request_validates_and_normalizes_form_fields():
+    request = parse_model_debug_request(
+        tenant_id=5,
+        model_id="model-1",
+        input_text="question 🌱",
+        options_json='{"temperature":0,"thinking":false}',
+        documents_json='["first", "second"]',
+        file_bytes=b"payload",
+        file_name="sample.png",
+        system_admin=True,
+        max_file_bytes=7,
+    )
+
+    assert request.tenant_id == 5
+    assert request.model_id == "model-1"
+    assert request.query == "question 🌱"
+    assert request.options.temperature == 0
+    assert request.options.thinking is False
+    assert request.documents == ("first", "second")
+    assert request.file_bytes == b"payload"
+    assert request.file_name == "sample.png"
+    assert request.system_admin is True
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (
+            {"input_text": "é" * (MODEL_DEBUG_MAX_INPUT_BYTES // 2 + 1)},
+            "input is too long",
+        ),
+        ({"documents_json": '{"text":"not an array"}'}, "JSON string array"),
+        ({"documents_json": '["ok", 1]'}, "JSON string array"),
+        (
+            {
+                "documents_json": json.dumps(
+                    [str(i) for i in range(MODEL_DEBUG_MAX_DOCUMENTS + 1)]
+                )
+            },
+            "cannot exceed 100",
+        ),
+        (
+            {
+                "file_bytes": b"x" * ((1024 * 1024) + 1),
+                "max_file_bytes": 1024 * 1024,
+            },
+            "file cannot exceed 1 MB",
+        ),
+    ],
+)
+def test_parse_model_debug_request_rejects_invalid_or_oversized_fields(fields, message):
+    with pytest.raises(ValueError, match=message):
+        parse_model_debug_request(tenant_id=1, model_id="model-1", **fields)
 
 
 class FakeChat:
