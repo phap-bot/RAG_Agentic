@@ -1597,6 +1597,30 @@ def test_runtime_resolves_modelscope_chat_and_catalog_thinking_profiles():
     )
 
 
+def test_runtime_resolves_modelscope_embedding_with_bearer_auth():
+    resolved = ModelRuntime().resolve_embedding(
+        ModelRef(
+            provider="modelscope",
+            model="Qwen/Qwen3-Embedding-8B",
+            api_key="modelscope-token",
+        )
+    )
+
+    assert resolved.provider == "modelscope"
+    assert resolved.protocol == EmbeddingAPI.OPENAI
+    assert resolved.base_url == "https://api-inference.modelscope.cn/v1"
+    assert resolved.endpoint.resolve("/embeddings") == (
+        "https://api-inference.modelscope.cn/v1/embeddings"
+    )
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer modelscope-token"
+    with pytest.raises(ValueError, match="API key is required for ModelScope"):
+        ModelRuntime().resolve_embedding(
+            ModelRef(provider="modelscope", model="Qwen/Qwen3-Embedding-8B")
+        )
+
+
 def test_runtime_detects_modelscope_url_and_requires_api_key():
     resolved = ModelRuntime().resolve(
         ModelRef(

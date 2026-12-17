@@ -173,6 +173,7 @@ _EMBEDDING_DEFAULT_BASE_URLS = {
     "aliyun": ALIYUN_BASE_URL,
     "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
     "gemini": GEMINI_BASE_URL,
+    "modelscope": MODELSCOPE_BASE_URL,
     "zhipu": ZHIPU_BASE_URL,
     "siliconflow": SILICONFLOW_BASE_URL,
 }
@@ -1384,6 +1385,7 @@ class ModelRuntime:
                 "gemini",
                 "zhipu",
                 "siliconflow",
+                "modelscope",
             )
             and requested_provider in self._providers
         ):
@@ -1411,6 +1413,7 @@ class ModelRuntime:
                 "gemini",
                 "zhipu",
                 "siliconflow",
+                "modelscope",
             )
             else "generic"
         )
@@ -1451,6 +1454,8 @@ class ModelRuntime:
                 base_url = VOLCENGINE_EMBEDDING_BASE_URL
             elif provider == "gemini":
                 base_url = GEMINI_BASE_URL
+            elif provider == "modelscope":
+                base_url = MODELSCOPE_BASE_URL
             elif provider == "zhipu":
                 base_url = ZHIPU_BASE_URL
             elif provider == "siliconflow":
@@ -1610,6 +1615,7 @@ class ModelRuntime:
                 "nvidia",
                 "gpustack",
                 "litellm",
+                "modelscope",
             )
             and self._requires_api_key(provider, True)
             and not connection.api_key.strip()
@@ -1624,6 +1630,7 @@ class ModelRuntime:
                 "nvidia": "NVIDIA",
                 "gpustack": "GPUStack provider",
                 "litellm": "LiteLLM",
+                "modelscope": "ModelScope",
             }[provider]
             raise ValueError(f"API key is required for {display_name}")
         if connection.api_key:
