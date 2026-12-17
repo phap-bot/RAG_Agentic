@@ -363,6 +363,25 @@ def test_stream_decoder_rejects_invalid_ollama_created_at_timestamp():
         validate_chat_chunk({"created_at": "not-a-timestamp", "done": True})
 
 
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        {"eval_count": 1 << 63},
+        {"total_duration": -(1 << 63) - 1},
+        {
+            "message": {
+                "tool_calls": [
+                    {"function": {"index": 1 << 63, "arguments": {}}}
+                ]
+            }
+        },
+    ],
+)
+def test_stream_decoder_rejects_integer_values_outside_go_range(chunk):
+    with pytest.raises(ValueError, match="64-bit integer"):
+        validate_chat_chunk(chunk)
+
+
 def test_ollama_image_resolution_reads_application_storage_bytes():
     image = b"stored-image"
     resolved = resolve_image_for_ollama(

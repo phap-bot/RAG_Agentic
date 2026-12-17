@@ -368,8 +368,11 @@ def validate_chat_chunk(raw: Any) -> dict[str, Any]:
         "eval_count",
         "eval_duration",
     ):
-        if raw.get(field) is not None and type(raw[field]) is not int:
-            raise ValueError(f"Ollama {field} must be an integer")
+        value = raw.get(field)
+        if value is not None and (
+            type(value) is not int or not -(1 << 63) <= value < (1 << 63)
+        ):
+            raise ValueError(f"Ollama {field} must be a 64-bit integer")
     message = raw.get("message")
     if message is not None:
         if not isinstance(message, dict):
@@ -398,9 +401,12 @@ def validate_chat_chunk(raw: Any) -> dict[str, Any]:
                         raise ValueError("Ollama tool call function must be an object")
                     if (
                         function.get("index") is not None
-                        and type(function["index"]) is not int
+                        and (
+                            type(function["index"]) is not int
+                            or not -(1 << 63) <= function["index"] < (1 << 63)
+                        )
                     ):
-                        raise ValueError("Ollama tool call index must be an integer")
+                        raise ValueError("Ollama tool call index must be a 64-bit integer")
                     if function.get("name") is not None and not isinstance(
                         function["name"], str
                     ):
