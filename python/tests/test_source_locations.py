@@ -6,6 +6,7 @@ from rag_agentic.source_locations import (
     append_locator,
     clean_quote,
     merge_locators,
+    remap_source_blocks,
     text_blocks,
 )
 
@@ -240,3 +241,64 @@ def test_alignment_indexes_thousands_of_unique_rows_without_losing_order():
     assert [block.locator["row_start"] for block in blocks] == list(
         range(2, row_count + 2)
     )
+
+
+def test_remap_blocks_tracks_line_table_and_image_rewrites_by_full_text():
+    old = "第一段\r\n\r\n<table><tr><td>a</td></tr></table>\r\n\r\n![img](images/x.png)\r\n\r\n最后一段文字"
+    new = "第一段\n\n| a |\n| --- |\n\n![img](https://cdn.example/x.png)\n\n最后一段文字"
+    old_table = old.index("<table>")
+    old_image = old.index("![img]")
+    old_end = len(old)
+    blocks = [
+        SourceBlock(0, len("第一段"), {"type": "pdf", "page": 1}),
+        SourceBlock(old_table, old_table + len("<table><tr><td>a</td></tr></table>"), {"type": "pdf", "page": 2}),
+        SourceBlock(old_image, old_image + len("![img](images/x.png)"), {"type": "pdf", "page": 3}),
+        SourceBlock(old.index("最后"), old_end, {"type": "pdf", "page": 4}),
+    ]
+    remapped = remap_source_blocks(blocks, old, new)
+    # The converted Markdown separator row has no exact textual counterpart to
+    # the original HTML tags, so verified remapping intentionally drops it.
+    assert [block.locator["page"] for block in remapped] == [1, 3, 4]
+    index = SourceIndex.build(new, remapped)
+    assert index.locators(0, len(new))[0]["quote"] == "第一段"
+    image_position = new.index("https://cdn.example")
+    assert index.locators_at(image_position)[0]["page"] == 3
+
+
+def test_remap_refuses_changed_text_and_drops_invalid_or_collapsed_ranges():
+    old = "第一段\n已通过验收\n末段"
+    changed = remap_source_blocks(
+        [SourceBlock(4, 9, {"type": "pdf", "page": 2})],
+        old,
+        "第一段\n未通过检查\n末段",
+    )
+    assert changed == []
+    assert remap_source_blocks(
+        [SourceBlock(-1, 2, {"type": "pdf", "page": 1}), SourceBlock(4, 99, {"type": "pdf", "page": 2})],
+        old,
+        old + " ",
+    ) == []
+
+
+def test_remap_large_scanned_pdf_images_stays_on_their_original_pages():
+    old_lines = []
+    new_lines = []
+    blocks = []
+    position = 0
+    for page in range(1, 301):
+        old_line = f"![doc_page_{page}.jpg](images/doc_page_{page}.jpg)"
+        new_line = f"![doc_page_{page}.jpg](local://1/images/0123456789abcdef.jpg)"
+        if page > 1:
+            position += 2
+        blocks.append(
+            SourceBlock(position, position + len(old_line), {"type": "pdf", "page": page})
+        )
+        position += len(old_line)
+        old_lines.append(old_line)
+        new_lines.append(new_line)
+    old_text = "\n\n".join(old_lines)
+    new_text = "\n\n".join(new_lines)
+    index = SourceIndex.build(new_text, remap_source_blocks(blocks, old_text, new_text))
+    for page, line in enumerate(new_lines, start=1):
+        marker = new_text.index(line) + line.index("local://")
+        assert index.locators_at(marker)[0]["page"] == page

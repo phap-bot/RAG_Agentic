@@ -1,7 +1,8 @@
 """Source-position indexing and citation locators for parsed documents.
 
-Behavioral port of Go's ``internal/sourceloc/assign.go``. All Markdown
-positions are Unicode code-point offsets, matching Go rune positions.
+Behavioral port of Go's ``internal/sourceloc`` assignment, alignment, and
+verified block-remapping paths. Markdown positions are Unicode code-point
+offsets, matching Go rune positions.
 """
 
 from __future__ import annotations
@@ -111,6 +112,23 @@ def align_source_blocks(markdown: str, units: Sequence[SourceUnit]) -> list[Sour
         blocks.append(SourceBlock(start, end, locator))
         cursor, floor = end_index, end
     return blocks
+
+
+def remap_source_blocks(
+    blocks: Sequence[SourceBlock], old_text: str, new_text: str
+) -> list[SourceBlock]:
+    """Re-align verified block text after rewrites; never interpolate gaps."""
+    if not blocks or old_text == new_text:
+        return list(blocks)
+    old_runes = list(old_text)
+    units: list[SourceUnit] = []
+    for block in blocks:
+        if block.start < 0 or block.end > len(old_runes) or block.end <= block.start:
+            continue
+        block_text = "".join(old_runes[block.start : block.end])
+        normalized = _normalize_markdown(block_text).text
+        units.append(SourceUnit(normalized, block.locator))
+    return align_source_blocks(new_text, units)
 
 
 def _lower_bound(values: Sequence[int], target: int) -> int:
@@ -563,5 +581,6 @@ __all__ = [
     "append_locator",
     "clean_quote",
     "merge_locators",
+    "remap_source_blocks",
     "text_blocks",
 ]
