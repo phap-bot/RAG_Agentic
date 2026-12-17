@@ -112,8 +112,14 @@ def _with_model_context_protocol(
     messages: Sequence[Message], registry: ModelContextRegistry
 ) -> list[Message]:
     prepared = deepcopy(list(messages))
-    if prepared and prepared[0].role == "system":
-        prepared[0].content = prepared[0].content.rstrip(" \t\r\n") + registry.protocol_prompt()
+    if (
+        prepared
+        and prepared[0].role == "system"
+        and "## Source handling protocol (system-owned)" not in prepared[0].content
+    ):
+        prepared[0].content = (
+            prepared[0].content.rstrip(" \t\r\n") + registry.protocol_prompt()
+        )
     return prepared
 
 
