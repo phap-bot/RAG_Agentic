@@ -96,3 +96,23 @@ def test_embed_surfaces_google_error_message(monkeypatch):
 
     with pytest.raises(ValueError, match="gemini embedding error: bad request"):
         client.embed_batch(["a"], "document")
+
+
+@pytest.mark.parametrize(
+    ("texts", "response", "message"),
+    [
+        ([], {"embeddings": ""}, "embeddings must be an array"),
+        (["a"], {"embeddings": [{"values": ""}]}, "values must be an array"),
+        (["a"], {"embeddings": [{"values": []}]}, "no embedding returned for input 0"),
+    ],
+)
+def test_embed_rejects_malformed_or_empty_vectors(monkeypatch, texts, response, message):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: response,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        client.embed_batch(texts, "document")

@@ -17,6 +17,7 @@ from rag_agentic.models.embedding_contracts import (
     EmbeddingsSettings,
     EmbedInputType,
     ImageInputLimits,
+    place_embeddings,
 )
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
 from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
@@ -196,22 +197,28 @@ class GoogleEmbeddingsClient:
             if message:
                 raise ValueError(f"gemini embedding error: {message}")
 
-        embeddings = decoded.get("embeddings") or []
+        embeddings = decoded.get("embeddings")
+        if embeddings is None:
+            embeddings = []
         if not isinstance(embeddings, list):
             raise ValueError("decode response: Gemini embeddings must be an array")
         if len(embeddings) != want:
             raise ValueError(
                 f"gemini returned {len(embeddings)} embeddings for {want} inputs"
             )
-        vectors = []
-        for item in embeddings:
+        indexed_vectors = []
+        for index, item in enumerate(embeddings):
             if not isinstance(item, dict):
                 raise ValueError("decode response: Gemini embedding must be an object")
-            values = item.get("values") or []
+            values = item.get("values")
+            if values is None:
+                values = []
             if not isinstance(values, list):
                 raise ValueError("decode response: Gemini values must be an array")
-            vectors.append([_float32(value) for value in values])
-        return vectors
+            indexed_vectors.append(
+                (index, [_float32(value) for value in values])
+            )
+        return place_embeddings(want, indexed_vectors)
 
     def get_model_name(self) -> str:
         return self.endpoint.model
