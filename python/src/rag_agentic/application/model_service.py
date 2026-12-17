@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Protocol
+from threading import Thread
+from typing import Any, Callable, Mapping, MutableMapping, Protocol
 
 from rag_agentic.application.audio_transcription import Transcriber
 from rag_agentic.models.transcription_runtime import (
@@ -32,11 +33,15 @@ logger = logging.getLogger(__name__)
 
 
 class ModelRepository(Protocol):
+    def create(self, model: Mapping[str, Any]) -> None: ...
+
     def get_by_id(
         self, tenant_id: int, model_id: str
     ) -> Mapping[str, Any] | None: ...
 
     def list_for_tenant(self, tenant_id: int) -> list[Mapping[str, Any]]: ...
+
+    def update(self, model: Mapping[str, Any]) -> None: ...
 
 
 class ModelNotFoundError(LookupError):
@@ -156,6 +161,73 @@ class ModelService:
                 config, ollama_service=self._ollama_service
             )
         )
+
+    def create_model(self, model: Mapping[str, Any]) -> None:
+        """Persist a model and asynchronously pull local Ollama models.
+
+        Remote model rows become active immediately. All other sources follow
+        Go's local-model path: persist as downloading, pull in a detached
+        worker, then persist active/download_failed status.
+        """
+        record = dict(model)
+        source = record.get("source")
+        record["status"] = "active" if source == "remote" else "downloading"
+        if isinstance(model, MutableMapping):
+            model["status"] = record["status"]
+
+        self._repository.create(record)
+        if isinstance(model, MutableMapping):
+            model.update(record)
+        if source != "remote":
+            target = model if isinstance(model, MutableMapping) else record
+            Thread(
+                target=self._download_model_async,
+                args=(record, target),
+                name=f"ollama-model-pull-{record.get('id', 'new')}",
+                daemon=True,
+            ).start()
+
+    def _download_model_async(
+        self, record: MutableMapping[str, Any], target: MutableMapping[str, Any]
+    ) -> None:
+        try:
+            self._ollama_service.pull_model(str(record.get("name") or ""))
+            status = "active"
+        except Exception:
+            logger.exception("failed to download local model name=%s", record.get("name"))
+            status = "download_failed"
+        record["status"] = status
+        target["status"] = status
+        try:
+            self._repository.update(record)
+        except Exception:
+            # Go's background worker also treats the final status write as
+            # best-effort; do not turn a completed Ollama pull into a request error.
+            logger.exception("failed to persist local model status id=%s", record.get("id"))
+        else:
+            target.update(record)
+
+    def get_model_by_id(self, tenant_id: int, model_id: str) -> Mapping[str, Any]:
+        """Return an active tenant-visible model or the Go-compatible status error."""
+        if model_id == "":
+            raise ValueError("model ID cannot be empty")
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load model model_id=%s tenant_id=%s", model_id, tenant_id
+            )
+            raise
+        if model is None:
+            raise ModelNotFoundError()
+        status = model.get("status")
+        if status == "active":
+            return model
+        if status == "downloading":
+            raise RuntimeError("model is currently downloading")
+        if status == "download_failed":
+            raise RuntimeError("model download failed")
+        raise RuntimeError("abnormal model status")
 
     def get_chat_model(self, tenant_id: int, model_id: str):
         """Build a tenant-visible chat client, matching Go's GetChatModel.

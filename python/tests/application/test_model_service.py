@@ -18,13 +18,33 @@ from rag_agentic.models.transcription_contracts import (
 
 
 class ModelRepository:
-    def __init__(self, model=None, error=None, models=None, list_error=None):
+    def __init__(
+        self, model=None, error=None, models=None, list_error=None,
+        create_error=None, update_error=None,
+    ):
         self.model = model
         self.error = error
         self.models = models or []
         self.list_error = list_error
+        self.create_error = create_error
+        self.update_error = update_error
         self.calls = []
         self.list_calls = []
+        self.created = []
+        self.updated = []
+        self.updated_event = Event()
+
+    def create(self, model):
+        if self.create_error:
+            raise self.create_error
+        model.setdefault("id", "created-model")
+        self.created.append(dict(model))
+
+    def update(self, model):
+        self.updated.append(dict(model))
+        self.updated_event.set()
+        if self.update_error:
+            raise self.update_error
 
     def get_by_id(self, tenant_id, model_id):
         self.calls.append((tenant_id, model_id))
@@ -37,6 +57,120 @@ class ModelRepository:
         if self.list_error:
             raise self.list_error
         return self.models
+
+
+class FakeOllamaService:
+    def __init__(self, *, pull_error=None, release_pull=None):
+        self.pull_error = pull_error
+        self.release_pull = release_pull
+        self.started = Event()
+        self.calls = []
+
+    def pull_model(self, name):
+        self.calls.append(name)
+        self.started.set()
+        if self.release_pull is not None:
+            self.release_pull.wait(2)
+        if self.pull_error is not None:
+            raise self.pull_error
+
+
+def test_create_model_marks_remote_active_and_persists_without_pull():
+    repository = ModelRepository()
+    ollama = FakeOllamaService()
+    model = {"tenant_id": 4, "name": "remote-model", "source": "remote"}
+
+    ModelService(repository, ollama_service=ollama).create_model(model)
+
+    assert model["status"] == "active"
+    assert model["id"] == "created-model"
+    assert repository.created[0]["status"] == "active"
+    assert repository.updated == []
+    assert ollama.calls == []
+
+
+def test_create_local_model_detaches_pull_and_persists_final_status():
+    repository = ModelRepository()
+    release_pull = Event()
+    ollama = FakeOllamaService(release_pull=release_pull)
+    model = {"tenant_id": 4, "name": "qwen3", "source": "local"}
+    service = ModelService(repository, ollama_service=ollama)
+
+    service.create_model(model)
+
+    assert model["status"] == "downloading"
+    assert repository.created[0]["status"] == "downloading"
+    assert ollama.started.wait(1)
+    release_pull.set()
+    assert repository.updated_event.wait(1)
+    assert repository.updated[0]["status"] == "active"
+    assert model["status"] == "active"
+    assert ollama.calls == ["qwen3"]
+
+
+def test_create_local_model_records_failed_download_and_skips_worker_if_create_fails():
+    failure = RuntimeError("pull failed")
+    repository = ModelRepository()
+    ollama = FakeOllamaService(pull_error=failure)
+    model = {"tenant_id": 4, "name": "broken-model", "source": "local"}
+
+    ModelService(repository, ollama_service=ollama).create_model(model)
+
+    assert repository.updated_event.wait(1)
+    assert repository.updated[0]["status"] == "download_failed"
+    assert model["status"] == "download_failed"
+
+    create_error = RuntimeError("database unavailable")
+    failed_repository = ModelRepository(create_error=create_error)
+    unused_ollama = FakeOllamaService()
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        ModelService(failed_repository, ollama_service=unused_ollama).create_model(
+            {"tenant_id": 4, "name": "not-started", "source": "local"}
+        )
+    assert unused_ollama.calls == []
+
+
+def test_create_local_model_treats_final_status_write_as_best_effort():
+    repository = ModelRepository(update_error=RuntimeError("database unavailable"))
+    ollama = FakeOllamaService()
+    model = {"tenant_id": 4, "name": "qwen3", "source": "local"}
+
+    ModelService(repository, ollama_service=ollama).create_model(model)
+
+    assert repository.updated_event.wait(1)
+    assert repository.updated[0]["status"] == "active"
+    assert model["status"] == "active"
+
+
+def test_get_model_by_id_requires_active_tenant_visible_model():
+    active = {"id": "active", "status": "active"}
+    repository = ModelRepository(active)
+    service = ModelService(repository)
+
+    assert service.get_model_by_id(12, "active") is active
+    assert repository.calls == [(12, "active")]
+
+    with pytest.raises(ValueError, match="model ID cannot be empty"):
+        service.get_model_by_id(12, "")
+
+    repository.model = None
+    with pytest.raises(ModelNotFoundError, match="model not found"):
+        service.get_model_by_id(12, "missing")
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [
+        ("downloading", "model is currently downloading"),
+        ("download_failed", "model download failed"),
+        ("unknown", "abnormal model status"),
+    ],
+)
+def test_get_model_by_id_maps_non_active_status_errors(status, message):
+    service = ModelService(ModelRepository({"id": "model", "status": status}))
+
+    with pytest.raises(RuntimeError, match=message):
+        service.get_model_by_id(12, "model")
 
 
 def test_resolve_rerank_model_prefers_valid_request_and_checks_tenant_row():
