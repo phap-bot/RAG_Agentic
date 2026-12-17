@@ -78,3 +78,57 @@ def test_ark_surfaces_error_object(monkeypatch):
 
     with pytest.raises(ValueError, match="ark embedding error InvalidInput: bad input"):
         client.embed_batch(["a"], "document")
+
+
+def test_ark_uses_resolved_settings_path_when_base_url_is_used(monkeypatch):
+    client = ArkEmbeddingsClient(
+        Endpoint(base_url="https://ark.example/v1", model="embed-model"),
+        EmbeddingsSettings(path="/api/v3/embeddings/multimodal"),
+    )
+    requests = []
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda url, *_args, **_kwargs: (
+            requests.append(url) or {"data": {"embedding": [1]}}
+        ),
+    )
+
+    assert client.embed_batch(["a"], "document") == [[1.0]]
+    assert requests == [
+        "https://ark.example/v1/api/v3/embeddings/multimodal"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        ({"data": ""}, "data must be an object"),
+        ({"data": {"object": 0, "embedding": [1]}}, "data object must be a string"),
+        ({"data": {"embedding": ""}}, "embedding must be an array"),
+    ],
+)
+def test_ark_rejects_malformed_falsey_response_fields(monkeypatch, response, message):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: response,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        client.embed_batch(["a"], "document")
+
+
+def test_ark_treats_null_typed_fields_as_go_zero_values(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "error": {"code": None, "message": None},
+            "data": {"object": None, "embedding": [1]},
+        },
+    )
+
+    assert client.embed_batch(["a"], "document") == [[1.0]]

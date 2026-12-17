@@ -152,7 +152,7 @@ class ArkEmbeddingsClient:
         cancellation_event: Event | None = None,
     ) -> list[list[float]]:
         decoded = self.endpoint.post_json_with_retry(
-            self.endpoint.resolve(""),
+            self.endpoint.resolve(self.settings.path),
             body,
             retry=self.retry,
             label="embedding",
@@ -163,6 +163,10 @@ class ArkEmbeddingsClient:
             if not isinstance(error, dict):
                 raise ValueError("decode response: Ark error must be an object")
             code, message = error.get("code", ""), error.get("message", "")
+            if code is None:
+                code = ""
+            if message is None:
+                message = ""
             if not isinstance(code, str) or not isinstance(message, str):
                 raise ValueError(
                     "decode response: Ark error code and message must be strings"
@@ -170,10 +174,17 @@ class ArkEmbeddingsClient:
             if message:
                 raise ValueError(f"ark embedding error {code}: {message}")
 
-        data = decoded.get("data") or {}
+        data = decoded.get("data")
+        if data is None:
+            data = {}
         if not isinstance(data, dict):
             raise ValueError("decode response: Ark data must be an object")
-        embedding = data.get("embedding") or []
+        object_type = data.get("object")
+        if object_type is not None and not isinstance(object_type, str):
+            raise ValueError("decode response: Ark data object must be a string")
+        embedding = data.get("embedding")
+        if embedding is None:
+            embedding = []
         if not isinstance(embedding, list):
             raise ValueError("decode response: Ark embedding must be an array")
         vector = [_float32(value) for value in embedding]
