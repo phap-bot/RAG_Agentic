@@ -107,12 +107,53 @@ def parse_model_debug_request(
     )
 
 
+def execute_model_debug(
+    service: ModelService,
+    request: ModelDebugInput,
+    *,
+    runtime: ModelRuntime | None = None,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Dispatch one normalized request using the tenant-visible model type."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    model_type = model.get("type")
+    if model_type == "KnowledgeQA":
+        return execute_model_debug_chat(
+            service, request, runtime=runtime, started_at=started, _model=model
+        )
+    if model_type == "Embedding":
+        execute = (
+            execute_model_debug_embedding_similarity
+            if request.options.similarity
+            else execute_model_debug_embedding
+        )
+        return execute(service, request, started_at=started, _model=model)
+    if model_type == "Rerank":
+        return execute_model_debug_rerank(
+            service, request, started_at=started, _model=model
+        )
+    if model_type == "VLLM":
+        return execute_model_debug_vlm(
+            service, request, started_at=started, _model=model
+        )
+    if model_type == "ASR":
+        return execute_model_debug_asr(
+            service, request, started_at=started, _model=model
+        )
+    raise ValueError("unsupported model type")
+
+
 def execute_model_debug_chat(
     service: ModelService,
     request: ModelDebugInput,
     *,
     runtime: ModelRuntime | None = None,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a chat-debug request and return Go's normalized result envelope.
 
@@ -125,7 +166,11 @@ def execute_model_debug_chat(
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "KnowledgeQA":
         raise ValueError("model is not a chat model")
     if request.file_bytes and not _accepts_images(model, active_runtime):
@@ -173,13 +218,18 @@ def execute_model_debug_embedding_similarity(
     request: ModelDebugInput,
     *,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare a query vector with text and image candidates, like Go debug."""
     started = time.monotonic() if started_at is None else started_at
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "Embedding":
         raise ValueError("model is not an embedding model")
     if not request.query.strip() or (not request.documents and not request.file_bytes):
@@ -269,13 +319,18 @@ def execute_model_debug_embedding(
     request: ModelDebugInput,
     *,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Embed one text or image as the regular Go model-debug branch does."""
     started = time.monotonic() if started_at is None else started_at
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "Embedding":
         raise ValueError("model is not an embedding model")
     if not request.query.strip() and not request.file_bytes:
@@ -328,13 +383,18 @@ def execute_model_debug_rerank(
     request: ModelDebugInput,
     *,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rerank text documents or one image using the saved model configuration."""
     started = time.monotonic() if started_at is None else started_at
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "Rerank":
         raise ValueError("model is not a rerank model")
     if not request.query.strip() or (not request.documents and not request.file_bytes):
@@ -387,13 +447,18 @@ def execute_model_debug_vlm(
     request: ModelDebugInput,
     *,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one uploaded image and prompt through the configured VLM."""
     started = time.monotonic() if started_at is None else started_at
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "VLLM":
         raise ValueError("model is not a vision language model")
     if not request.file_bytes:
@@ -427,13 +492,18 @@ def execute_model_debug_asr(
     request: ModelDebugInput,
     *,
     started_at: float | None = None,
+    _model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Transcribe the uploaded audio and preserve timed segments and duration."""
     started = time.monotonic() if started_at is None else started_at
     model_id = request.model_id.strip()
     if not model_id:
         raise ValueError("Model ID cannot be empty")
-    model = service.get_model_by_id(request.tenant_id, model_id)
+    model = (
+        _model
+        if _model is not None
+        else service.get_model_by_id(request.tenant_id, model_id)
+    )
     if model.get("type") != "ASR":
         raise ValueError("model is not an ASR model")
     if not request.file_bytes:
@@ -639,4 +709,5 @@ __all__ = [
     "execute_model_debug_vlm",
     "execute_model_debug_asr",
     "parse_model_debug_request",
+    "execute_model_debug",
 ]

@@ -7,6 +7,7 @@ import pytest
 from rag_agentic.application.model_debug_service import (
     ModelDebugChatInput,
     execute_model_debug_chat,
+    execute_model_debug,
     execute_model_debug_embedding,
     execute_model_debug_embedding_similarity,
     execute_model_debug_rerank,
@@ -98,6 +99,95 @@ def test_parse_model_debug_request_validates_and_normalizes_form_fields():
 def test_parse_model_debug_request_rejects_invalid_or_oversized_fields(fields, message):
     with pytest.raises(ValueError, match=message):
         parse_model_debug_request(tenant_id=1, model_id="model-1", **fields)
+
+
+def test_model_debug_dispatcher_routes_embedding_similarity():
+    service = FakeEmbeddingService(FakeEmbedder())
+    request = ModelDebugChatInput(
+        tenant_id=1,
+        model_id="embedding-model",
+        query="dog",
+        documents=("puppy",),
+        options=ModelDebugOptions(similarity=True),
+    )
+    result = execute_model_debug(service, request)
+    assert result["data"]["raw_response"]["results"][0]["kind"] == "text"
+    assert service.lookups == [
+        ("model", 1, "embedding-model"),
+        ("embedding", 1, "embedding-model"),
+    ]
+
+
+def test_model_debug_dispatcher_rejects_unknown_model_type():
+    with pytest.raises(ValueError, match="unsupported model type"):
+        execute_model_debug(
+            FakeModelService(
+                {"id": "unsupported", "type": "Other", "parameters": {}}, FakeChat()
+            ),
+            ModelDebugChatInput(tenant_id=1, model_id="unsupported", query="x"),
+        )
+
+
+def test_model_debug_dispatcher_routes_chat_and_rerank_services():
+    chat_service = FakeModelService(
+        model_row(),
+        FakeChat([StreamResponse(response_type=ResponseType.ANSWER, content="ok")]),
+    )
+    chat_result = execute_model_debug(
+        chat_service,
+        ModelDebugChatInput(tenant_id=2, model_id="chat-model", query="hello"),
+    )
+    assert chat_result["data"]["raw_response"]["content"] == "ok"
+    assert chat_service.lookups == [
+        ("model", 2, "chat-model"),
+        ("chat", 2, "chat-model"),
+    ]
+
+    rerank_service = FakeRerankService(FakeReranker())
+    rerank_result = execute_model_debug(
+        rerank_service,
+        ModelDebugChatInput(
+            tenant_id=3,
+            model_id="rerank-model",
+            query="query",
+            documents=("first", "second"),
+        ),
+    )
+    assert rerank_result["data"]["observations"]["result_count"] == 2
+    assert rerank_service.lookups == [
+        ("model", 3, "rerank-model"),
+        ("rerank", 3, "rerank-model"),
+    ]
+
+    vlm_service = FakeVLMService(FakeVLM(answer="vision"))
+    vlm_result = execute_model_debug(
+        vlm_service,
+        ModelDebugChatInput(
+            tenant_id=4,
+            model_id="vlm-model",
+            query="describe",
+            file_bytes=b"image",
+        ),
+    )
+    assert vlm_result["data"]["raw_response"] == "vision"
+
+    asr_service = FakeASRService(
+        FakeTranscriber(TranscriptionResult(text="transcript", duration=1.2))
+    )
+    asr_result = execute_model_debug(
+        asr_service,
+        ModelDebugChatInput(
+            tenant_id=5,
+            model_id="asr-model",
+            query="",
+            file_bytes=b"audio",
+            file_name="speech.wav",
+        ),
+    )
+    assert asr_result["data"]["raw_response"] == {
+        "text": "transcript",
+        "duration": 1.2,
+    }
 
 
 class FakeChat:
