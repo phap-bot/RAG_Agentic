@@ -1,6 +1,8 @@
 from rag_agentic.source_locations import (
     SourceBlock,
     SourceIndex,
+    SourceUnit,
+    align_source_blocks,
     append_locator,
     clean_quote,
     merge_locators,
@@ -109,3 +111,132 @@ def test_plain_text_blocks_preserve_paragraph_rune_ranges():
         "start": blocks[1].start,
         "end": blocks[1].end,
     }
+
+
+def test_alignment_places_complete_units_in_order_and_keeps_line_markers():
+    markdown = (
+        "# 公路工程\n\n8.14.11 索夹与吊索施工应符合下列规定：\n\n"
+        "1. 在满足施工需要的前提下，应减小猫道面层开孔面积。\n\n"
+        "![图](data:image/png;base64,QUJDREVGR0g=)\n\n"
+        "| 列 | 值 |\n| --- | --- |\n| 高度 | 12m |\n"
+    )
+    units = [
+        SourceUnit("公路工程", {"type": "docx", "block": 1}),
+        SourceUnit("8.14.11 索夹与吊索施工应符合下列规定:", {"type": "docx", "block": 2}),
+        SourceUnit("在满足施工需要的前提下,应减小猫道面层开孔面积。", {"type": "docx", "block": 3}),
+        SourceUnit("不存在的段落内容不会被放置", {"type": "docx", "block": 4}),
+        SourceUnit("列 值", {"type": "docx", "block": 5}),
+        SourceUnit("高度 12m", {"type": "docx", "block": 5}),
+    ]
+    blocks = align_source_blocks(markdown, units)
+    assert len(blocks) == 5
+    assert blocks[1].start == markdown.index("8.14.11")
+    assert blocks[2].start == markdown.index("1. 在满足")
+    assert blocks[1].end == blocks[2].start
+    assert blocks[-1].locator["block"] == 5
+    assert blocks[-1].end == len(markdown)
+    assert all(block.locator["mapping"] == "exact" for block in blocks)
+
+
+def test_alignment_skips_missing_or_displaced_units_without_cascading():
+    markdown = "引言内容\n\n第一章正文\n\n第二章标题\n\n第二章正文\n\n图注第一章标题示意图\n"
+    units = [
+        SourceUnit("引言内容", {"type": "pdf", "page": 1}),
+        SourceUnit("第一章标题", {"type": "pdf", "page": 1}),
+        SourceUnit("第一章正文", {"type": "pdf", "page": 1}),
+        SourceUnit("第二章标题", {"type": "pdf", "page": 2}),
+        SourceUnit("第二章正文", {"type": "pdf", "page": 2}),
+    ]
+    blocks = align_source_blocks(markdown, units)
+    assert len(blocks) == 4
+    assert [block.locator["page"] for block in blocks] == [1, 1, 2, 2]
+    index = SourceIndex.build(markdown, blocks)
+    assert index.locators(markdown.index("图注"), len(markdown)) == []
+
+    no_match = align_source_blocks(
+        "第一段正确文本。\n第二段实际内容没有匹配。\n第三段正确文本。",
+        [
+            SourceUnit("第一段正确文本", {"type": "pdf", "page": 1}),
+            SourceUnit("第二段OCR错误内容", {"type": "pdf", "page": 2}),
+            SourceUnit("第三段正确文本", {"type": "pdf", "page": 3}),
+        ],
+    )
+    assert [block.locator["page"] for block in no_match] == [1, 3]
+
+
+def test_alignment_requires_unique_complete_matches_and_accounts_for_duplicates():
+    duplicate = "目录：设备验收合格。\n正文：设备验收合格。"
+    one = [SourceUnit("设备验收合格", {"type": "pdf", "page": 1})]
+    assert align_source_blocks(duplicate, one) == []
+    repeated_units = [*one, SourceUnit("设备验收合格", {"type": "pdf", "page": 2})]
+    repeated = align_source_blocks("设备验收合格\n设备验收合格", repeated_units)
+    assert len(repeated) == 2
+    assert repeated[1].locator["page"] == 2
+
+    prefix = "共同前缀" * 12
+    assert align_source_blocks(
+        prefix + "验收不合格",
+        [SourceUnit(prefix + "验收合格", {"type": "pdf", "page": 1})],
+    ) == []
+
+
+def test_alignment_preserves_numeric_values_and_decodes_html_entities():
+    for markdown, unit in (
+        ("数值15毫米", "数值1.5毫米"),
+        ("温度5度", "温度-5度"),
+        ("比例5", "比例5%"),
+        ("值≤5", "值≥5"),
+        ("增长为5%", "增长为5"),
+        ("115", "15"),
+        ("-15", "15"),
+    ):
+        assert align_source_blocks(
+            markdown, [SourceUnit(unit, {"type": "pdf", "page": 1})]
+        ) == []
+
+    markdown = "<table><tr><td>限值</td><td>&lt;1.5</td></tr></table>"
+    blocks = align_source_blocks(
+        markdown,
+        [SourceUnit("限值 <1.5", {"type": "pdf", "page": 2})],
+    )
+    assert len(blocks) == 1
+    locator = SourceIndex.build(markdown, blocks).locators(0, len(markdown))[0]
+    assert locator["quote"] == "限值 <1.5"
+    assert locator.get("partial") is None
+
+
+def test_alignment_skips_duplicate_or_reordered_units_but_keeps_following_match():
+    blocks = align_source_blocks(
+        "段落文字\n\n表格内容\n",
+        [
+            SourceUnit("表格内容", {"type": "pdf", "page": 1}),
+            SourceUnit("段落文字", {"type": "pdf", "page": 1}),
+        ],
+    )
+    assert len(blocks) == 1
+    assert blocks[0].start == "段落文字\n\n表格内容\n".index("段落文字")
+
+
+def test_alignment_indexes_thousands_of_unique_rows_without_losing_order():
+    row_count = 2000
+    lines = ["| id | value |", "| --- | --- |"]
+    units = []
+    for index in range(row_count):
+        value = f"row-{index:04d} value-{index:04d}"
+        lines.append(f"| row-{index:04d} | value-{index:04d} |")
+        units.append(
+            SourceUnit(
+                value,
+                {
+                    "type": "sheet",
+                    "sheet": "CSV",
+                    "row_start": index + 2,
+                    "row_end": index + 2,
+                },
+            )
+        )
+    blocks = align_source_blocks("\n".join(lines) + "\n", units)
+    assert len(blocks) == row_count
+    assert [block.locator["row_start"] for block in blocks] == list(
+        range(2, row_count + 2)
+    )

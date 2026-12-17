@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from html import unescape
 import re
+import unicodedata
 
 SOURCE_LOCATOR_QUOTE_MAX = 300
 _IMAGE = re.compile(r"!\[[^\]\n]*\]\([^\)\n]*\)")
@@ -25,6 +26,262 @@ class SourceBlock:
     start: int
     end: int
     locator: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class SourceUnit:
+    """One structural source piece that should align to Markdown text."""
+
+    text: str
+    locator: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class _NormalizedMarkdown:
+    text: str
+    positions: tuple[int, ...]
+    ends: tuple[int, ...]
+
+
+_ALIGN_MIN_RUNES = 2
+_ALIGN_INDEX_PREFIX_CHARS = 32
+_ALIGN_NUMERIC_SYMBOLS = set(".,:/+−-%‰<>=≤≥≠")
+
+
+def align_source_blocks(markdown: str, units: Sequence[SourceUnit]) -> list[SourceBlock]:
+    """Align complete source units without assigning uncertain text to a page.
+
+    Units are only placed when their normalized text has no unaccounted
+    duplicate in the Markdown. Matching is monotonic in source order; an
+    ambiguous/displaced unit is skipped so it cannot orphan later units.
+    """
+    normalized = _normalize_markdown(markdown)
+    runes = list(markdown)
+    counts: dict[str, int] = {}
+    keys: list[str] = []
+    for unit in units:
+        key = _normalize_key(unit.text)
+        keys.append(key)
+        counts[key] = counts.get(key, 0) + 1
+    matches = _index_normalized_matches(normalized.text, counts)
+
+    last_occurrences = [-1] * len(units)
+    for index, key in enumerate(keys):
+        positions = matches.get(key, ())
+        if len(key) >= _ALIGN_MIN_RUNES and len(positions) == counts[key]:
+            last_occurrences[index] = positions[-1]
+    suffix_min_last = [-1] * (len(units) + 1)
+    for index in range(len(units) - 1, -1, -1):
+        minimum = suffix_min_last[index + 1]
+        occurrence = last_occurrences[index]
+        if occurrence >= 0 and (minimum < 0 or occurrence < minimum):
+            minimum = occurrence
+        suffix_min_last[index] = minimum
+
+    blocks: list[SourceBlock] = []
+    cursor = floor = 0
+    for index, unit in enumerate(units):
+        key = keys[index]
+        if len(key) < _ALIGN_MIN_RUNES:
+            continue
+        positions = matches.get(key, ())
+        if len(positions) != counts[key]:
+            continue
+        match_index = _lower_bound(positions, cursor)
+        if match_index >= len(positions):
+            continue
+        at = positions[match_index]
+        end_index = at + len(key)
+        next_occurrence = suffix_min_last[index + 1]
+        if cursor <= next_occurrence < end_index:
+            continue
+        start = _line_lead_start(runes, normalized.positions[at], floor)
+        end = normalized.ends[end_index - 1]
+        if end_index == len(normalized.text):
+            end = len(runes)
+        else:
+            next_position = normalized.positions[end_index]
+            lead = next_position
+            while lead > 0 and runes[lead - 1] != "\n":
+                lead -= 1
+            if lead >= end:
+                end = lead
+        locator = dict(unit.locator)
+        locator["mapping"] = "exact"
+        blocks.append(SourceBlock(start, end, locator))
+        cursor, floor = end_index, end
+    return blocks
+
+
+def _lower_bound(values: Sequence[int], target: int) -> int:
+    low, high = 0, len(values)
+    while low < high:
+        middle = (low + high) // 2
+        if values[middle] < target:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _index_normalized_matches(text: str, counts: Mapping[str, int]) -> dict[str, list[int]]:
+    long_keys: dict[str, list[str]] = {}
+    short_keys: dict[str, list[str]] = {}
+    for key in counts:
+        if len(key) < _ALIGN_MIN_RUNES:
+            continue
+        if len(key) >= _ALIGN_INDEX_PREFIX_CHARS:
+            long_keys.setdefault(key[:_ALIGN_INDEX_PREFIX_CHARS], []).append(key)
+        else:
+            short_keys.setdefault(key[0], []).append(key)
+
+    matches: dict[str, list[int]] = {}
+    for position, first in enumerate(text):
+        candidates = short_keys.get(first, ())
+        for key in candidates:
+            if text.startswith(key, position) and _normalized_boundary_ok(text, position, key):
+                matches.setdefault(key, []).append(position)
+        prefix_end = position + _ALIGN_INDEX_PREFIX_CHARS
+        if prefix_end <= len(text):
+            for key in long_keys.get(text[position:prefix_end], ()):
+                if text.startswith(key, position) and _normalized_boundary_ok(text, position, key):
+                    matches.setdefault(key, []).append(position)
+    return matches
+
+
+def _normalized_boundary_ok(text: str, position: int, key: str) -> bool:
+    first, last = key[0], key[-1]
+    before = text[position - 1] if position else ""
+    after_index = position + len(key)
+    after = text[after_index] if after_index < len(text) else ""
+    left = _is_digit(first) and (
+        _is_digit(before) or bool(before) and before in ".,:/+−-"
+    )
+    right = _is_digit(last) and (_is_digit(after) or bool(after) and after in ".,:/%‰")
+    return not left and not right
+
+
+def _line_lead_start(runes: Sequence[str], position: int, floor: int) -> int:
+    start = position
+    while start > floor and runes[start - 1] != "\n":
+        if position - start >= 16 or _is_letter(runes[start - 1]):
+            return position
+        start -= 1
+    return start
+
+
+def _normalize_markdown(markdown: str) -> _NormalizedMarkdown:
+    runes = list(markdown)
+    output: list[str] = []
+    positions: list[int] = []
+    ends: list[int] = []
+    index = 0
+    while index < len(runes):
+        rune = runes[index]
+        if (
+            rune == "<"
+            and index + 1 < len(runes)
+            and (_is_ascii_letter(runes[index + 1]) or runes[index + 1] in "/!")
+        ):
+            end = _index_rune(runes, ">", index + 1, 4096)
+            if end >= 0:
+                index = end + 1
+                continue
+        if rune == "]" and index + 1 < len(runes) and runes[index + 1] == "(":
+            end = _index_rune(runes, ")", index + 2, 1 << 20)
+            if end >= 0:
+                index = end + 1
+                continue
+        if rune == "&":
+            end = _index_rune(runes, ";", index + 1, 32)
+            if end >= 0:
+                raw = "".join(runes[index : end + 1])
+                decoded = unescape(raw)
+                if decoded != raw:
+                    previous = runes[index - 1] if index > 0 else " "
+                    following = runes[end + 1] if end + 1 < len(runes) else " "
+                    decoded_runes = list(decoded)
+                    for decoded_index, character in enumerate(decoded_runes):
+                        before = previous if decoded_index == 0 else decoded_runes[decoded_index - 1]
+                        after = following if decoded_index + 1 == len(decoded_runes) else decoded_runes[decoded_index + 1]
+                        normalized = _match_rune_neighbors(character, before, after)
+                        if normalized is not None:
+                            output.append(normalized)
+                            positions.append(index)
+                            ends.append(end + 1)
+                    index = end + 1
+                    continue
+        before = runes[index - 1] if index > 0 else ""
+        after = runes[index + 1] if index + 1 < len(runes) else ""
+        normalized = _match_rune_neighbors(rune, before, after)
+        if normalized is not None:
+            output.append(normalized)
+            positions.append(index)
+            ends.append(index + 1)
+        index += 1
+    return _NormalizedMarkdown("".join(output), tuple(positions), tuple(ends))
+
+
+def _normalize_key(text: str) -> str:
+    runes = list(text)
+    normalized: list[str] = []
+    for index, rune in enumerate(runes):
+        before = runes[index - 1] if index else ""
+        after = runes[index + 1] if index + 1 < len(runes) else ""
+        match = _match_rune_neighbors(rune, before, after)
+        if match is not None:
+            normalized.append(match)
+    return "".join(normalized)
+
+
+def _match_rune_neighbors(rune: str, before: str, after: str) -> str | None:
+    codepoint = ord(rune)
+    if 0xFF01 <= codepoint <= 0xFF5E:
+        rune = chr(codepoint - 0xFEE0)
+    if rune not in _ALIGN_NUMERIC_SYMBOLS:
+        return _fold_rune(rune)
+    previous_digit = _is_digit(before)
+    next_digit = _is_digit(after)
+    if (
+        (rune in ".,/:" and previous_digit and next_digit)
+        or (rune in "-+−" and next_digit)
+        or (rune in "%‰" and previous_digit)
+        or rune in "<>=≤≥≠"
+    ):
+        return "-" if rune == "−" else rune
+    return _fold_rune(rune)
+
+
+def _fold_rune(rune: str) -> str | None:
+    codepoint = ord(rune)
+    if 0xFF01 <= codepoint <= 0xFF5E:
+        rune = chr(codepoint - 0xFEE0)
+    if not (_is_letter(rune) or _is_digit(rune)):
+        return None
+    lowered = rune.lower()
+    return lowered if len(lowered) == 1 else rune
+
+
+def _index_rune(runes: Sequence[str], target: str, start: int, limit: int) -> int:
+    end = min(len(runes), start + limit)
+    for index in range(start, end):
+        if runes[index] == target:
+            return index
+        if runes[index] == "\n" and index + 1 < len(runes) and runes[index + 1] == "\n":
+            return -1
+    return -1
+
+
+def _is_letter(character: str) -> bool:
+    return bool(character) and unicodedata.category(character).startswith("L")
+
+
+def _is_digit(character: str) -> bool:
+    return bool(character) and unicodedata.category(character) == "Nd"
+
+
+def _is_ascii_letter(character: str) -> bool:
+    return "a" <= character <= "z" or "A" <= character <= "Z"
 
 
 def text_blocks(content: str) -> list[SourceBlock]:
@@ -301,6 +558,8 @@ __all__ = [
     "SOURCE_LOCATOR_QUOTE_MAX",
     "SourceBlock",
     "SourceIndex",
+    "SourceUnit",
+    "align_source_blocks",
     "append_locator",
     "clean_quote",
     "merge_locators",
