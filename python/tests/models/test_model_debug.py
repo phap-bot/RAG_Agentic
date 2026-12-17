@@ -3,6 +3,11 @@ import pytest
 from rag_agentic.models.model_debug import (
     ModelDebugOptionsError,
     parse_model_debug_options,
+    redact_debug_config,
+)
+from rag_agentic.models.provider_secrets import (
+    ProviderSecretDefinition,
+    ProviderSecretRegistry,
 )
 
 
@@ -72,3 +77,23 @@ def test_parse_uses_go_case_insensitive_field_matching_and_ignores_unknowns():
 
     assert options.thinking is False
     assert options.similarity is True
+
+
+def test_redact_debug_config_masks_declared_and_heuristic_secrets():
+    registry = ProviderSecretRegistry(
+        [ProviderSecretDefinition("example", frozenset({"signing_material"}))]
+    )
+
+    assert redact_debug_config(
+        {
+            "thinking_control": "enable_thinking",
+            "signing_material": "private",
+            "access_token": "private-too",
+        },
+        registry=registry,
+    ) == {
+        "thinking_control": "enable_thinking",
+        "signing_material": "[REDACTED]",
+        "access_token": "[REDACTED]",
+    }
+    assert redact_debug_config({}) is None

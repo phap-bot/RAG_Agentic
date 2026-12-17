@@ -12,6 +12,10 @@ import math
 from typing import Any
 
 from rag_agentic.models.api import ALL_REASONING_EFFORTS
+from rag_agentic.models.provider_secrets import (
+    DEFAULT_PROVIDER_SECRET_REGISTRY,
+    ProviderSecretRegistry,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +73,7 @@ def parse_model_debug_options(raw: str) -> ModelDebugOptions:
         raise ModelDebugOptionsError("top_p must be greater than 0 and at most 1")
     if reasoning_effort not in ALL_REASONING_EFFORTS and reasoning_effort != "":
         choices = "[" + " ".join(ALL_REASONING_EFFORTS) + "]"
-        raise ModelDebugOptionsError(
-            f"reasoning_effort must be one of {choices}"
-        )
+        raise ModelDebugOptionsError(f"reasoning_effort must be one of {choices}")
 
     return ModelDebugOptions(
         system_prompt=system_prompt,
@@ -82,6 +84,35 @@ def parse_model_debug_options(raw: str) -> ModelDebugOptions:
         reasoning_effort=reasoning_effort,
         similarity=similarity,
     )
+
+
+def redact_debug_config(
+    config: dict[str, str] | None,
+    *,
+    registry: ProviderSecretRegistry = DEFAULT_PROVIDER_SECRET_REGISTRY,
+) -> dict[str, str] | None:
+    """Mask provider-declared credentials and credential-like keys."""
+    if not config:
+        return None
+    declared = registry.all_secret_keys()
+    redacted: dict[str, str] = {}
+    for key, value in config.items():
+        lowered = key.casefold()
+        if key in declared or any(
+            marker in lowered
+            for marker in (
+                "secret",
+                "token",
+                "password",
+                "api_key",
+                "apikey",
+                "authorization",
+            )
+        ):
+            redacted[key] = "[REDACTED]"
+        else:
+            redacted[key] = value
+    return redacted
 
 
 def _case_insensitive_fields(payload: dict[str, Any]) -> dict[str, Any]:
@@ -163,4 +194,5 @@ __all__ = [
     "ModelDebugOptions",
     "ModelDebugOptionsError",
     "parse_model_debug_options",
+    "redact_debug_config",
 ]
