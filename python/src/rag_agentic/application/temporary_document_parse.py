@@ -15,6 +15,10 @@ from typing import Any, BinaryIO, Callable, Mapping, Protocol
 
 from markdownify import markdownify
 
+from rag_agentic.application.document_reader_call import (
+    DocumentReader,
+    call_document_reader,
+)
 from rag_agentic.models.parser_engine import (
     default_parser_engine,
     normalize_parser_file_type as _normalize_file_type,
@@ -95,10 +99,6 @@ class FileService(Protocol):
     ) -> str: ...
 
     def delete_file(self, storage_ref: str, *, timeout: float) -> None: ...
-
-
-class DocumentReader(Protocol):
-    def read(self, request: Any, *, timeout: float | None = None) -> Any: ...
 
 
 class ASRModelService(Protocol):
@@ -256,6 +256,7 @@ def parse_temporary_document(
     parser_engine_overrides: Mapping[str, str] | None = None,
     max_file_bytes: int | None = None,
     timeout: float | None = None,
+    docreader_call_timeout: float | None = None,
     request_factory: Callable[..., Any] | None = None,
     image_resolver: TemporaryImageResolver | None = None,
     resource_catalog: ResourceCatalog | None = None,
@@ -341,10 +342,11 @@ def parse_temporary_document(
             parser_engine=engine,
             parser_engine_overrides=dict(parser_engine_overrides or {}),
         )
-        result = (
-            document_reader.read(request)
-            if timeout is None
-            else document_reader.read(request, timeout=timeout)
+        result = call_document_reader(
+            document_reader,
+            request,
+            timeout=timeout,
+            configured_timeout=docreader_call_timeout,
         )
     except Exception as exc:
         raise RuntimeError(f"parse document: {exc}") from exc

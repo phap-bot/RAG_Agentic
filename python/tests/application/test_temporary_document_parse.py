@@ -12,6 +12,10 @@ from rag_agentic.application.temporary_document_parse import (
     _validate_ocr_text,
     parse_temporary_document,
 )
+from rag_agentic.application.document_reader_call import (
+    DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS,
+    resolve_docreader_call_timeout,
+)
 from rag_agentic.chunking import approx_token_count, detect_language
 
 
@@ -149,6 +153,7 @@ def test_temporary_document_resolves_engine_and_dispatches_docreader_request(mon
     assert request.file_type == "pdf"
     assert request.parser_engine == "mineru"
     assert request.parser_engine_overrides == {"mineru_endpoint": "http://mineru"}
+    assert captured["timeout"] == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
     assert validated == [{"mineru_endpoint": "http://mineru"}]
     assert parsed.content == "# Parsed\ncontent"
     assert parsed.image_refs == [image]
@@ -179,6 +184,70 @@ def test_temporary_document_rejects_private_parser_endpoint_before_reader_call()
             request_factory=request_factory,
         )
     assert reader.called is False
+
+
+def test_docreader_timeout_uses_go_duration_env_and_caller_deadline_cap(monkeypatch):
+    monkeypatch.setenv("WEKNORA_DOCREADER_CALL_TIMEOUT", "2m30s")
+    assert resolve_docreader_call_timeout(configured_timeout=90) == 150
+    assert resolve_docreader_call_timeout(12) == 12
+    assert resolve_docreader_call_timeout(200) == 150
+    monkeypatch.delenv("WEKNORA_DOCREADER_CALL_TIMEOUT")
+    assert resolve_docreader_call_timeout(configured_timeout=90) == 90
+
+    monkeypatch.setenv("WEKNORA_DOCREADER_CALL_TIMEOUT", "invalid")
+    assert resolve_docreader_call_timeout() == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
+    monkeypatch.setenv("WEKNORA_DOCREADER_CALL_TIMEOUT", "1e10h")
+    assert resolve_docreader_call_timeout() == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
+    monkeypatch.setenv("WEKNORA_DOCREADER_CALL_TIMEOUT", "0.1ns")
+    assert resolve_docreader_call_timeout() == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
+
+
+def test_temporary_document_passes_configured_docreader_timeout_to_reader(monkeypatch):
+    monkeypatch.delenv("WEKNORA_DOCREADER_CALL_TIMEOUT", raising=False)
+    captured = {}
+
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            captured["timeout"] = timeout
+            return SimpleNamespace(
+                markdown_content="parsed",
+                image_refs=[],
+                metadata={},
+                error="",
+            )
+
+    parse_temporary_document(
+        FileService(b"%PDF"),
+        Reader(),
+        None,
+        tenant_id=8,
+        resource_ref="pdf-ref",
+        file_name="file.pdf",
+        file_type="pdf",
+        timeout=70,
+        docreader_call_timeout=50,
+        request_factory=request_factory,
+    )
+
+    assert captured["timeout"] == 50
+
+
+def test_temporary_document_rejects_empty_parser_result():
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            return None
+
+    with pytest.raises(RuntimeError, match="parse document: document parser returned no result"):
+        parse_temporary_document(
+            FileService(b"%PDF"),
+            Reader(),
+            None,
+            tenant_id=8,
+            resource_ref="pdf-ref",
+            file_name="file.pdf",
+            file_type="pdf",
+            request_factory=request_factory,
+        )
 
 
 def test_temporary_document_stores_resolved_images_and_binds_them_to_owner():
