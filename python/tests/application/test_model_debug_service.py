@@ -8,9 +8,11 @@ from rag_agentic.application.model_debug_service import (
     execute_model_debug_chat,
     execute_model_debug_embedding,
     execute_model_debug_embedding_similarity,
+    execute_model_debug_rerank,
 )
-from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.api import TokenUsage
+from rag_agentic.models.embedding_context import current_embed_input_type
+from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
 from rag_agentic.models.model_debug import ModelDebugOptions
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
@@ -349,3 +351,135 @@ def test_regular_embedding_debug_rejects_text_and_image_together():
                 image=_png_image(),
             ),
         )
+
+
+class FakeReranker:
+    def __init__(self, *, accepts=True, fail=False):
+        self.accepts = accepts
+        self.fail = fail
+        self.calls = []
+
+    def accepts_images(self):
+        return self.accepts
+
+    def image_limits(self):
+        from rag_agentic.models.embedding_contracts import ImageInputLimits
+
+        return ImageInputLimits()
+
+    def rerank(self, query, documents):
+        self.calls.append((query, documents))
+        if self.fail:
+            raise RuntimeError("rerank provider failed")
+        return [
+            RankResult(1, DocumentInfo(documents[1]), 0.91),
+            RankResult(0, DocumentInfo(documents[0]), 0.2),
+        ]
+
+    def rerank_images(self, query, images):
+        self.calls.append((query, len(images)))
+        return [RankResult(0, DocumentInfo(""), 0.73)]
+
+
+class FakeRerankService(FakeModelService):
+    def __init__(self, reranker, model=None):
+        super().__init__(
+            model
+            or {
+                "id": "rerank-model",
+                "name": "reranker",
+                "type": "Rerank",
+                "source": "remote",
+                "status": "active",
+                "parameters": {},
+            },
+            None,
+        )
+        self.reranker = reranker
+
+    def get_rerank_model(self, tenant_id, model_id):
+        self.lookups.append(("rerank", tenant_id, model_id))
+        return self.reranker
+
+
+def test_model_debug_rerank_scores_text_documents_and_preserves_rank_order():
+    reranker = FakeReranker()
+    result = execute_model_debug_rerank(
+        FakeRerankService(reranker),
+        ModelDebugChatInput(
+            tenant_id=7,
+            model_id="rerank-model",
+            query="question",
+            documents=("first", "second"),
+        ),
+    )
+
+    assert result["data"]["ok"] is True
+    assert result["data"]["observations"] == {"result_count": 2}
+    assert reranker.calls == [("question", ["first", "second"])]
+    assert result["data"]["raw_response"] == [
+        {
+            "index": 1,
+            "document": {"text": "second"},
+            "relevance_score": 0.91,
+        },
+        {
+            "index": 0,
+            "document": {"text": "first"},
+            "relevance_score": 0.2,
+        },
+    ]
+
+
+def test_model_debug_rerank_handles_image_candidate_and_refusals():
+    reranker = FakeReranker()
+    result = execute_model_debug_rerank(
+        FakeRerankService(reranker),
+        ModelDebugChatInput(
+            tenant_id=7,
+            model_id="rerank-model",
+            query="question",
+            image=_png_image(),
+        ),
+    )
+    assert result["data"]["ok"] is True
+    assert reranker.calls == [("question", 1)]
+    assert result["data"]["raw_response"][0]["relevance_score"] == 0.73
+
+    with pytest.raises(ValueError, match="either text documents or an image"):
+        execute_model_debug_rerank(
+            FakeRerankService(FakeReranker()),
+            ModelDebugChatInput(
+                tenant_id=7,
+                model_id="rerank-model",
+                query="question",
+                documents=("document",),
+                image=_png_image(),
+            ),
+        )
+
+    with pytest.raises(ValueError, match="does not accept images"):
+        execute_model_debug_rerank(
+            FakeRerankService(FakeReranker(accepts=False)),
+            ModelDebugChatInput(
+                tenant_id=7,
+                model_id="rerank-model",
+                query="question",
+                image=_png_image(),
+            ),
+        )
+
+
+def test_model_debug_rerank_returns_provider_errors_in_result_envelope():
+    result = execute_model_debug_rerank(
+        FakeRerankService(FakeReranker(fail=True)),
+        ModelDebugChatInput(
+            tenant_id=7,
+            model_id="rerank-model",
+            query="question",
+            documents=("document",),
+        ),
+    )
+    assert result["data"]["ok"] is False
+    assert result["data"]["raw_response"] is None
+    assert result["data"]["error"] == "rerank provider failed"

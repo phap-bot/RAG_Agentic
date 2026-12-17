@@ -261,6 +261,63 @@ def execute_model_debug_embedding(
         return _debug_result(started, preview, None, str(exc), observations)
 
 
+def execute_model_debug_rerank(
+    service: ModelService,
+    request: ModelDebugChatInput,
+    *,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Rerank text documents or one image using the saved model configuration."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    if model.get("type") != "Rerank":
+        raise ValueError("model is not a rerank model")
+    if not request.query.strip() or (not request.documents and not request.image):
+        raise ValueError("query and documents cannot be empty")
+
+    preview = build_model_debug_preview(
+        model,
+        request.query,
+        list(request.documents),
+        request.options,
+        request.file_name,
+        len(request.image),
+        system_admin=request.system_admin,
+    )
+    observations: dict[str, Any] = {}
+    try:
+        reranker = service.get_rerank_model(request.tenant_id, model_id)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+    if request.image:
+        if request.documents:
+            raise ValueError("test either text documents or an image for reranking")
+        accepts_images = getattr(reranker, "accepts_images", None)
+        if accepts_images is None or not accepts_images():
+            raise ValueError("rerank model does not accept images")
+        limits = getattr(reranker, "image_limits", lambda: None)()
+        image = prepare_embedding_image(request.image, limits or ImageInputLimits())
+        try:
+            results = reranker.rerank_images(request.query, [image])
+            observations["result_count"] = len(results)
+            response = [_rank_result_to_dict(result) for result in results]
+            return _debug_result(started, preview, response, None, observations)
+        except Exception as exc:
+            return _debug_result(started, preview, None, str(exc), observations)
+
+    try:
+        results = reranker.rerank(request.query, list(request.documents))
+        observations["result_count"] = len(results)
+        response = [_rank_result_to_dict(result) for result in results]
+        return _debug_result(started, preview, response, None, observations)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+
 def _debug_result(
     started: float,
     preview: dict[str, Any],
@@ -290,6 +347,14 @@ def _cosine_similarity(left: list[float], right: list[float]) -> float:
     if norm_left == 0 or norm_right == 0:
         return 0.0
     return dot / (math.sqrt(norm_left) * math.sqrt(norm_right))
+
+
+def _rank_result_to_dict(result) -> dict[str, Any]:
+    return {
+        "index": result.index,
+        "document": {"text": result.document.text},
+        "relevance_score": result.relevance_score,
+    }
 
 
 def _chat_messages(request: ModelDebugChatInput, prepared_image=None) -> list[Message]:
@@ -402,4 +467,5 @@ __all__ = [
     "execute_model_debug_chat",
     "execute_model_debug_embedding",
     "execute_model_debug_embedding_similarity",
+    "execute_model_debug_rerank",
 ]
