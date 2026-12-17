@@ -16,7 +16,21 @@ import os
 import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import Boolean, Column, DateTime, Index, Integer, MetaData, String, Table, Text, insert, select, update
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    insert,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.types import JSON
@@ -189,6 +203,40 @@ class SQLModelRepository:
     # Name consumed by the application-level ModelService port.
     def list_for_tenant(self, tenant_id: int) -> list[dict[str, object]]:
         return self.list(tenant_id)
+
+    def get_workspace_default_settings(
+        self, tenant_id: int
+    ) -> dict[str, object] | None:
+        """Read tenant JSON defaults without taking ownership of tenant schema."""
+        try:
+            with self._sessions() as session:
+                row = (
+                    session.execute(
+                        text(
+                            "SELECT default_settings FROM tenants WHERE id = :tenant_id"
+                        ),
+                        {"tenant_id": tenant_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+        except Exception as exc:
+            raise ModelRepositoryError("get workspace default model settings") from exc
+        if row is None or row["default_settings"] is None:
+            return None
+        settings = row["default_settings"]
+        if isinstance(settings, str):
+            try:
+                settings = json.loads(settings)
+            except json.JSONDecodeError as exc:
+                raise ModelRepositoryError(
+                    "decode workspace default model settings"
+                ) from exc
+        if not isinstance(settings, Mapping):
+            raise ModelRepositoryError(
+                "workspace default model settings must be an object"
+            )
+        return dict(settings)
 
 
 def _model_values(

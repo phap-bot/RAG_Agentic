@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import create_engine, insert, select
+from sqlalchemy import create_engine, insert, select, text
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.model_service import ModelService
@@ -94,6 +94,87 @@ def test_list_includes_builtin_rows_and_applies_optional_type_source_filters():
         }
         filtered = repository.list(7, model_type="Embedding", source="remote")
         assert {row["id"] for row in filtered} == {"own-embed", "builtin-embed"}
+    finally:
+        engine.dispose()
+
+
+def test_sql_repository_workspace_defaults_are_applied_by_model_service():
+    engine, repository = make_repository()
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE tenants "
+                    "(id INTEGER PRIMARY KEY, default_settings TEXT)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO tenants (id, default_settings) "
+                    "VALUES (:tenant_id, :settings)"
+                ),
+                {
+                    "tenant_id": 7,
+                    "settings": '{"chat_model_id":"workspace-chat"}',
+                },
+            )
+        with sessionmaker(bind=engine).begin() as session:
+            session.execute(
+                insert(models),
+                [
+                    model_row("deployment-chat", 7, type="KnowledgeQA", is_default=True),
+                    model_row("workspace-chat", 7, type="KnowledgeQA"),
+                ],
+            )
+
+        assert repository.get_workspace_default_settings(7) == {
+            "chat_model_id": "workspace-chat"
+        }
+        listed = ModelService(repository).list_models(7)
+
+        by_id = {row["id"]: row for row in listed}
+        assert by_id["workspace-chat"]["is_default"] is True
+        assert by_id["workspace-chat"]["default_for"] == ["KnowledgeQA"]
+        assert by_id["deployment-chat"]["is_default"] is False
+        assert repository.get_by_id(7, "workspace-chat")["is_default"] is False
+    finally:
+        engine.dispose()
+
+
+def test_workspace_defaults_return_none_for_missing_or_unconfigured_tenant():
+    engine, repository = make_repository()
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE tenants "
+                    "(id INTEGER PRIMARY KEY, default_settings TEXT)"
+                )
+            )
+            connection.execute(text("INSERT INTO tenants (id) VALUES (7)"))
+
+        assert repository.get_workspace_default_settings(7) is None
+        assert repository.get_workspace_default_settings(8) is None
+    finally:
+        engine.dispose()
+
+
+def test_malformed_workspace_default_settings_raise_repository_error():
+    engine, repository = make_repository()
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE tenants "
+                    "(id INTEGER PRIMARY KEY, default_settings TEXT)"
+                )
+            )
+            connection.execute(
+                text("INSERT INTO tenants (id, default_settings) VALUES (7, '{bad')")
+            )
+
+        with pytest.raises(ModelRepositoryError, match="decode workspace default"):
+            repository.get_workspace_default_settings(7)
     finally:
         engine.dispose()
 

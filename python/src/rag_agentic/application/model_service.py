@@ -160,7 +160,14 @@ class ModelService:
             secret_decryptor or vlm_secret_decryptor or (lambda value: value)
         )
         self._embedding_factory = embedding_factory
-        self._default_settings_resolver = default_settings_resolver
+        repository_settings_resolver = getattr(
+            repository, "get_workspace_default_settings", None
+        )
+        self._default_settings_resolver = default_settings_resolver or (
+            repository_settings_resolver
+            if callable(repository_settings_resolver)
+            else None
+        )
         self._ollama_service = ollama_service or OllamaService()
         self._chat_model_factory = chat_model_factory or (
             lambda config: create_chat_model(
