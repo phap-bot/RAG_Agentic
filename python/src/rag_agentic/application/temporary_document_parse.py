@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
-from html import unescape
 import json
 import logging
 import os
@@ -18,6 +17,9 @@ from markdownify import markdownify
 from rag_agentic.application.document_reader_call import (
     DocumentReader,
     call_document_reader,
+)
+from rag_agentic.application.html_table_normalizer import (
+    normalize_html_tables as _normalize_inline_html_tables,
 )
 from rag_agentic.models.parser_engine import (
     default_parser_engine,
@@ -46,13 +48,6 @@ _AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "flac", "ogg", "aac"}
 _IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp"}
 _IMAGE_MARKDOWN = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _HTML_TAG = re.compile(r"<[^>]+>")
-_FENCED_HTML = re.compile(r"(?s)(?:```|~~~)[^\n]*\n.*?(?:```|~~~)")
-_HTML_SPAN_ATTR = re.compile(
-    r"(?i)\b(?:row|col)span\s*=\s*[\"']?(?:[2-9]|\d{2,})"
-)
-_HTML_LAYOUT_ATTR = re.compile(
-    r"(?i)\s+(?:style|class|align|valign|width|height|bgcolor)\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)"
-)
 _CODE_FENCE = re.compile(r"(?s)^\s*```[a-zA-Z]*\s*\n(.*?)\n\s*```\s*$")
 _HTML_DOCUMENT = re.compile(r"(?i)^\s*(<!DOCTYPE|<html|<body|<div|<p[\s>]|<table|<h[1-6][\s>])")
 _MULTIPLE_NEWLINES = re.compile(r"\n{3,}")
@@ -575,55 +570,6 @@ def _normalize_ocr_text(raw: str) -> str:
         converted = markdownify(text, heading_style="ATX", bullets="-").strip()
         text = converted or text
     return _MULTIPLE_NEWLINES.sub("\n\n", text).strip()
-
-
-def _normalize_inline_html_tables(text: str) -> str:
-    table_pattern = re.compile(r"(?is)<table\b[^>]*>(.*?)</table>")
-    fenced_ranges = [(match.start(), match.end()) for match in _FENCED_HTML.finditer(text)]
-
-    def convert_table(match: re.Match[str]) -> str:
-        rows = []
-        for row in re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>", match.group(1)):
-            cells = [
-                re.sub(r"\s+", " ", _HTML_TAG.sub("", unescape(cell))).strip()
-                for cell in re.findall(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>", row)
-            ]
-            if cells:
-                rows.append(cells)
-        if not rows:
-            return ""
-        width = max(map(len, rows))
-        rows = [row + [""] * (width - len(row)) for row in rows]
-        rendered = ["| " + " | ".join(row) + " |" for row in rows]
-        rendered.insert(1, "| " + " | ".join(["---"] * width) + " |")
-        return "\n" + "\n".join(rendered) + "\n"
-
-    output = []
-    cursor = 0
-    for match in table_pattern.finditer(text):
-        prefix = text[cursor : match.start()]
-        if any(start <= match.start() < end for start, end in fenced_ranges):
-            output.extend((prefix, match.group(0)))
-            cursor = match.end()
-        elif _HTML_SPAN_ATTR.search(match.group(0)):
-            fallback = _HTML_LAYOUT_ATTR.sub("", match.group(0))
-            fallback = re.sub(r"(?i)<tr\b", "\n<tr", fallback)
-            output.extend((prefix.rstrip("\n"), "\n\n", fallback.strip("\n"), "\n\n"))
-            cursor = match.end()
-        else:
-            output.extend(
-                (
-                    prefix.rstrip("\n"),
-                    "\n\n",
-                    convert_table(match).strip("\n"),
-                    "\n\n",
-                )
-            )
-            cursor = match.end()
-            while cursor < len(text) and text[cursor] == "\n":
-                cursor += 1
-    output.append(text[cursor:])
-    return "".join(output)
 
 
 def _looks_like_html(text: str) -> bool:
