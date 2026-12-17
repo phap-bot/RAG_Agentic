@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from rag_agentic.models.api import ALL_REASONING_EFFORTS
@@ -33,6 +34,25 @@ class ModelDebugOptions:
     thinking: bool | None = None
     reasoning_effort: str = ""
     similarity: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize using Go's JSON omission rules for debug options."""
+        result: dict[str, Any] = {}
+        if self.system_prompt:
+            result["system_prompt"] = self.system_prompt
+        if self.temperature is not None:
+            result["temperature"] = self.temperature
+        if self.top_p is not None:
+            result["top_p"] = self.top_p
+        if self.max_tokens is not None:
+            result["max_tokens"] = self.max_tokens
+        if self.thinking is not None:
+            result["thinking"] = self.thinking
+        if self.reasoning_effort:
+            result["reasoning_effort"] = self.reasoning_effort
+        if self.similarity:
+            result["similarity"] = True
+        return result
 
 
 class ModelDebugOptionsError(ValueError):
@@ -115,6 +135,53 @@ def redact_debug_config(
     return redacted
 
 
+def build_model_debug_preview(
+    model: Mapping[str, Any],
+    input_text: str,
+    documents: list[str],
+    options: ModelDebugOptions,
+    file_name: str,
+    file_size: int,
+    *,
+    system_admin: bool = False,
+    registry: ProviderSecretRegistry = DEFAULT_PROVIDER_SECRET_REGISTRY,
+) -> dict[str, Any]:
+    """Build the safe request preview returned alongside a debug result."""
+    parameters = model.get("parameters") or {}
+    if not isinstance(parameters, Mapping):
+        raise ValueError("model parameters must be an object")
+    preview: dict[str, Any] = {
+        "model_id": model.get("id", ""),
+        "model_name": model.get("name", ""),
+        "model_type": model.get("type", ""),
+        "source": model.get("source", ""),
+        "provider": parameters.get("provider", ""),
+        "input": input_text,
+        "options": options.to_dict(),
+    }
+    if documents:
+        preview["documents"] = list(documents)
+    if file_name:
+        preview["file"] = {"name": file_name, "size": file_size}
+    if model.get("is_builtin") is not True or system_admin:
+        extra_config = parameters.get("extra_config")
+        if extra_config is not None:
+            if not isinstance(extra_config, Mapping) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in extra_config.items()
+            ):
+                raise ValueError("model extra_config must map strings to strings")
+            preview["model_extra_config"] = redact_debug_config(
+                dict(extra_config), registry=registry
+            )
+        custom_headers = parameters.get("custom_headers") or {}
+        if not isinstance(custom_headers, Mapping):
+            raise ValueError("model custom_headers must be an object")
+        if custom_headers:
+            preview["custom_header_names"] = list(custom_headers)
+    return preview
+
+
 def _case_insensitive_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """Match encoding/json's case-insensitive struct field lookup."""
     accepted = {
@@ -193,6 +260,7 @@ def _reject_json_constant(value: str) -> None:
 __all__ = [
     "ModelDebugOptions",
     "ModelDebugOptionsError",
+    "build_model_debug_preview",
     "parse_model_debug_options",
     "redact_debug_config",
 ]

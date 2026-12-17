@@ -1,7 +1,9 @@
 import pytest
 
 from rag_agentic.models.model_debug import (
+    ModelDebugOptions,
     ModelDebugOptionsError,
+    build_model_debug_preview,
     parse_model_debug_options,
     redact_debug_config,
 )
@@ -97,3 +99,79 @@ def test_redact_debug_config_masks_declared_and_heuristic_secrets():
         "access_token": "[REDACTED]",
     }
     assert redact_debug_config({}) is None
+
+
+def test_model_debug_preview_omits_empty_fields_and_redacts_config():
+    preview = build_model_debug_preview(
+        {
+            "id": "model-1",
+            "name": "chat-model",
+            "type": "KnowledgeQA",
+            "source": "remote",
+            "is_builtin": False,
+            "parameters": {
+                "provider": "example",
+                "extra_config": {
+                    "signing_material": "secret-value",
+                    "region": "ap-guangzhou",
+                },
+                "custom_headers": {"X-Debug": "private-value"},
+            },
+        },
+        "hello",
+        [],
+        ModelDebugOptions(temperature=0, thinking=False),
+        "input.png",
+        12,
+        registry=ProviderSecretRegistry(
+            [ProviderSecretDefinition("example", frozenset({"signing_material"}))]
+        ),
+    )
+
+    assert preview == {
+        "model_id": "model-1",
+        "model_name": "chat-model",
+        "model_type": "KnowledgeQA",
+        "source": "remote",
+        "provider": "example",
+        "input": "hello",
+        "options": {"temperature": 0, "thinking": False},
+        "file": {"name": "input.png", "size": 12},
+        "model_extra_config": {
+            "signing_material": "[REDACTED]",
+            "region": "ap-guangzhou",
+        },
+        "custom_header_names": ["X-Debug"],
+    }
+
+
+def test_model_debug_preview_hides_builtin_integration_metadata_from_non_admin():
+    preview = build_model_debug_preview(
+        {
+            "is_builtin": True,
+            "parameters": {
+                "provider": "volcengine",
+                "extra_config": {"secret_key": "secret", "region": "cn-beijing"},
+                "custom_headers": {"X-Internal": "value"},
+            },
+        },
+        "",
+        ["document"],
+        ModelDebugOptions(),
+        "",
+        0,
+    )
+    assert "model_extra_config" not in preview
+    assert "custom_header_names" not in preview
+    assert preview["documents"] == ["document"]
+
+    admin_preview = build_model_debug_preview(
+        {"is_builtin": True, "parameters": {"extra_config": {"secret_key": "secret"}}},
+        "",
+        [],
+        ModelDebugOptions(),
+        "",
+        0,
+        system_admin=True,
+    )
+    assert admin_preview["model_extra_config"] == {"secret_key": "[REDACTED]"}
