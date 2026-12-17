@@ -163,7 +163,7 @@ def enqueue_knowledge_image_tasks(
         enqueued += 1
 
     if not enqueued:
-        counter.delete(key, batch)
+        _delete_counter_best_effort(counter, key, batch)
         payload = _post_process_payload(
             tenant_id, knowledge_id, knowledge_base_id, language, attempt,
             trace_context,
@@ -194,7 +194,7 @@ def enqueue_knowledge_image_tasks(
                 backoff_seconds=retry_backoff_seconds,
                 **_sleeper_arg(sleeper),
             )
-            counter.delete(key, batch)
+            _delete_counter_best_effort(counter, key, batch)
             return ImageFanoutResult(len(images), enqueued, batch, True)
     return ImageFanoutResult(len(images), enqueued, batch, False)
 
@@ -223,6 +223,19 @@ def _release_unowned_slots(
             if attempt < attempts:
                 (sleeper or time.sleep)(attempt * 0.1)
     return None
+
+
+def _delete_counter_best_effort(
+    counter: MultimodalPendingCounter, key: str, batch: str
+) -> None:
+    try:
+        counter.delete(key, batch)
+    except Exception:
+        # The Go task path also logs and continues: a failed cleanup must not
+        # prevent the post-process task from being queued.
+        logger.warning(
+            "Failed to delete multimodal counter for batch %s", batch, exc_info=True
+        )
 
 
 def _image_urls_in_content(content: str) -> set[str]:

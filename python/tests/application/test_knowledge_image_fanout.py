@@ -21,14 +21,17 @@ def _chunk(chunk_id, content, chunk_type="text"):
 
 
 class Enqueuer:
-    def __init__(self, failed_urls=()):
+    def __init__(self, failed_urls=(), on_image_enqueued=None):
         self.failed_urls = set(failed_urls)
+        self.on_image_enqueued = on_image_enqueued
         self.tasks = []
 
     def enqueue(self, task):
         if task.get("kind") == "image" and task["payload"]["image_url"] in self.failed_urls:
             raise ConnectionError("queue unavailable")
         self.tasks.append(task)
+        if task.get("kind") == "image" and self.on_image_enqueued is not None:
+            self.on_image_enqueued()
 
 
 def _run(**overrides):
@@ -153,4 +156,105 @@ def test_empty_image_list_enqueues_post_process_without_seeding_counter():
             "attempt": 4,
         },
     }]
+
+
+def test_seed_failure_prevents_any_task_from_being_enqueued():
+    class BrokenSeedCounter(MultimodalPendingCounter):
+        def seed(self, *_args):
+            raise ConnectionError("redis unavailable")
+
+    queue = Enqueuer()
+    try:
+        _run(counter=BrokenSeedCounter(), enqueuer=queue)
+    except ConnectionError as error:
+        assert str(error) == "redis unavailable"
+    else:
+        raise AssertionError("counter seed failure must be propagated")
+    assert queue.tasks == []
+
+
+def test_shortfall_owns_finalize_when_enqueued_image_finished_inline():
+    counter = MultimodalPendingCounter()
+    key = multimodal_pending_key("k-fanout-test")
+
+    def finish_inline():
+        assert counter.decrement(key, "batch-image-fanout-test") == (1, True)
+
+    queue = Enqueuer(
+        failed_urls={"https://cdn/two.png"}, on_image_enqueued=finish_inline
+    )
+    result = _run(
+        images=[_image("one", "https://cdn/one.png"), _image("two", "https://cdn/two.png")],
+        counter=counter,
+        enqueuer=queue,
+    )
+
+    assert result.post_process_enqueued
+    assert [task["kind"] for task in queue.tasks] == ["image", "post-process"]
+    assert counter.decrement(key, result.counter_batch, 0) == (0, False)
+
+
+def test_shortfall_release_retries_transient_counter_failures():
+    class FlakyCounter:
+        def __init__(self):
+            self.calls = 0
+
+        def seed(self, *_args):
+            pass
+
+        def decrement(self, *_args):
+            self.calls += 1
+            if self.calls < 3:
+                raise ConnectionError("redis unavailable")
+            return 1, True
+
+        def delete(self, *_args):
+            pass
+
+    counter = FlakyCounter()
+    queue = Enqueuer(failed_urls={"https://cdn/two.png"})
+    delays = []
+    result = _run(
+        images=[_image("one", "https://cdn/one.png"), _image("two", "https://cdn/two.png")],
+        counter=counter,
+        enqueuer=queue,
+        sleeper=delays.append,
+    )
+
+    assert counter.calls == 3
+    assert delays == [0.1, 0.2]
+    assert result.enqueued == 1
+    assert not result.post_process_enqueued
+
+
+def test_stale_shortfall_cannot_drain_counter_owned_by_reparse():
+    counter = MultimodalPendingCounter()
+    key = multimodal_pending_key("k-fanout-test")
+
+    def start_reparse():
+        counter.seed(key, "newer-batch", 3)
+
+    queue = Enqueuer(
+        failed_urls={"https://cdn/two.png"}, on_image_enqueued=start_reparse
+    )
+    result = _run(
+        images=[_image("one", "https://cdn/one.png"), _image("two", "https://cdn/two.png")],
+        counter=counter,
+        enqueuer=queue,
+    )
+
+    assert not result.post_process_enqueued
+    assert counter.decrement(key, "newer-batch", 0) == (3, True)
+
+
+def test_counter_delete_failure_does_not_block_direct_post_process():
+    class BrokenDeleteCounter(MultimodalPendingCounter):
+        def delete(self, *_args):
+            raise ConnectionError("redis unavailable")
+
+    queue = Enqueuer(failed_urls={"https://cdn/image-1.png"})
+    result = _run(counter=BrokenDeleteCounter(), enqueuer=queue)
+
+    assert result.post_process_enqueued
+    assert [task["kind"] for task in queue.tasks] == ["post-process"]
 
