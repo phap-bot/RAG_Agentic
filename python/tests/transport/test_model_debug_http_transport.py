@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from rag_agentic.application.model_service import ModelNotFoundError
 from rag_agentic.transport.model_debug import (
     ModelDebugPrincipal,
     create_model_debug_router,
@@ -30,6 +31,11 @@ class _Model:
 class _Chat:
     def chat_stream(self, messages, options):
         return iter(())
+
+
+class _MissingModel(_Model):
+    def get_model_by_id(self, tenant_id, model_id):
+        raise ModelNotFoundError()
 
 
 def _app(principal, service=None, *, max_file_bytes=None):
@@ -77,6 +83,10 @@ def test_debug_route_rejects_non_admin_before_reading_request():
     )
 
     assert response.status_code == 403
+    assert response.json() == {
+        "success": False,
+        "error": {"code": 1002, "message": "admin access required", "details": None},
+    }
     assert service.lookups == []
 
 
@@ -100,4 +110,28 @@ def test_debug_route_enforces_actual_body_limit_without_content_length():
     )
 
     assert response.status_code == 400
-    assert "file cannot exceed 0 MB" in response.json()["detail"]
+    assert response.json() == {
+        "success": False,
+        "error": {
+            "code": 1000,
+            "message": "file cannot exceed 0 MB",
+            "details": None,
+        },
+    }
+
+
+def test_debug_route_maps_missing_model_to_go_not_found_envelope():
+    client = TestClient(
+        _app(
+            ModelDebugPrincipal(tenant_id=17, is_admin=True),
+            _MissingModel(),
+        )
+    )
+
+    response = client.post("/models/missing/debug", data={"input": "hello"})
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "success": False,
+        "error": {"code": 1003, "message": "Model not found", "details": None},
+    }

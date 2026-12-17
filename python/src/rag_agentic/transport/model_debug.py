@@ -8,9 +8,12 @@ the multipart request.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.routing import APIRoute
+from starlette.responses import JSONResponse
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request as StarletteRequest
 
@@ -18,9 +21,45 @@ from rag_agentic.application.model_debug_service import (
     execute_model_debug,
     parse_model_debug_request,
 )
-from rag_agentic.application.model_service import ModelService
+from rag_agentic.application.model_service import ModelNotFoundError, ModelService
 from rag_agentic.application.temporary_document_parse import max_file_size_bytes
 from rag_agentic.models.runtime import ModelRuntime
+
+logger = logging.getLogger(__name__)
+
+
+class _ModelDebugRoute(APIRoute):
+    """Translate framework and service failures to Go's API error envelope."""
+
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await original_handler(request)
+            except HTTPException as exc:
+                code = {400: 1000, 401: 1001, 403: 1002, 404: 1003}.get(
+                    exc.status_code, 1007
+                )
+                message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+                return _error_response(exc.status_code, code, message)
+            except ModelNotFoundError:
+                return _error_response(404, 1003, "Model not found")
+            except Exception:
+                logger.exception("model debug request failed path=%s", request.url.path)
+                return _error_response(500, 1007, "Internal server error")
+
+        return handle
+
+
+def _error_response(status_code: int, code: int, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "success": False,
+            "error": {"code": code, "message": message, "details": None},
+        },
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +102,7 @@ def create_model_debug_router(
     returning :class:`ModelDebugPrincipal`. The adapter enforces Admin+ before
     it reads the upload or invokes a provider.
     """
-    router = APIRouter()
+    router = APIRouter(route_class=_ModelDebugRoute)
     upload_limit = max_file_size_bytes() if max_file_bytes is None else max_file_bytes
     # Go's MaxBytesReader gives multipart framing a fixed envelope allowance.
     body_limit = upload_limit + 1 * 1024 * 1024
