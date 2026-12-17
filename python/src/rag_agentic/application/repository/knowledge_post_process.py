@@ -168,6 +168,15 @@ class SQLKnowledgePostProcessRepository:
             )
         return dict(row) if row is not None else None
 
+    def latest_attempt(self, knowledge_id: str) -> int:
+        with self._sessions() as session:
+            attempt = session.scalar(
+                select(func.coalesce(func.max(_processing_spans.c.attempt), 0)).where(
+                    _processing_spans.c.knowledge_id == knowledge_id
+                )
+            )
+        return int(attempt or 0)
+
     def list_chunks_by_knowledge_id_and_types(
         self, tenant_id: int, knowledge_id: str, chunk_types: Sequence[str]
     ) -> tuple[ChunkRecord, ...]:

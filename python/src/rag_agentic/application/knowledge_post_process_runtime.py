@@ -1,0 +1,51 @@
+"""Compose the SQL-backed post-process worker for Lite Python runtimes."""
+
+from __future__ import annotations
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from rag_agentic.application.knowledge_post_process_config import (
+    resolve_knowledge_post_process_policy,
+)
+from rag_agentic.application.knowledge_post_process_handler import (
+    KnowledgePostProcessDependencies,
+)
+from rag_agentic.application.knowledge_transfer_state import (
+    validate_processing_knowledge,
+)
+from rag_agentic.application.repository.knowledge_post_process import (
+    SQLKnowledgePostProcessRepository,
+)
+from rag_agentic.transport.knowledge_post_process_task import (
+    KnowledgePostProcessTaskDependencies,
+    register_knowledge_post_process_task,
+)
+from rag_agentic.transport.sync_task import SyncTaskExecutor
+
+
+def register_sql_knowledge_post_process_runtime(
+    executor: SyncTaskExecutor,
+    sessions: sessionmaker[Session],
+) -> SQLKnowledgePostProcessRepository:
+    """Register the handler with the shared SQL schema and Go-compatible policy.
+
+    Register downstream task handlers on ``executor`` before accepting
+    post-process deliveries. The returned repository can be shared with other
+    Python worker adapters or used by integration/health checks.
+    """
+    repository = SQLKnowledgePostProcessRepository(sessions)
+    dependencies = KnowledgePostProcessDependencies(
+        repository=repository,
+        task_enqueuer=executor,
+        resolve_policy=resolve_knowledge_post_process_policy,
+        latest_attempt=repository.latest_attempt,
+        validate_knowledge=validate_processing_knowledge,
+    )
+    register_knowledge_post_process_task(
+        executor,
+        KnowledgePostProcessTaskDependencies(application=dependencies),
+    )
+    return repository
+
+
+__all__ = ["register_sql_knowledge_post_process_runtime"]
