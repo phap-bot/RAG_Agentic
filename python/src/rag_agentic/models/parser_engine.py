@@ -1,0 +1,234 @@
+"""Parser-engine rules and tenant overrides shared by Python BE entry points.
+
+Ports the corresponding parser configuration helpers from Tencent/WeKnora's
+``internal/types``. Attribution and license terms remain in the repository
+LICENSE.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+
+MINERU_PARSE_METHOD_AUTO = "auto"
+MINERU_PARSE_METHOD_OCR = "ocr"
+MINERU_PARSE_METHOD_TEXT = "txt"
+
+_DEFAULT_ENGINE_BY_FILE_TYPE = {
+    "ppt": "markitdown",
+    "pptx": "markitdown",
+    "dps": "markitdown",
+}
+
+
+def normalize_parser_file_type(file_type: str) -> str:
+    """Normalize a filename suffix in the same way as the Go config layer."""
+    return file_type.strip().lower().removeprefix(".")
+
+
+def default_parser_engine(file_type: str) -> str:
+    """Return a type-level parser default, or empty for builtin routing."""
+    return _DEFAULT_ENGINE_BY_FILE_TYPE.get(normalize_parser_file_type(file_type), "")
+
+
+def resolve_mineru_parse_method(method: str, legacy_ocr_enabled: bool | None) -> str:
+    """Normalize MinerU's method and map old OCR toggles to safe behavior."""
+    normalized = method.strip().lower()
+    if normalized in {
+        MINERU_PARSE_METHOD_AUTO,
+        MINERU_PARSE_METHOD_OCR,
+        MINERU_PARSE_METHOD_TEXT,
+    }:
+        return normalized
+    if legacy_ocr_enabled is False:
+        return MINERU_PARSE_METHOD_TEXT
+    return MINERU_PARSE_METHOD_AUTO
+
+
+@dataclass(frozen=True)
+class ParserEngineRule:
+    file_types: tuple[str, ...] = ()
+    engine: str = ""
+    xlsx_first_row_as_header: bool | None = None
+
+
+def resolve_parser_engine_rule(
+    rules: Sequence[ParserEngineRule | Mapping[str, Any]], file_type: str
+) -> ParserEngineRule | Mapping[str, Any] | None:
+    """Return the first matching rule; rule order is configuration priority."""
+    normalized = normalize_parser_file_type(file_type)
+    if not normalized:
+        return None
+    for rule in rules:
+        if isinstance(rule, ParserEngineRule):
+            candidates = rule.file_types
+        elif isinstance(rule, Mapping):
+            candidates = rule.get("file_types", ())
+        else:
+            continue
+        if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes)):
+            continue
+        for candidate in candidates or ():
+            if isinstance(candidate, str) and normalize_parser_file_type(candidate) == normalized:
+                return rule
+    return None
+
+
+def resolve_parser_engine(
+    rules: Sequence[ParserEngineRule | Mapping[str, Any]], file_type: str
+) -> str:
+    """Resolve a chunking rule, then its type-level default (without trimming)."""
+    rule = resolve_parser_engine_rule(rules, file_type)
+    if rule is None:
+        return default_parser_engine(file_type)
+    engine = rule.engine if isinstance(rule, ParserEngineRule) else rule.get("engine", "")
+    return engine if isinstance(engine, str) else ""
+
+
+def resolve_chat_parser_engine(
+    rules: Sequence[ParserEngineRule | Mapping[str, Any]], file_type: str
+) -> str:
+    """Resolve tenant chat rules, trimming the selected engine like Go does."""
+    rule = resolve_parser_engine_rule(rules, file_type)
+    if rule is None:
+        return default_parser_engine(file_type)
+    engine = rule.engine if isinstance(rule, ParserEngineRule) else rule.get("engine", "")
+    return engine.strip() if isinstance(engine, str) else ""
+
+
+@dataclass
+class ParserEngineConfig:
+    """Tenant overrides for parser engines, preserving Go pointer bools as ``None``."""
+
+    chat_parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] = field(
+        default_factory=list
+    )
+    mineru_endpoint: str = ""
+    mineru_api_key: str = ""
+    mineru_server_api_key: str = ""
+    mineru_tier: str = ""
+    mineru_model: str = ""
+    mineru_effort: str = ""
+    mineru_vlm_server_url: str = ""
+    mineru_enable_formula: bool | None = None
+    mineru_enable_table: bool | None = None
+    mineru_parse_method: str = ""
+    mineru_enable_ocr: bool | None = None
+    mineru_language: str = ""
+    mineru_cloud_model: str = ""
+    mineru_cloud_enable_formula: bool | None = None
+    mineru_cloud_enable_table: bool | None = None
+    mineru_cloud_enable_ocr: bool | None = None
+    mineru_cloud_language: str = ""
+    odl_hybrid: str = ""
+    odl_hybrid_url: str = ""
+    odl_hybrid_mode: str = ""
+    odl_hybrid_fallback: bool | None = None
+    odl_markdown_with_html: bool | None = None
+    paddleocr_vl_endpoint: str = ""
+    paddleocr_vl_use_seal_recognition: bool | None = None
+    paddleocr_vl_use_chart_recognition: bool | None = None
+    paddleocr_vl_cloud_token: str = ""
+    paddleocr_vl_cloud_model: str = ""
+    paddleocr_vl_cloud_use_seal_recognition: bool | None = None
+    paddleocr_vl_cloud_use_chart_recognition: bool | None = None
+
+    def resolve_chat_parser_engine(self, file_type: str) -> str:
+        """Resolve a chat attachment engine, preserving first-match semantics."""
+        return resolve_chat_parser_engine(self.chat_parser_engine_rules, file_type)
+
+    def to_overrides_map(self) -> dict[str, str] | None:
+        """Return non-empty tenant settings as the docreader wire string map."""
+        overrides: dict[str, str] = {}
+        string_fields = (
+            "mineru_endpoint",
+            "mineru_api_key",
+            "mineru_server_api_key",
+            "mineru_tier",
+            "mineru_model",
+            "mineru_effort",
+            "mineru_vlm_server_url",
+            "mineru_language",
+            "mineru_cloud_model",
+            "mineru_cloud_language",
+            "odl_hybrid",
+            "odl_hybrid_url",
+            "odl_hybrid_mode",
+            "paddleocr_vl_endpoint",
+            "paddleocr_vl_cloud_token",
+            "paddleocr_vl_cloud_model",
+        )
+        for name in string_fields:
+            value = getattr(self, name)
+            if value:
+                overrides[name] = value
+
+        bool_fields = (
+            "mineru_enable_formula",
+            "mineru_enable_table",
+            "mineru_enable_ocr",
+            "mineru_cloud_enable_formula",
+            "mineru_cloud_enable_table",
+            "mineru_cloud_enable_ocr",
+            "odl_hybrid_fallback",
+            "odl_markdown_with_html",
+            "paddleocr_vl_use_seal_recognition",
+            "paddleocr_vl_use_chart_recognition",
+            "paddleocr_vl_cloud_use_seal_recognition",
+            "paddleocr_vl_cloud_use_chart_recognition",
+        )
+        for name in bool_fields:
+            value = getattr(self, name)
+            if value is not None:
+                overrides[name] = "true" if value else "false"
+
+        if self.mineru_parse_method or self.mineru_enable_ocr is not None:
+            overrides["mineru_parse_method"] = resolve_mineru_parse_method(
+                self.mineru_parse_method, self.mineru_enable_ocr
+            )
+        return overrides or None
+
+
+@dataclass
+class ChunkingConfig:
+    """Python counterpart of the parser/chunk fields in Go ChunkingConfig."""
+
+    chunk_size: int = 0
+    chunk_overlap: int = 0
+    separators: list[str] = field(default_factory=list)
+    parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] = field(
+        default_factory=list
+    )
+    enable_parent_child: bool = False
+    parent_chunk_size: int = 0
+    child_chunk_size: int = 0
+    strategy: str = ""
+    token_limit: int = 0
+    languages: list[str] = field(default_factory=list)
+    table_metadata_instructions: str = ""
+
+    def resolve_parser_engine_rule(
+        self, file_type: str
+    ) -> ParserEngineRule | Mapping[str, Any] | None:
+        return resolve_parser_engine_rule(self.parser_engine_rules, file_type)
+
+    def resolve_parser_engine(self, file_type: str) -> str:
+        return resolve_parser_engine(self.parser_engine_rules, file_type)
+
+
+__all__ = [
+    "MINERU_PARSE_METHOD_AUTO",
+    "MINERU_PARSE_METHOD_OCR",
+    "MINERU_PARSE_METHOD_TEXT",
+    "ChunkingConfig",
+    "ParserEngineConfig",
+    "ParserEngineRule",
+    "default_parser_engine",
+    "normalize_parser_file_type",
+    "resolve_mineru_parse_method",
+    "resolve_chat_parser_engine",
+    "resolve_parser_engine",
+    "resolve_parser_engine_rule",
+]

@@ -15,6 +15,11 @@ from typing import Any, BinaryIO, Callable, Mapping, Protocol
 
 from markdownify import markdownify
 
+from rag_agentic.models.parser_engine import (
+    default_parser_engine,
+    normalize_parser_file_type as _normalize_file_type,
+    resolve_chat_parser_engine,
+)
 from rag_agentic.application.audio_transcription import (
     transcribe_temporary_document_audio,
 )
@@ -157,28 +162,11 @@ def _read_options(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _normalize_file_type(value: str) -> str:
-    return value.strip().lower().removeprefix(".")
-
-
 def _resolve_chat_parser_engine(config: Mapping[str, Any] | None, file_type: str) -> str:
-    normalized = _normalize_file_type(file_type)
     rules = config.get("chat_parser_engine_rules", []) if config else []
     if isinstance(rules, list):
-        for rule in rules:
-            if not isinstance(rule, Mapping):
-                continue
-            candidates = rule.get("file_types") or []
-            if isinstance(candidates, list) and any(
-                isinstance(candidate, str)
-                and _normalize_file_type(candidate) == normalized
-                for candidate in candidates
-            ):
-                engine = rule.get("engine", "")
-                return engine.strip() if isinstance(engine, str) else ""
-    if normalized in {"ppt", "pptx", "dps"}:
-        return "markitdown"
-    return ""
+        return resolve_chat_parser_engine(rules, file_type)
+    return default_parser_engine(file_type)
 
 
 def _default_request_factory(**fields: Any) -> Any:
