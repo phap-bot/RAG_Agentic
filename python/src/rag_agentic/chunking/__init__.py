@@ -59,6 +59,14 @@ from rag_agentic.chunking.heuristic_splitter import (
     find_heuristic_boundaries,
     split_by_heuristics,
 )
+from rag_agentic.chunking.parent_child import (
+    ChildChunk,
+    ParentChildResult,
+    map_children_to_source,
+    split_parent_child,
+    split_parent_child_with_diagnostics,
+    split_text_parent_child,
+)
 from rag_agentic.chunking.legacy_splitter import (
     build_units_with_protection,
     merge_units,
@@ -69,8 +77,10 @@ from rag_agentic.chunking.legacy_splitter import (
 
 __all__ = [
     "Chunk",
+    "ChildChunk",
     "HeadingHierarchy",
     "Boundary",
+    "ParentChildResult",
     "DEFAULT_CHUNK_OVERLAP",
     "DEFAULT_CHUNK_SIZE",
     "Diagnostics",
@@ -107,6 +117,7 @@ __all__ = [
     "enforce_chunk_budget",
     "merge_breadcrumbs",
     "merge_units",
+    "map_children_to_source",
     "find_heuristic_boundaries",
     "normalize_line_endings",
     "normalize_splitter_config",
@@ -118,6 +129,9 @@ __all__ = [
     "split_by_separators",
     "split_by_headings",
     "split_by_heuristics",
+    "split_parent_child",
+    "split_parent_child_with_diagnostics",
+    "split_text_parent_child",
     "split",
     "split_with_diagnostics",
     "split_text",
