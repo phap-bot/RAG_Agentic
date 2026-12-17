@@ -69,6 +69,12 @@ class SearchHit:
     knowledge_base_id: str = ""
     source_locators: tuple[Mapping[str, object], ...] = ()
     matched_images: tuple[Mapping[str, str], ...] = ()
+    # Merge-only fields used to preserve independently citeable evidence when
+    # retrieval content has been expanded around the ranked chunk.
+    sub_chunk_ids: tuple[str, ...] = ()
+    content_rewritten: bool = False
+    citation_sources: tuple[SearchHit, ...] = ()
+    evidence_handles: tuple[str, ...] = ()
 
 
 class KnowledgeSearchBackend(Protocol):

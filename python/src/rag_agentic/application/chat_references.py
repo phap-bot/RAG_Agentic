@@ -54,6 +54,16 @@ class ChatReference:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     citation_sources: tuple[ChatReference, ...] = ()
     content_rewritten: bool = False
+    content_revision: int = 0
+    parent_chunk_id: str = ""
+    start_at: int = 0
+    end_at: int = 0
+    context_header: str = ""
+    matched_content: str = ""
+    chunk_metadata_json: str = ""
+    source_locators: tuple[Mapping[str, Any], ...] = ()
+    evidence_handles: tuple[str, ...] = ()
+    sub_chunk_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_search_hit(cls, hit: SearchHit) -> ChatReference:
@@ -70,6 +80,20 @@ class ChatReference:
             chunk_index=hit.chunk_index,
             image_info_json=hit.image_info_json or str(hit.passage.image_info_json or ""),
             metadata=hit.metadata or {},
+            content_revision=hit.content_revision,
+            parent_chunk_id=hit.parent_chunk_id,
+            start_at=hit.start_at,
+            end_at=hit.end_at,
+            context_header=hit.context_header,
+            matched_content=hit.matched_content,
+            chunk_metadata_json=hit.chunk_metadata_json,
+            source_locators=hit.source_locators,
+            evidence_handles=hit.evidence_handles,
+            sub_chunk_ids=hit.sub_chunk_ids,
+            content_rewritten=hit.content_rewritten,
+            citation_sources=tuple(
+                cls.from_search_hit(source) for source in hit.citation_sources
+            ),
         )
 
 

@@ -158,6 +158,37 @@ def test_hydrator_uses_sql_storage_for_authorized_shared_knowledge():
         engine.dispose()
 
 
+def test_citation_children_are_loaded_across_shared_kbs_only_after_authorization():
+    engine, sessions = make_store()
+    try:
+        with sessions.begin() as session:
+            session.execute(
+                insert(search_chunks),
+                [
+                    chunk_row("allowed-child", 8, "shared-kb", "doc", parent_chunk_id="parent"),
+                    chunk_row("private-child", 9, "private-kb", "private", parent_chunk_id="parent"),
+                    chunk_row(
+                        "deleted-child",
+                        8,
+                        "shared-kb",
+                        "doc",
+                        parent_chunk_id="parent",
+                        deleted_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    ),
+                ],
+            )
+        authorizer = ReadAuthorizer({"shared-kb": True})
+        storage = SQLKnowledgeSearchHydrationStorage(sessions, authorizer)
+
+        children = storage.fetch_chunks_by_parent_ids(7, ["parent"])
+
+        assert [chunk.id for chunk in children] == ["allowed-child"]
+        assert children[0].tenant_id == 8
+        assert ("private-kb", 9) in authorizer.calls
+    finally:
+        engine.dispose()
+
+
 def test_search_read_policy_is_the_sql_storage_authorizer():
     engine, sessions = make_store()
     try:

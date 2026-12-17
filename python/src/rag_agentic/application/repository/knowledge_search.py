@@ -334,6 +334,33 @@ class SQLKnowledgeSearchHydrationStorage:
             if identifier in by_id and self._can_read(by_id[identifier])
         )
 
+    def fetch_chunks_by_parent_ids(
+        self, tenant_id: int, parent_ids: Sequence[str]
+    ) -> tuple[ChunkRecord, ...]:
+        """Fetch authorized children for citation reconstruction in shared KBs."""
+        if not parent_ids:
+            return ()
+        ordered_ids = _unique(parent_ids)
+        try:
+            with self._sessions() as session:
+                rows = (
+                    session.execute(
+                        select(search_chunks).where(
+                            search_chunks.c.parent_chunk_id.in_(ordered_ids),
+                            search_chunks.c.deleted_at.is_(None),
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+        except Exception as exc:
+            raise KnowledgeSearchStorageError("fetch citation source chunks") from exc
+        return tuple(
+            _chunk_record(row)
+            for row in rows
+            if self._can_read(row)
+        )
+
     def enrich_image_info_only(self, results: Sequence[SearchHit]) -> Mapping[str, str]:
         """Return image info from enabled OCR/caption descendants in two batches."""
         if not results:
