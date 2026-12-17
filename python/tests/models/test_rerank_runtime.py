@@ -1142,3 +1142,127 @@ def test_rerank_failure_cancels_inflight_sibling_and_queued_batches(monkeypatch)
         reranker.rerank("q", ["fail", "sibling", "queued"])
 
     assert "queued" not in sent
+
+
+def test_rerank_debug_factory_logs_results_and_errors_when_enabled(tmp_path, monkeypatch):
+    import rag_agentic.models.chat_debug as chat_debug
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+    from rag_agentic.models.llm_debug import LLMDebugLogger
+    from rag_agentic.models.rerank_debug import RerankDebugClient
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    debug_logger = LLMDebugLogger(tmp_path)
+    monkeypatch.setattr(
+        chat_debug, "get_default_llm_debug_logger", lambda: debug_logger
+    )
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            model_id="rerank-row",
+            api_key="secret",
+            spec={"compat": {"max_document_chars": 321}},
+        )
+    )
+
+    assert isinstance(reranker, RerankDebugClient)
+    assert reranker.get_model_id() == "rerank-row"
+    assert reranker.max_passage_runes("q") == 321
+    monkeypatch.setattr(
+        reranker.inner.inner.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "results": [{"index": 0, "relevance_score": 0.75}]
+        },
+    )
+    result = reranker.rerank("q🙂", ["doc\nline"])
+    assert result[0].relevance_score == 0.75
+
+    def fail(*_args, **_kwargs):
+        raise ConnectionError("upstream unavailable")
+
+    monkeypatch.setattr(reranker.inner.inner.endpoint, "post_json_with_retry", fail)
+    with pytest.raises(ConnectionError, match="upstream unavailable"):
+        reranker.rerank("q", ["failed doc"])
+
+    contents = "\n".join(
+        path.read_text(encoding="utf-8") for path in tmp_path.glob("*.log")
+    )
+    assert "================ Rerank ================" in contents
+    assert "---------- Query ----------\nq🙂" in contents
+    assert "[0] (len=8) doc\\nline" in contents
+    assert "score=0.750000" in contents
+    assert "upstream unavailable" in contents
+
+
+def test_rerank_request_debug_log_bounds_and_compacts_previews(caplog, monkeypatch):
+    import logging
+
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    reranker = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            api_key="secret",
+        )
+    )
+    monkeypatch.setattr(
+        reranker.inner.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {"results": []},
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="rag_agentic.models.rerank_runtime"):
+        reranker.rerank("q " * 80, ["a  b", "x" * 130, "third", "private"])
+
+    assert "endpoint=https://api.cohere.com/v2" in caplog.text
+    assert "model=rerank-v4.0-pro" in caplog.text
+    assert "query_runes=160" in caplog.text
+    assert "documents=4" in caplog.text
+    assert "a b" in caplog.text
+    assert "...(truncated)" in caplog.text
+    assert "private" not in caplog.text
+
+
+def test_rerank_debug_client_redacts_image_payload_and_forwards_capabilities(tmp_path):
+    from rag_agentic.models.embedding_contracts import ImageInputLimits
+    from rag_agentic.models.llm_debug import LLMDebugLogger
+    from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
+    from rag_agentic.models.rerank_debug import RerankDebugClient
+
+    class ImageReranker:
+        def get_model_name(self):
+            return "vision-reranker"
+
+        def get_model_id(self):
+            return "vision-row"
+
+        def max_passage_runes(self, query):
+            return 200 - len(query)
+
+        def accepts_images(self):
+            return True
+
+        def image_limits(self):
+            return ImageInputLimits(max_bytes=10, mime_types=("image/png",))
+
+        def rerank_images(self, query, images, *, cancellation_event=None):
+            return [RankResult(0, DocumentInfo("image result"), 0.9)]
+
+    client = RerankDebugClient(ImageReranker(), LLMDebugLogger(tmp_path))
+    image = EmbeddingImage(data=b"safe", mime_type="image/png")
+    results = client.rerank_images("describe", [image])
+    assert results[0].document.text == "image result"
+    assert client.accepts_images()
+    assert client.image_limits().max_bytes == 10
+    assert client.max_passage_runes("query") == 195
+    contents = "\n".join(
+        path.read_text(encoding="utf-8") for path in tmp_path.glob("*.log")
+    )
+    assert "<image/png, 4 bytes>" in contents
+    assert "safe" not in contents
+    assert "image result" in contents

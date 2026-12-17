@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
+import json
+import logging
 import math
 from threading import Event, Lock, Thread
 from typing import Any, Mapping
@@ -40,6 +42,16 @@ from rag_agentic.models.rerank_contracts import (
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
 from rag_agentic.models.security import validate_url_for_ssrf
+
+
+_request_logger = logging.getLogger(__name__)
+
+
+def _compact_for_log(value: str, max_chars: int = 120) -> str:
+    normalized = " ".join(value.strip().split())
+    if len(normalized) <= max_chars:
+        return normalized
+    return normalized[:max_chars] + "...(truncated)"
 
 
 @dataclass
@@ -106,6 +118,26 @@ class ProtocolReranker:
     ) -> list[RankResult]:
         if not documents:
             return []
+        if _request_logger.isEnabledFor(logging.DEBUG):
+            endpoint = getattr(self.inner, "endpoint", None)
+            endpoint_url = getattr(endpoint, "url", "") or getattr(
+                endpoint, "base_url", ""
+            )
+            preview_docs = [
+                _compact_for_log(document) for document in documents[:3]
+            ]
+            _request_logger.debug(
+                "rerank request endpoint=%s model=%s query_preview=%r "
+                "query_runes=%d documents=%d preview_docs=%s",
+                endpoint_url,
+                self._model_name,
+                _compact_for_log(query),
+                len(query),
+                len(documents),
+                json.dumps(
+                    preview_docs, ensure_ascii=False, separators=(",", ":")
+                ),
+            )
         if cancellation_event is not None and cancellation_event.is_set():
             raise RerankCancelledError("rerank canceled")
         query_length = len(query)
@@ -433,6 +465,13 @@ def create_remote_reranker(
         model_id=config.model_id,
         model_accepts_images=resolved.accepts_images,
     )
+    from rag_agentic.models.chat_debug import get_default_llm_debug_logger
+
+    debug_logger = get_default_llm_debug_logger()
+    if debug_logger.enabled:
+        from rag_agentic.models.rerank_debug import RerankDebugClient
+
+        reranker = RerankDebugClient(reranker, debug_logger)
     from rag_agentic.models.rerank_langfuse import wrap_langfuse_reranker
 
     return wrap_langfuse_reranker(reranker)
