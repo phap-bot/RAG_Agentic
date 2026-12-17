@@ -422,6 +422,11 @@ class ResolvedChatModel:
     reasoning: bool
     thinking_levels: ThinkingLevelMap
     endpoint: Endpoint
+    input: tuple[str, ...] = ()
+    context_window: int = 0
+    max_output_tokens: int = 0
+    thinking_format: str = ""
+    max_tokens_field: str = ""
     max_concurrency: int = 0
     settings: AnthropicMessagesSettings | None = None
     request_settings: RequestSettings | None = None
@@ -1280,6 +1285,19 @@ class ModelRuntime:
             reasoning=reasoning,
             thinking_levels=ThinkingLevelMap(levels),
             endpoint=endpoint,
+            input=tuple(spec.get("input") or ()),
+            context_window=int(spec.get("context_window") or 0),
+            max_output_tokens=int(spec.get("max_output_tokens") or 0),
+            thinking_format=self._resolved_thinking_format(
+                resolved_protocol,
+                thinking_settings,
+                settings,
+                responses_settings,
+                google_settings,
+            ),
+            max_tokens_field=self._resolved_max_tokens_field(
+                resolved_protocol, request_settings, responses_settings
+            ),
             max_concurrency=ref.max_concurrency,
             settings=settings,
             request_settings=request_settings,
@@ -1289,6 +1307,46 @@ class ModelRuntime:
             responses_settings=responses_settings,
             google_settings=google_settings,
         )
+
+    @staticmethod
+    def _resolved_thinking_format(
+        protocol: API,
+        thinking: ThinkingSettings | None,
+        anthropic: AnthropicMessagesSettings | None,
+        responses: OpenAIResponsesSettings | None,
+        google: GoogleGenerativeAISettings | None,
+    ) -> str:
+        if protocol == API.OPENAI_COMPLETIONS:
+            return thinking.format if thinking is not None else ""
+        if protocol == API.OPENAI_RESPONSES:
+            return "reasoning.effort"
+        if protocol == API.ANTHROPIC_MESSAGES:
+            mode = anthropic.thinking_mode if anthropic is not None else ""
+            return f"thinking.{mode}" if mode else ""
+        if protocol == API.GOOGLE_GENERATIVE_AI:
+            mode = google.thinking_mode if google is not None else ""
+            return f"thinkingConfig.{mode}" if mode else ""
+        if protocol == API.OLLAMA:
+            return "think"
+        return ""
+
+    @staticmethod
+    def _resolved_max_tokens_field(
+        protocol: API,
+        request: RequestSettings | None,
+        responses: OpenAIResponsesSettings | None,
+    ) -> str:
+        if protocol == API.OPENAI_COMPLETIONS:
+            return request.max_tokens_field if request is not None else ""
+        if protocol == API.OPENAI_RESPONSES:
+            return "max_output_tokens"
+        if protocol == API.ANTHROPIC_MESSAGES:
+            return "max_tokens"
+        if protocol == API.GOOGLE_GENERATIVE_AI:
+            return "maxOutputTokens"
+        if protocol == API.OLLAMA:
+            return "num_predict"
+        return ""
 
     def resolve_embedding(self, ref: ModelRef) -> ResolvedEmbeddingModel:
         """Resolve OpenAI-shaped remote embedding models from the shared catalog.

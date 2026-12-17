@@ -1,0 +1,176 @@
+from io import BytesIO
+
+from PIL import Image
+import pytest
+
+from rag_agentic.application.model_debug_service import (
+    ModelDebugChatInput,
+    execute_model_debug_chat,
+)
+from rag_agentic.models.api import TokenUsage
+from rag_agentic.models.model_debug import ModelDebugOptions
+from rag_agentic.models.stream import ResponseType, StreamResponse
+
+
+def model_row(**parameter_updates):
+    parameters = {
+        "provider": "openai",
+        "api_key": "private-provider-key",
+        "base_url": "https://api.openai.com/v1",
+        "supports_vision": True,
+    }
+    parameters.update(parameter_updates)
+    return {
+        "id": "chat-model",
+        "name": "gpt-4o",
+        "type": "KnowledgeQA",
+        "source": "remote",
+        "status": "active",
+        "parameters": parameters,
+    }
+
+
+class FakeChat:
+    def __init__(self, events=(), error=None):
+        self.events = events
+        self.error = error
+        self.messages = None
+        self.options = None
+
+    def chat_stream(self, messages, options):
+        self.messages = messages
+        self.options = options
+        if self.error:
+            raise self.error
+        return iter(self.events)
+
+
+class FakeModelService:
+    def __init__(self, model, chat):
+        self.model = model
+        self.chat = chat
+        self.lookups = []
+
+    def get_model_by_id(self, tenant_id, model_id):
+        self.lookups.append(("model", tenant_id, model_id))
+        return self.model
+
+    def get_chat_model(self, tenant_id, model_id):
+        self.lookups.append(("chat", tenant_id, model_id))
+        return self.chat
+
+
+def test_execute_model_debug_chat_builds_request_and_aggregates_stream():
+    chat = FakeChat(
+        [
+            StreamResponse(response_type=ResponseType.THINKING, content="Let me "),
+            StreamResponse(response_type=ResponseType.THINKING, content="think."),
+            StreamResponse(response_type=ResponseType.ANSWER, content="Xin chào 🌱"),
+            StreamResponse(
+                response_type=ResponseType.ANSWER,
+                done=True,
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=3, completion_tokens=4, total_tokens=7),
+            ),
+        ]
+    )
+    service = FakeModelService(model_row(), chat)
+    result = execute_model_debug_chat(
+        service,
+        ModelDebugChatInput(
+            tenant_id=12,
+            model_id="chat-model",
+            query="question",
+            options=ModelDebugOptions(
+                system_prompt="system", temperature=0.0, thinking=False
+            ),
+        ),
+    )
+
+    data = result["data"]
+    assert result["success"] is True
+    assert data["ok"] is True
+    assert data["raw_response"]["content"] == "Xin chào 🌱"
+    assert data["raw_response"]["reasoning_content"] == "Let me think."
+    assert data["raw_response"]["usage"]["total_tokens"] == 7
+    assert data["observations"]["reasoning_characters"] == len("Let me think.")
+    assert data["observations"]["answer_characters"] == len("Xin chào 🌱")
+    assert data["observations"]["api"] == "openai-responses"
+    assert data["observations"]["thinking_control"] == "reasoning.effort"
+    assert data["observations"]["requested_thinking"] is False
+    assert data["observations"]["thinking_parameter_sent"] is True
+    assert [message.role for message in chat.messages] == ["system", "user"]
+    assert chat.messages[1].content == "question"
+    assert chat.options.temperature == 0
+    assert chat.options.thinking is False
+    assert "private-provider-key" not in str(data)
+    assert service.lookups == [
+        ("model", 12, "chat-model"),
+        ("chat", 12, "chat-model"),
+    ]
+
+
+def test_execute_model_debug_chat_accepts_image_only_query():
+    output = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(output, format="PNG")
+    chat = FakeChat([StreamResponse(response_type=ResponseType.ANSWER, content="seen")])
+    result = execute_model_debug_chat(
+        FakeModelService(model_row(), chat),
+        ModelDebugChatInput(
+            tenant_id=1,
+            model_id="chat-model",
+            query="",
+            image=output.getvalue(),
+            file_name="tiny.png",
+        ),
+    )
+
+    message = chat.messages[-1]
+    assert message.content == ""
+    assert len(message.multi_content) == 1
+    assert message.multi_content[0].type == "image_url"
+    assert message.multi_content[0].image_url.url.startswith("data:image/png;base64,")
+    assert result["data"]["ok"] is True
+
+
+def test_execute_model_debug_chat_rejects_unsupported_images_and_empty_input():
+    unknown_model = model_row(supports_vision=False)
+    unknown_model["name"] = "unlisted-chat-model"
+    service = FakeModelService(unknown_model, FakeChat())
+    with pytest.raises(ValueError, match="does not accept images"):
+        execute_model_debug_chat(
+            service,
+            ModelDebugChatInput(
+                tenant_id=1, model_id="chat-model", query="question", image=b"image"
+            ),
+        )
+
+    with pytest.raises(ValueError, match="query cannot be empty"):
+        execute_model_debug_chat(
+            FakeModelService(model_row(), FakeChat()),
+            ModelDebugChatInput(tenant_id=1, model_id="chat-model", query="  "),
+        )
+
+
+def test_execute_model_debug_chat_returns_model_initialization_error():
+    result = execute_model_debug_chat(
+        FakeModelService(model_row(), FakeChat(error=RuntimeError("provider down"))),
+        ModelDebugChatInput(tenant_id=1, model_id="chat-model", query="question"),
+    )
+
+    assert result["data"]["ok"] is False
+    assert result["data"]["raw_response"] is None
+    assert result["data"]["error"] == "provider down"
+
+
+def test_execute_model_debug_chat_rejects_invalid_image_before_execution():
+    with pytest.raises(ValueError, match="not an image"):
+        execute_model_debug_chat(
+            FakeModelService(model_row(), FakeChat()),
+            ModelDebugChatInput(
+                tenant_id=1,
+                model_id="chat-model",
+                query="question",
+                image=b"not-image",
+            ),
+        )
