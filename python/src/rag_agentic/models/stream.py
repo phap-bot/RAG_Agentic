@@ -123,7 +123,14 @@ class StreamAssembler:
     def ordered_tool_calls(self) -> list[LLMToolCall] | None:
         if not self._tool_call_map:
             return None
-        return [deepcopy(self._tool_call_map[index]) for index in sorted(self._tool_call_map)]
+        calls = []
+        for index in sorted(self._tool_call_map):
+            call = deepcopy(self._tool_call_map[index])
+            fragments = self._tool_arguments.get(index)
+            if fragments is not None:
+                call.function.arguments = "".join(fragments)
+            calls.append(call)
+        return calls
 
     def tool_call_count(self) -> int:
         return len(self._tool_call_map)
@@ -289,9 +296,11 @@ class StreamAssembler:
 
             args_updated = bool(delta.arguments)
             if args_updated:
-                fragments = self._tool_arguments.setdefault(delta.index, [entry.function.arguments])
+                fragments = self._tool_arguments.get(delta.index)
+                if fragments is None:
+                    fragments = [entry.function.arguments]
+                    self._tool_arguments[delta.index] = fragments
                 fragments.append(delta.arguments)
-                entry.function.arguments = "".join(fragments)
 
             current_name = entry.function.name
             progress_arguments = None

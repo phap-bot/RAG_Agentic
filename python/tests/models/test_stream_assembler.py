@@ -43,6 +43,25 @@ def test_tool_fragments_merge_by_vendor_index_and_publish_stable_name_once():
     ]
 
 
+def test_argument_fragments_materialize_on_snapshot_without_mutating_prior_snapshots():
+    assembler = StreamAssembler()
+    apply(
+        assembler,
+        Delta(tool_calls=[
+            ToolCallDelta(index=1, id="one", name="lookup", arguments='{"q":"'),
+            ToolCallDelta(index=4, id="four", name="lookup", arguments='{"q":"other"}'),
+        ]),
+    )
+    snapshot = assembler.ordered_tool_calls()
+
+    for fragment in ("中", "🙂", '"}'):
+        apply(assembler, Delta(tool_calls=[ToolCallDelta(index=1, arguments=fragment)]))
+
+    assert snapshot[0].function.arguments == '{"q":"'
+    current = assembler.ordered_tool_calls()
+    assert [call.function.arguments for call in current] == ['{"q":"中🙂"}', '{"q":"other"}']
+
+
 def test_names_split_into_fragments_and_repeated_full_name_is_not_duplicated():
     assembler = StreamAssembler()
     apply(assembler, Delta(tool_calls=[ToolCallDelta(index=0, id="c", name="get_")]))
