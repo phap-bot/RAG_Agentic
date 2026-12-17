@@ -749,13 +749,12 @@ def process_stream(
             decoded = json.loads(event.data)
             if not isinstance(decoded, dict):
                 raise ValueError("expected an object")
+            _validate_stream_event(decoded)
             raw_error = decoded.get("error")
             if raw_error is not None:
-                if not isinstance(raw_error, dict):
-                    raise ValueError("error must be an object or null")
                 if raw_error.get("message"):
                     yield from assembler.fail(
-                        ValueError(f"API stream error: {raw_error['message']}")
+                        ValueError(f"API stream error: {_string_field(raw_error, 'message')}")
                     )
                     return
             delta = _consume_stream_event(state, decoded, settings)
@@ -816,9 +815,11 @@ def _consume_stream_event(
     settings: AnthropicMessagesSettings,
 ) -> Delta:
     delta = Delta()
-    event_type = event.get("type", "")
+    event_type = _string_field(event, "type")
     index = event.get("index", 0)
-    if isinstance(index, bool) or not isinstance(index, int):
+    if index is None:
+        index = 0
+    if type(index) is not int:
         raise ValueError("event index must be an integer")
 
     if event_type == "message_start":
@@ -858,8 +859,9 @@ def _consume_stream_event(
                 state.thinking_block(index, kind)["data"] = _string_field(block, "data")
             elif kind == "thinking":
                 thinking = _string_field(block, "thinking")
-                state.thinking_block(index)["thinking"] += thinking
-                delta.reasoning = thinking
+                if thinking:
+                    state.thinking_block(index)["thinking"] += thinking
+                    delta.reasoning = thinking
             elif kind == "text":
                 delta.content = _string_field(block, "text")
     elif event_type == "content_block_delta":
@@ -888,7 +890,7 @@ def _consume_stream_event(
         tool = state.tools.get(index)
         if tool is not None:
             tool.closed = True
-            if not tool.partial_json:
+            if not any(tool.partial_json):
                 delta.tool_calls.append(
                     ToolCallDelta(index=state.tool_index(index), arguments=tool.initial)
                 )
@@ -915,3 +917,64 @@ def _consume_stream_event(
                 usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
             state.usage = usage
     return delta
+
+
+def _validate_stream_event(event: Mapping[str, Any]) -> None:
+    """Validate typed fields as Go's ``json.Unmarshal(streamEvent)`` does.
+
+    Unknown event types are ignored by both clients, but the Go decoder still
+    validates fields declared on the event union before dispatching the type.
+    Keeping that boundary strict prevents malformed chunks from becoming a
+    seemingly clean EOF in Python.
+    """
+    _string_field(event, "type")
+    index = event.get("index")
+    if index is not None and type(index) is not int:
+        raise ValueError("event index must be an integer")
+
+    content_block = event.get("content_block")
+    if content_block is not None:
+        if not isinstance(content_block, dict):
+            raise ValueError("content_block must be an object or null")
+        for name in ("type", "text", "id", "name", "thinking", "signature", "data"):
+            _string_field(content_block, name)
+
+    message = event.get("message")
+    if message is not None:
+        if not isinstance(message, dict):
+            raise ValueError("message must be an object or null")
+        usage = message.get("usage")
+        if usage is not None:
+            _validate_usage_block(usage, "message.usage")
+
+    raw_delta = event.get("delta")
+    if raw_delta is not None:
+        if not isinstance(raw_delta, dict):
+            raise ValueError("delta must be an object or null")
+        for name in ("type", "text", "thinking", "signature", "stop_reason", "partial_json"):
+            _string_field(raw_delta, name)
+
+    usage = event.get("usage")
+    if usage is not None:
+        _validate_usage_block(usage, "usage")
+
+    error = event.get("error")
+    if error is not None:
+        if not isinstance(error, dict):
+            raise ValueError("error must be an object or null")
+        _string_field(error, "type")
+        _string_field(error, "message")
+
+
+def _validate_usage_block(raw: Any, field_name: str) -> None:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field_name} must be an object or null")
+    for name in (
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ):
+        value = raw.get(name)
+        if value is not None and type(value) is not int:
+            raise ValueError(f"{field_name}.{name} must be an integer")

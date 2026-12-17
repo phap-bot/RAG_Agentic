@@ -219,6 +219,67 @@ def test_stream_closes_zero_argument_tool_and_announces_it():
     assert final.tool_calls[0].function.arguments == "{}"
 
 
+def test_stream_empty_json_delta_still_announces_the_initial_tool_input():
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "t",
+                "name": "search",
+                "input": {"query": "rag"},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": ""},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+        {"type": "message_stop"},
+    ]
+    body = "".join(
+        f"data: {json.dumps(event, separators=(',', ':'))}\n\n" for event in events
+    )
+
+    responses = list(process_stream(body))
+    final = next(
+        event
+        for event in reversed(responses)
+        if event.done and event.response_type == ResponseType.ANSWER
+    )
+
+    assert any(event.response_type == ResponseType.TOOL_CALL for event in responses)
+    assert json.loads(final.tool_calls[0].function.arguments) == {"query": "rag"}
+
+
+def test_stream_empty_thinking_start_does_not_create_replay_metadata():
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+    body = "".join(
+        f"data: {json.dumps(event, separators=(',', ':'))}\n\n" for event in events
+    )
+
+    responses = list(process_stream(body))
+    final = next(
+        event
+        for event in reversed(responses)
+        if event.done and event.response_type == ResponseType.ANSWER
+    )
+
+    assert final.data is None
+
+
 def test_stream_surfaces_provider_and_decode_errors():
     provider_error = list(
         process_stream('data: {"type":"error","error":{"message":"bad key"}}\n\n')
@@ -229,6 +290,41 @@ def test_stream_surfaces_provider_and_decode_errors():
     decode_error = list(process_stream("data: not-json\n\n"))
     assert decode_error[-1].response_type == ResponseType.ERROR
     assert "decode SSE response:" in decode_error[-1].content
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": 42},
+        {"type": "unknown_event", "delta": "not-an-object"},
+        {"type": "unknown_event", "content_block": {"type": "text", "text": 42}},
+        {"type": "unknown_event", "message": "not-an-object"},
+        {"type": "error", "error": {"message": 42}},
+    ],
+)
+def test_stream_rejects_malformed_typed_fields_before_ignoring_event(event):
+    body = f"data: {json.dumps(event)}\n\n"
+
+    responses = list(process_stream(body))
+
+    assert responses[-1].response_type == ResponseType.ERROR
+    assert "decode SSE response:" in responses[-1].content
+
+
+def test_stream_null_content_index_matches_go_zero_value():
+    body = (
+        'data: {"type":"content_block_delta","index":null,'
+        '"delta":{"type":"text_delta","text":"answer"}}\n\n'
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+    responses = list(process_stream(body))
+
+    assert any(
+        event.response_type == ResponseType.ANSWER and event.content == "answer"
+        for event in responses
+    )
 
 
 def test_collect_stream_returns_chat_response_and_forwards_diagnostics():
