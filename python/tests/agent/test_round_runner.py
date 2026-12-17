@@ -332,6 +332,54 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertTrue(any(event.kind == "answer" and event.content == "42" for event in events))
         self.assertTrue(events[-1].done)
 
+    def test_streamed_tool_and_thinking_events_keep_go_compatible_identity(self):
+        chat = FakeChat([[
+            StreamResponse(
+                response_type=ResponseType.TOOL_CALL,
+                data={"tool_call_id": "call_1", "tool_name": "write_file"},
+            ),
+            StreamResponse(
+                response_type=ResponseType.TOOL_CALL,
+                data={
+                    "tool_call_id": "call_1",
+                    "tool_name": "write_file",
+                    "arguments": {"path": "notes.txt"},
+                },
+            ),
+            StreamResponse(
+                response_type=ResponseType.THINKING,
+                content="Planning",
+                data={"source": "thinking_tool", "tool_call_id": "call_1"},
+            ),
+            StreamResponse(
+                response_type=ResponseType.THINKING,
+                content=" the write",
+                data={"source": "thinking_tool", "tool_call_id": "call_1"},
+            ),
+            answer("done"),
+        ]])
+        runner = AgentRoundRunner(chat, {})
+        events = []
+
+        runner.collect_response(
+            [], None, iteration=3, on_event=events.append, cancellation_event=None
+        )
+
+        tool_events = [event for event in events if event.kind == "tool_call"]
+        self.assertEqual(2, len(tool_events))
+        self.assertEqual(
+            ["call_1-tool-call-pending", "call_1-tool-call-progress"],
+            [event.event_id for event in tool_events],
+        )
+        self.assertEqual(
+            {"tool_call_id": "call_1", "tool_name": "write_file", "iteration": 3},
+            tool_events[0].data,
+        )
+        self.assertEqual({"path": "notes.txt"}, tool_events[1].data["arguments"])
+        thoughts = [event for event in events if event.kind == "thinking"]
+        self.assertEqual(["call_1-thinking-tool"] * 2, [event.event_id for event in thoughts])
+        self.assertEqual(["Planning", " the write"], [event.content for event in thoughts])
+
     def test_tool_round_executes_json_call_and_appends_provider_compatible_messages(self):
         call = llm_call()
         chat = FakeChat([[answer("Searching", calls=[call])]])

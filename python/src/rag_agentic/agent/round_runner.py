@@ -811,12 +811,15 @@ class AgentRoundRunner:
         finish_reason = ""
         reasoning_signature = ""
         reasoning_metadata: Mapping[str, Any] = {}
+        pending_tool_calls: set[str] = set()
+        thinking_tool_event_ids: dict[str, str] = {}
         terminal = False
         splitter = ThinkStreamSplitter()
         protocol_guard = ProtocolAnswerGuard()
 
         def emit(kind: str, content: str = "", *, done: bool = False, event: StreamResponse | None = None,
-                 reset: bool = False) -> None:
+                 reset: bool = False, event_id: str | None = None,
+                 data: Mapping[str, Any] | None = None) -> None:
             if on_event is None:
                 return
             if kind == "answer" and content:
@@ -824,6 +827,8 @@ class AgentRoundRunner:
             elif kind == "answer_reset":
                 attempt_state["answer_emitted"] = False
             event_data = dict(event.data) if event is not None and event.data else {}
+            if data is not None:
+                event_data = dict(data)
             if (
                 kind == "answer"
                 and done
@@ -837,11 +842,11 @@ class AgentRoundRunner:
                     content=content,
                     done=done,
                     iteration=iteration,
-                    event_id=(
+                    event_id=(event_id if event_id is not None else (
                         attempt_state["answer_event_id"]
                         if kind in {"answer", "answer_reset"}
                         else event.id if event is not None else ""
-                    ),
+                    )),
                     data=event_data,
                     reset_answer=reset,
                 ))
@@ -885,7 +890,14 @@ class AgentRoundRunner:
                     content += thinking_decoder.flush()
                 if content:
                     reasoning.append(content)
-                emit("thinking", content, done=event.done, event=event)
+                event_id = ""
+                if event.data and event.data.get("source") == "thinking_tool":
+                    tool_call_id = str(event.data.get("tool_call_id", ""))
+                    if tool_call_id:
+                        event_id = thinking_tool_event_ids.setdefault(
+                            tool_call_id, f"{tool_call_id}-thinking-tool"
+                        )
+                emit("thinking", content, done=event.done, event=event, event_id=event_id)
             elif response_type == ResponseType.ANSWER.value:
                 content = answer_decoder.feed(event.content)
                 if event.done:
@@ -920,7 +932,30 @@ class AgentRoundRunner:
                     terminal = True
                     finish_reason = event.finish_reason
             elif response_type == ResponseType.TOOL_CALL.value:
-                emit("tool_call", event.content, event=event)
+                data = event.data or {}
+                tool_call_id = str(data.get("tool_call_id", ""))
+                tool_name = str(data.get("tool_name", ""))
+                if tool_call_id and tool_name:
+                    arguments = data.get("arguments")
+                    is_pending = tool_call_id not in pending_tool_calls
+                    if is_pending:
+                        pending_tool_calls.add(tool_call_id)
+                    if is_pending or arguments is not None:
+                        event_data = {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "iteration": iteration,
+                        }
+                        if arguments is not None:
+                            event_data["arguments"] = arguments
+                        event_kind = "pending" if is_pending else "progress"
+                        emit(
+                            "tool_call",
+                            event.content,
+                            event=event,
+                            event_id=f"{tool_call_id}-tool-call-{event_kind}",
+                            data=event_data,
+                        )
             else:
                 emit("provider_event", event.content, done=event.done, event=event)
 
