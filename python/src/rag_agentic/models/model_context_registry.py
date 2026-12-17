@@ -7,6 +7,7 @@ identities are resolved before tool execution or user-facing output.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
 from collections.abc import Sequence
@@ -42,6 +43,11 @@ ARGUMENT_RESOLUTION_RESOLVED = "resolved"
 ARGUMENT_RESOLUTION_PARTIALLY_RESOLVED = "partially_resolved"
 ARGUMENT_RESOLUTION_UNRESOLVED = "unresolved"
 _ISSUE_HANDLE = re.compile(r"i[1-9][0-9]*")
+_UUID_SHAPE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE | re.ASCII,
+)
+_MAX_LEAK_SAMPLES = 3
 _RESOURCE_HANDLE_PROTOCOL_PROMPT = """
 
 ## Resource handle protocol (system-owned)
@@ -49,6 +55,18 @@ Some durable resources and high-entropy Wiki slugs are represented by request-lo
 - Copy supplied handles exactly in links, images, and tool arguments; they refer only to the supplied resource versions.
 - For downloadable deliverables generated in the session workspace, use sandbox:<file name>; never reuse or invent a
   resource handle. This download convention does not apply to editing installed skill files."""
+
+
+@dataclass(frozen=True, slots=True)
+class IdentifierLeak:
+    """UUID-shaped identifiers that remain in one encoded message field."""
+
+    message_index: int
+    role: str
+    tool_name: str
+    field: str
+    registered: tuple[str, ...]
+    unregistered: tuple[str, ...]
 
 
 class ModelContextRegistry:
@@ -232,6 +250,78 @@ class ModelContextRegistry:
 
     def orphan_resource_handles(self, decoded_text: str) -> list[str]:
         return self.resources.orphan_handles(decoded_text)
+
+    def leaked_identifiers(self, messages: Sequence[Message]) -> list[IdentifierLeak]:
+        """Find UUIDs surviving encoding; user-authored text is not inspected."""
+        leaks: list[IdentifierLeak] = []
+        for index, message in enumerate(messages):
+            if message.role == "user":
+                continue
+            self._append_leak(
+                leaks, index, message.role, message.name, "content", message.content
+            )
+            self._append_leak(
+                leaks,
+                index,
+                message.role,
+                message.name,
+                "reasoning",
+                message.reasoning_content,
+            )
+            for part in message.multi_content:
+                if part.type == "text":
+                    self._append_leak(
+                        leaks, index, message.role, message.name, "multi_content", part.text
+                    )
+            for call in message.tool_calls:
+                self._append_leak(
+                    leaks,
+                    index,
+                    message.role,
+                    call.function.name,
+                    "tool_call_arguments",
+                    call.function.arguments,
+                )
+        return leaks
+
+    def _append_leak(
+        self,
+        leaks: list[IdentifierLeak],
+        index: int,
+        role: str,
+        tool_name: str,
+        field_name: str,
+        text: str,
+    ) -> None:
+        if not text:
+            return
+        matches: dict[str, str] = {}
+        for match in _UUID_SHAPE.findall(text):
+            matches.setdefault(match.casefold(), match)
+        if not matches:
+            return
+        registered: list[str] = []
+        unregistered: list[str] = []
+        for value in matches.values():
+            (registered if self._knows_durable(value) else unregistered).append(value)
+        leaks.append(
+            IdentifierLeak(
+                message_index=index,
+                role=role,
+                tool_name=tool_name,
+                field=field_name,
+                registered=tuple(sorted(registered)),
+                unregistered=tuple(sorted(unregistered)),
+            )
+        )
+
+    def _knows_durable(self, value: str) -> bool:
+        if self.sources.handle_for_durable(value)[1]:
+            return True
+        return any(
+            table.handle(value)[1]
+            for table in (self.issues, self.mcp_servers, self.mcp_tools)
+        )
 
     def _mcp_route(self, tool_name: str) -> tuple[str, HandleTable | None]:
         policy = TOOL_HANDLE_POLICIES.get(tool_name)
@@ -430,6 +520,27 @@ class ModelContextRegistry:
 def _encode_json(value: Any) -> str:
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return encoded.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+
+
+def summarize_leaks(leaks: Sequence[IdentifierLeak]) -> str:
+    """Format leak origins/counts without logging full prompts or tool payloads."""
+    lines: list[str] = []
+    for leak in leaks:
+        origin = leak.role + ("/" + leak.tool_name if leak.tool_name else "")
+        lines.append(
+            f"message[{leak.message_index}] {origin} {leak.field}: "
+            f"{len(leak.registered)} registered {_sample_ids(leak.registered)}, "
+            f"{len(leak.unregistered)} unregistered {_sample_ids(leak.unregistered)}"
+        )
+    return "; ".join(lines)
+
+
+def _sample_ids(values: Sequence[str]) -> str:
+    if not values:
+        return "[]"
+    if len(values) > _MAX_LEAK_SAMPLES:
+        return "[" + " ".join(values[:_MAX_LEAK_SAMPLES]) + " ...]"
+    return "[" + " ".join(values) + "]"
 
 
 def _json_equivalent(left: str, right: str) -> bool:

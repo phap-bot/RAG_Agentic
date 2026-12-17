@@ -1,16 +1,163 @@
-from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, ToolCall
+from rag_agentic.models.api import (
+    ChatResponse,
+    FunctionCall,
+    LLMToolCall,
+    Message,
+    MessageContentPart,
+    ToolCall,
+)
 from rag_agentic.models.model_context import ChunkReference
 from rag_agentic.models.model_context_registry import (
     ARGUMENT_RESOLUTION_PARTIALLY_RESOLVED,
     ARGUMENT_RESOLUTION_RESOLVED,
     ARGUMENT_RESOLUTION_UNCHANGED,
     ARGUMENT_RESOLUTION_UNRESOLVED,
+    IdentifierLeak,
     ModelContextRegistry,
+    summarize_leaks,
 )
 
 
 def _call(name: str, arguments: str) -> LLMToolCall:
     return LLMToolCall(function=FunctionCall(name=name, arguments=arguments))
+
+
+_LEAK_DOC_ID = "3f1c2a8e-0000-4000-8000-000000000001"
+_LEAK_CHUNK_ID = "3f1c2a8e-0000-4000-8000-000000000002"
+_LEAK_RAW_ID = "3f1c2a8e-0000-4000-8000-0000000000ff"
+
+
+def test_leaked_identifiers_ignores_encoded_handles_and_user_text():
+    registry = ModelContextRegistry()
+    registry.register_chunk(
+        ChunkReference(
+            chunk_id=_LEAK_CHUNK_ID,
+            knowledge_id=_LEAK_DOC_ID,
+            knowledge_base_id="kb-1",
+        )
+    )
+    encoded = registry.encode_messages(
+        [
+            Message(role="user", content="look at " + _LEAK_RAW_ID + " please"),
+            Message(
+                role="assistant",
+                content=f'<kb doc="{_LEAK_DOC_ID}" chunk_id="{_LEAK_CHUNK_ID}" kb_id="kb-1"/>',
+            ),
+        ]
+    )
+
+    assert registry.leaked_identifiers(encoded) == []
+
+
+def test_leaked_identifiers_classifies_registered_fields_and_summarizes_safely():
+    registry = ModelContextRegistry()
+    registry.register_document(_LEAK_DOC_ID)
+    messages = [
+        Message(role="user", content=_LEAK_RAW_ID),
+        Message(
+            role="tool",
+            name="shell_exec",
+            content=f"wrote summary/{_LEAK_RAW_ID} and {_LEAK_RAW_ID.upper()}",
+        ),
+        Message(
+            role="assistant",
+            content=f"Document {_LEAK_DOC_ID} is relevant.",
+            tool_calls=[
+                ToolCall(
+                    function=FunctionCall(
+                        name="wiki_write_page",
+                        arguments=f'{{"source_refs":["{_LEAK_DOC_ID}|T"]}}',
+                    )
+                )
+            ],
+        ),
+        Message(
+            role="assistant",
+            multi_content=[MessageContentPart(type="text", text="see " + _LEAK_RAW_ID)],
+        ),
+    ]
+
+    leaks = registry.leaked_identifiers(messages)
+
+    assert len(leaks) == 4
+    assert leaks[0].role == "tool"
+    assert leaks[0].tool_name == "shell_exec"
+    assert leaks[0].field == "content"
+    assert leaks[0].registered == ()
+    assert leaks[0].unregistered == (_LEAK_RAW_ID,)
+    assert leaks[1].field == "content"
+    assert leaks[1].registered == (_LEAK_DOC_ID,)
+    assert leaks[1].unregistered == ()
+    assert leaks[2].field == "tool_call_arguments"
+    assert leaks[2].tool_name == "wiki_write_page"
+    assert leaks[2].registered == (_LEAK_DOC_ID,)
+    assert leaks[3].field == "multi_content"
+
+    summary = summarize_leaks(leaks)
+    assert f"message[1] tool/shell_exec content: 0 registered [], 1 unregistered [{_LEAK_RAW_ID}]" in summary
+    assert f"message[2] assistant content: 1 registered [{_LEAK_DOC_ID}], 0 unregistered []" in summary
+    assert "message[2] assistant/wiki_write_page tool_call_arguments" in summary
+    assert _LEAK_RAW_ID in summary
+    assert "wrote summary/" not in summary
+
+
+def test_leak_scanner_ignores_handles_and_partial_uuid_shapes():
+    registry = ModelContextRegistry()
+
+    leaks = registry.leaked_identifiers(
+        [
+            Message(
+                role="assistant",
+                content=(
+                    "chunk://1 doc://2 kb://3 url://4 res://0001 i1 "
+                    "k_3f1c2a8e_0000_4000_8000_000000000001"
+                ),
+            ),
+            Message(role="tool", name="x", content="3f1c2a8e-0000-4000-8000-00000000000"),
+        ]
+    )
+
+    assert leaks == []
+    assert summarize_leaks([]) == ""
+
+
+def test_summarize_leaks_truncates_identifier_samples():
+    leak = IdentifierLeak(
+        message_index=0,
+        role="assistant",
+        tool_name="",
+        field="content",
+        registered=("a", "b", "c", "d"),
+        unregistered=(),
+    )
+
+    assert summarize_leaks([leak]) == (
+        "message[0] assistant content: 4 registered [a b c ...], 0 unregistered []"
+    )
+
+
+def test_leak_scanner_classifies_registered_issue_and_mcp_identifiers_in_reasoning():
+    registry = ModelContextRegistry()
+    issue_id = "3f1c2a8e-0000-4000-8000-000000000011"
+    server_id = "3f1c2a8e-0000-4000-8000-000000000012"
+    tool_ref = "3f1c2a8e-0000-4000-8000-000000000013"
+    registry.register_issue(issue_id)
+    registry.register_mcp_server(server_id)
+    registry.register_mcp_tool(tool_ref)
+
+    leaks = registry.leaked_identifiers(
+        [
+            Message(
+                role="assistant",
+                reasoning_content=f"{tool_ref} {issue_id} {server_id}",
+            )
+        ]
+    )
+
+    assert len(leaks) == 1
+    assert leaks[0].field == "reasoning"
+    assert leaks[0].registered == tuple(sorted((issue_id, server_id, tool_ref)))
+    assert leaks[0].unregistered == ()
 
 
 def test_registry_decodes_resource_source_issue_and_mcp_arguments():
