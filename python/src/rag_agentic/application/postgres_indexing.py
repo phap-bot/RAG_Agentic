@@ -63,6 +63,27 @@ class PostgresIndexRepository:
         self._batch_size = batch_size
         self._embedding_window_size = embedding_window_size
 
+    @staticmethod
+    def estimate_storage_size(
+        rows: Sequence[Mapping[str, Any]], dimensions: int
+    ) -> int:
+        """Estimate Postgres content, halfvec, metadata, and HNSW bytes.
+
+        Mirrors ``pgRepository.calculateIndexStorageSize``: UTF-8 content
+        bytes + 200 bytes metadata + 6 bytes per dimension (2 for halfvec,
+        approximately 4 for the HNSW index overhead).
+        """
+        if type(dimensions) is not int or dimensions < 0:
+            raise ValueError("embedding dimensions must be a non-negative integer")
+        metadata_bytes = 200
+        vector_and_index_bytes = dimensions * 6
+        return sum(
+            len(_clean_text(row.get("content", "")).encode("utf-8"))
+            + metadata_bytes
+            + vector_and_index_bytes
+            for row in rows
+        )
+
     def batch_index(
         self,
         embedder: BatchEmbedder | PrecomputedVectorProvider,

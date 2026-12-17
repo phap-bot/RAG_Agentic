@@ -174,3 +174,17 @@ def test_non_finite_embedding_is_rejected_before_any_database_write():
     with pytest.raises(ValueError, match="must be finite"):
         repository.batch_index(embedder, [row("bad")], ("vector",))
     assert sessions.calls == []
+
+
+def test_storage_estimate_matches_utf8_content_halfvec_and_hnsw_contract():
+    rows = [row("ascii", content="abc"), row("unicode", content="中文")]
+
+    assert PostgresIndexRepository.estimate_storage_size(rows, 3) == (
+        3 + 200 + 18 + 6 + 200 + 18
+    )
+
+
+@pytest.mark.parametrize("dimensions", [-1, True, 1.5])
+def test_storage_estimate_rejects_invalid_dimensions(dimensions):
+    with pytest.raises(ValueError, match="non-negative integer"):
+        PostgresIndexRepository.estimate_storage_size([row("one")], dimensions)
