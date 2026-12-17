@@ -1180,6 +1180,9 @@ class AgentLoop:
                 recover_protocol_artifact=False,
                 independent_overflow_recovery=controller is not None,
                 final_answer_completion_budget=requested_budget,
+                retry_transient_errors=False,
+                on_failed_attempt_usage=state.turn_usage.accumulate,
+                buffer_terminal_answer=True,
             )
             if response.usage.total_tokens > 0:
                 state.turn_usage.accumulate(response.usage)

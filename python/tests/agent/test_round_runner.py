@@ -1115,6 +1115,39 @@ class RoundRunnerTests(unittest.TestCase):
 
         self.assertEqual(2, len(chat.calls))
 
+    def test_protocol_retry_does_not_start_earlier_overflow_recovery_phase(self):
+        artifact = "authorized=false</arg_value:6124c78e>"
+        settings = CompactionSettings(
+            enabled=False,
+            max_context_tokens=10_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compactor = StubCompactor(settings, [compaction_result([], 10_000, 5_000)])
+        controller = ContextWindowController(compactor, Estimator(), settings=settings)
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(response_type=ResponseType.ANSWER, content=artifact),
+                    StreamResponse(response_type=ResponseType.ANSWER, done=True, finish_reason="stop"),
+                ],
+                RuntimeError("prompt is too long for this model"),
+                [answer("must not be requested")],
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "prompt is too long"):
+            NoWaitRoundRunner(chat, {}, context_controller=controller).collect_response(
+                [Message(role="user", content="question")],
+                None,
+                iteration=0,
+                on_event=None,
+                cancellation_event=None,
+            )
+
+        self.assertEqual(2, len(chat.calls))
+        self.assertEqual([], compactor.calls)
+
 
 if __name__ == "__main__":
     unittest.main()

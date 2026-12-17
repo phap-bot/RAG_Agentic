@@ -608,6 +608,9 @@ class AgentRoundRunner:
         recover_protocol_artifact: bool = True,
         independent_overflow_recovery: bool = False,
         final_answer_completion_budget: int | None = None,
+        retry_transient_errors: bool = True,
+        on_failed_attempt_usage: Callable[[TokenUsage], None] | None = None,
+        buffer_terminal_answer: bool = False,
         before_model_request: Callable[[list[Message]], None] | None = None,
     ) -> ChatResponse:
         """Collect a complete response, optionally preparing the compacted transcript.
@@ -646,8 +649,12 @@ class AgentRoundRunner:
                     on_event=on_event,
                     cancellation_event=cancellation_event,
                     attempt_state=attempt_state,
+                    buffer_terminal_answer=buffer_terminal_answer,
                 )
             except Exception as exc:
+                failed_usage = attempt_state.get("usage")
+                if on_failed_attempt_usage is not None and isinstance(failed_usage, TokenUsage):
+                    on_failed_attempt_usage(replace(failed_usage))
                 if isinstance(exc, StreamEventSinkError) or (
                     cancellation_event is not None and cancellation_event.is_set()
                 ):
@@ -700,35 +707,10 @@ class AgentRoundRunner:
                         continue
 
                 if (
-                    self.context_controller is not None
-                    and (
-                        (independent_overflow_recovery and not independent_overflow_recovered)
-                        or (
-                            not independent_overflow_recovery
-                            and not self.context_controller.overflow_recovered
-                        )
-                    )
-                    and is_overflow_error(exc)
+                    not retry_transient_errors
+                    or transient_retries >= MAX_LLM_RETRIES
+                    or not is_transient_llm_error(exc)
                 ):
-                    if independent_overflow_recovery:
-                        independent_overflow_recovered = True
-                        recovered, changed = self.context_controller.recover_final_answer_overflow(
-                            messages,
-                            options.runtime_notice if options is not None else "",
-                            completion_budget=final_answer_completion_budget,
-                            cancellation_event=cancellation_event,
-                        )
-                    else:
-                        recovered, changed = self.context_controller.recover_overflow(
-                            messages,
-                            cancellation_event=cancellation_event,
-                        )
-                    if changed:
-                        messages[:] = recovered
-                        self._reset_attempt_answer(attempt_state, iteration, on_event)
-                        continue
-
-                if transient_retries >= MAX_LLM_RETRIES or not is_transient_llm_error(exc):
                     raise
                 self._reset_attempt_answer(attempt_state, iteration, on_event)
                 transient_retries += 1
@@ -835,10 +817,12 @@ class AgentRoundRunner:
         iteration: int,
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
-        attempt_state: dict[str, bool],
+        attempt_state: dict[str, Any],
+        buffer_terminal_answer: bool = False,
     ) -> ChatResponse:
         answer: list[str] = []
         reasoning: list[str] = []
+        terminal_answer: list[str] = []
         calls: list[LLMToolCall] = []
         usage = None
         finish_reason = ""
@@ -910,6 +894,9 @@ class AgentRoundRunner:
                 if cancellation_event is None or not cancellation_event.is_set():
                     raise
                 break
+            if event.usage is not None:
+                usage = event.usage
+                attempt_state["usage"] = replace(event.usage)
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
                 if cancellation_event is not None and cancellation_event.is_set():
@@ -945,7 +932,11 @@ class AgentRoundRunner:
                 if reset:
                     emit("answer_reset", reset=True, event=event)
                 if answer_text:
-                    emit("answer", protocol_guard.feed(answer_text), event=event)
+                    visible_answer = protocol_guard.feed(answer_text)
+                    if event.done and buffer_terminal_answer:
+                        terminal_answer.append(visible_answer)
+                    else:
+                        emit("answer", visible_answer, event=event)
                 if event.tool_calls is not None:
                     calls = event.tool_calls
                 if event.done:
@@ -954,14 +945,26 @@ class AgentRoundRunner:
                         reasoning.append(tail_think)
                         emit("thinking", tail_think, event=event)
                     if tail_answer:
-                        emit("answer", protocol_guard.feed(tail_answer), event=event)
+                        visible_tail = protocol_guard.feed(tail_answer)
+                        if buffer_terminal_answer:
+                            terminal_answer.append(visible_tail)
+                        else:
+                            emit("answer", visible_tail, event=event)
                     protocol_tail = protocol_guard.flush()
                     if protocol_tail:
-                        emit("answer", protocol_tail, event=event)
+                        if buffer_terminal_answer:
+                            terminal_answer.append(protocol_tail)
+                        else:
+                            emit("answer", protocol_tail, event=event)
                     reset = splitter.take_answer_reset()
                     if reset:
                         emit("answer_reset", reset=True, event=event)
-                    emit("answer", done=True, event=event)
+                    emit(
+                        "answer",
+                        "".join(terminal_answer) if buffer_terminal_answer else "",
+                        done=True,
+                        event=event,
+                    )
                     terminal = True
                     finish_reason = event.finish_reason
             elif response_type == ResponseType.TOOL_CALL.value:
@@ -992,8 +995,6 @@ class AgentRoundRunner:
             else:
                 emit("provider_event", event.content, done=event.done, event=event)
 
-            if event.usage is not None:
-                usage = event.usage
             if event.data:
                 reasoning_signature = str(event.data.get("reasoning_signature", reasoning_signature))
                 metadata = event.data.get("reasoning_metadata")

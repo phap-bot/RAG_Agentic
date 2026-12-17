@@ -894,6 +894,51 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
         self.assertEqual(1, len(chat.calls))
 
+    def test_final_synthesis_does_not_retry_transient_errors_and_keeps_failed_usage(self):
+        usage = TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="partial draft",
+                        usage=usage,
+                    ),
+                    StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content="provider returned 503",
+                        done=True,
+                    ),
+                ],
+                [answer("must not be requested")],
+            ]
+        )
+        state = AgentState()
+
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+                [Message(role="user", content="Question")], state=state
+            )
+
+        self.assertEqual(1, len(chat.calls))
+        self.assertEqual(12, state.turn_usage.total_tokens)
+        self.assertEqual(10, state.turn_usage.prompt_tokens)
+        self.assertEqual(2, state.turn_usage.completion_tokens)
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
+
+    def test_final_synthesis_emits_terminal_chunk_with_done_event(self):
+        chat = FakeChat([[answer("Final synthesized answer.")]])
+        events = []
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+            [Message(role="user", content="Question")], on_event=events.append
+        )
+
+        final_events = [event for event in events if event.kind == "answer"]
+        self.assertEqual(1, len(final_events))
+        self.assertEqual("Final synthesized answer.", final_events[0].content)
+        self.assertTrue(final_events[0].done)
+
     def test_llm_failure_after_tool_results_synthesizes_from_live_transcript(self):
         chat = FakeChat(
             [
