@@ -78,6 +78,7 @@ class PostProcessRepository(Protocol):
         self,
         tenant_id: int,
         knowledge_id: str,
+        knowledge_base_id: str,
         expected_subtasks: int,
         pending_op: Mapping[str, Any],
     ) -> bool: ...
@@ -208,6 +209,7 @@ def handle_knowledge_post_process_task(
         promoted = repository.seed_finalizing_with_wiki_op(
             tenant_id,
             knowledge_id,
+            knowledge_base_id,
             plan.expected_subtasks,
             _wiki_pending_op(payload, attempt),
         )

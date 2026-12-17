@@ -92,10 +92,17 @@ class MemoryRepository:
         return self.promoted
 
     def seed_finalizing_with_wiki_op(
-        self, tenant_id, knowledge_id, expected_subtasks, pending_op
+        self, tenant_id, knowledge_id, knowledge_base_id, expected_subtasks, pending_op
     ):
         self.calls.append(
-            ("seed_wiki", tenant_id, knowledge_id, expected_subtasks, pending_op)
+            (
+                "seed_wiki",
+                tenant_id,
+                knowledge_id,
+                knowledge_base_id,
+                expected_subtasks,
+                pending_op,
+            )
         )
         return self.promoted
 
@@ -250,8 +257,8 @@ def test_wiki_state_and_durable_op_are_seeded_atomically_before_fanout():
         _payload(), _dependencies(repo, enqueuer, policy)
     )
     seed = next(call for call in repo.calls if call[0] == "seed_wiki")
-    assert seed[1:4] == (3, "doc-1", 2)
-    assert seed[4] == {
+    assert seed[1:5] == (3, "doc-1", "kb-1", 2)
+    assert seed[5] == {
         "op": "ingest",
         "knowledge_id": "doc-1",
         "language": "vi-VN",

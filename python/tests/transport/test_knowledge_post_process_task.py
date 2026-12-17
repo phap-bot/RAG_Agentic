@@ -52,7 +52,7 @@ class Repository:
         return True
 
     def seed_finalizing_with_wiki_op(
-        self, tenant_id, knowledge_id, expected_subtasks, pending_op
+        self, tenant_id, knowledge_id, knowledge_base_id, expected_subtasks, pending_op
     ):
         raise AssertionError("wiki is disabled")
 

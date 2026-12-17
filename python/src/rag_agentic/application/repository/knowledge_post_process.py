@@ -1,0 +1,403 @@
+"""SQLAlchemy adapter for the shared Go knowledge-processing schema.
+
+Table definitions here describe only columns this workflow reads or writes;
+the database structure and migrations remain owned by the Go application.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    func,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.types import JSON
+
+from rag_agentic.application.knowledge_search_hydration import ChunkRecord
+
+_metadata = MetaData()
+_json_type = JSON().with_variant(JSONB(), "postgresql")
+_bigint_pk = BigInteger().with_variant(Integer(), "sqlite")
+
+_knowledges = Table(
+    "knowledges",
+    _metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("knowledge_base_id", String(36), nullable=False),
+    Column("parse_status", String(32), nullable=False),
+    Column("pending_subtasks_count", Integer, nullable=False, default=0),
+    Column("summary_status", String(32), nullable=False, default="none"),
+    Column("metadata", _json_type),
+    Column("error_message", Text, nullable=False, default=""),
+    Column("processed_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+
+_knowledge_bases = Table(
+    "knowledge_bases",
+    _metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("type", String(32)),
+    Column("summary_model_id", String(64)),
+    Column("indexing_strategy", _json_type),
+    Column("question_generation_config", _json_type),
+    Column("extract_config", _json_type),
+    Column("wiki_config", _json_type),
+    Column("auto_tag_config", _json_type),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+
+_chunks = Table(
+    "chunks",
+    _metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("knowledge_id", String(36), nullable=False),
+    Column("knowledge_base_id", String(36), nullable=False),
+    Column("content", Text, nullable=False),
+    Column("content_revision", Integer, nullable=False, default=0),
+    Column("chunk_index", Integer, nullable=False, default=0),
+    Column("is_enabled", Boolean, nullable=False, default=True),
+    Column("index_status", String(16), nullable=False, default=""),
+    Column("start_at", Integer, nullable=False, default=0),
+    Column("end_at", Integer, nullable=False, default=0),
+    Column("pre_chunk_id", String(36), nullable=False, default=""),
+    Column("next_chunk_id", String(36), nullable=False, default=""),
+    Column("chunk_type", String(32), nullable=False),
+    Column("parent_chunk_id", String(36), nullable=False, default=""),
+    Column("relation_chunks", _json_type),
+    Column("metadata", _json_type),
+    Column("image_info", Text, nullable=False, default=""),
+    Column("context_header", Text, nullable=False, default=""),
+    Column("source_locators", _json_type),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+
+_processing_spans = Table(
+    "knowledge_processing_spans",
+    _metadata,
+    Column("id", _bigint_pk, primary_key=True, autoincrement=True),
+    Column("knowledge_id", String(36), nullable=False),
+    Column("attempt", Integer, nullable=False),
+)
+
+_pending_ops = Table(
+    "task_pending_ops",
+    _metadata,
+    Column("id", _bigint_pk, primary_key=True, autoincrement=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("task_type", String(64), nullable=False),
+    Column("scope", String(32), nullable=False),
+    Column("scope_id", String(64), nullable=False),
+    Column("op", String(32), nullable=False),
+    Column("dedup_key", Text, nullable=False, default=""),
+    Column("payload", _json_type, nullable=False),
+    Column("fail_count", Integer, nullable=False, default=0),
+    Column("enqueued_at", DateTime(timezone=True), nullable=False),
+)
+
+
+class SQLKnowledgePostProcessRepository:
+    """Tenant-scoped reads and atomic state handoffs for post-processing."""
+
+    def __init__(self, sessions: sessionmaker[Session]) -> None:
+        self._sessions = sessions
+
+    def get_knowledge_by_id_only(self, knowledge_id: str) -> Mapping[str, Any] | None:
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledges.c.id,
+                        _knowledges.c.tenant_id,
+                        _knowledges.c.knowledge_base_id,
+                        _knowledges.c.parse_status,
+                        _knowledges.c.metadata,
+                    ).where(
+                        _knowledges.c.id == knowledge_id,
+                        _knowledges.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def get_knowledge_base_by_id_only(
+        self, knowledge_base_id: str
+    ) -> Mapping[str, Any] | None:
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledge_bases.c.id,
+                        _knowledge_bases.c.tenant_id,
+                        _knowledge_bases.c.type,
+                        _knowledge_bases.c.summary_model_id,
+                        _knowledge_bases.c.indexing_strategy,
+                        _knowledge_bases.c.question_generation_config,
+                        _knowledge_bases.c.extract_config,
+                        _knowledge_bases.c.wiki_config,
+                        _knowledge_bases.c.auto_tag_config,
+                    ).where(
+                        _knowledge_bases.c.id == knowledge_base_id,
+                        _knowledge_bases.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def list_chunks_by_knowledge_id_and_types(
+        self, tenant_id: int, knowledge_id: str, chunk_types: Sequence[str]
+    ) -> tuple[ChunkRecord, ...]:
+        if not chunk_types:
+            return ()
+        with self._sessions() as session:
+            rows = (
+                session.execute(
+                    select(_chunks).where(
+                        _chunks.c.tenant_id == tenant_id,
+                        _chunks.c.knowledge_id == knowledge_id,
+                        _chunks.c.chunk_type.in_(tuple(chunk_types)),
+                        _chunks.c.deleted_at.is_(None),
+                    ).order_by(_chunks.c.chunk_index.asc())
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(_chunk_record(row) for row in rows)
+
+    def complete_processing_without_subtasks(
+        self, tenant_id: int, knowledge_id: str
+    ) -> bool:
+        now = _now()
+        statement = (
+            update(_knowledges)
+            .where(
+                _knowledges.c.id == knowledge_id,
+                _knowledges.c.tenant_id == tenant_id,
+                _knowledges.c.parse_status == "processing",
+                _knowledges.c.deleted_at.is_(None),
+            )
+            .values(
+                parse_status="completed",
+                summary_status="none",
+                pending_subtasks_count=0,
+                error_message="",
+                processed_at=now,
+                updated_at=now,
+            )
+        )
+        with self._sessions.begin() as session:
+            result = session.execute(statement)
+        return result.rowcount == 1
+
+    def set_finalizing(
+        self, tenant_id: int, knowledge_id: str, expected_subtasks: int
+    ) -> bool:
+        now = _now()
+        statement = (
+            update(_knowledges)
+            .where(
+                _knowledges.c.id == knowledge_id,
+                _knowledges.c.tenant_id == tenant_id,
+                _knowledges.c.parse_status == "processing",
+                _knowledges.c.deleted_at.is_(None),
+            )
+            .values(
+                parse_status="finalizing",
+                pending_subtasks_count=max(0, expected_subtasks),
+                error_message="",
+                updated_at=now,
+            )
+        )
+        with self._sessions.begin() as session:
+            result = session.execute(statement)
+        return result.rowcount == 1
+
+    def seed_finalizing_with_wiki_op(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        knowledge_base_id: str,
+        expected_subtasks: int,
+        pending_op: Mapping[str, Any],
+    ) -> bool:
+        if not knowledge_id or expected_subtasks <= 0:
+            raise ValueError("wiki finalizing handoff needs knowledge and positive slots")
+        now = _now()
+        with self._sessions.begin() as session:
+            kb = session.execute(
+                select(_knowledge_bases.c.id)
+                .where(
+                    _knowledge_bases.c.id == knowledge_base_id,
+                    _knowledge_bases.c.tenant_id == tenant_id,
+                    _knowledge_bases.c.deleted_at.is_(None),
+                )
+                .with_for_update(read=True)
+            ).first()
+            if kb is None:
+                return False
+            updated = session.execute(
+                update(_knowledges)
+                .where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.knowledge_base_id == knowledge_base_id,
+                    _knowledges.c.parse_status == "processing",
+                    _knowledges.c.deleted_at.is_(None),
+                )
+                .values(
+                    parse_status="finalizing",
+                    pending_subtasks_count=expected_subtasks,
+                    updated_at=now,
+                )
+            )
+            if updated.rowcount != 1:
+                return False
+            session.execute(
+                insert(_pending_ops).values(
+                    tenant_id=tenant_id,
+                    task_type="wiki:ingest",
+                    scope="knowledge_base",
+                    scope_id=knowledge_base_id,
+                    op="ingest",
+                    dedup_key=knowledge_id,
+                    payload=dict(pending_op),
+                    fail_count=0,
+                    enqueued_at=now,
+                )
+            )
+        return True
+
+    def release_subtask_slot(
+        self, tenant_id: int, knowledge_id: str, attempt: int
+    ) -> None:
+        now = _now()
+        with self._sessions.begin() as session:
+            if attempt > 0:
+                # A no-op write serializes the latest-attempt read with a new
+                # finalizing seed, including on SQLite's writer-lock model.
+                session.execute(
+                    update(_knowledges)
+                    .where(
+                        _knowledges.c.id == knowledge_id,
+                        _knowledges.c.tenant_id == tenant_id,
+                        _knowledges.c.deleted_at.is_(None),
+                    )
+                    .values(
+                        pending_subtasks_count=_knowledges.c.pending_subtasks_count
+                    )
+                )
+                latest_attempt = session.scalar(
+                    select(func.coalesce(func.max(_processing_spans.c.attempt), 0)).where(
+                        _processing_spans.c.knowledge_id == knowledge_id
+                    )
+                )
+                if int(latest_attempt or 0) > attempt:
+                    return
+
+            session.execute(
+                update(_knowledges)
+                .where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.pending_subtasks_count > 0,
+                    _knowledges.c.deleted_at.is_(None),
+                )
+                .values(
+                    pending_subtasks_count=_knowledges.c.pending_subtasks_count - 1,
+                    updated_at=now,
+                )
+            )
+            session.execute(
+                update(_knowledges)
+                .where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.parse_status == "finalizing",
+                    _knowledges.c.pending_subtasks_count == 0,
+                    _knowledges.c.deleted_at.is_(None),
+                )
+                .values(
+                    parse_status="completed",
+                    error_message="",
+                    processed_at=now,
+                    updated_at=now,
+                )
+            )
+
+    def update_summary_status(
+        self, tenant_id: int, knowledge_id: str, status: str
+    ) -> None:
+        with self._sessions.begin() as session:
+            session.execute(
+                update(_knowledges)
+                .where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.deleted_at.is_(None),
+                )
+                .values(summary_status=status, updated_at=_now())
+            )
+
+
+def _chunk_record(row: Mapping[str, Any]) -> ChunkRecord:
+    relations = row["relation_chunks"]
+    if isinstance(relations, list):
+        relations = tuple(item for item in relations if isinstance(item, str))
+    locators = row["source_locators"]
+    if not isinstance(locators, (list, tuple)):
+        locators = ()
+    return ChunkRecord(
+        id=str(row["id"]),
+        knowledge_id=str(row["knowledge_id"] or ""),
+        content=str(row["content"] or ""),
+        knowledge_base_id=str(row["knowledge_base_id"] or ""),
+        content_revision=int(row["content_revision"] or 0),
+        chunk_index=int(row["chunk_index"] or 0),
+        enabled=bool(row["is_enabled"]),
+        index_status=str(row["index_status"] or ""),
+        start_at=int(row["start_at"] or 0),
+        end_at=int(row["end_at"] or 0),
+        previous_chunk_id=str(row["pre_chunk_id"] or ""),
+        next_chunk_id=str(row["next_chunk_id"] or ""),
+        chunk_type=str(row["chunk_type"] or ""),
+        parent_chunk_id=str(row["parent_chunk_id"] or ""),
+        relation_chunks_json=relations,
+        metadata_json=row["metadata"],
+        image_info_json=str(row["image_info"] or ""),
+        context_header=str(row["context_header"] or ""),
+        source_locators=tuple(
+            locator for locator in locators if isinstance(locator, Mapping)
+        ),
+        tenant_id=int(row["tenant_id"] or 0),
+    )
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+__all__ = ["SQLKnowledgePostProcessRepository"]
