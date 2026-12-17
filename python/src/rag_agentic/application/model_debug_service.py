@@ -8,6 +8,7 @@ inside ``ModelService`` and never enter the returned request preview.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 from typing import Any, Mapping
 
@@ -21,6 +22,8 @@ from rag_agentic.models.api import (
 )
 from rag_agentic.models.chat_runtime import config_from_model as chat_config_from_model
 from rag_agentic.models.embedding_contracts import ImageInputLimits
+from rag_agentic.models.embedding_context import using_embed_input_type
+from rag_agentic.models.embedding_contracts import EmbedInputType
 from rag_agentic.models.imageprep import prepare_embedding_image
 from rag_agentic.models.model_debug import (
     ModelDebugOptions,
@@ -102,6 +105,169 @@ def execute_model_debug_chat(
     except Exception as exc:
         error = str(exc)
 
+    return _debug_result(started, preview, response, error, observations)
+
+
+def execute_model_debug_embedding_similarity(
+    service: ModelService,
+    request: ModelDebugChatInput,
+    *,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Compare a query vector with text and image candidates, like Go debug."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    if model.get("type") != "Embedding":
+        raise ValueError("model is not an embedding model")
+    if not request.query.strip() or (not request.documents and not request.image):
+        raise ValueError("query and at least one candidate are required")
+
+    preview = build_model_debug_preview(
+        model,
+        request.query,
+        list(request.documents),
+        request.options,
+        request.file_name,
+        len(request.image),
+        system_admin=request.system_admin,
+    )
+    observations: dict[str, Any] = {}
+    response = None
+    error = None
+    try:
+        embedder = service.get_embedding_model(request.tenant_id, model_id)
+    except Exception as exc:
+        return _debug_result(started, preview, response, str(exc), observations)
+
+    prepared_image = None
+    if request.image:
+        accepts_images = getattr(embedder, "accepts_images", None)
+        if accepts_images is None or not accepts_images():
+            raise ValueError("embedding model does not accept images")
+        limits = getattr(embedder, "image_limits", lambda: None)()
+        prepared_image = prepare_embedding_image(
+            request.image, limits or ImageInputLimits()
+        )
+
+    try:
+        with using_embed_input_type(EmbedInputType.QUERY):
+            query_vector = embedder.embed(request.query)
+        observations["dimension"] = len(query_vector)
+
+        results: list[dict[str, Any]] = []
+
+        def add_candidate(
+            index: int, kind: str, content: str, vector: list[float]
+        ) -> None:
+            if len(vector) != len(query_vector):
+                raise ValueError(
+                    f"{kind} candidate {index} has {len(vector)} dimensions, "
+                    f"the query {len(query_vector)}"
+                )
+            candidate: dict[str, Any] = {
+                "index": index,
+                "kind": kind,
+                "similarity": _cosine_similarity(query_vector, vector),
+            }
+            if content:
+                candidate["content"] = content
+            results.append(candidate)
+
+        if request.documents:
+            with using_embed_input_type(EmbedInputType.DOCUMENT):
+                vectors = embedder.batch_embed(list(request.documents))
+            if len(vectors) != len(request.documents):
+                raise ValueError(
+                    f"{len(vectors)} vectors for {len(request.documents)} documents"
+                )
+            for index, (document, vector) in enumerate(
+                zip(request.documents, vectors, strict=True)
+            ):
+                add_candidate(index, "text", document, vector)
+
+        if prepared_image is not None:
+            with using_embed_input_type(EmbedInputType.DOCUMENT):
+                vectors = embedder.batch_embed_images([prepared_image])
+            if len(vectors) != 1:
+                raise ValueError(f"{len(vectors)} vectors for 1 image")
+            add_candidate(len(request.documents), "image", "", vectors[0])
+
+        results.sort(key=lambda candidate: candidate["similarity"], reverse=True)
+        observations["result_count"] = len(results)
+        response = {"results": results}
+    except Exception as exc:
+        error = str(exc)
+
+    return _debug_result(started, preview, response, error, observations)
+
+
+def execute_model_debug_embedding(
+    service: ModelService,
+    request: ModelDebugChatInput,
+    *,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Embed one text or image as the regular Go model-debug branch does."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    if model.get("type") != "Embedding":
+        raise ValueError("model is not an embedding model")
+    if not request.query.strip() and not request.image:
+        raise ValueError("input cannot be empty")
+
+    preview = build_model_debug_preview(
+        model,
+        request.query,
+        list(request.documents),
+        request.options,
+        request.file_name,
+        len(request.image),
+        system_admin=request.system_admin,
+    )
+    observations: dict[str, Any] = {}
+    try:
+        embedder = service.get_embedding_model(request.tenant_id, model_id)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+    if request.image:
+        if request.query.strip():
+            raise ValueError("test either text or an image for embedding")
+        accepts_images = getattr(embedder, "accepts_images", None)
+        if accepts_images is None or not accepts_images():
+            raise ValueError("embedding model does not accept images")
+        limits = getattr(embedder, "image_limits", lambda: None)()
+        image = prepare_embedding_image(request.image, limits or ImageInputLimits())
+        try:
+            vectors = embedder.batch_embed_images([image])
+            observations["result_count"] = len(vectors)
+            if vectors:
+                observations["dimension"] = len(vectors[0])
+            return _debug_result(started, preview, vectors, None, observations)
+        except Exception as exc:
+            return _debug_result(started, preview, None, str(exc), observations)
+
+    try:
+        vector = embedder.embed(request.query)
+        observations["dimension"] = len(vector)
+        return _debug_result(started, preview, vector, None, observations)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+
+def _debug_result(
+    started: float,
+    preview: dict[str, Any],
+    response: Any,
+    error: str | None,
+    observations: dict[str, Any],
+) -> dict[str, Any]:
     data: dict[str, Any] = {
         "ok": error is None,
         "elapsed_ms": max(0, int((time.monotonic() - started) * 1000)),
@@ -112,6 +278,18 @@ def execute_model_debug_chat(
     if error is not None:
         data["error"] = error
     return {"success": True, "data": data}
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    """Mirror ``types.CosineSimilarity`` for equal-width embedding vectors."""
+    if not left or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm_left = sum(value * value for value in left)
+    norm_right = sum(value * value for value in right)
+    if norm_left == 0 or norm_right == 0:
+        return 0.0
+    return dot / (math.sqrt(norm_left) * math.sqrt(norm_right))
 
 
 def _chat_messages(request: ModelDebugChatInput, prepared_image=None) -> list[Message]:
@@ -219,4 +397,9 @@ def _chat_observations(
     return observations
 
 
-__all__ = ["ModelDebugChatInput", "execute_model_debug_chat"]
+__all__ = [
+    "ModelDebugChatInput",
+    "execute_model_debug_chat",
+    "execute_model_debug_embedding",
+    "execute_model_debug_embedding_similarity",
+]

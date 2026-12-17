@@ -6,7 +6,10 @@ import pytest
 from rag_agentic.application.model_debug_service import (
     ModelDebugChatInput,
     execute_model_debug_chat,
+    execute_model_debug_embedding,
+    execute_model_debug_embedding_similarity,
 )
+from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.model_debug import ModelDebugOptions
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -172,5 +175,177 @@ def test_execute_model_debug_chat_rejects_invalid_image_before_execution():
                 model_id="chat-model",
                 query="question",
                 image=b"not-image",
+            ),
+        )
+
+
+class FakeEmbedder:
+    vectors = {
+        "dog": [1.0, 0.0, 0.0],
+        "puppy": [0.9, 0.1, 0.0],
+        "car": [0.0, 1.0, 0.0],
+    }
+
+    def __init__(self, *, image_vector=None, image_width=0, fail=False):
+        self.image_vector = image_vector or [0.6, 0.8, 0.0]
+        self.image_width = image_width
+        self.fail = fail
+        self.calls = []
+        self.accepts = True
+
+    def embed(self, text):
+        self.calls.append(("query", current_embed_input_type(), text))
+        if self.fail:
+            raise RuntimeError("query embedding failed")
+        return self.vectors[text]
+
+    def batch_embed(self, documents):
+        self.calls.append(("documents", current_embed_input_type(), list(documents)))
+        return [self.vectors[document] for document in documents]
+
+    def accepts_images(self):
+        return self.accepts
+
+    def image_limits(self):
+        from rag_agentic.models.embedding_contracts import ImageInputLimits
+
+        return ImageInputLimits()
+
+    def batch_embed_images(self, images):
+        self.calls.append(("images", current_embed_input_type(), len(images)))
+        if self.image_width:
+            return [[0.0] * self.image_width]
+        return [self.image_vector]
+
+
+class FakeEmbeddingService(FakeModelService):
+    def __init__(self, embedder, model=None):
+        super().__init__(
+            model
+            or {
+                "id": "embedding-model",
+                "name": "embedding",
+                "type": "Embedding",
+                "source": "remote",
+                "status": "active",
+                "parameters": {},
+            },
+            None,
+        )
+        self.embedder = embedder
+
+    def get_embedding_model(self, tenant_id, model_id):
+        self.lookups.append(("embedding", tenant_id, model_id))
+        return self.embedder
+
+
+def _png_image():
+    output = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(output, format="PNG")
+    return output.getvalue()
+
+
+def test_embedding_similarity_uses_query_and_document_contexts_and_sorts_results():
+    embedder = FakeEmbedder()
+    result = execute_model_debug_embedding_similarity(
+        FakeEmbeddingService(embedder),
+        ModelDebugChatInput(
+            tenant_id=4,
+            model_id="embedding-model",
+            query="dog",
+            documents=("car", "puppy"),
+            image=_png_image(),
+            file_name="candidate.png",
+            options=ModelDebugOptions(similarity=True),
+        ),
+    )
+
+    data = result["data"]
+    assert data["ok"] is True
+    assert data["observations"] == {"dimension": 3, "result_count": 3}
+    candidates = data["raw_response"]["results"]
+    assert [(row["kind"], row.get("content")) for row in candidates] == [
+        ("text", "puppy"),
+        ("image", None),
+        ("text", "car"),
+    ]
+    assert candidates[1]["index"] == 2
+    assert candidates[1]["similarity"] == pytest.approx(0.6)
+    assert [call[1] for call in embedder.calls] == ["query", "document", "document"]
+
+
+def test_embedding_similarity_reports_incompatible_vector_dimensions():
+    result = execute_model_debug_embedding_similarity(
+        FakeEmbeddingService(FakeEmbedder(image_width=5)),
+        ModelDebugChatInput(
+            tenant_id=4,
+            model_id="embedding-model",
+            query="dog",
+            image=_png_image(),
+        ),
+    )
+
+    assert result["data"]["ok"] is False
+    assert result["data"]["raw_response"] is None
+    assert "image candidate 0 has 5 dimensions, the query 3" in result["data"]["error"]
+
+
+def test_embedding_similarity_validates_candidates_and_preserves_provider_errors():
+    service = FakeEmbeddingService(FakeEmbedder())
+    with pytest.raises(ValueError, match="at least one candidate"):
+        execute_model_debug_embedding_similarity(
+            service,
+            ModelDebugChatInput(tenant_id=4, model_id="embedding-model", query="dog"),
+        )
+
+    result = execute_model_debug_embedding_similarity(
+        FakeEmbeddingService(FakeEmbedder(fail=True)),
+        ModelDebugChatInput(
+            tenant_id=4,
+            model_id="embedding-model",
+            query="dog",
+            documents=("car",),
+        ),
+    )
+    assert result["data"]["ok"] is False
+    assert result["data"]["raw_response"] is None
+    assert result["data"]["error"] == "query embedding failed"
+
+
+def test_regular_embedding_debug_embeds_text_or_image_and_records_dimensions():
+    embedder = FakeEmbedder()
+    service = FakeEmbeddingService(embedder)
+    text_result = execute_model_debug_embedding(
+        service,
+        ModelDebugChatInput(tenant_id=4, model_id="embedding-model", query="dog"),
+    )
+    assert text_result["data"]["raw_response"] == [1.0, 0.0, 0.0]
+    assert text_result["data"]["observations"]["dimension"] == 3
+
+    image_result = execute_model_debug_embedding(
+        service,
+        ModelDebugChatInput(
+            tenant_id=4,
+            model_id="embedding-model",
+            query="",
+            image=_png_image(),
+        ),
+    )
+    assert image_result["data"]["raw_response"] == [[0.6, 0.8, 0.0]]
+    assert image_result["data"]["observations"] == {
+        "result_count": 1,
+        "dimension": 3,
+    }
+
+
+def test_regular_embedding_debug_rejects_text_and_image_together():
+    with pytest.raises(ValueError, match="either text or an image"):
+        execute_model_debug_embedding(
+            FakeEmbeddingService(FakeEmbedder()),
+            ModelDebugChatInput(
+                tenant_id=4,
+                model_id="embedding-model",
+                query="dog",
+                image=_png_image(),
             ),
         )
