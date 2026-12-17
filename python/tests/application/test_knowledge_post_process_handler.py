@@ -79,7 +79,9 @@ class MemoryRepository:
         self.calls.append(("get_kb", knowledge_base_id))
         return self.kb
 
-    def list_chunks_by_knowledge_id_and_types(self, tenant_id, knowledge_id, chunk_types):
+    def list_chunks_by_knowledge_id_and_types(
+        self, tenant_id, knowledge_id, chunk_types
+    ):
         self.calls.append(("list_chunks", tenant_id, knowledge_id, tuple(chunk_types)))
         return self.chunks
 
@@ -88,7 +90,9 @@ class MemoryRepository:
         return self.promoted
 
     def set_finalizing(self, tenant_id, knowledge_id, expected_subtasks):
-        self.calls.append(("set_finalizing", tenant_id, knowledge_id, expected_subtasks))
+        self.calls.append(
+            ("set_finalizing", tenant_id, knowledge_id, expected_subtasks)
+        )
         return self.promoted
 
     def seed_finalizing_with_wiki_op(
@@ -128,12 +132,15 @@ class RecordingEnqueuer:
         return object()
 
 
-def _dependencies(repo, enqueuer, policy=None, latest_attempt=None):
+def _dependencies(
+    repo, enqueuer, policy=None, latest_attempt=None, profile_refresh=None
+):
     return KnowledgePostProcessDependencies(
         repository=repo,
         task_enqueuer=enqueuer,
         resolve_policy=lambda _knowledge, _kb: policy or _policy(),
         latest_attempt=latest_attempt,
+        request_knowledge_base_profile_refresh=profile_refresh,
     )
 
 
@@ -197,23 +204,29 @@ def test_aborted_knowledge_skips_before_loading_chunks(status):
 def test_zero_enrichment_tasks_complete_with_compare_and_swap():
     repo = MemoryRepository(knowledge=_knowledge(), kb=_kb(), chunks=())
     policy = _policy(summary_enabled=True)
+    refreshes = []
     result = handle_knowledge_post_process_task(
-        _payload(), _dependencies(repo, RecordingEnqueuer(), policy)
+        _payload(lf_traceparent="00-parent"),
+        _dependencies(
+            repo,
+            RecordingEnqueuer(),
+            policy,
+            profile_refresh=lambda kb, language, tracing: refreshes.append(
+                (kb["id"], language, tracing)
+            ),
+        ),
     )
     assert result.action is PostProcessAction.COMPLETE_WITHOUT_SUBTASKS
     assert result.completed
     assert ("complete_empty", 3, "doc-1") in repo.calls
     assert not any(call[0] == "set_finalizing" for call in repo.calls)
+    assert refreshes == [("kb-1", "vi-VN", {"lf_traceparent": "00-parent"})]
 
 
 def test_finalizing_wiki_retry_enqueues_only_debounced_trigger():
-    repo = MemoryRepository(
-        knowledge=_knowledge("finalizing"), kb=_kb(), chunks=()
-    )
+    repo = MemoryRepository(knowledge=_knowledge("finalizing"), kb=_kb(), chunks=())
     enqueuer = RecordingEnqueuer()
-    policy = _policy(
-        wiki_auto_generate_enabled=True, wiki_indexing_enabled=True
-    )
+    policy = _policy(wiki_auto_generate_enabled=True, wiki_indexing_enabled=True)
     result = handle_knowledge_post_process_task(
         _payload(), _dependencies(repo, enqueuer, policy)
     )
@@ -223,9 +236,7 @@ def test_finalizing_wiki_retry_enqueues_only_debounced_trigger():
 
 
 def test_finalizing_wiki_index_retries_even_when_autogeneration_is_disabled():
-    repo = MemoryRepository(
-        knowledge=_knowledge("finalizing"), kb=_kb(), chunks=()
-    )
+    repo = MemoryRepository(knowledge=_knowledge("finalizing"), kb=_kb(), chunks=())
     enqueuer = RecordingEnqueuer()
     policy = _policy(wiki_indexing_enabled=True)
     result = handle_knowledge_post_process_task(
@@ -250,9 +261,7 @@ def test_processing_handoff_precedes_summary_enqueue():
 def test_wiki_state_and_durable_op_are_seeded_atomically_before_fanout():
     repo = MemoryRepository(knowledge=_knowledge(), kb=_kb(), chunks=[_chunk()])
     enqueuer = RecordingEnqueuer()
-    policy = _policy(
-        wiki_auto_generate_enabled=True, wiki_indexing_enabled=True
-    )
+    policy = _policy(wiki_auto_generate_enabled=True, wiki_indexing_enabled=True)
     result = handle_knowledge_post_process_task(
         _payload(), _dependencies(repo, enqueuer, policy)
     )
@@ -329,9 +338,7 @@ def test_bad_chunk_ownership_skips_retry_without_state_transition():
 def test_wiki_trigger_error_is_returned_after_releasing_other_shortfalls():
     repo = MemoryRepository(knowledge=_knowledge(), kb=_kb(), chunks=[_chunk()])
     enqueuer = RecordingEnqueuer(fail={"summary:generation", "wiki:ingest"})
-    policy = _policy(
-        wiki_auto_generate_enabled=True, wiki_indexing_enabled=True
-    )
+    policy = _policy(wiki_auto_generate_enabled=True, wiki_indexing_enabled=True)
     with pytest.raises(RuntimeError, match="enqueue wiki ingest trigger"):
         handle_knowledge_post_process_task(
             _payload(), _dependencies(repo, enqueuer, policy)

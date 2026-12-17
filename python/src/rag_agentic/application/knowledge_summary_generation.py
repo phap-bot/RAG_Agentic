@@ -96,6 +96,9 @@ class SummaryRepository(Protocol):
 
 SummaryChunkIndexer = Callable[[Mapping[str, Any], Mapping[str, Any]], None]
 SummaryIndexResolver = Callable[[Mapping[str, Any]], KnowledgeIndex]
+SummaryProfileRefreshRequester = Callable[
+    [Mapping[str, Any], str, Mapping[str, Any]], None
+]
 
 
 class SummaryEmbeddingModelService(Protocol):
@@ -165,6 +168,7 @@ class SummaryGenerationDependencies:
     model_service: ChatModelService
     config: SummaryGenerationConfig
     index_summary_chunk: SummaryChunkIndexer | None = None
+    request_knowledge_base_profile_refresh: SummaryProfileRefreshRequester | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,10 +208,12 @@ def handle_summary_generation_task(
     terminal = False
     metadata_snapshot: Any = None
     source_chunks: tuple[ChunkRecord, ...] = ()
+    knowledge_base_for_profile: Mapping[str, Any] | None = None
     try:
         kb = repository.get_summary_knowledge_base(tenant_id, knowledge_base_id)
         if kb is None or kb.get("tenant_id") != tenant_id:
             raise LookupError(f"knowledge base {knowledge_base_id} not found")
+        knowledge_base_for_profile = kb
         knowledge = repository.get_summary_knowledge(tenant_id, knowledge_id)
         if knowledge is None:
             return SummaryGenerationResult("knowledge_missing")
@@ -366,6 +372,34 @@ def handle_summary_generation_task(
             terminal = True
         raise
     finally:
+        if (
+            knowledge_base_for_profile is not None
+            and dependencies.request_knowledge_base_profile_refresh is not None
+            and sys.exc_info()[0] is None
+        ):
+            try:
+                trace_fields = {
+                    key: payload[key]
+                    for key in (
+                        "lf_trace_id",
+                        "lf_parent_obs_id",
+                        "lf_traceparent",
+                        "lf_user_id",
+                        "lf_session_id",
+                    )
+                    if key in payload
+                }
+                dependencies.request_knowledge_base_profile_refresh(
+                    knowledge_base_for_profile,
+                    str(payload.get("language") or "en-US"),
+                    trace_fields,
+                )
+            except Exception:
+                logger.warning(
+                    "failed to request knowledge-base profile refresh for %s",
+                    knowledge_base_id,
+                    exc_info=True,
+                )
         if not refresh and (
             terminal or sys.exc_info()[0] is None or not _will_retry(task_context)
         ):

@@ -176,6 +176,30 @@ def test_summary_worker_calls_tenant_model_and_persists_profile():
     assert chunk_count is None
 
 
+def test_terminal_summary_result_requests_knowledge_base_profile_refresh():
+    _sessions, repo = _runtime()
+    model = _ChatModel(ChatResponse(content='{"summary":"A Python migration plan."}'))
+    refresh_requests = []
+
+    result, _ = _run(
+        repo,
+        model,
+        payload=_payload(lf_traceparent="00-trace-parent"),
+        request_knowledge_base_profile_refresh=lambda kb, language, tracing: (
+            refresh_requests.append((kb["id"], language, dict(tracing)))
+        ),
+    )
+
+    assert result.outcome == "completed"
+    assert refresh_requests == [
+        (
+            "kb-summary",
+            "vi-VN",
+            {"lf_traceparent": "00-trace-parent"},
+        )
+    ]
+
+
 def test_summary_worker_upserts_summary_chunk_and_reuses_it_on_refresh():
     sessions, repo = _runtime(
         indexing_strategy={"vector_enabled": False, "keyword_enabled": True}

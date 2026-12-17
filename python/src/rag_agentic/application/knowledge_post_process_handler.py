@@ -56,7 +56,9 @@ class KnowledgePostProcessPolicy:
 class PostProcessRepository(Protocol):
     """Persistence boundary; state handoffs must be atomic compare-and-swap."""
 
-    def get_knowledge_by_id_only(self, knowledge_id: str) -> Mapping[str, Any] | None: ...
+    def get_knowledge_by_id_only(
+        self, knowledge_id: str
+    ) -> Mapping[str, Any] | None: ...
 
     def get_knowledge_base_by_id_only(
         self, knowledge_base_id: str
@@ -97,6 +99,7 @@ PolicyResolver = Callable[
 ]
 LatestAttempt = Callable[[str], int]
 KnowledgeValidator = Callable[[Mapping[str, Any], Mapping[str, Any]], None]
+ProfileRefreshRequester = Callable[[Mapping[str, Any], str, Mapping[str, Any]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +109,7 @@ class KnowledgePostProcessDependencies:
     resolve_policy: PolicyResolver
     latest_attempt: LatestAttempt | None = None
     validate_knowledge: KnowledgeValidator | None = None
+    request_knowledge_base_profile_refresh: ProfileRefreshRequester | None = None
     release_attempts: int = 3
     release_backoff_seconds: float = 0.2
     sleep: Callable[[float], None] = time.sleep
@@ -148,7 +152,10 @@ def handle_knowledge_post_process_task(
     kb = repository.get_knowledge_base_by_id_only(knowledge_base_id)
     if kb is None:
         raise LookupError(f"get knowledge base {knowledge_base_id}: not found")
-    if _value(kb, "id") != knowledge_base_id or _int_value(kb, "tenant_id") != tenant_id:
+    if (
+        _value(kb, "id") != knowledge_base_id
+        or _int_value(kb, "tenant_id") != tenant_id
+    ):
         raise SkipRetryError("postprocess task KB owner changed")
 
     attempt = _int_value(payload, "attempt")
@@ -200,6 +207,8 @@ def handle_knowledge_post_process_task(
         completed = repository.complete_processing_without_subtasks(
             tenant_id, knowledge_id
         )
+        if completed:
+            _request_profile_refresh(dependencies, kb, payload)
         return KnowledgePostProcessResult(
             action=action, attempt=attempt, plan=plan, completed=completed
         )
@@ -278,6 +287,7 @@ def handle_knowledge_post_process_task(
         raise RuntimeError(
             f"enqueue wiki ingest trigger: {fanout.wiki_enqueue_error}"
         ) from fanout.wiki_enqueue_error
+    _request_profile_refresh(dependencies, kb, payload)
     return KnowledgePostProcessResult(
         action=action, attempt=attempt, plan=plan, fanout=fanout
     )
@@ -314,8 +324,34 @@ def _validate_chunks(
             raise SkipRetryError("postprocess chunk binding changed")
 
 
+def _request_profile_refresh(
+    dependencies: KnowledgePostProcessDependencies,
+    knowledge_base: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> None:
+    requester = dependencies.request_knowledge_base_profile_refresh
+    if requester is None:
+        return
+    tracing = _tracing_fields(payload)
+    try:
+        requester(
+            knowledge_base,
+            str(_value(payload, "language") or "en-US"),
+            tracing,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to request knowledge-base profile refresh for %s",
+            _value(knowledge_base, "id"),
+            exc_info=True,
+        )
+
+
 def _wiki_pending_op(payload: Mapping[str, Any], attempt: int) -> dict[str, Any]:
-    op: dict[str, Any] = {"op": "ingest", "knowledge_id": _value(payload, "knowledge_id")}
+    op: dict[str, Any] = {
+        "op": "ingest",
+        "knowledge_id": _value(payload, "knowledge_id"),
+    }
     _add_omitempty(op, "language", _value(payload, "language"))
     _add_omitempty(op, "attempt", attempt)
     return op
@@ -373,23 +409,31 @@ def _decode_payload(raw: bytes | str) -> dict[str, Any]:
     try:
         payload = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
-        raise ValueError(f"unmarshal knowledge post process payload: {error}") from error
+        raise ValueError(
+            f"unmarshal knowledge post process payload: {error}"
+        ) from error
     if not isinstance(payload, Mapping):
-        raise ValueError("unmarshal knowledge post process payload: expected a JSON object")
+        raise ValueError(
+            "unmarshal knowledge post process payload: expected a JSON object"
+        )
     return dict(payload)
 
 
 def _required_int(payload: Mapping[str, Any], key: str) -> int:
     value = payload.get(key)
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"knowledge post process payload field {key!r} must be an integer")
+        raise ValueError(
+            f"knowledge post process payload field {key!r} must be an integer"
+        )
     return value
 
 
 def _required_string(payload: Mapping[str, Any], key: str) -> str:
     value = payload.get(key)
     if not isinstance(value, str) or not value:
-        raise ValueError(f"knowledge post process payload field {key!r} must be a non-empty string")
+        raise ValueError(
+            f"knowledge post process payload field {key!r} must be a non-empty string"
+        )
     return value
 
 

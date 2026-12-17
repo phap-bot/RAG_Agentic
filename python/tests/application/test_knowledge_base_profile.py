@@ -3,6 +3,8 @@ from datetime import UTC, datetime
 from rag_agentic.application.document_summary import KnowledgeProfile
 from rag_agentic.application.knowledge_base_profile import (
     KnowledgeBaseProfileOutputError,
+    KnowledgeBaseProfileModelNotConfiguredError,
+    KnowledgeBaseProfileService,
     KnowledgeProfileRow,
     build_knowledge_base_profile_messages,
     build_knowledge_base_profile_aggregate,
@@ -227,3 +229,189 @@ def test_profile_token_budget_uses_positive_override_only() -> None:
     assert profile_max_tokens("4096") == 4096
     assert profile_max_tokens("0") == 2048
     assert profile_max_tokens("invalid") == 2048
+
+
+class _ProfileRepository:
+    def __init__(self, rows=(), tags=None, knowledge_base=None) -> None:
+        self.rows = list(rows)
+        self.tags = tags or {}
+        self.knowledge_base = knowledge_base
+        self.saved = []
+        self.tag_batches = []
+
+    def get_knowledge_base(self, tenant_id, knowledge_base_id):
+        if self.knowledge_base is None:
+            return None
+        if (
+            self.knowledge_base["tenant_id"] != tenant_id
+            or self.knowledge_base["id"] != knowledge_base_id
+        ):
+            return None
+        return self.knowledge_base
+
+    def list_knowledge_profile_rows(self, tenant_id, knowledge_base_id):
+        return self.rows
+
+    def get_knowledge_tags(self, knowledge_ids):
+        self.tag_batches.append(tuple(knowledge_ids))
+        return {key: value for key, value in self.tags.items() if key in knowledge_ids}
+
+    def update_generated_profile(self, knowledge_base_id, profile):
+        self.saved.append((knowledge_base_id, dict(profile)))
+
+
+class _ProfileModelService:
+    def __init__(self, content='{"gist":"Operations handbook","topics":["Ops"]}'):
+        self.content = content
+        self.calls = []
+        self.error = None
+
+    def get_chat_model(self, tenant_id, model_id):
+        self.calls.append((tenant_id, model_id))
+        if self.error is not None:
+            raise self.error
+
+        class _Model:
+            def chat(_self, messages, options):
+                return ChatResponse(content=self.content)
+
+        return _Model()
+
+
+def _profile_kb(**overrides):
+    values = {
+        "id": "kb-1",
+        "tenant_id": 7,
+        "name": "Operations",
+        "type": "document",
+        "is_temporary": False,
+        "summary_model_id": "summary-model",
+        "profile_config": {"enabled": True, "model_id": "profile-model"},
+        "generated_profile": None,
+    }
+    values.update(overrides)
+    return values
+
+
+def test_profile_service_generates_and_persists_ready_snapshot() -> None:
+    repository = _ProfileRepository(
+        rows=[
+            _row("doc-a", title="Runbook", profile=KnowledgeProfile("How to operate"))
+        ],
+        tags={"doc-a": ["Ops"]},
+    )
+    model_service = _ProfileModelService()
+    service = KnowledgeBaseProfileService(repository, model_service)
+    knowledge_base = _profile_kb()
+
+    result = service.generate(knowledge_base, language="Vietnamese")
+
+    assert result["status"] == "ready"
+    assert result["model_id"] == "profile-model"
+    assert result["stats"]["tags"] == [{"name": "Ops", "count": 1}]
+    assert repository.saved[-1][1] == result
+    assert model_service.calls == [(7, "profile-model")]
+
+
+def test_profile_service_clears_empty_kb_without_model_call() -> None:
+    repository = _ProfileRepository(rows=[])
+    model_service = _ProfileModelService()
+    service = KnowledgeBaseProfileService(repository, model_service)
+
+    result = service.generate(_profile_kb(generated_profile={"gist": "stale"}))
+
+    assert result["status"] == "empty"
+    assert "gist" not in result
+    assert model_service.calls == []
+
+
+def test_profile_service_skips_unchanged_ready_hash_unless_forced() -> None:
+    row = _row("doc-a", title="Runbook", profile=KnowledgeProfile("How to operate"))
+    aggregate = build_knowledge_base_profile_aggregate([row])
+    existing = {"status": "ready", "aggregate_hash": aggregate.hash, "gist": "current"}
+    repository = _ProfileRepository(rows=[row])
+    model_service = _ProfileModelService()
+    service = KnowledgeBaseProfileService(repository, model_service)
+    knowledge_base = _profile_kb(generated_profile=existing)
+
+    assert service.generate(knowledge_base) == existing
+    assert model_service.calls == []
+    assert service.generate(knowledge_base, force=True)["gist"] == "Operations handbook"
+    assert len(model_service.calls) == 1
+
+
+def test_profile_service_keeps_previous_text_and_records_model_failure() -> None:
+    repository = _ProfileRepository(rows=[_row("doc-a", title="Runbook")])
+    model_service = _ProfileModelService()
+    model_service.error = RuntimeError("provider unavailable")
+    service = KnowledgeBaseProfileService(repository, model_service)
+    knowledge_base = _profile_kb(
+        generated_profile={"gist": "last good", "topics": ["Ops"], "status": "ready"}
+    )
+
+    try:
+        service.generate(knowledge_base)
+    except RuntimeError as error:
+        assert str(error) == "provider unavailable"
+    else:
+        raise AssertionError("provider failures must propagate for retry")
+
+    failed = repository.saved[-1][1]
+    assert failed["gist"] == "last good"
+    assert failed["status"] == "failed"
+    assert failed["error"] == "provider unavailable"
+    assert failed["stats"]["document_count"] == 1
+
+
+def test_profile_service_persists_missing_model_as_terminal_configuration_error() -> (
+    None
+):
+    repository = _ProfileRepository(rows=[_row("doc-a", title="Runbook")])
+    service = KnowledgeBaseProfileService(repository, _ProfileModelService())
+
+    try:
+        service.generate(
+            _profile_kb(summary_model_id="", profile_config={"enabled": True})
+        )
+    except KnowledgeBaseProfileModelNotConfiguredError:
+        pass
+    else:
+        raise AssertionError("missing model should be reported")
+
+    assert repository.saved[-1][1]["status"] == "failed"
+
+
+def test_profile_task_handler_skips_missing_or_disabled_and_handles_force() -> None:
+    knowledge_base = _profile_kb(profile_config={"enabled": False})
+    repository = _ProfileRepository(rows=[], knowledge_base=knowledge_base)
+    service = KnowledgeBaseProfileService(repository, _ProfileModelService())
+
+    assert (
+        service.handle_task(b'{"tenant_id":7,"knowledge_base_id":"missing"}')
+        == "knowledge_base_missing"
+    )
+    assert (
+        service.handle_task(b'{"tenant_id":7,"knowledge_base_id":"kb-1"}')
+        == "profile_generation_disabled"
+    )
+    assert (
+        service.handle_task(b'{"tenant_id":7,"knowledge_base_id":"kb-1","force":true}')
+        == "completed"
+    )
+
+
+def test_profile_task_treats_missing_model_as_terminal_after_persisting_failure() -> (
+    None
+):
+    knowledge_base = _profile_kb(profile_config={"enabled": True}, summary_model_id="")
+    repository = _ProfileRepository(
+        rows=[_row("doc-a", title="Runbook")], knowledge_base=knowledge_base
+    )
+    service = KnowledgeBaseProfileService(repository, _ProfileModelService())
+
+    result = service.handle_task(
+        b'{"tenant_id":7,"knowledge_base_id":"kb-1","language":"en-US"}'
+    )
+
+    assert result == "model_not_configured"
+    assert repository.saved[-1][1]["status"] == "failed"

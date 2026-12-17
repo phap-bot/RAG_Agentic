@@ -42,7 +42,13 @@ _knowledges = Table(
     Column("id", String(36), primary_key=True),
     Column("tenant_id", BigInteger, nullable=False),
     Column("knowledge_base_id", String(36), nullable=False),
+    Column("title", Text, nullable=True),
+    Column("file_name", Text, nullable=True),
+    Column("file_type", String(64), nullable=True),
+    Column("folder_path", Text, nullable=True),
+    Column("created_at", DateTime(timezone=True)),
     Column("parse_status", String(32), nullable=False),
+    Column("enable_status", String(16), nullable=True, default="enabled"),
     Column("description", Text, nullable=False, default=""),
     Column("profile", _json_type),
     Column("custom_metadata", _json_type, nullable=False, default=dict),
@@ -60,8 +66,12 @@ _knowledge_bases = Table(
     _metadata,
     Column("id", String(36), primary_key=True),
     Column("tenant_id", BigInteger, nullable=False),
+    Column("name", Text, nullable=True, default=""),
     Column("type", String(32)),
+    Column("is_temporary", Boolean, nullable=True, default=False),
     Column("summary_model_id", String(64)),
+    Column("profile_config", _json_type),
+    Column("generated_profile", _json_type),
     Column("embedding_model_id", String(64)),
     Column("vector_store_id", String(64)),
     Column("indexing_strategy", _json_type),
@@ -70,6 +80,7 @@ _knowledge_bases = Table(
     Column("wiki_config", _json_type),
     Column("auto_tag_config", _json_type),
     Column("deleted_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
 )
 
 _chunks = Table(
@@ -193,12 +204,14 @@ class SQLKnowledgePostProcessRepository:
         with self._sessions() as session:
             rows = (
                 session.execute(
-                    select(_chunks).where(
+                    select(_chunks)
+                    .where(
                         _chunks.c.tenant_id == tenant_id,
                         _chunks.c.knowledge_id == knowledge_id,
                         _chunks.c.chunk_type.in_(tuple(chunk_types)),
                         _chunks.c.deleted_at.is_(None),
-                    ).order_by(_chunks.c.chunk_index.asc())
+                    )
+                    .order_by(_chunks.c.chunk_index.asc())
                 )
                 .mappings()
                 .all()
@@ -262,7 +275,9 @@ class SQLKnowledgePostProcessRepository:
         pending_op: Mapping[str, Any],
     ) -> bool:
         if not knowledge_id or expected_subtasks <= 0:
-            raise ValueError("wiki finalizing handoff needs knowledge and positive slots")
+            raise ValueError(
+                "wiki finalizing handoff needs knowledge and positive slots"
+            )
         now = _now()
         with self._sessions.begin() as session:
             kb = session.execute(
@@ -323,14 +338,12 @@ class SQLKnowledgePostProcessRepository:
                         _knowledges.c.tenant_id == tenant_id,
                         _knowledges.c.deleted_at.is_(None),
                     )
-                    .values(
-                        pending_subtasks_count=_knowledges.c.pending_subtasks_count
-                    )
+                    .values(pending_subtasks_count=_knowledges.c.pending_subtasks_count)
                 )
                 latest_attempt = session.scalar(
-                    select(func.coalesce(func.max(_processing_spans.c.attempt), 0)).where(
-                        _processing_spans.c.knowledge_id == knowledge_id
-                    )
+                    select(
+                        func.coalesce(func.max(_processing_spans.c.attempt), 0)
+                    ).where(_processing_spans.c.knowledge_id == knowledge_id)
                 )
                 if int(latest_attempt or 0) > attempt:
                     return

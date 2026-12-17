@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.chat_completion import ChatModelService
@@ -13,6 +15,7 @@ from rag_agentic.application.knowledge_summary_generation import (
     SummaryGenerationDependencies,
     SummaryIndexResolver,
 )
+from rag_agentic.application.knowledge_base_profile import KnowledgeBaseProfileService
 from rag_agentic.application.knowledge_post_process_config import (
     resolve_knowledge_post_process_policy,
 )
@@ -25,6 +28,9 @@ from rag_agentic.application.knowledge_transfer_state import (
 from rag_agentic.application.repository.knowledge_post_process import (
     SQLKnowledgePostProcessRepository,
 )
+from rag_agentic.application.repository.knowledge_base_profile import (
+    SQLKnowledgeBaseProfileRepository,
+)
 from rag_agentic.transport.knowledge_post_process_task import (
     KnowledgePostProcessTaskDependencies,
     register_knowledge_post_process_task,
@@ -32,6 +38,11 @@ from rag_agentic.transport.knowledge_post_process_task import (
 from rag_agentic.transport.knowledge_summary_task import (
     KnowledgeSummaryTaskDependencies,
     register_knowledge_summary_task,
+)
+from rag_agentic.transport.knowledge_base_profile_task import (
+    KnowledgeBaseProfileTaskDependencies,
+    register_knowledge_base_profile_task,
+    request_knowledge_base_profile_refresh,
 )
 from rag_agentic.transport.sync_task import SyncTaskExecutor
 
@@ -45,6 +56,8 @@ def register_sql_knowledge_post_process_runtime(
     index_summary_chunk: SummaryChunkIndexer | None = None,
     summary_embedding_model_service: SummaryEmbeddingModelService | None = None,
     summary_index_resolver: SummaryIndexResolver | None = None,
+    profile_model_service: ChatModelService | None = None,
+    profile_prompt_template: str = "",
 ) -> SQLKnowledgePostProcessRepository:
     """Register the handler with the shared SQL schema and Go-compatible policy.
 
@@ -53,12 +66,44 @@ def register_sql_knowledge_post_process_runtime(
     Python worker adapters or used by integration/health checks.
     """
     repository = SQLKnowledgePostProcessRepository(sessions)
+    profile_repository = SQLKnowledgeBaseProfileRepository(sessions)
+    resolved_profile_model_service = profile_model_service or summary_model_service
+    if resolved_profile_model_service is not None:
+        profile_service = KnowledgeBaseProfileService(
+            profile_repository,
+            resolved_profile_model_service,
+            prompt_template=profile_prompt_template,
+        )
+        register_knowledge_base_profile_task(
+            executor,
+            KnowledgeBaseProfileTaskDependencies(application=profile_service),
+        )
+
+        def request_profile_refresh(
+            knowledge_base: Mapping,
+            language: str,
+            tracing: Mapping,
+        ) -> None:
+            tenant_id = int(knowledge_base.get("tenant_id") or 0)
+            knowledge_base_id = str(knowledge_base.get("id") or "")
+            profile_kb = profile_repository.get_knowledge_base(
+                tenant_id, knowledge_base_id
+            )
+            request_knowledge_base_profile_refresh(
+                executor,
+                profile_kb,
+                language=language,
+                tracing=tracing,
+            )
+    else:
+        request_profile_refresh = None
     dependencies = KnowledgePostProcessDependencies(
         repository=repository,
         task_enqueuer=executor,
         resolve_policy=resolve_knowledge_post_process_policy,
         latest_attempt=repository.latest_attempt,
         validate_knowledge=validate_processing_knowledge,
+        request_knowledge_base_profile_refresh=request_profile_refresh,
     )
     register_knowledge_post_process_task(
         executor,
@@ -83,6 +128,7 @@ def register_sql_knowledge_post_process_runtime(
                     model_service=summary_model_service,
                     config=summary_config,
                     index_summary_chunk=index_summary_chunk,
+                    request_knowledge_base_profile_refresh=request_profile_refresh,
                 )
             ),
         )
