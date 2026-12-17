@@ -1,6 +1,10 @@
 from dataclasses import replace
 
-from rag_agentic.application.knowledge_chunking import prepare_knowledge_chunks
+from rag_agentic.application.knowledge_chunking import (
+    KnowledgeChunk,
+    build_knowledge_index_content,
+    prepare_knowledge_chunks,
+)
 from rag_agentic.chunking import STRATEGY_LEGACY, default_config
 from rag_agentic.source_locations import SourceBlock
 
@@ -68,3 +72,18 @@ def test_empty_parent_child_plan_is_safe():
     assert plan.content == ""
     assert plan.chunks == ()
     assert plan.parents == ()
+
+
+def test_index_content_adds_only_normalized_title_and_chunk_context():
+    chunk = prepare_knowledge_chunks("  body text  ", _config()).chunks[0]
+    assert build_knowledge_index_content("  Safety Guide  ", chunk) == (
+        "Safety Guide\nbody text"
+    )
+    assert build_knowledge_index_content(" \t ", chunk) == "body text"
+
+
+def test_index_content_keeps_context_header_below_title():
+    chunk = KnowledgeChunk("Details", "# Safety", 0, 0, 7)
+    assert build_knowledge_index_content("Manual", chunk).startswith(
+        "Manual\n# Safety\n\n"
+    )

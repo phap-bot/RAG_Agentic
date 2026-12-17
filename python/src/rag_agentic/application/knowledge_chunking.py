@@ -61,6 +61,17 @@ class KnowledgeChunkPlan:
     parents: tuple[KnowledgeParentChunk, ...] = ()
 
 
+def build_knowledge_index_content(title: str | None, chunk: KnowledgeChunk) -> str:
+    """Add document title to the text sent to vector/keyword indexing.
+
+    Custom metadata intentionally remains document-scoped and is not repeated
+    into every embedding. This mirrors Go's ``knowledge_index_content.go``.
+    """
+    content = chunk.embedding_content()
+    normalized_title = (title or "").strip()
+    return f"{normalized_title}\n{content}" if normalized_title else content
+
+
 def prepare_knowledge_chunks(
     markdown: str,
     config: SplitterConfig,
@@ -137,5 +148,6 @@ __all__ = [
     "KnowledgeChunk",
     "KnowledgeChunkPlan",
     "KnowledgeParentChunk",
+    "build_knowledge_index_content",
     "prepare_knowledge_chunks",
 ]
