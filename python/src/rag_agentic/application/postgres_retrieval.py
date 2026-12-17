@@ -13,7 +13,7 @@ from math import isfinite
 import logging
 import time
 from threading import Event, Lock
-from typing import Sequence
+from typing import Callable, Sequence
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -29,6 +29,7 @@ from rag_agentic.application.knowledge_search_plan import (
     VECTOR_RETRIEVER,
     RetrievalRequest,
 )
+from rag_agentic.application.postgres_indexing import PostgresIndexRepository
 
 logger = logging.getLogger(__name__)
 POSTGRES_RETRIEVER_ENGINE_TYPE = "postgres"
@@ -46,16 +47,42 @@ LIMIT 1"""
 class PostgresRetrieveEngine:
     """Search the shared ``embeddings`` table using pgvector and ParadeDB."""
 
-    def __init__(self, sessions: sessionmaker[Session]) -> None:
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        *,
+        ensure_hnsw_index: Callable[[int], None] | None = None,
+    ) -> None:
         self._sessions = sessions
         self._keyword_score_function = ""
         self._keyword_score_lock = Lock()
+        self._index_repository = PostgresIndexRepository(
+            sessions, ensure_hnsw_index=ensure_hnsw_index
+        )
 
     def engine_type(self) -> str:
         return POSTGRES_RETRIEVER_ENGINE_TYPE
 
     def support(self) -> tuple[str, str]:
         return KEYWORD_RETRIEVER, VECTOR_RETRIEVER
+
+    def batch_index(self, embedder, rows, retriever_types) -> None:
+        self._index_repository.batch_index(embedder, rows, retriever_types)
+
+    def delete_by_chunk_id_list(self, chunk_ids: Sequence[str]) -> None:
+        self._index_repository.delete_by_chunk_id_list(chunk_ids)
+
+    def delete_by_source_id_list(self, source_ids: Sequence[str]) -> None:
+        self._index_repository.delete_by_source_id_list(source_ids)
+
+    def delete_by_knowledge_id_list(self, knowledge_ids: Sequence[str]) -> None:
+        self._index_repository.delete_by_knowledge_id_list(knowledge_ids)
+
+    def batch_update_chunk_enabled_status(self, status_by_chunk) -> None:
+        self._index_repository.batch_update_chunk_enabled_status(status_by_chunk)
+
+    def batch_update_chunk_tag_id(self, tag_by_chunk) -> None:
+        self._index_repository.batch_update_chunk_tag_id(tag_by_chunk)
 
     def retrieve(
         self,
