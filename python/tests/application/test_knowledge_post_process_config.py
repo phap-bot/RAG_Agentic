@@ -91,7 +91,7 @@ def test_document_overrides_replace_optional_enrichment_switches():
         },
     )
     assert not policy.summary_enabled
-    assert policy.graph_enabled
+    assert not policy.graph_enabled  # Graph extraction requires extract_config.enabled.
     assert policy.question_generation_enabled
     assert policy.question_count == 2
     assert policy.wiki_indexing_enabled
