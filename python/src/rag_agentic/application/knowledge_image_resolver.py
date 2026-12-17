@@ -31,6 +31,10 @@ _LINKED_MARKDOWN_IMAGE = re.compile(
     r"\([^()\s]*(?:\([^)]*\)[^()\s]*)*\)"
 )
 _HTML_CODE = re.compile(r"(?is)<pre\b[^>]*>.*?</pre\s*>|<code\b[^>]*>.*?</code\s*>")
+_HTML_DATA_URI_IMAGE = re.compile(
+    r"(?i)<img\s[^>]*?src\s*=\s*[\"'](data:image/[^;<>]+;base64,[^\"'<>]+)"
+    r"[\"'][^>]*?/?\s*>"
+)
 _LIST_ITEM_PREFIX = re.compile(r"^(?:[-*+]|[0-9]+[.)])[ \t]")
 _ATX_HEADING = re.compile(r"^#{1,6}(?:[ \t]|$)")
 _MIME_EXTENSIONS = {
@@ -169,6 +173,90 @@ def resolve_markdown_data_uri_images(
                 )
             )
             edits.append((start, end, serving_url))
+    except ImageStorageError:
+        for image in stored_images:
+            try:
+                file_service.delete_file(image.serving_url, timeout=5.0)
+            except Exception:
+                pass
+        raise
+
+    for index, image in enumerate(stored_images):
+        image.skip_multimodal = index >= _MAX_MULTIMODAL_IMAGES
+    return _apply_rewrites(markdown, edits), stored_images
+
+
+def resolve_html_data_uri_images(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    *,
+    quota: InlineImageQuota | None = None,
+    id_factory: Callable[[], str] | None = None,
+) -> tuple[str, list[StoredImage]]:
+    """Store HTML ``img`` data-URI sources and replace each complete tag.
+
+    HTML tags inside Markdown code literals are preserved. Invalid and
+    over-budget payloads are omitted, icons are removed, and successful images
+    become Markdown image references just like the Go resolver.
+    """
+    matches = list(_HTML_DATA_URI_IMAGE.finditer(markdown))
+    if not matches:
+        return markdown, []
+
+    protected = markdown_code_literal_ranges(markdown)
+    edits: list[tuple[int, int, str]] = []
+    stored_images: list[StoredImage] = []
+    image_quota = quota or InlineImageQuota()
+    create_id = id_factory or (lambda: str(uuid4()))
+
+    try:
+        for match in matches:
+            if _range_contains(protected, match.start()):
+                continue
+
+            data_uri = match.group(1)
+            parsed = parse_image_data_uri(data_uri)
+            if parsed is None:
+                edits.append((match.start(), match.end(), _IMAGE_OMITTED))
+                continue
+            mime_type, encoded = parsed
+            encoded = clean_base64_payload(encoded)
+            if not encoded or oversized_inline_payload(encoded):
+                edits.append((match.start(), match.end(), _IMAGE_OMITTED))
+                continue
+            try:
+                data = decode_base64_flexible(encoded)
+            except ValueError:
+                edits.append((match.start(), match.end(), _IMAGE_OMITTED))
+                continue
+            if len(data) > _MAX_IMAGE_BYTES or not is_complete_inline_image(data, mime_type):
+                edits.append((match.start(), match.end(), _IMAGE_OMITTED))
+                continue
+            if is_icon_image(data):
+                edits.append((match.start(), match.end(), ""))
+                continue
+            if not image_quota.permits(len(data)):
+                edits.append((match.start(), match.end(), _IMAGE_OMITTED))
+                continue
+
+            extension = _MIME_EXTENSIONS.get(mime_type, ".png")
+            try:
+                serving_url = file_service.save_bytes(
+                    data, tenant_id, create_id() + extension, False
+                )
+            except Exception as error:
+                raise ImageStorageError(f"save HTML data URI image: {error}") from error
+            stored_images.append(
+                StoredImage(
+                    original_ref="html-img-data-uri",
+                    serving_url=serving_url,
+                    mime_type=mime_type,
+                )
+            )
+            edits.append(
+                (match.start(), match.end(), f"![image]({serving_url})")
+            )
     except ImageStorageError:
         for image in stored_images:
             try:

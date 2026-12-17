@@ -90,6 +90,93 @@ def test_resolves_linked_image_and_leaves_code_examples_untouched():
     assert updated.count("data:image/png;base64,") == 2
 
 
+def test_resolves_html_data_uri_and_replaces_entire_img_tag():
+    uri = _data_uri()
+    markdown = f'Before <img class="chart" src="{uri}" alt="plot"> after'
+    files = FileService()
+
+    updated, images = resolver.resolve_html_data_uri_images(
+        markdown, files, 14, id_factory=lambda: "html-image"
+    )
+
+    assert updated == "Before ![image](local://14/html-image.png) after"
+    assert len(images) == 1
+    assert images[0].original_ref == "html-img-data-uri"
+    assert images[0].mime_type == "image/png"
+    assert images[0].inline and images[0].newly_stored
+    assert files.saved == [(_png(), 14, "html-image.png", False, "local://14/html-image.png")]
+
+
+def test_html_data_uri_skips_code_literals_and_removes_icons():
+    uri = _data_uri()
+    icon = _data_uri(_png(16, 16))
+    markdown = (
+        f'`<img src="{uri}">`\n'
+        f'```html\n<img src="{uri}">\n```\n'
+        f'<pre><img src="{uri}"></pre>\n'
+        f'<img src="{icon}">\n'
+        f'<img src="{uri}">'
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_html_data_uri_images(markdown, files, 2)
+
+    assert len(images) == 1
+    assert len(files.saved) == 1
+    assert updated.count(f'<img src="{uri}">') == 3
+    assert updated.count("![image](local://2/") == 1
+    assert f'<img src="{icon}">' not in updated
+
+
+def test_html_data_uri_malformed_and_quota_excess_are_omitted():
+    uri = _data_uri()
+    markdown = (
+        '<img src="data:image/png;base64,not-valid"> '
+        f'<img src="{uri}"> '
+        f'<img src="{uri}">'
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_html_data_uri_images(
+        markdown, files, 3, quota=resolver.InlineImageQuota(count=999)
+    )
+
+    assert len(images) == len(files.saved) == 1
+    assert updated.count(resolver._IMAGE_OMITTED) == 2
+    assert updated.count("local://3/") == 1
+    assert "base64," not in updated
+
+
+def test_html_multimodal_budget_is_independent_and_keeps_document_order():
+    uri = _data_uri()
+    markdown = "\n".join(f'<img src="{uri}">' for _ in range(32))
+    files = FileService()
+
+    updated, images = resolver.resolve_html_data_uri_images(markdown, files, 9)
+
+    assert len(images) == len(files.saved) == 32
+    assert [image.skip_multimodal for image in images] == [False] * 30 + [True, True]
+    positions = [updated.index(image.serving_url) for image in images]
+    assert positions == sorted(positions)
+    assert len(set(image.serving_url for image in images)) == 32
+    assert all(image.original_ref == "html-img-data-uri" for image in images)
+
+
+def test_html_storage_failure_rolls_back_partial_writes_and_preserves_source():
+    uri = _data_uri()
+    markdown = f'<img src="{uri}">\n<img src="{uri}">'
+    files = FileService(fail_at=2)
+
+    with pytest.raises(
+        resolver.ImageStorageError,
+        match="save HTML data URI image: storage unavailable",
+    ):
+        resolver.resolve_html_data_uri_images(markdown, files, 5)
+
+    assert len(files.saved) == 1
+    assert files.deleted == [(files.saved[0][4], 5.0)]
+
+
 def test_indented_code_examples_are_preserved_but_list_images_are_resolved():
     uri = _data_uri()
     markdown = (
