@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.chat_completion import ChatModelService
+from rag_agentic.application.knowledge_auto_tag import KnowledgeAutoTagService
 from rag_agentic.application.knowledge_summary_generation import (
     KnowledgeSummaryChunkIndexer,
     SummaryChunkIndexer,
@@ -31,6 +32,9 @@ from rag_agentic.application.repository.knowledge_post_process import (
 from rag_agentic.application.repository.knowledge_base_profile import (
     SQLKnowledgeBaseProfileRepository,
 )
+from rag_agentic.application.repository.knowledge_auto_tag import (
+    SQLKnowledgeAutoTagRepository,
+)
 from rag_agentic.transport.knowledge_post_process_task import (
     KnowledgePostProcessTaskDependencies,
     register_knowledge_post_process_task,
@@ -43,6 +47,10 @@ from rag_agentic.transport.knowledge_base_profile_task import (
     KnowledgeBaseProfileTaskDependencies,
     register_knowledge_base_profile_task,
     request_knowledge_base_profile_refresh,
+)
+from rag_agentic.transport.knowledge_auto_tag_task import (
+    KnowledgeAutoTagTaskDependencies,
+    register_knowledge_auto_tag_task,
 )
 from rag_agentic.transport.sync_task import SyncTaskExecutor
 
@@ -68,6 +76,7 @@ def register_sql_knowledge_post_process_runtime(
     repository = SQLKnowledgePostProcessRepository(sessions)
     profile_repository = SQLKnowledgeBaseProfileRepository(sessions)
     resolved_profile_model_service = profile_model_service or summary_model_service
+    resolved_auto_tag_model_service = summary_model_service or profile_model_service
     if resolved_profile_model_service is not None:
         profile_service = KnowledgeBaseProfileService(
             profile_repository,
@@ -97,6 +106,15 @@ def register_sql_knowledge_post_process_runtime(
             )
     else:
         request_profile_refresh = None
+    if resolved_auto_tag_model_service is not None:
+        auto_tag_service = KnowledgeAutoTagService(
+            SQLKnowledgeAutoTagRepository(sessions),
+            resolved_auto_tag_model_service,
+        )
+        register_knowledge_auto_tag_task(
+            executor,
+            KnowledgeAutoTagTaskDependencies(application=auto_tag_service),
+        )
     dependencies = KnowledgePostProcessDependencies(
         repository=repository,
         task_enqueuer=executor,
