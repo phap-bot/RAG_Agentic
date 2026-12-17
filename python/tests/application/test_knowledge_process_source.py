@@ -4,12 +4,14 @@ import pytest
 
 from rag_agentic.application import knowledge_process_source as source
 from rag_agentic.models.document_process import DocumentProcessPayload
+from rag_agentic.models.http_transport import HTTPError
 
 
 class Response:
-    def __init__(self, body=b"abc", headers=None):
+    def __init__(self, body=b"abc", headers=None, status=200):
         self.body = body
         self.headers = headers or {}
+        self.status = status
         self.closed = False
 
     def read(self, size=-1):
@@ -73,6 +75,31 @@ def test_download_rejects_declared_oversize_and_closes(monkeypatch):
     with pytest.raises(ValueError, match="exceeds URL import limit"):
         source.download_file_url("https://example.test/a.pdf", client=Client(response))
     assert response.closed
+
+
+def test_download_requires_exact_http_200_and_closes(monkeypatch):
+    monkeypatch.setattr(source, "validate_url_for_ssrf", lambda _: None)
+    response = Response(status=201)
+    with pytest.raises(RuntimeError, match="remote server returned status 201"):
+        source.download_file_url("https://example.test/a.pdf", client=Client(response))
+    assert response.closed
+
+
+def test_download_normalizes_http_error_like_go(monkeypatch):
+    monkeypatch.setattr(source, "validate_url_for_ssrf", lambda _: None)
+
+    class FailingClient:
+        def request(self, *_args, **_kwargs):
+            raise HTTPError(404, "missing body", {})
+
+    with pytest.raises(RuntimeError, match="remote server returned status 404"):
+        source.download_file_url(
+            "https://example.test/missing", client=FailingClient()
+        )
+
+
+def test_url_filename_uses_decoded_path_before_basename():
+    assert source._filename_from_url("https://example.test/folder%2Freport.pdf") == "report.pdf"
 
 
 def test_download_rejects_streamed_oversize_and_closes(monkeypatch):

@@ -16,7 +16,11 @@ from rag_agentic.application.knowledge_process_validation import (
     SUPPORTED_IMPORT_EXTENSIONS,
 )
 from rag_agentic.models.document_process import DocumentProcessPayload
-from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
+from rag_agentic.models.http_transport import (
+    HTTPClientConfig,
+    HTTPError,
+    SSRFHTTPClient,
+)
 from rag_agentic.models.security import validate_url_for_ssrf
 
 _POSITIVE_INTEGER = re.compile(r"[+-]?\d+\Z")
@@ -99,8 +103,15 @@ def download_file_url(
     """Safely download a bounded file URL and resolve its name and extension."""
     validate_url_for_ssrf(file_url)
     http_client = client or SSRFHTTPClient(HTTPClientConfig(timeout=60, max_redirects=10))
-    response = http_client.request("GET", file_url, timeout=60)
     try:
+        response = http_client.request("GET", file_url, timeout=60)
+    except HTTPError as error:
+        raise RuntimeError(f"remote server returned status {error.status}") from error
+    except Exception as error:
+        raise RuntimeError(f"failed to download file from URL: {error}") from error
+    try:
+        if response.status != 200:
+            raise RuntimeError(f"remote server returned status {response.status}")
         limit = max_file_url_size_bytes()
         content_length = _header(response.headers, "Content-Length")
         if content_length:
@@ -153,7 +164,8 @@ def _header(headers, name: str) -> str:
 
 def _filename_from_url(raw_url: str) -> str:
     try:
-        basename = urlsplit(raw_url).path.rsplit("/", 1)[-1]
+        decoded_path = unquote(urlsplit(raw_url).path)
+        basename = decoded_path.rsplit("/", 1)[-1]
     except ValueError:
         return ""
     return unquote(basename) if basename not in ("", ".", "/") else ""
