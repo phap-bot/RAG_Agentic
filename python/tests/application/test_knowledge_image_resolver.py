@@ -90,6 +90,42 @@ def test_resolves_linked_image_and_leaves_code_examples_untouched():
     assert updated.count("data:image/png;base64,") == 2
 
 
+def test_indented_code_examples_are_preserved_but_list_images_are_resolved():
+    uri = _data_uri()
+    markdown = (
+        f"    {uri}\n"
+        f"<pre><code>{uri}</code></pre>\n"
+        f"- list item\n    ![]( {uri} )\n"
+        f"\n- code example\n\n      ![]({uri})\n"
+        f"\t{uri}\n"
+        f"![]({uri})"
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_markdown_data_uri_images(markdown, files, 4)
+
+    assert len(images) == 2
+    assert len(files.saved) == 2
+    assert updated.count("data:image/png;base64,") == 4
+    assert "local://4/" in updated
+
+
+def test_blockquoted_fences_and_multiline_inline_code_are_protected():
+    uri = _data_uri()
+    markdown = (
+        f"> ```markdown\n> ![]({uri})\n> ```\n"
+        f"Text ``example\n![]({uri})`` remains literal.\n"
+        f"![]({uri})"
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_markdown_data_uri_images(markdown, files, 6)
+
+    assert len(images) == 1
+    assert len(files.saved) == 1
+    assert updated.count("data:image/png;base64,") == 2
+
+
 def test_malformed_icon_and_oversized_images_are_omitted_or_removed(monkeypatch):
     icon = _data_uri(_png(16, 16))
     malformed = "data:image/png;base64,not-valid"

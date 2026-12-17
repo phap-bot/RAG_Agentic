@@ -30,8 +30,9 @@ _LINKED_MARKDOWN_IMAGE = re.compile(
     r"\[(!\[[^\]]*\]\([^()\s]*(?:\([^)]*\)[^()\s]*)*\))\]"
     r"\([^()\s]*(?:\([^)]*\)[^()\s]*)*\)"
 )
-_HTML_CODE = re.compile(r"(?is)<(?:pre|code)\b[^>]*>.*?</(?:pre|code)\s*>")
-_FENCE_START = re.compile(r"^(?P<prefix>(?:[ \t]{0,3}>[ \t]?)*)[ \t]{0,3}(?P<fence>`{3,}|~{3,})")
+_HTML_CODE = re.compile(r"(?is)<pre\b[^>]*>.*?</pre\s*>|<code\b[^>]*>.*?</code\s*>")
+_LIST_ITEM_PREFIX = re.compile(r"^(?:[-*+]|[0-9]+[.)])[ \t]")
+_ATX_HEADING = re.compile(r"^#{1,6}(?:[ \t]|$)")
 _MIME_EXTENSIONS = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -331,32 +332,12 @@ def _has_complete_raster_boundary(data: bytes, mime_type: str) -> bool:
 
 def markdown_code_literal_ranges(markdown: str) -> list[tuple[int, int]]:
     """Return fenced, inline, and HTML code ranges protecting image examples."""
-    ranges: list[tuple[int, int]] = []
-    lines = markdown.splitlines(keepends=True)
-    offset = 0
-    active: tuple[str, int, int] | None = None
-    for line in lines:
-        body = line.rstrip("\r\n")
-        match = _FENCE_START.match(body)
-        if active is None and match:
-            active = (match.group("fence")[0], len(match.group("fence")), offset)
-        elif active is not None and match is not None:
-            marker, minimum, start = active
-            fence = match.group("fence")
-            if fence[0] == marker and len(fence) >= minimum and not body[match.end() :].strip():
-                ranges.append((start, offset + len(line)))
-                active = None
-        offset += len(line)
-    if active is not None:
-        ranges.append((active[2], len(markdown)))
-    for match in _HTML_CODE.finditer(markdown):
-        ranges.append((match.start(), match.end()))
-    ranges.extend(_inline_code_ranges(markdown, ranges))
-    return _merge_ranges(ranges)
-
-
-def _inline_code_ranges(markdown: str, protected: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    ranges: list[tuple[int, int]] = []
+    protected = _fenced_code_ranges(markdown)
+    protected.extend((match.start(), match.end()) for match in _HTML_CODE.finditer(markdown))
+    protected = _merge_ranges(protected)
+    protected.extend(_indented_code_ranges(markdown, protected))
+    protected = _merge_ranges(protected)
+    inline: list[tuple[int, int]] = []
     index = 0
     while index < len(markdown):
         end = _range_end(protected, index)
@@ -366,28 +347,142 @@ def _inline_code_ranges(markdown: str, protected: list[tuple[int, int]]) -> list
         if markdown[index] != "`" or _is_escaped(markdown, index):
             index += 1
             continue
-        run = 1
-        while index + run < len(markdown) and markdown[index + run] == "`":
-            run += 1
-        close = index + run
-        found = None
-        while close < len(markdown):
-            close = markdown.find("`", close)
-            if close < 0:
-                break
-            close_run = 1
-            while close + close_run < len(markdown) and markdown[close + close_run] == "`":
-                close_run += 1
-            if close_run == run and not _is_escaped(markdown, close):
-                found = close + run
-                break
-            close += close_run
-        if found is None:
+        run = _run_length(markdown, index, "`") - index
+        close = _find_inline_code_close(markdown, protected, index + run, run)
+        if close < 0:
             index += run
+            continue
+        inline.append((index, close + run))
+        index = close + run
+    return _merge_ranges(protected + inline)
+
+
+def _indented_code_ranges(
+    markdown: str, protected: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    list_content_indent = 0
+    has_list_item = False
+    blank_lines = 0
+    in_paragraph = False
+    line_start = 0
+    while line_start < len(markdown):
+        line_end = markdown.find("\n", line_start)
+        if line_end < 0:
+            line_end = len(markdown)
+        line = markdown[line_start:line_end]
+        indent = len(line) - len(line.lstrip(" \t"))
+        trimmed = line.strip()
+        is_indented = line.startswith("\t") or indent >= 4
+        if _range_end(protected, line_start) is not None:
+            in_paragraph = False
+        elif is_indented and not in_paragraph and (
+            not has_list_item or blank_lines >= 2 or indent >= list_content_indent
+        ):
+            ranges.append((line_start, line_end))
         else:
-            ranges.append((index, found))
-            index = found
+            in_paragraph = bool(trimmed) and not _ATX_HEADING.match(trimmed)
+
+        if not trimmed:
+            blank_lines += 1
+            if blank_lines >= 2:
+                has_list_item = False
+        else:
+            marker = _LIST_ITEM_PREFIX.match(trimmed)
+            if marker:
+                blank_lines = 0
+                list_content_indent = indent + len(marker.group(0)) + 4
+                has_list_item = True
+            elif indent == 0:
+                has_list_item = False
+        if line_end == len(markdown):
+            break
+        line_start = line_end + 1
     return ranges
+
+
+def _fenced_code_ranges(markdown: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    marker = ""
+    fence_length = fence_start = fence_quote_depth = 0
+    line_start = 0
+    while line_start < len(markdown):
+        line_end = markdown.find("\n", line_start)
+        if line_end < 0:
+            line_end = len(markdown)
+        line = markdown[line_start:line_end]
+        trimmed = line.lstrip(" \t")
+        quote_depth = 0
+        while trimmed.startswith(">"):
+            quote_depth += 1
+            trimmed = trimmed[1:].lstrip(" \t")
+        if marker and quote_depth < fence_quote_depth:
+            ranges.append((fence_start, line_start))
+            marker = ""
+        found_marker, found_length = _code_fence(trimmed)
+        if not marker:
+            if found_length:
+                marker = found_marker
+                fence_length = found_length
+                fence_start = line_start
+                fence_quote_depth = quote_depth
+        elif (
+            quote_depth == fence_quote_depth
+            and found_marker == marker
+            and found_length >= fence_length
+            and not trimmed[found_length:].strip()
+        ):
+            end = line_end + (line_end < len(markdown))
+            ranges.append((fence_start, end))
+            marker = ""
+            fence_length = 0
+        if line_end == len(markdown):
+            break
+        line_start = line_end + 1
+    if marker:
+        ranges.append((fence_start, len(markdown)))
+    return ranges
+
+
+def _find_inline_code_close(
+    markdown: str, ranges: list[tuple[int, int]], start: int, run_length: int
+) -> int:
+    index = start
+    while index < len(markdown):
+        end = _range_end(ranges, index)
+        if end is not None:
+            if markdown[index : min(index + 5, len(markdown))].casefold() == "<code":
+                index = end
+                continue
+            return -1
+        if markdown[index] == "\n":
+            next_index = index + 1
+            while next_index < len(markdown) and markdown[next_index] in " \t\r":
+                next_index += 1
+            if next_index < len(markdown) and markdown[next_index] == "\n":
+                return -1
+        if markdown[index] != "`":
+            index += 1
+            continue
+        end = _run_length(markdown, index, "`")
+        if end - index == run_length:
+            return index
+        index = end
+    return -1
+
+
+def _code_fence(line: str) -> tuple[str, int]:
+    if len(line) < 3 or line[0] not in "`~":
+        return "", 0
+    length = _run_length(line, 0, line[0])
+    return (line[0], length) if length >= 3 else ("", 0)
+
+
+def _run_length(value: str, start: int, marker: str) -> int:
+    end = start
+    while end < len(value) and value[end] == marker:
+        end += 1
+    return end
 
 
 def _find_markdown_image_alt_end(markdown: str, start: int) -> int:
