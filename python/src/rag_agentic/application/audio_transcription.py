@@ -1,4 +1,10 @@
-"""Audio transcription behavior used by knowledge ingestion workflows."""
+"""Audio transcription behavior used by knowledge ingestion workflows.
+
+Permanent-document ASR failure policy follows Tencent/WeKnora's
+``internal/application/service/knowledge_process.go``; segment locators follow
+``knowledge_source_locators.go``. See the repository ``LICENSE`` for upstream
+attribution and license terms.
+"""
 
 from __future__ import annotations
 
