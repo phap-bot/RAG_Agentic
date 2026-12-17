@@ -73,7 +73,39 @@ def call_document_reader(
     result = reader.read(request, timeout=call_timeout)
     if result is None:
         raise RuntimeError("document parser returned no result")
+    return sanitize_read_result(result)
+
+
+def sanitize_read_result(result: Any) -> Any:
+    """Remove invalid UTF-8 surrogates and NULs from parser text fields.
+
+    Go's knowledge parser sanitizes every text value returned by a DocReader
+    before the content reaches chunking, indexing, or tracing. Python strings
+    cannot contain invalid UTF-8 byte sequences, but can contain surrogate
+    code points that cannot be encoded as valid UTF-8.
+    """
+    for field in ("markdown_content", "image_dir_path", "error"):
+        if hasattr(result, field):
+            setattr(result, field, _clean_parser_text(getattr(result, field)))
+    metadata = getattr(result, "metadata", None)
+    if metadata is not None:
+        result.metadata = {
+            key: _clean_parser_text(value) for key, value in metadata.items()
+        }
+    for image in getattr(result, "image_refs", None) or ():
+        for field in ("filename", "original_ref", "mime_type", "storage_key"):
+            if hasattr(image, field):
+                setattr(image, field, _clean_parser_text(getattr(image, field)))
     return result
+
+
+def _clean_parser_text(value: str) -> str:
+    """Match Go CleanInvalidUTF8 for text represented as a Python string."""
+    return "".join(
+        character
+        for character in value
+        if character != "\x00" and not 0xD800 <= ord(character) <= 0xDFFF
+    )
 
 
 def _parse_go_duration(raw: str) -> float | None:
@@ -110,4 +142,5 @@ __all__ = [
     "DocumentReader",
     "call_document_reader",
     "resolve_docreader_call_timeout",
+    "sanitize_read_result",
 ]

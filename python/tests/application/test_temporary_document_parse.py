@@ -14,6 +14,7 @@ from rag_agentic.application.temporary_document_parse import (
 )
 from rag_agentic.application.document_reader_call import (
     DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS,
+    call_document_reader,
     resolve_docreader_call_timeout,
 )
 from rag_agentic.chunking import approx_token_count, detect_language
@@ -200,6 +201,45 @@ def test_docreader_timeout_uses_go_duration_env_and_caller_deadline_cap(monkeypa
     assert resolve_docreader_call_timeout() == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
     monkeypatch.setenv("WEKNORA_DOCREADER_CALL_TIMEOUT", "0.1ns")
     assert resolve_docreader_call_timeout() == DEFAULT_DOCREADER_CALL_TIMEOUT_SECONDS
+
+
+def test_docreader_result_sanitization_matches_go_text_fields():
+    image = SimpleNamespace(
+        filename="image\x00\ud800.png",
+        original_ref="inline\x00ref",
+        mime_type="image/png",
+        storage_key="key\udfff",
+        image_data=b"\x00\xff",
+    )
+    source_blocks = [{"start": 0, "end": 2, "locator": "keep\x00"}]
+    result = SimpleNamespace(
+        markdown_content="text\x00\ud800valid",
+        image_dir_path="\x00/path",
+        error="bad\udffferror",
+        metadata={"parser": "mark\x00itdown"},
+        image_refs=[image],
+        source_blocks=source_blocks,
+    )
+
+    class Reader:
+        def read(self, _request, *, timeout=None):
+            return result
+
+    sanitized = call_document_reader(Reader(), object())
+
+    assert sanitized is result
+    assert result.markdown_content == "textvalid"
+    assert result.image_dir_path == "/path"
+    assert result.error == "baderror"
+    assert result.metadata == {"parser": "markitdown"}
+    assert (image.filename, image.original_ref, image.storage_key) == (
+        "image.png",
+        "inlineref",
+        "key",
+    )
+    assert image.image_data == b"\x00\xff"
+    assert result.source_blocks is source_blocks
+    assert result.source_blocks[0]["locator"] == "keep\x00"
 
 
 def test_temporary_document_passes_configured_docreader_timeout_to_reader(monkeypatch):
