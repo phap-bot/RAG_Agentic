@@ -16,6 +16,111 @@ _MIN_OVERLAP_RUNES = 12
 _DEFAULT_SEARCH_SPAN = 400
 
 
+def strip_markdown_images(markdown: str) -> str:
+    """Remove complete Markdown image constructs while preserving nearby prose.
+
+    Destinations may contain balanced parentheses, angle brackets, escapes,
+    and quoted titles. This mirrors Go ``docparser.StripMarkdownImages`` and
+    is used before deciding whether a chunk has text for LLM enrichment.
+    """
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    while cursor + 1 < len(markdown):
+        marker = markdown.find("![", cursor)
+        if marker < 0:
+            break
+        if _is_escaped(markdown, marker):
+            cursor = marker + 2
+            continue
+
+        alt_end = _find_image_alt_end(markdown, marker + 2)
+        if alt_end < 0:
+            cursor = marker + 2
+            continue
+        target_end = _find_image_target_end(markdown, alt_end + 2)
+        if target_end is None:
+            cursor = alt_end + 1
+            continue
+        spans.append((marker, target_end + 1))
+        cursor = target_end + 1
+
+    if not spans:
+        return markdown
+    output: list[str] = []
+    previous = 0
+    for start, end in spans:
+        output.append(markdown[previous:start])
+        previous = end
+    output.append(markdown[previous:])
+    return "".join(output)
+
+
+def _find_image_alt_end(markdown: str, start: int) -> int:
+    for index in range(start, len(markdown) - 1):
+        if markdown[index] == "]" and markdown[index + 1] == "(" and not _is_escaped(markdown, index):
+            return index
+    return -1
+
+
+def _find_image_target_end(markdown: str, start: int) -> int | None:
+    depth = 1
+    in_angle_destination = False
+    seen_nonspace = False
+    quote: str | None = None
+    index = start
+    while index < len(markdown):
+        character = markdown[index]
+        if character == "\\":
+            index += 2
+            continue
+
+        if not seen_nonspace and not _is_markdown_space(character):
+            seen_nonspace = True
+            if character == "<":
+                in_angle_destination = True
+                index += 1
+                continue
+
+        if in_angle_destination:
+            if character == ">":
+                in_angle_destination = False
+            index += 1
+            continue
+
+        if quote is not None:
+            if character == quote:
+                quote = None
+            index += 1
+            continue
+
+        if character in {'"', "'"} and index > start and _is_markdown_space(markdown[index - 1]):
+            quote = character
+            index += 1
+            continue
+
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _is_markdown_space(character: str) -> bool:
+    return character in {" ", "\t", "\n", "\r"}
+
+
+def _is_escaped(value: str, position: int) -> bool:
+    backslashes = 0
+    index = position - 1
+    while index >= 0 and value[index] == "\\":
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
 class TextChunk(Protocol):
     """Minimum chunk shape needed to reconstruct an ordered text body."""
 
