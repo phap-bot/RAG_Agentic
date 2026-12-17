@@ -4,10 +4,12 @@ import pytest
 
 from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
 from rag_agentic.application.model_service import (
+    BuiltinModelDeleteError,
     ForbiddenModelMutationError,
     InvalidModelCopyError,
     InvalidRerankModelError,
     ModelNotFoundError,
+    ModelInUseError,
     ModelService,
     RERANK_MODEL_SOURCE_AUTO,
     RERANK_MODEL_SOURCE_REQUEST,
@@ -17,6 +19,7 @@ from rag_agentic.models.transcription_contracts import (
     TranscriptionResult,
     TranscriptionSegment,
 )
+from rag_agentic.models.model_usage import ModelUsageResource
 
 
 class ModelRepository:
@@ -75,6 +78,37 @@ class FakeOllamaService:
             self.release_pull.wait(2)
         if self.pull_error is not None:
             raise self.pull_error
+
+
+class ModelUsageRepository:
+    def __init__(self, *, kb_count=0, agent_count=0, memory=None, error=None):
+        self.kb_count = kb_count
+        self.agent_count = agent_count
+        self.memory = memory
+        self.error = error
+        self.calls = []
+
+    def count_knowledge_bases(self, tenant_id, model_id):
+        self.calls.append(("count_kb", tenant_id, model_id))
+        if self.error:
+            raise self.error
+        return self.kb_count
+
+    def list_knowledge_bases(self, tenant_id, model_id):
+        self.calls.append(("list_kb", tenant_id, model_id))
+        return [ModelUsageResource("kb", "Docs", ("embedding_model",))]
+
+    def count_agents(self, tenant_id, model_id):
+        self.calls.append(("count_agents", tenant_id, model_id))
+        return self.agent_count
+
+    def list_agents(self, tenant_id, model_id):
+        self.calls.append(("list_agents", tenant_id, model_id))
+        return []
+
+    def get_memory_config(self, tenant_id):
+        self.calls.append(("memory", tenant_id))
+        return self.memory
 
 
 def test_create_model_marks_remote_active_and_persists_without_pull():
@@ -1148,3 +1182,72 @@ def test_embedding_query_adapter_marks_query_context_and_checks_cancellation():
 
     with pytest.raises(RetrievalCancelledError, match="cancelled"):
         provider.embed_query(19, kb, "query", event)
+
+
+def test_delete_model_blocks_references_and_preserves_full_usage_details():
+    repository = ModelRepository({"id": "model", "is_builtin": False})
+    repository.deleted = []
+    repository.delete = lambda tenant_id, model_id: repository.deleted.append((tenant_id, model_id))
+    usage = ModelUsageRepository(kb_count=80, agent_count=12)
+
+    with pytest.raises(ModelInUseError) as error:
+        ModelService(repository, usage_repository=usage).delete_model(7, "model")
+
+    assert str(error.value) == (
+        "model is used by 80 knowledge base(s) and 12 agent(s); "
+        "reconfigure or remove those references before deleting"
+    )
+    assert error.value.details.knowledge_base_total == 80
+    assert error.value.details.knowledge_bases[0].name == "Docs"
+    assert error.value.details.agent_total == 12
+    assert repository.deleted == []
+    assert usage.calls == [
+        ("count_kb", 7, "model"), ("list_kb", 7, "model"),
+        ("count_agents", 7, "model"), ("list_agents", 7, "model"),
+        ("memory", 7),
+    ]
+
+
+def test_delete_model_checks_both_memory_pins_even_when_memory_is_disabled():
+    repository = ModelRepository({"id": "memory-model", "is_builtin": False})
+    repository.deleted = []
+    repository.delete = lambda tenant_id, model_id: repository.deleted.append(model_id)
+    usage = ModelUsageRepository(memory={
+        "enabled": False,
+        "embedding_model_id": " memory-model ",
+        "extract_model_id": "memory-model",
+    })
+
+    with pytest.raises(ModelInUseError) as error:
+        ModelService(repository, usage_repository=usage).delete_model(7, "memory-model")
+
+    assert error.value.details.long_term_memory.bindings == (
+        "embedding_model", "extract_model"
+    )
+    assert "long-term memory" in str(error.value)
+    assert repository.deleted == []
+
+
+def test_delete_model_fails_closed_on_usage_error_and_deletes_only_when_unused():
+    failure = RuntimeError("usage lookup failed")
+    repository = ModelRepository({"id": "model", "is_builtin": False})
+    repository.deleted = []
+    repository.delete = lambda tenant_id, model_id: repository.deleted.append(model_id)
+    with pytest.raises(RuntimeError, match="usage lookup failed"):
+        ModelService(repository, usage_repository=ModelUsageRepository(error=failure)).delete_model(7, "model")
+    assert repository.deleted == []
+
+    ModelService(repository, usage_repository=ModelUsageRepository()).delete_model(7, "model")
+    assert repository.deleted == ["model"]
+
+
+def test_delete_model_rejects_builtin_missing_model_and_unconfigured_guard():
+    with pytest.raises(BuiltinModelDeleteError, match="builtin models cannot be deleted"):
+        ModelService(
+            ModelRepository({"id": "builtin", "is_builtin": True}),
+            usage_repository=ModelUsageRepository(),
+        ).delete_model(7, "builtin")
+    with pytest.raises(ModelNotFoundError):
+        ModelService(ModelRepository(), usage_repository=ModelUsageRepository()).delete_model(7, "missing")
+    with pytest.raises(RuntimeError, match="usage repository is required"):
+        ModelService(ModelRepository({"id": "model"})).delete_model(7, "model")

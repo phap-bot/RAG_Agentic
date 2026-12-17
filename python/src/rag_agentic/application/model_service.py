@@ -30,6 +30,13 @@ from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.rerank_runtime import RerankConfig, create_remote_reranker
 from rag_agentic.models.tool_images import ToolImageDescriber, adapt_vlm_tool_image_describer
 from rag_agentic.models.vlm_runtime import VLMConfig, create_vlm
+from rag_agentic.models.model_usage import (
+    EMBEDDING_MODEL,
+    EXTRACT_MODEL,
+    ModelUsageDetails,
+    ModelUsageMemory,
+    ModelUsageResource,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +52,42 @@ class ModelRepository(Protocol):
 
     def update(self, model: Mapping[str, Any]) -> None: ...
 
+    def delete(self, tenant_id: int, model_id: str) -> None: ...
+
+
+class ModelUsageRepository(Protocol):
+    def count_knowledge_bases(self, tenant_id: int, model_id: str) -> int: ...
+
+    def list_knowledge_bases(
+        self, tenant_id: int, model_id: str
+    ) -> list[ModelUsageResource]: ...
+
+    def count_agents(self, tenant_id: int, model_id: str) -> int: ...
+
+    def list_agents(
+        self, tenant_id: int, model_id: str
+    ) -> list[ModelUsageResource]: ...
+
+    def get_memory_config(self, tenant_id: int) -> Mapping[str, Any] | None: ...
+
 
 class ModelNotFoundError(LookupError):
     """The tenant-scoped model repository returned no model row."""
 
     def __init__(self):
         super().__init__("model not found")
+
+
+class ModelInUseError(RuntimeError):
+    """Model deletion is blocked by active tenant-scoped references."""
+
+    def __init__(self, message: str, details: ModelUsageDetails) -> None:
+        super().__init__(message)
+        self.details = details
+
+
+class BuiltinModelDeleteError(ValueError):
+    """Builtin models are managed by the platform and cannot be deleted."""
 
 
 class InvalidModelCopyError(ValueError):
@@ -186,8 +223,10 @@ class ModelService:
         chat_model_factory: ChatModelFactory | None = None,
         default_settings_resolver: DefaultSettingsResolver | None = None,
         ollama_service: OllamaService | None = None,
+        usage_repository: ModelUsageRepository | None = None,
     ) -> None:
         self._repository = repository
+        self._usage_repository = usage_repository
         self._transcriber_factory = transcriber_factory or create_remote_transcriber
         self._reranker_factory = reranker_factory or create_remote_reranker
         self._vlm_factory = vlm_factory or create_vlm
@@ -212,6 +251,67 @@ class ModelService:
                 config, ollama_service=self._ollama_service
             )
         )
+
+    def delete_model(self, tenant_id: int, model_id: str) -> None:
+        """Soft-delete an unused model, preserving Go's reference guard."""
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load model before deletion model_id=%s", model_id
+            )
+            raise
+        if model is None:
+            raise ModelNotFoundError()
+        if model.get("is_builtin") is True:
+            raise BuiltinModelDeleteError("builtin models cannot be deleted")
+        if self._usage_repository is None:
+            raise RuntimeError("model usage repository is required to delete models")
+
+        usage_repo = self._usage_repository
+        try:
+            kb_total = usage_repo.count_knowledge_bases(tenant_id, model_id)
+            knowledge_bases = (
+                tuple(usage_repo.list_knowledge_bases(tenant_id, model_id))
+                if kb_total > 0
+                else ()
+            )
+            agent_total = usage_repo.count_agents(tenant_id, model_id)
+            agents = (
+                tuple(usage_repo.list_agents(tenant_id, model_id))
+                if agent_total > 0
+                else ()
+            )
+            memory_config = usage_repo.get_memory_config(tenant_id)
+        except Exception:
+            logger.exception("failed to inspect model references model_id=%s", model_id)
+            raise
+
+        memory_bindings = []
+        if memory_config is not None:
+            embedding_id = memory_config.get("embedding_model_id", "")
+            extract_id = memory_config.get("extract_model_id", "")
+            if isinstance(embedding_id, str) and embedding_id.strip() == model_id:
+                memory_bindings.append(EMBEDDING_MODEL)
+            if isinstance(extract_id, str) and extract_id.strip() == model_id:
+                memory_bindings.append(EXTRACT_MODEL)
+        details = ModelUsageDetails(
+            knowledge_bases=knowledge_bases,
+            agents=agents,
+            long_term_memory=ModelUsageMemory(tuple(memory_bindings)),
+            knowledge_base_total=kb_total,
+            agent_total=agent_total,
+        )
+        if details.in_use():
+            effective_kb_total = kb_total or len(knowledge_bases)
+            effective_agent_total = agent_total or len(agents)
+            raise ModelInUseError(
+                _format_model_in_use_message(
+                    effective_kb_total, effective_agent_total, bool(memory_bindings)
+                ),
+                details,
+            )
+        self._repository.delete(tenant_id, model_id)
 
     def create_model(self, model: Mapping[str, Any]) -> None:
         """Persist a model and asynchronously pull local Ollama models.
@@ -937,3 +1037,18 @@ class ModelService:
                 config.model_name,
             )
             raise
+
+
+def _format_model_in_use_message(kb_count: int, agent_count: int, memory: bool) -> str:
+    parts = []
+    if kb_count > 0:
+        parts.append(f"{kb_count} knowledge base(s)")
+    if agent_count > 0:
+        parts.append(f"{agent_count} agent(s)")
+    if memory:
+        parts.append("long-term memory")
+    return (
+        "model is used by "
+        + " and ".join(parts)
+        + "; reconfigure or remove those references before deleting"
+    )
