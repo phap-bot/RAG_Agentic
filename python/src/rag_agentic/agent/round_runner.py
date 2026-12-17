@@ -629,7 +629,8 @@ class AgentRoundRunner:
             before_model_request(messages)
 
         transient_retries = 0
-        protocol_artifact_retried = False
+        overflow_error_checked = False
+        protocol_artifact_checked = False
         independent_overflow_recovered = False
         overflow_retry_usage = TokenUsage()
         while True:
@@ -651,21 +652,53 @@ class AgentRoundRunner:
                     cancellation_event is not None and cancellation_event.is_set()
                 ):
                     raise
-                if (
-                    isinstance(exc, ProtocolArtifactError)
-                    and recover_protocol_artifact
-                    and not protocol_artifact_retried
-                ):
-                    protocol_artifact_retried = True
-                    self._reset_attempt_answer(attempt_state, iteration, on_event)
-                    current_notice = options.runtime_notice if options is not None else ""
-                    retry_notice = "\n".join(
-                        part for part in (current_notice, PROTOCOL_ARTIFACT_RETRY_NOTICE) if part
-                    )
-                    options = replace(options, runtime_notice=retry_notice) if options else Options(
-                        runtime_notice=retry_notice
-                    )
-                    continue
+                if not overflow_error_checked:
+                    overflow_error_checked = True
+                    if (
+                        self.context_controller is not None
+                        and (
+                            (independent_overflow_recovery and not independent_overflow_recovered)
+                            or (
+                                not independent_overflow_recovery
+                                and not self.context_controller.overflow_recovered
+                            )
+                        )
+                        and is_overflow_error(exc)
+                    ):
+                        if independent_overflow_recovery:
+                            independent_overflow_recovered = True
+                            recovered, changed = self.context_controller.recover_final_answer_overflow(
+                                messages,
+                                options.runtime_notice if options is not None else "",
+                                completion_budget=final_answer_completion_budget,
+                                cancellation_event=cancellation_event,
+                            )
+                        else:
+                            recovered, changed = self.context_controller.recover_overflow(
+                                messages,
+                                cancellation_event=cancellation_event,
+                            )
+                        if changed or not independent_overflow_recovery:
+                            messages[:] = recovered
+                            self._reset_attempt_answer(attempt_state, iteration, on_event)
+                            continue
+
+                if not protocol_artifact_checked:
+                    protocol_artifact_checked = True
+                    if (
+                        isinstance(exc, ProtocolArtifactError)
+                        and recover_protocol_artifact
+                    ):
+                        self._reset_attempt_answer(attempt_state, iteration, on_event)
+                        current_notice = options.runtime_notice if options is not None else ""
+                        retry_notice = "\n".join(
+                            part for part in (current_notice, PROTOCOL_ARTIFACT_RETRY_NOTICE) if part
+                        )
+                        options = replace(options, runtime_notice=retry_notice) if options else Options(
+                            runtime_notice=retry_notice
+                        )
+                        continue
+
                 if (
                     self.context_controller is not None
                     and (

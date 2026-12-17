@@ -970,6 +970,29 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("compressed", chat.calls[1][0][1].content)
         self.assertFalse(is_overflow_error("service unavailable due to rate limit"))
 
+    def test_provider_overflow_still_gets_one_retry_when_compaction_cannot_shrink(self):
+        settings = CompactionSettings(
+            enabled=False,
+            max_context_tokens=10_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        compactor = StubCompactor(settings, [compaction_result([], 10_000, 9_950)])
+        controller = ContextWindowController(compactor, Estimator(), settings=settings)
+        chat = FakeChat([
+            RuntimeError("prompt is too long for this model"),
+            [answer("recovered")],
+        ])
+
+        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
+            [Message(role="user", content="question")], AgentState()
+        )
+
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual("recovered", outcome.state.final_answer)
+        self.assertTrue(controller.overflow_recovered)
+        self.assertEqual(2, len(chat.calls))
+
     def test_successful_context_window_rejection_compacts_before_accepting_truncated_answer(self):
         settings = CompactionSettings(
             enabled=False,
@@ -1065,6 +1088,31 @@ class RoundRunnerTests(unittest.TestCase):
         chat = FakeChat([response, response])
         with self.assertRaises(ProtocolArtifactError):
             AgentRoundRunner(chat, {}).run_round([Message(role="user", content="question")], AgentState())
+        self.assertEqual(2, len(chat.calls))
+
+    def test_transient_retry_does_not_restart_earlier_protocol_recovery_phase(self):
+        artifact = "authorized=false</arg_value:6124c78e>"
+        chat = FakeChat(
+            [
+                [StreamResponse(response_type=ResponseType.ERROR, content="upstream returned 503")],
+                [
+                    StreamResponse(response_type=ResponseType.ANSWER, content=artifact),
+                    StreamResponse(response_type=ResponseType.ANSWER, done=True, finish_reason="stop"),
+                ],
+                [answer("must not be requested")],
+            ]
+        )
+
+        with patch("rag_agentic.agent.round_runner.MAX_LLM_RETRIES", 1):
+            with self.assertRaises(ProtocolArtifactError):
+                NoWaitRoundRunner(chat, {}).collect_response(
+                    [Message(role="user", content="question")],
+                    None,
+                    iteration=0,
+                    on_event=None,
+                    cancellation_event=None,
+                )
+
         self.assertEqual(2, len(chat.calls))
 
 
