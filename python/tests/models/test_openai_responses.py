@@ -590,6 +590,32 @@ def test_stream_without_terminal_event_ends_in_incomplete_state():
         api.close()
 
 
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "response.output_text.delta", "output_index": 1 << 63},
+        {
+            "type": "response.reasoning_summary_part.added",
+            "summary_index": -(1 << 63) - 1,
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 1 << 63},
+            },
+        },
+    ],
+)
+def test_stream_rejects_integer_fields_outside_go_range(event):
+    body = b"data: " + json.dumps(event).encode() + b"\n\n"
+
+    events = list(process_stream(BytesIO(body), model="m"))
+
+    assert events[-1].response_type == ResponseType.ERROR
+    assert "64-bit range" in events[-1].content
+
+
 def test_stream_cancellation_does_not_emit_a_spurious_error_chunk():
     started = Event()
     release = Event()

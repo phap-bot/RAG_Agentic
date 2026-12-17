@@ -538,9 +538,11 @@ def _string(value: Any, field_name: str) -> str:
 def _integer(value: Any, field_name: str) -> int:
     if value is None:
         return 0
-    if type(value) is int:
+    if type(value) is int and -(1 << 63) <= value < (1 << 63):
         return value
-    raise ValueError(f"decode response: {field_name} must be an integer")
+    raise ValueError(
+        f"decode response: {field_name} must be an integer in Go's 64-bit range"
+    )
 
 
 @dataclass
