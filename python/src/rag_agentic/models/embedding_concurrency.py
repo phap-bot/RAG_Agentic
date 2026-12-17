@@ -296,10 +296,13 @@ class ConcurrencyEmbedder:
             release()
 
     def batch_embed_with_pool(self, texts, *, cancellation_event=None, model=None):
-        selected_model = self if model is None else model
+        # Outer decorators such as Langfuse pass themselves so each pool chunk
+        # retains its instrumentation. Accept that override only when it wraps
+        # this gate; an unrelated adapter could otherwise bypass concurrency.
+        selected_model = self
+        if getattr(model, "_inner", None) is self:
+            selected_model = model
         if self._pooler is None:
-            if selected_model is self:
-                return self.batch_embed(texts, cancellation_event=cancellation_event)
             return selected_model.batch_embed(
                 texts, cancellation_event=cancellation_event
             )

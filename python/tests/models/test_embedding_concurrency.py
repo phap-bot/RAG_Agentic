@@ -227,6 +227,30 @@ def test_pool_fanout_keeps_background_context_and_gates_each_provider_call(monke
             assert pending.result(timeout=2) == [[1.0], [2.0], [3.0], [4.0]]
 
 
+def test_pool_fanout_ignores_outer_model_override_to_keep_gate(monkeypatch):
+    monkeypatch.setenv("BATCH_EMBED_SIZE", "1")
+    configure_governor(LocalModelLimiter(), 1)
+    model = CountingEmbedder(hold=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        wrapped = ConcurrencyEmbedder(model, pooler=BatchEmbedder(pool))
+        with background_task():
+            context = copy_context()
+            pending = pool.submit(
+                context.run,
+                wrapped.batch_embed_with_pool,
+                ["a", "bb"],
+                model=model,
+            )
+            assert model.entered.wait(timeout=2)
+            try:
+                time.sleep(0.03)
+                assert model.max_active == 1
+            finally:
+                model.release.set()
+            assert pending.result(timeout=2) == [[1.0], [2.0]]
+
+
 def test_gate_fails_open_when_limiter_raises():
     class BrokenLimiter:
         def acquire(self, _key, _limit, *, cancellation_event=None):
