@@ -72,3 +72,21 @@ def create_chat_client(protocol: API | str, endpoint: Endpoint, **client_options
         return GoogleGenerativeAIClient(endpoint, settings=settings, **client_options)
 
     raise UnsupportedPythonChatProtocol(api)
+
+
+def decorate_chat_client(client, max_concurrency: int = 0):
+    """Apply the same debug, tracing, and concurrency wrappers as Go NewChat."""
+    from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
+    from rag_agentic.models.chat_debug import (
+        ChatDebugClient,
+        get_default_llm_debug_logger,
+    )
+
+    debug_logger = get_default_llm_debug_logger()
+    if debug_logger.enabled:
+        client = ChatDebugClient(client, debug_logger)
+
+    from rag_agentic.models.chat_langfuse import wrap_chat_langfuse
+
+    client = wrap_chat_langfuse(client)
+    return ConcurrencyChatClient(client, max_concurrency)

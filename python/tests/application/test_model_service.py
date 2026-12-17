@@ -360,6 +360,85 @@ def test_get_asr_model_preserves_go_behavior_without_type_or_status_gate():
     assert built[0].model_id == "legacy-row"
 
 
+def test_get_chat_model_maps_row_fields_and_resolves_cloud_credentials():
+    row = {
+        "id": "chat-row",
+        "name": "chat-deployment",
+        "source": "remote",
+        "status": "inactive",
+        "parameters": {
+            "base_url": "https://chat.example.test/v1",
+            "api_key": "token",
+            "provider": "weknoracloud",
+            "max_concurrency": 4,
+            "app_secret": "encrypted",
+            "extra_config": {"remote_model_name": "remote-chat"},
+            "custom_headers": {"X-Tenant": "workspace"},
+            "spec": {"api": "openai-completions"},
+        },
+    }
+    repository = ModelRepository(row)
+    configs = []
+    model = object()
+    service = ModelService(
+        repository,
+        chat_model_factory=lambda config: configs.append(config) or model,
+        secret_decryptor=lambda value: f"decrypted:{value}",
+        cloud_credentials_resolver=lambda tenant_id, parameters: (
+            "workspace-app",
+            "workspace-secret",
+        ),
+    )
+
+    assert service.get_chat_model(17, "chat-row") is model
+
+    assert repository.calls == [(17, "chat-row")]
+    assert configs[0].model_id == "chat-row"
+    assert configs[0].model_name == "chat-deployment"
+    assert configs[0].source == "remote"
+    assert configs[0].base_url == "https://chat.example.test/v1"
+    assert configs[0].api_key == "token"
+    assert configs[0].provider == "weknoracloud"
+    assert configs[0].max_concurrency == 4
+    assert configs[0].extra_config == {"remote_model_name": "remote-chat"}
+    assert configs[0].custom_headers == {"X-Tenant": "workspace"}
+    assert configs[0].spec == {"api": "openai-completions"}
+    assert configs[0].app_id == "workspace-app"
+    assert configs[0].app_secret == "decrypted:encrypted"
+
+
+def test_get_chat_model_rejects_empty_and_missing_ids_and_propagates_repo_errors():
+    repository = ModelRepository()
+    service = ModelService(repository, chat_model_factory=lambda _config: object())
+
+    with pytest.raises(ValueError, match="model ID cannot be empty"):
+        service.get_chat_model(42, "")
+    with pytest.raises(ModelNotFoundError, match="model not found"):
+        service.get_chat_model(42, "missing")
+    assert repository.calls == [(42, "missing")]
+
+    failure = RuntimeError("database unavailable")
+    service = ModelService(
+        ModelRepository(error=failure), chat_model_factory=lambda _config: object()
+    )
+    with pytest.raises(RuntimeError, match="database unavailable") as caught:
+        service.get_chat_model(42, "chat-row")
+    assert caught.value is failure
+
+
+def test_get_chat_model_propagates_provider_construction_errors():
+    failure = ValueError("unsupported chat API")
+    service = ModelService(
+        ModelRepository({"id": "chat-row", "parameters": {}}),
+        chat_model_factory=lambda _config: (_ for _ in ()).throw(failure),
+    )
+
+    with pytest.raises(ValueError, match="unsupported chat API") as caught:
+        service.get_chat_model(42, "chat-row")
+
+    assert caught.value is failure
+
+
 def test_get_vlm_model_maps_tenant_scoped_row_to_vlm_factory():
     row = {
         "id": "vision-row",

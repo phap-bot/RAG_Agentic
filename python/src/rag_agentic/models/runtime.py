@@ -42,7 +42,7 @@ from rag_agentic.models.protocols.anthropic_messages import AnthropicMessagesSet
 from rag_agentic.models.protocols.google_generative_ai import (
     GoogleGenerativeAISettings,
 )
-from rag_agentic.models.chat_factory import create_chat_client
+from rag_agentic.models.chat_factory import create_chat_client, decorate_chat_client
 from rag_agentic.models.protocols.openai_completions import (
     MessageSettings,
     RequestSettings,
@@ -474,23 +474,9 @@ class ResolvedChatModel:
         return client
 
     def create_client(self):
-        client = self.create_protocol_client()
-
-        from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
-        from rag_agentic.models.chat_debug import (
-            ChatDebugClient,
-            get_default_llm_debug_logger,
+        return decorate_chat_client(
+            self.create_protocol_client(), self.max_concurrency
         )
-
-        debug_logger = get_default_llm_debug_logger()
-        if debug_logger.enabled:
-            client = ChatDebugClient(client, debug_logger)
-
-        from rag_agentic.models.chat_langfuse import wrap_chat_langfuse
-
-        client = wrap_chat_langfuse(client)
-
-        return ConcurrencyChatClient(client, self.max_concurrency)
 
 
 @dataclass

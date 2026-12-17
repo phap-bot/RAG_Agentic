@@ -12,6 +12,11 @@ from rag_agentic.models.transcription_runtime import (
     config_from_model,
     create_remote_transcriber,
 )
+from rag_agentic.models.chat_runtime import (
+    ChatConfig,
+    config_from_model as chat_config_from_model,
+    create_chat_model,
+)
 from rag_agentic.models.embedding_runtime import (
     EmbeddingConfig,
     config_from_model as embedding_config_from_model,
@@ -82,6 +87,7 @@ VLMFactory = Callable[[VLMConfig], Any]
 VLMCloudCredentialsResolver = Callable[[int, Mapping[str, Any]], tuple[str, str] | None]
 VLMSecretDecryptor = Callable[[str], str]
 EmbeddingFactory = Callable[[EmbeddingConfig], Any]
+ChatModelFactory = Callable[[ChatConfig], Any]
 
 
 def _model_parameters(model: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -130,6 +136,7 @@ class ModelService:
         vlm_cloud_credentials_resolver: VLMCloudCredentialsResolver | None = None,
         vlm_secret_decryptor: VLMSecretDecryptor | None = None,
         embedding_factory: EmbeddingFactory | None = None,
+        chat_model_factory: ChatModelFactory | None = None,
         ollama_service: OllamaService | None = None,
     ) -> None:
         self._repository = repository
@@ -144,6 +151,68 @@ class ModelService:
         )
         self._embedding_factory = embedding_factory
         self._ollama_service = ollama_service or OllamaService()
+        self._chat_model_factory = chat_model_factory or (
+            lambda config: create_chat_model(
+                config, ollama_service=self._ollama_service
+            )
+        )
+
+    def get_chat_model(self, tenant_id: int, model_id: str):
+        """Build a tenant-visible chat client, matching Go's GetChatModel.
+
+        Like the Go path, this lookup does not require an active status; the
+        tenant-scoped repository and selected provider determine whether the
+        model can be constructed.
+        """
+        if not model_id:
+            raise ValueError("model ID cannot be empty")
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load chat model model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+        if model is None:
+            logger.error("chat model not found model_id=%s tenant_id=%s", model_id, tenant_id)
+            raise ModelNotFoundError()
+
+        parameters = _model_parameters(model)
+        app_id = _model_string(parameters.get("app_id"), "model app_id")
+        app_secret = _model_string(parameters.get("app_secret"), "model app_secret")
+        if app_secret:
+            app_secret = self._secret_decryptor(app_secret)
+        provider = _model_string(parameters.get("provider"), "model provider").casefold()
+        if (
+            provider in {"weknoracloud", "weknora-cloud"}
+            and (not app_id or not app_secret)
+            and self._cloud_credentials_resolver is not None
+        ):
+            credentials = self._cloud_credentials_resolver(tenant_id, parameters)
+            if credentials is not None:
+                app_id = app_id or credentials[0]
+                app_secret = app_secret or credentials[1]
+
+        config = chat_config_from_model(model, app_id, app_secret)
+        if config is None:
+            raise ModelNotFoundError()
+        logger.info(
+            "initializing chat model model_id=%s tenant_id=%s source=%s",
+            model_id,
+            tenant_id,
+            config.source,
+        )
+        try:
+            return self._chat_model_factory(config)
+        except Exception:
+            logger.exception(
+                "failed to initialize chat model model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
 
     def resolve_rerank_model(
         self,
