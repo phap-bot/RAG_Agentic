@@ -812,16 +812,15 @@ def _complete_stream(
     on_usage: Callable[[TokenUsage], None] | None,
 ) -> Iterator[StreamResponse]:
     response: Mapping[str, Any] | None = None
+    usage_to_log: TokenUsage | None = None
     if raw_response is not None:
         if not isinstance(raw_response, dict):
             raise ValueError("decode stream chunk: response must be an object or null")
         response = raw_response
         raw_usage = response.get("usage")
         if raw_usage is not None:
-            usage = _parse_usage(raw_usage)
-            assembler.set_usage(usage)
-            if on_usage is not None:
-                on_usage(usage)
+            usage_to_log = _parse_usage(raw_usage)
+            assembler.set_usage(usage_to_log)
         output = response.get("output") or []
         if not isinstance(output, list):
             raise ValueError("decode stream chunk: response.output must be an array")
@@ -832,6 +831,9 @@ def _complete_stream(
                 yield from _complete_tool_call(assembler, state, item, output_index)
             elif item.get("type") == "reasoning" and need_reasoning:
                 state.reasoning_items.append(item)
+
+    if usage_to_log is not None and on_usage is not None:
+        on_usage(usage_to_log)
 
     _apply_terminal_arguments(assembler, state)
     status = _string(response.get("status") if response else "", "response.status")

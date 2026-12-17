@@ -479,6 +479,52 @@ def test_stream_rejects_malformed_terminal_tool_call():
     assert "output.arguments must be a string" in events[-1].content
 
 
+def test_stream_usage_callback_runs_only_after_terminal_output_is_validated():
+    usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    malformed = {
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": 42,
+                }
+            ],
+            "usage": usage,
+        },
+    }
+    logged = []
+    failed = list(
+        process_stream(
+            BytesIO(b"data: " + json.dumps(malformed).encode() + b"\n\n"),
+            model="m",
+            on_usage=logged.append,
+        )
+    )
+
+    assert failed[-1].response_type == ResponseType.ERROR
+    assert logged == []
+
+    completed = {
+        "type": "response.completed",
+        "response": {"status": "completed", "output": [], "usage": usage},
+    }
+    events = list(
+        process_stream(
+            BytesIO(b"data: " + json.dumps(completed).encode() + b"\n\n"),
+            model="m",
+            on_usage=logged.append,
+        )
+    )
+
+    assert len(logged) == 1
+    assert logged[0].total_tokens == 5
+    assert events[-1].usage.total_tokens == 5
+
+
 def test_stream_refusal_done_item_does_not_duplicate_refusal_deltas():
     refusal = "I cannot help with that request."
 
