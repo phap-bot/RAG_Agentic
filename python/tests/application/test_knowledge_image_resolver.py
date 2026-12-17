@@ -177,6 +177,176 @@ def test_html_storage_failure_rolls_back_partial_writes_and_preserves_source():
     assert files.deleted == [(files.saved[0][4], 5.0)]
 
 
+def test_resolves_bare_data_uri_and_keeps_surrounding_prose():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    wrapped = "\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
+    markdown = f"Before\ndata:image/png;base64,{wrapped}\nAfter"
+    files = FileService()
+
+    updated, images = resolver.resolve_bare_base64_content(
+        markdown, files, 8, id_factory=lambda: "bare-data"
+    )
+
+    assert updated == "Before\n![image](local://8/bare-data.png)\nAfter"
+    assert len(images) == 1
+    assert images[0].original_ref == "bare-data-uri"
+    assert images[0].mime_type == "image/png"
+
+
+def test_resolves_bare_base64_prefix_and_preserves_non_image_examples():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    image = f"base64,{encoded}"
+    xml = base64.b64encode(("<?xml version='1.0'?><document><!--" + "notes " * 40 + "--></document>").encode()).decode()
+    markdown = f"{image}\n\n{image}\n\nbase64,{xml}"
+    files = FileService()
+
+    updated, images = resolver.resolve_bare_base64_content(
+        markdown, files, 5, id_factory=lambda: "bare-prefix"
+    )
+
+    assert updated.count("![image](local://5/") == 2
+    assert updated.endswith("base64," + xml)
+    assert len(images) == 2
+    assert [image.original_ref for image in images] == ["bare-base64", "bare-base64"]
+    assert all(image.skip_multimodal is False for image in images)
+
+
+def test_bare_data_uri_keeps_wrappers_and_code_examples_untouched():
+    uri = _data_uri()
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = (
+        f"Use `{uri}` as an example.\n\n"
+        f"```text\n{uri}\n```\n\n"
+        f"Use ``base64,{encoded}`` as an example.\n\n"
+        f"```text\nbase64,{encoded}\n```\n\n"
+        f"text ({uri}) more"
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_bare_base64_content(markdown, files, 4)
+
+    assert len(images) == 1
+    assert updated.count(uri) == 2
+    assert updated.count(f"base64,{encoded}") == 4
+    assert "![image]" not in updated
+    assert f"text (local://4/{files.saved[0][2]}) more" in updated
+
+
+def test_bare_invalid_image_is_omitted_but_short_examples_are_preserved():
+    invalid = "data:image/png;base64," + "A" * 100 + "!" + "A" * 500
+    markdown = f"{invalid}\n\nTutorial: base64,SGVsbG8="
+
+    updated, images = resolver.resolve_bare_base64_content(markdown, FileService(), 1)
+
+    assert images == []
+    assert resolver._IMAGE_OMITTED in updated
+    assert "base64," not in updated.split("Tutorial:", 1)[0]
+    assert "Tutorial: base64,SGVsbG8=" in updated
+
+
+def test_truncated_wrapped_image_raises_ambiguity_without_storage():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = f"data:image/png;base64,{encoded[:76]}\n{encoded[76:152]}\nPayment terms are net 30 days."
+    files = FileService()
+
+    with pytest.raises(resolver.AmbiguousInlineImageError, match="cannot determine the end"):
+        resolver.resolve_bare_base64_content(markdown, files, 1)
+
+    assert files.saved == []
+    assert files.deleted == []
+
+
+def test_ambiguous_prefix_rolls_back_data_uri_saved_earlier_in_the_pass():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = (
+        f"data:image/png;base64,{encoded}\n"
+        f"base64,{encoded[:76]}\n{encoded[76:152]}\nPayment terms are net 30 days."
+    )
+    files = FileService()
+
+    with pytest.raises(resolver.AmbiguousInlineImageError):
+        resolver.resolve_bare_base64_content(markdown, files, 1)
+
+    assert len(files.saved) == 1
+    assert files.deleted == [(files.saved[0][4], 5.0)]
+
+
+def test_malformed_bare_image_with_punctuation_does_not_consume_prose():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    damaged = encoded[:128] + "!" + encoded[128:] + "A" * 100
+    markdown = f"data:image/png;base64,{damaged}.\nDocumentation\nAnotherParagraph"
+
+    updated, images = resolver.resolve_bare_base64_content(markdown, FileService(), 1)
+
+    assert images == []
+    assert updated == f"{resolver._IMAGE_OMITTED}.\nDocumentation\nAnotherParagraph"
+
+
+def test_bare_image_storage_failure_rolls_back_prior_saves():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = f"base64,{encoded}\nbase64,{encoded}"
+    files = FileService(fail_at=2)
+
+    with pytest.raises(resolver.ImageStorageError, match="save bare base64 image: storage unavailable"):
+        resolver.resolve_bare_base64_content(markdown, files, 7)
+
+    assert len(files.saved) == 1
+    assert files.deleted == [(files.saved[0][4], 5.0)]
+
+
+def test_wrapped_bare_svg_and_crlf_base64_keep_following_prose():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150">'
+        + '<!--' + "diagram " * 100 + '--><rect width="200" height="150"/></svg>'
+    ).encode()
+    encoded = base64.b64encode(svg).decode("ascii")
+    wrapped = "\r\n".join(encoded[index : index + 80] for index in range(0, len(encoded), 80))
+    markdown = f"base64,{wrapped}\r\nDocumentation\r\n中文正文"
+    files = FileService()
+
+    updated, images = resolver.resolve_bare_base64_content(markdown, files, 6)
+
+    assert len(images) == 1
+    assert images[0].mime_type == "image/svg+xml"
+    assert files.saved[0][0] == svg
+    assert updated == f"![image]({images[0].serving_url})\r\nDocumentation\r\n中文正文"
+
+
+def test_bare_data_uri_and_base64_prefix_have_separate_ai_budgets():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = "\n".join([f"data:image/png;base64,{encoded}"] * 31 + [f"base64,{encoded}"] * 31)
+    files = FileService()
+
+    updated, images = resolver.resolve_bare_base64_content(markdown, files, 10)
+
+    data_uri_images = [image for image in images if image.original_ref == "bare-data-uri"]
+    prefix_images = [image for image in images if image.original_ref == "bare-base64"]
+    assert len(data_uri_images) == len(prefix_images) == 31
+    assert [image.skip_multimodal for image in data_uri_images] == [False] * 30 + [True]
+    assert [image.skip_multimodal for image in prefix_images] == [False] * 30 + [True]
+    assert updated.count("![image](local://10/") == 62
+
+
+def test_shared_inline_storage_quota_applies_across_resolver_passes():
+    uri = _data_uri()
+    encoded = base64.b64encode(_png()).decode("ascii")
+    files = FileService()
+    quota = resolver.InlineImageQuota(count=999)
+
+    html_result, html_images = resolver.resolve_html_data_uri_images(
+        f'<img src="{uri}">', files, 11, quota=quota
+    )
+    bare_result, bare_images = resolver.resolve_bare_base64_content(
+        f"base64,{encoded}", files, 11, quota=quota
+    )
+
+    assert len(html_images) == 1
+    assert bare_images == []
+    assert resolver._IMAGE_OMITTED == bare_result
+    assert html_images[0].serving_url in html_result
+    assert len(files.saved) == 1
+
+
 def test_indented_code_examples_are_preserved_but_list_images_are_resolved():
     uri = _data_uri()
     markdown = (

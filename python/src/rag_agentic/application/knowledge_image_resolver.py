@@ -35,6 +35,12 @@ _HTML_DATA_URI_IMAGE = re.compile(
     r"(?i)<img\s[^>]*?src\s*=\s*[\"'](data:image/[^;<>]+;base64,[^\"'<>]+)"
     r"[\"'][^>]*?/?\s*>"
 )
+_BARE_DATA_URI = re.compile(
+    r"(?i)data:image/([^;\s]+);base64,[ \t\r\n]*([^\r\n\s\"'<>)]{1,})"
+)
+_BARE_BASE64_PREFIX = re.compile(
+    r"base64,[ \t\r\n]*([^\r\n\s\"'<>)]{32,})"
+)
 _LIST_ITEM_PREFIX = re.compile(r"^(?:[-*+]|[0-9]+[.)])[ \t]")
 _ATX_HEADING = re.compile(r"^#{1,6}(?:[ \t]|$)")
 _MIME_EXTENSIONS = {
@@ -90,6 +96,10 @@ class MarkdownImageTarget:
 
 class ImageStorageError(RuntimeError):
     """Storage failed after zero or more inline images had already been saved."""
+
+
+class AmbiguousInlineImageError(ValueError):
+    """A damaged multiline Base64 image cannot be split safely from prose."""
 
 
 def resolve_markdown_data_uri_images(
@@ -268,6 +278,434 @@ def resolve_html_data_uri_images(
     for index, image in enumerate(stored_images):
         image.skip_multimodal = index >= _MAX_MULTIMODAL_IMAGES
     return _apply_rewrites(markdown, edits), stored_images
+
+
+def resolve_bare_base64_content(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    *,
+    quota: InlineImageQuota | None = None,
+    id_factory: Callable[[], str] | None = None,
+) -> tuple[str, list[StoredImage]]:
+    """Resolve standalone data URIs and remaining ``base64,`` image payloads.
+
+    The two syntaxes have independent multimodal budgets but share the
+    document storage quota passed by the caller. Ambiguous truncated multiline
+    image data raises ``AmbiguousInlineImageError`` so ingestion can retain the
+    original content instead of silently discarding possible prose.
+    """
+    image_quota = quota or InlineImageQuota()
+    create_id = id_factory or (lambda: str(uuid4()))
+    stored_images: list[StoredImage] = []
+
+    try:
+        markdown, _ = _resolve_bare_data_uris(
+            markdown, file_service, tenant_id, image_quota, create_id, stored_images
+        )
+        markdown, _ = _resolve_bare_base64_prefixes(
+            markdown, file_service, tenant_id, image_quota, create_id, stored_images
+        )
+    except (AmbiguousInlineImageError, ImageStorageError):
+        for image in stored_images:
+            try:
+                file_service.delete_file(image.serving_url, timeout=5.0)
+            except Exception:
+                pass
+        raise
+
+    return markdown, stored_images
+
+
+def _resolve_bare_data_uris(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    quota: InlineImageQuota,
+    create_id: Callable[[], str],
+    tracked_images: list[StoredImage],
+) -> tuple[str, list[StoredImage]]:
+    code_ranges = markdown_code_literal_ranges(markdown)
+    rewrites: list[tuple[int, int, str]] = []
+    stored_images: list[StoredImage] = []
+
+    for match in _BARE_DATA_URI.finditer(markdown):
+        if _range_contains(code_ranges, match.start()):
+            continue
+
+        data_uri_mime = "image/" + match.group(1).casefold()
+        payload_start, first_line_end = match.span(2)
+        payload_end, complete, supported = _wrapped_base64_payload_end(
+            markdown, payload_start, first_line_end
+        )
+        if not complete:
+            if _has_inline_image_continuation(markdown, payload_end) and _looks_like_image_base64(
+                markdown[payload_start:first_line_end]
+            ):
+                raise AmbiguousInlineImageError(
+                    "cannot determine the end of a malformed multiline inline image; "
+                    "repair or remove the image"
+                )
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+
+        payload = clean_base64_payload(markdown[payload_start:payload_end])
+        if not payload:
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if oversized_inline_payload(payload):
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        try:
+            data = decode_base64_flexible(payload)
+        except ValueError:
+            if len(payload) >= 64:
+                rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if len(data) > _MAX_IMAGE_BYTES:
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if (
+            not sniff_inline_image_mime(data)
+            and data_uri_mime != "image/svg+xml"
+            and len(payload) < 100
+        ):
+            continue
+        if not supported:
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if is_icon_image(data):
+            rewrites.append((match.start(), payload_end, ""))
+            continue
+        if not quota.permits(len(data)):
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+
+        stored, replacement = _store_inline_image(
+            data,
+            data_uri_mime,
+            "bare-data-uri",
+            markdown,
+            match.start(),
+            payload_end,
+            file_service,
+            tenant_id,
+            create_id,
+            wrap_if_unquoted=True,
+        )
+        stored_images.append(stored)
+        tracked_images.append(stored)
+        rewrites.append(replacement)
+
+    for index, image in enumerate(stored_images):
+        image.skip_multimodal = index >= _MAX_MULTIMODAL_IMAGES
+    return _apply_rewrites(markdown, rewrites), stored_images
+
+
+def _resolve_bare_base64_prefixes(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    quota: InlineImageQuota,
+    create_id: Callable[[], str],
+    tracked_images: list[StoredImage],
+) -> tuple[str, list[StoredImage]]:
+    code_ranges = markdown_code_literal_ranges(markdown)
+    rewrites: list[tuple[int, int, str]] = []
+    stored_images: list[StoredImage] = []
+
+    for match in _BARE_BASE64_PREFIX.finditer(markdown):
+        if _range_contains(code_ranges, match.start()):
+            continue
+        if match.start() > 0 and markdown[match.start() - 1] == ";":
+            continue
+
+        payload_start, first_line_end = match.span(1)
+        payload_end, complete, supported = _wrapped_base64_payload_end(
+            markdown, payload_start, first_line_end
+        )
+        first_payload = markdown[payload_start:first_line_end]
+        if (
+            not complete
+            and _has_inline_image_continuation(markdown, payload_end)
+            and _looks_like_image_base64(first_payload)
+        ):
+            raise AmbiguousInlineImageError(
+                "cannot determine the end of a malformed multiline inline image; "
+                "repair or remove the image"
+            )
+
+        payload = clean_base64_payload(markdown[payload_start:payload_end])
+        if not payload:
+            continue
+        if oversized_inline_payload(payload):
+            if _looks_like_image_base64(payload):
+                rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        try:
+            data = decode_base64_flexible(payload)
+        except ValueError:
+            if _looks_like_image_base64(payload):
+                rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if len(data) > _MAX_IMAGE_BYTES:
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+
+        mime_type = sniff_inline_image_mime(data)
+        if not mime_type:
+            if _looks_like_image_base64(payload):
+                rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if not supported:
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+        if is_icon_image(data):
+            rewrites.append((match.start(), payload_end, ""))
+            continue
+        if not quota.permits(len(data)):
+            rewrites.append((match.start(), payload_end, _IMAGE_OMITTED))
+            continue
+
+        stored, replacement = _store_inline_image(
+            data,
+            mime_type,
+            "bare-base64",
+            markdown,
+            match.start(),
+            payload_end,
+            file_service,
+            tenant_id,
+            create_id,
+            wrap_if_unquoted=False,
+        )
+        stored_images.append(stored)
+        tracked_images.append(stored)
+        rewrites.append(replacement)
+
+    for index, image in enumerate(stored_images):
+        image.skip_multimodal = index >= _MAX_MULTIMODAL_IMAGES
+    return _apply_rewrites(markdown, rewrites), stored_images
+
+
+def _store_inline_image(
+    data: bytes,
+    mime_type: str,
+    original_ref: str,
+    markdown: str,
+    match_start: int,
+    match_end: int,
+    file_service: ImageFileService,
+    tenant_id: int,
+    create_id: Callable[[], str],
+    *,
+    wrap_if_unquoted: bool,
+) -> tuple[StoredImage, tuple[int, int, str]]:
+    extension = _MIME_EXTENSIONS.get(mime_type, ".png")
+    try:
+        serving_url = file_service.save_bytes(
+            data, tenant_id, create_id() + extension, False
+        )
+    except Exception as error:
+        message = {
+            "bare-data-uri": "save bare data URI image",
+            "bare-base64": "save bare base64 image",
+        }[original_ref]
+        raise ImageStorageError(f"{message}: {error}") from error
+
+    stored = StoredImage(
+        original_ref=original_ref,
+        serving_url=serving_url,
+        mime_type=mime_type,
+    )
+    if wrap_if_unquoted and match_start > 0:
+        previous = markdown[match_start - 1]
+        inside_wrapper = previous in "\"'(" or (
+            previous == "<" and match_start >= 2 and markdown[match_start - 2] == "("
+        )
+        if inside_wrapper:
+            return stored, (match_start, match_end, serving_url)
+    return stored, (match_start, match_end, f"![image]({serving_url})")
+
+
+def _wrapped_base64_payload_end(
+    markdown: str, payload_start: int, payload_end: int
+) -> tuple[int, bool, bool]:
+    """Find the end of a complete Base64 image, including wrapped lines."""
+    first_line = markdown[payload_start:payload_end].rstrip(".,;")
+    payload_end = payload_start + len(first_line)
+    if len(first_line) < 32 and not _looks_like_image_base64(first_line):
+        return payload_end, True, False
+    if not _is_strict_base64_line(first_line) or oversized_inline_payload(first_line):
+        return payload_end, False, False
+
+    first_group_end = len(first_line) // 4 * 4
+    pending = first_line[first_group_end:]
+    try:
+        image_data = bytearray(decode_base64_flexible(first_line[:first_group_end]))
+    except ValueError:
+        return payload_end, False, False
+
+    tail = _decode_tail(pending)
+    if tail is None or len(tail) > _MAX_IMAGE_BYTES - len(image_data):
+        return payload_end, False, False
+    candidate_data = bytes(image_data) + tail
+    if _might_have_inline_image_end(candidate_data):
+        complete, supported = _validate_inline_image_data(candidate_data)
+        if complete:
+            return payload_end, True, supported
+
+    current_end = payload_end
+    while True:
+        line_start = current_end
+        if line_start < len(markdown) and markdown[line_start] == "\r":
+            line_start += 1
+        if line_start >= len(markdown) or markdown[line_start] != "\n":
+            return payload_end, False, False
+        line_start += 1
+        newline = markdown.find("\n", line_start)
+        line_end = len(markdown) if newline < 0 else newline
+        candidate_line_end = line_end
+        if candidate_line_end > line_start and markdown[candidate_line_end - 1] == "\r":
+            candidate_line_end -= 1
+        line_payload_end = candidate_line_end
+        fragment = markdown[line_start:candidate_line_end]
+        boundary = next(
+            (index for index, character in enumerate(fragment) if character in " \t\"'<>)]"),
+            None,
+        )
+        if boundary is not None:
+            fragment = fragment[:boundary]
+        fragment = fragment.rstrip(".,;")
+        candidate_end = line_start + len(fragment)
+        if not fragment or not _is_strict_base64_line(fragment):
+            return payload_end, False, False
+        if oversized_inline_payload(fragment):
+            return payload_end, False, False
+
+        encoded = pending + fragment
+        complete_group_end = len(encoded) // 4 * 4
+        pending = encoded[complete_group_end:]
+        try:
+            line_data = decode_base64_flexible(encoded[:complete_group_end])
+        except ValueError:
+            return payload_end, False, False
+        if len(line_data) > _MAX_IMAGE_BYTES - len(image_data):
+            return payload_end, False, False
+        image_data.extend(line_data)
+
+        tail = _decode_tail(pending)
+        if tail is None or len(tail) > _MAX_IMAGE_BYTES - len(image_data):
+            return payload_end, False, False
+        candidate_data = bytes(image_data) + tail
+        if _might_have_inline_image_end(candidate_data):
+            complete, supported = _validate_inline_image_data(candidate_data)
+            if complete:
+                return candidate_end, True, supported
+        if candidate_end < line_payload_end or ("=" in fragment and not pending):
+            return payload_end, False, False
+        current_end = candidate_end
+
+
+def _decode_tail(pending: str) -> bytes | None:
+    if not pending:
+        return b""
+    try:
+        return decode_base64_flexible(pending)
+    except ValueError:
+        return None
+
+
+def _might_have_inline_image_end(data: bytes) -> bool:
+    """Cheaply screen wrapped fragments before expensive full image decoding."""
+    mime_type = sniff_inline_image_mime(data[:64])
+    tail = data[-64:]
+    if mime_type == "image/png":
+        return tail.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+    if mime_type == "image/jpeg":
+        return tail.endswith(b"\xff\xd9")
+    if mime_type == "image/gif":
+        return data.endswith(b";")
+    if mime_type == "image/webp":
+        return (
+            len(data) >= 12
+            and int.from_bytes(data[4:8], "little") + 8 == len(data)
+        )
+    if mime_type == "image/bmp":
+        return len(data) >= 6 and int.from_bytes(data[2:6], "little") == len(data)
+    return tail.endswith((b"</svg>", b"/>"))
+
+
+def _validate_inline_image_data(data: bytes) -> tuple[bool, bool]:
+    """Return (complete container, safe to decode/store) like the Go validator."""
+    mime_type = sniff_inline_image_mime(data)
+    if mime_type == "image/svg+xml":
+        valid = is_complete_inline_image(data, mime_type)
+        return valid, valid
+
+    if mime_type not in {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"}:
+        return False, False
+    if not _has_complete_raster_boundary(data, mime_type):
+        return False, False
+
+    try:
+        with Image.open(BytesIO(data)) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                return False, False
+            if width > _MAX_INLINE_IMAGE_PIXELS // height:
+                return True, False
+            if mime_type == "image/gif":
+                total_pixels = 0
+                for index, frame in enumerate(ImageSequence.Iterator(image), start=1):
+                    if index > _MAX_INLINE_GIF_FRAMES:
+                        return True, False
+                    total_pixels += frame.width * frame.height
+                    if total_pixels > _MAX_INLINE_GIF_PIXELS:
+                        return True, False
+                    frame.load()
+            else:
+                image.load()
+        return True, True
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+        return False, False
+
+
+def _looks_like_image_base64(payload: str) -> bool:
+    try:
+        header = decode_base64_flexible(payload[:64])
+    except ValueError:
+        header = b""
+    if sniff_inline_image_mime(header):
+        return True
+
+    limit = (_MAX_IMAGE_BYTES // 3) * 4
+    try:
+        data = decode_base64_flexible(payload[:limit])
+    except ValueError:
+        return False
+    if sniff_inline_image_mime(data):
+        return True
+    trimmed = data.strip()
+    return trimmed.startswith((b"<svg ", b"<svg>"))
+
+
+def _is_strict_base64_line(value: str) -> bool:
+    return all(
+        character.isascii()
+        and (character.isalnum() or character in "+/_=-")
+        for character in value
+    )
+
+
+def _has_inline_image_continuation(markdown: str, end: int) -> bool:
+    rest = markdown[end:].lstrip(" \t\r")
+    if not rest.startswith("\n"):
+        return False
+    next_line = rest[1:].split("\n", 1)[0].strip()
+    if not next_line or _ATX_HEADING.match(next_line):
+        return False
+    return not (ord(next_line[0]) >= 128 and next_line[0].isalpha())
 
 
 def scan_markdown_image_targets(markdown: str) -> list[MarkdownImageTarget]:
