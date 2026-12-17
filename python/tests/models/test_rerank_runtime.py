@@ -306,6 +306,42 @@ def test_reranker_checks_query_and_document_character_budgets(monkeypatch):
         reranker.rerank("q", ["长文档四字"])
 
 
+def test_qianfan_rerank_uses_cohere_contract_and_provider_limits():
+    runtime = ModelRuntime()
+    resolved = runtime.resolve_rerank(
+        ModelRef(
+            provider="qianfan",
+            model="bce-reranker-base",
+            api_key="qianfan-secret",
+        )
+    )
+
+    assert resolved.provider == "qianfan"
+    assert resolved.protocol == "cohere-rerank"
+    assert resolved.cataloged
+    assert resolved.base_url == "https://qianfan.baidubce.com/v2"
+    assert resolved.endpoint.resolve("/rerank") == (
+        "https://qianfan.baidubce.com/v2/rerank"
+    )
+    assert resolved.settings.max_documents == 64
+    assert resolved.settings.max_query_chars == 1600
+    assert resolved.settings.max_document_chars == 4096
+    headers = {}
+    resolved.endpoint.auth(headers, b"")
+    assert headers["Authorization"] == "Bearer qianfan-secret"
+    detected = runtime.resolve_rerank(
+        ModelRef(
+            model="bce-reranker-base",
+            base_url="https://qianfan.baidubce.com/v2",
+            api_key="qianfan-secret",
+        )
+    )
+    assert detected.provider == "qianfan"
+
+    with pytest.raises(ValueError, match="API key is required for Baidu Qianfan"):
+        runtime.resolve_rerank(ModelRef(provider="qianfan", model="bce-reranker-base"))
+
+
 def test_aliyun_rerank_catalog_selects_dashscope_native_protocol(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 

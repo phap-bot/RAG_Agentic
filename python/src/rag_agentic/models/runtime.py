@@ -182,6 +182,7 @@ _RERANK_DEFAULT_BASE_URLS = {
     "jina": JINA_BASE_URL,
     "openrouter": OPENROUTER_BASE_URL,
     "novita": NOVITA_BASE_URL,
+    "qianfan": QIANFAN_BASE_URL,
     "aliyun": ALIYUN_RERANK_BASE_URL,
     "nvidia": NVIDIA_RERANK_BASE_URL,
     "volcengine": VOLCENGINE_RERANK_BASE_URL,
@@ -1715,6 +1716,8 @@ class ModelRuntime:
                 requested_provider = "openrouter"
             elif "novita.ai" in host:
                 requested_provider = "novita"
+            elif "qianfan.baidubce.com" in host or "baidubce.com" in host:
+                requested_provider = "qianfan"
             elif "dashscope.aliyuncs.com" in host:
                 requested_provider = "aliyun"
             elif "nvidia.com" in host:
@@ -1749,6 +1752,7 @@ class ModelRuntime:
             "jina",
             "openrouter",
             "novita",
+            "qianfan",
             "generic",
             "aliyun",
             "nvidia",
@@ -1784,6 +1788,8 @@ class ModelRuntime:
                 base_url = OPENROUTER_BASE_URL
             elif provider == "novita":
                 base_url = NOVITA_BASE_URL
+            elif provider == "qianfan":
+                base_url = QIANFAN_BASE_URL
             elif provider == "aliyun":
                 base_url = ALIYUN_RERANK_BASE_URL
             elif provider == "nvidia":
@@ -1821,6 +1827,8 @@ class ModelRuntime:
             max_documents=(
                 1000
                 if provider == "cohere"
+                else 64
+                if provider == "qianfan"
                 else 500
                 if provider == "aliyun"
                 else 512
@@ -1837,8 +1845,12 @@ class ModelRuntime:
                 if provider == "zhipu"
                 else 0
             ),
-            max_query_chars=4096 if provider == "zhipu" else 0,
-            max_document_chars=4096 if provider == "zhipu" else 0,
+            max_query_chars=(
+                1600 if provider == "qianfan" else 4096 if provider == "zhipu" else 0
+            ),
+            max_document_chars=(
+                4096 if provider in ("qianfan", "zhipu") else 0
+            ),
             send_return_documents=provider in ("zhipu", "jina"),
             max_request_chars=2000 if provider == "lkeap" else 0,
             max_concurrency=(
@@ -1941,6 +1953,12 @@ class ModelRuntime:
                 raise ValueError("weknoracloud rerank: AppSecret is required")
         elif provider == "litellm" and not connection.api_key.strip():
             raise ValueError("API key is required for LiteLLM")
+        if (
+            provider == "qianfan"
+            and self._requires_api_key(provider, True)
+            and not connection.api_key.strip()
+        ):
+            raise ValueError("API key is required for Baidu Qianfan")
         if (
             provider == "zhipu"
             and self._requires_api_key(provider, True)
