@@ -117,6 +117,22 @@ def _with_model_context_protocol(
     return prepared
 
 
+def encode_model_messages(
+    messages: Sequence[Message], registry: ModelContextRegistry
+) -> list[Message]:
+    """Prepare and encode a model-facing message copy for one request."""
+    encoded = registry.encode_messages(_with_model_context_protocol(messages, registry))
+    for leak in registry.leaked_identifiers(encoded):
+        _logger.warning(
+            "model context identifier survived encoding role=%s field=%s registered=%s unregistered=%s",
+            leak.role,
+            leak.field,
+            leak.registered,
+            leak.unregistered,
+        )
+    return encoded
+
+
 def complete_chat(
     model: ChatClient,
     messages: Sequence[Message],
@@ -132,17 +148,7 @@ def complete_chat(
     list is never mutated; model-facing handles are resolved before return.
     """
     registry = model_context or ModelContextRegistry()
-    prompt_messages = _with_model_context_protocol(messages, registry)
-    encoded_messages = registry.encode_messages(prompt_messages)
-    for leak in registry.leaked_identifiers(encoded_messages):
-        _logger.warning(
-            "model context identifier survived encoding role=%s field=%s registered=%s unregistered=%s",
-            leak.role,
-            leak.field,
-            leak.registered,
-            leak.unregistered,
-        )
-
+    encoded_messages = encode_model_messages(messages, registry)
     fingerprint = prompt_prefix_fingerprint(encoded_messages, options)
     with llm_call_metadata(purpose, fingerprint):
         response = model.chat(encoded_messages, options)
@@ -177,5 +183,6 @@ __all__ = [
     "build_chat_options",
     "complete_chat",
     "complete_knowledge_chat",
+    "encode_model_messages",
     "prompt_prefix_fingerprint",
 ]
