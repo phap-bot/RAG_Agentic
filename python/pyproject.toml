@@ -24,7 +24,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["fakeredis[lua]>=2.26,<3"]
+http = ["fastapi>=0.115,<1", "python-multipart>=0.0.18,<1"]
+test = ["fakeredis[lua]>=2.26,<3", "fastapi>=0.115,<1", "python-multipart>=0.0.18,<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
