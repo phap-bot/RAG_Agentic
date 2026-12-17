@@ -839,8 +839,8 @@ def test_get_asr_model_is_tenant_scoped_and_wires_model_row_into_ingestion():
     assert built[0].custom_headers == {"X-Tenant": "workspace"}
     assert text == "hello world"
     assert [(block.start, block.end) for block in blocks] == [(0, 11)]
-    assert blocks[0].locator.start_ms == 250
-    assert blocks[0].locator.end_ms == 1500
+    assert blocks[0].locator["start_ms"] == 250
+    assert blocks[0].locator["end_ms"] == 1500
     assert transcriber.call[:3] == (b"audio", "meeting.wav", "zh")
 
 
