@@ -18,8 +18,9 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+from queue import Empty, Full, Queue
 import re
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, perf_counter, sleep
 from typing import Any, Protocol
 from uuid import uuid4
@@ -94,6 +95,8 @@ _TOOL_IMAGE_DESCRIPTION_CAUTION = (
     "re-read the relevant image with full detail and a focused request before calculating or attributing an "
     "inconsistency to the document. State uncertainty if it remains unresolved."
 )
+DEFAULT_LLM_STALL_TIMEOUT_SECONDS = 120.0
+_STREAM_QUEUE_POLL_SECONDS = 0.05
 
 
 def normalize_tool_call_id(call_id: str, tool_name: str, index: int) -> str:
@@ -209,6 +212,33 @@ class _DeadlineCancellationEvent(Event):
         )
 
 
+class _LinkedCancellationEvent(Event):
+    """Event that exposes local stream cancellation and the caller's cancel."""
+
+    def __init__(self, parent: Event | None) -> None:
+        super().__init__()
+        self.parent = parent
+
+    def is_set(self) -> bool:
+        return super().is_set() or (
+            self.parent is not None and self.parent.is_set()
+        )
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else monotonic() + max(timeout, 0.0)
+        while not self.is_set():
+            remaining = _STREAM_QUEUE_POLL_SECONDS
+            if deadline is not None:
+                remaining = min(remaining, deadline - monotonic())
+            if remaining <= 0:
+                return self.is_set()
+            if self.parent is not None:
+                self.parent.wait(remaining)
+            else:
+                super().wait(remaining)
+        return True
+
+
 class ContextualToolHandler(Protocol):
     def execute_with_context(
         self, arguments: Mapping[str, Any], context: ToolCallContext,
@@ -280,6 +310,7 @@ class AgentRoundRunner:
         tool_image_describer: ToolImageDescriber | None = None,
         parallel_tool_calls: bool = False,
         max_parallel_tool_calls: int = 8,
+        stall_timeout_seconds: float = DEFAULT_LLM_STALL_TIMEOUT_SECONDS,
     ) -> None:
         if max_parallel_tool_calls < 1:
             raise ValueError("max_parallel_tool_calls must be positive")
@@ -297,6 +328,11 @@ class AgentRoundRunner:
         self.tool_image_describer = tool_image_describer
         self.parallel_tool_calls = parallel_tool_calls
         self.max_parallel_tool_calls = max_parallel_tool_calls
+        self.stall_timeout_seconds = (
+            stall_timeout_seconds
+            if stall_timeout_seconds > 0
+            else DEFAULT_LLM_STALL_TIMEOUT_SECONDS
+        )
 
     def run_round(
         self,
@@ -821,10 +857,8 @@ class AgentRoundRunner:
                 )
         else:
             request_messages.insert(0, Message(role="system", content=protocol_prompt.strip()))
-        stream = self.chat.chat_stream(
-            request_messages,
-            options,
-            cancellation_event=cancellation_event,
+        stream = self._stream_events(
+            request_messages, options, cancellation_event=cancellation_event
         )
         answer_decoder = self.model_context.stream_decoder()
         thinking_decoder = self.model_context.stream_decoder()
@@ -937,6 +971,98 @@ class AgentRoundRunner:
         )
         self.model_context.decode_tool_calls(response.tool_calls)
         return response
+
+    def _stream_events(
+        self,
+        messages: list[Message],
+        options: Options | None,
+        *,
+        cancellation_event: Event | None,
+    ) -> Iterable[StreamResponse]:
+        """Read a chat stream with an idle timeout, including request startup.
+
+        The timer resets for each provider event. A daemon reader lets the
+        caller stop waiting when a client blocks before headers or between
+        chunks; cancellation is forwarded to the transport without imposing
+        a total-duration limit on an active stream.
+        """
+        stream_cancel = _LinkedCancellationEvent(cancellation_event)
+        reader_stop = Event()
+        event_consumed = Event()
+        events: Queue[tuple[str, Any]] = Queue(maxsize=1)
+
+        def publish(kind: str, value: Any) -> bool:
+            while not reader_stop.is_set():
+                try:
+                    events.put((kind, value), timeout=_STREAM_QUEUE_POLL_SECONDS)
+                    return True
+                except Full:
+                    continue
+            return False
+
+        def read_stream() -> None:
+            try:
+                stream = self.chat.chat_stream(
+                    messages,
+                    options,
+                    cancellation_event=stream_cancel,
+                )
+                for item in stream:
+                    if not publish("event", item):
+                        return
+                    while not reader_stop.is_set() and not event_consumed.wait(
+                        _STREAM_QUEUE_POLL_SECONDS
+                    ):
+                        pass
+                    event_consumed.clear()
+                    if reader_stop.is_set():
+                        return
+            except BaseException as exc:
+                publish("error", exc)
+            else:
+                publish("done", None)
+
+        reader = Thread(target=read_stream, name="agent-llm-stream", daemon=True)
+        last_event_at = monotonic()
+        reader.start()
+        completed = False
+        try:
+            while True:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    return
+                remaining = self.stall_timeout_seconds - (monotonic() - last_event_at)
+                if remaining <= 0:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return
+                    stream_cancel.set()
+                    raise RuntimeError(
+                        "LLM stream stalled: no output for "
+                        f"{self.stall_timeout_seconds:g}s"
+                    )
+                try:
+                    kind, value = events.get(
+                        timeout=min(remaining, _STREAM_QUEUE_POLL_SECONDS)
+                    )
+                except Empty:
+                    continue
+                if kind == "event":
+                    last_event_at = monotonic()
+                    yield value
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return
+                    event_consumed.set()
+                elif kind == "error":
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return
+                    raise value
+                else:
+                    completed = True
+                    return
+        finally:
+            reader_stop.set()
+            if not completed:
+                stream_cancel.set()
+            reader.join(timeout=0.1)
 
     def _execute_tool_calls(
         self,

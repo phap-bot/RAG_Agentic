@@ -659,6 +659,65 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(1, len(guidance))
         self.assertIn('"search" has failed 3 consecutive times', guidance[0].content)
 
+    def test_stream_idle_timeout_covers_startup_and_cancels_provider(self):
+        class BlockedStartupChat:
+            def __init__(self):
+                self.cancellation_events = []
+
+            def chat_stream(self, _messages, _options=None, *, cancellation_event=None):
+                self.cancellation_events.append(cancellation_event)
+                cancellation_event.wait()
+                raise RuntimeError("request canceled")
+
+        chat = BlockedStartupChat()
+        runner = AgentRoundRunner(chat, {}, stall_timeout_seconds=0.05)
+        with patch("rag_agentic.agent.round_runner.MAX_LLM_RETRIES", 0):
+            with self.assertRaisesRegex(RuntimeError, "LLM stream stalled"):
+                runner.collect_response(
+                    [], None, iteration=0, on_event=None, cancellation_event=None
+                )
+
+        self.assertEqual(1, len(chat.cancellation_events))
+        self.assertTrue(chat.cancellation_events[0].is_set())
+
+    def test_stream_idle_timeout_resets_while_long_stream_makes_progress(self):
+        class SlowActiveChat:
+            def chat_stream(self, _messages, _options=None, *, cancellation_event=None):
+                for content in "abcd":
+                    sleep(0.08)
+                    yield StreamResponse(response_type=ResponseType.ANSWER, content=content)
+                yield answer("", finish="stop")
+
+        runner = AgentRoundRunner(SlowActiveChat(), {}, stall_timeout_seconds=0.15)
+        response = runner.collect_response(
+            [], None, iteration=0, on_event=None, cancellation_event=None
+        )
+
+        self.assertEqual("abcd", response.content)
+        self.assertEqual("stop", response.finish_reason)
+
+    def test_caller_cancellation_during_stream_is_not_reported_as_a_stall(self):
+        cancellation = Event()
+
+        class CancellingChat:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_stream(self, _messages, _options=None, *, cancellation_event=None):
+                self.calls += 1
+                cancellation.set()
+                return iter(())
+
+        chat = CancellingChat()
+        response = AgentRoundRunner(
+            chat, {}, stall_timeout_seconds=0.2
+        ).collect_response(
+            [], None, iteration=0, on_event=None, cancellation_event=cancellation
+        )
+
+        self.assertEqual(1, chat.calls)
+        self.assertTrue(response.cancelled)
+
     def test_incomplete_stream_retries_before_committing_the_round(self):
         chat = FakeChat(
             [
