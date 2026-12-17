@@ -11,10 +11,42 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from rag_agentic.models.security import validate_url_for_ssrf
 
 MINERU_PARSE_METHOD_AUTO = "auto"
 MINERU_PARSE_METHOD_OCR = "ocr"
 MINERU_PARSE_METHOD_TEXT = "txt"
+XLSX_FIRST_ROW_AS_HEADER_OVERRIDE = "xlsx_first_row_as_header"
+
+UPLOAD_PARSER_OPTION_KEYS = frozenset(
+    {
+        "pdf_force_scanned",
+        XLSX_FIRST_ROW_AS_HEADER_OVERRIDE,
+        "xlsx_percent_as_text",
+        "mineru_enable_formula",
+        "mineru_enable_table",
+        "mineru_enable_ocr",
+        "mineru_parse_method",
+        "mineru_language",
+        "mineru_cloud_enable_formula",
+        "mineru_cloud_enable_table",
+        "mineru_cloud_enable_ocr",
+        "mineru_cloud_language",
+        "odl_markdown_with_html",
+        "paddleocr_vl_use_seal_recognition",
+        "paddleocr_vl_use_chart_recognition",
+        "paddleocr_vl_cloud_use_seal_recognition",
+        "paddleocr_vl_cloud_use_chart_recognition",
+    }
+)
+
+PARSER_OUTBOUND_URL_KEYS = (
+    "mineru_endpoint",
+    "mineru_vlm_server_url",
+    "odl_hybrid_url",
+    "paddleocr_vl_endpoint",
+    "paddleocr_vl_cloud_base_url",
+)
 
 _DEFAULT_ENGINE_BY_FILE_TYPE = {
     "ppt": "markitdown",
@@ -96,6 +128,65 @@ def resolve_chat_parser_engine(
         return default_parser_engine(file_type)
     engine = rule.engine if isinstance(rule, ParserEngineRule) else rule.get("engine", "")
     return engine.strip() if isinstance(engine, str) else ""
+
+
+def apply_parser_rule_overrides(
+    overrides: dict[str, str], config: ChunkingConfig, file_type: str
+) -> None:
+    """Pass the XLSX header flag only to the builtin spreadsheet parser."""
+    normalized = normalize_parser_file_type(file_type)
+    if normalized not in {"xlsx", "xls", "et"}:
+        return
+    rule = config.resolve_parser_engine_rule(normalized)
+    if rule is None:
+        return
+    engine = rule.engine if isinstance(rule, ParserEngineRule) else rule.get("engine", "")
+    first_row = (
+        rule.xlsx_first_row_as_header
+        if isinstance(rule, ParserEngineRule)
+        else rule.get("xlsx_first_row_as_header")
+    )
+    if first_row is None or not isinstance(first_row, bool):
+        return
+    engine = engine.strip() if isinstance(engine, str) else ""
+    if engine not in {"", "builtin"}:
+        return
+    overrides[XLSX_FIRST_ROW_AS_HEADER_OVERRIDE] = "true" if first_row else "false"
+
+
+def validate_upload_parser_options(options: Mapping[str, str] | None) -> None:
+    """Reject document-level options that can change workspace connections."""
+    for key in options or {}:
+        if key not in UPLOAD_PARSER_OPTION_KEYS:
+            raise ValueError(
+                "Unsupported per-document parser option. Configure connections "
+                "and credentials in workspace settings."
+            )
+
+
+def merge_parser_engine_overrides(
+    tenant_overrides: Mapping[str, str] | None,
+    upload_overrides: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Copy workspace settings, then apply only the upload-safe overrides."""
+    validate_upload_parser_options(upload_overrides)
+    merged = dict(tenant_overrides or {})
+    merged.update(upload_overrides or {})
+    return merged
+
+
+def validate_parser_engine_override_urls(overrides: Mapping[str, str] | None) -> None:
+    """Validate all parser endpoints that can trigger outbound network calls."""
+    if not overrides:
+        return
+    for key in PARSER_OUTBOUND_URL_KEYS:
+        raw_url = overrides.get(key, "").strip()
+        if not raw_url:
+            continue
+        try:
+            validate_url_for_ssrf(raw_url)
+        except ValueError as error:
+            raise ValueError(f"{key} failed SSRF validation: {error}") from error
 
 
 @dataclass
@@ -222,13 +313,20 @@ __all__ = [
     "MINERU_PARSE_METHOD_AUTO",
     "MINERU_PARSE_METHOD_OCR",
     "MINERU_PARSE_METHOD_TEXT",
+    "PARSER_OUTBOUND_URL_KEYS",
+    "UPLOAD_PARSER_OPTION_KEYS",
+    "XLSX_FIRST_ROW_AS_HEADER_OVERRIDE",
     "ChunkingConfig",
     "ParserEngineConfig",
     "ParserEngineRule",
     "default_parser_engine",
+    "apply_parser_rule_overrides",
+    "merge_parser_engine_overrides",
     "normalize_parser_file_type",
     "resolve_mineru_parse_method",
     "resolve_chat_parser_engine",
     "resolve_parser_engine",
     "resolve_parser_engine_rule",
+    "validate_parser_engine_override_urls",
+    "validate_upload_parser_options",
 ]

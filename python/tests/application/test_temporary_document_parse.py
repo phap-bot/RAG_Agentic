@@ -99,7 +99,7 @@ def test_temporary_preview_converts_html_tables_but_leaves_fenced_examples_alone
     assert "| A |" not in fallback
 
 
-def test_temporary_document_resolves_engine_and_dispatches_docreader_request():
+def test_temporary_document_resolves_engine_and_dispatches_docreader_request(monkeypatch):
     files = FileService(b"%PDF-data")
     captured = {}
     image = object()
@@ -115,6 +115,15 @@ def test_temporary_document_resolves_engine_and_dispatches_docreader_request():
                 source_blocks=None,
                 error="",
             )
+
+    import rag_agentic.application.temporary_document_parse as temporary_parse
+
+    validated = []
+    monkeypatch.setattr(
+        temporary_parse,
+        "validate_parser_engine_override_urls",
+        lambda overrides: validated.append(dict(overrides or {})),
+    )
 
     parsed = parse_temporary_document(
         files,
@@ -140,9 +149,36 @@ def test_temporary_document_resolves_engine_and_dispatches_docreader_request():
     assert request.file_type == "pdf"
     assert request.parser_engine == "mineru"
     assert request.parser_engine_overrides == {"mineru_endpoint": "http://mineru"}
+    assert validated == [{"mineru_endpoint": "http://mineru"}]
     assert parsed.content == "# Parsed\ncontent"
     assert parsed.image_refs == [image]
     assert parsed.metadata == {"page_count": "2", "parser": "mineru"}
+
+
+def test_temporary_document_rejects_private_parser_endpoint_before_reader_call():
+    files = FileService(b"%PDF-data")
+
+    class Reader:
+        called = False
+
+        def read(self, _request, *, timeout=None):
+            self.called = True
+            raise AssertionError("SSRF rejection must happen before network dispatch")
+
+    reader = Reader()
+    with pytest.raises(ValueError, match="mineru_endpoint failed SSRF validation"):
+        parse_temporary_document(
+            files,
+            reader,
+            None,
+            tenant_id=8,
+            resource_ref="pdf-ref",
+            file_name="scan.pdf",
+            file_type="pdf",
+            parser_engine_overrides={"mineru_endpoint": "http://127.0.0.1:8080"},
+            request_factory=request_factory,
+        )
+    assert reader.called is False
 
 
 def test_temporary_document_stores_resolved_images_and_binds_them_to_owner():

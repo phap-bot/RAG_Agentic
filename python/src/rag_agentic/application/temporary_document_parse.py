@@ -19,6 +19,7 @@ from rag_agentic.models.parser_engine import (
     default_parser_engine,
     normalize_parser_file_type as _normalize_file_type,
     resolve_chat_parser_engine,
+    validate_parser_engine_override_urls,
 )
 from rag_agentic.application.audio_transcription import (
     transcribe_temporary_document_audio,
@@ -330,6 +331,7 @@ def parse_temporary_document(
     engine = engine.strip()
     if engine == "auto":
         engine = ""
+    validate_parser_engine_override_urls(parser_engine_overrides)
     request_builder = request_factory or _default_request_factory
     try:
         request = request_builder(

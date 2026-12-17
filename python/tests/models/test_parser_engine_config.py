@@ -1,12 +1,18 @@
+import pytest
+
 from rag_agentic.models.parser_engine import (
     ChunkingConfig,
     ParserEngineConfig,
     ParserEngineRule,
+    apply_parser_rule_overrides,
     default_parser_engine,
+    merge_parser_engine_overrides,
     normalize_parser_file_type,
     resolve_chat_parser_engine,
     resolve_mineru_parse_method,
     resolve_parser_engine,
+    validate_parser_engine_override_urls,
+    validate_upload_parser_options,
 )
 
 
@@ -88,6 +94,84 @@ def test_chunking_config_resolves_engine_and_xlsx_parser_rule():
     assert config.resolve_parser_engine(".pdf") == "mineru"
     assert config.resolve_parser_engine("pptx") == "markitdown"
     assert config.resolve_parser_engine_rule("") is None
+
+
+def test_xlsx_parser_rule_adds_header_option_only_for_builtin_spreadsheet_engines():
+    config = ChunkingConfig(
+        parser_engine_rules=[
+            ParserEngineRule(
+                file_types=("xlsx", "xls", "et"),
+                engine=" builtin ",
+                xlsx_first_row_as_header=False,
+            )
+        ]
+    )
+    for file_type in (".XLSX", "xls", "et"):
+        overrides = {"mineru_endpoint": "https://keep.example"}
+        apply_parser_rule_overrides(overrides, config, file_type)
+        assert overrides == {
+            "mineru_endpoint": "https://keep.example",
+            "xlsx_first_row_as_header": "false",
+        }
+
+    ignored = ChunkingConfig(
+        parser_engine_rules=[
+            ParserEngineRule(
+                file_types=("xlsx",),
+                engine="markitdown",
+                xlsx_first_row_as_header=True,
+            )
+        ]
+    )
+    overrides = {}
+    apply_parser_rule_overrides(overrides, ignored, "xlsx")
+    assert overrides == {}
+
+
+def test_upload_parser_options_are_allowlisted_and_merged_without_mutating_inputs():
+    tenant = {"mineru_endpoint": "https://tenant.example", "pdf_force_scanned": "false"}
+    upload = {"pdf_force_scanned": "true", "xlsx_percent_as_text": "true"}
+    merged = merge_parser_engine_overrides(tenant, upload)
+
+    assert merged == {
+        "mineru_endpoint": "https://tenant.example",
+        "pdf_force_scanned": "true",
+        "xlsx_percent_as_text": "true",
+    }
+    assert tenant["pdf_force_scanned"] == "false"
+    assert merge_parser_engine_overrides(None, None) == {}
+
+    for key in (
+        "mineru_endpoint",
+        "mineru_vlm_server_url",
+        "paddleocr_vl_cloud_base_url",
+        "paddleocr_vl_cloud_token",
+        "odl_hybrid_url",
+        "future_endpoint",
+    ):
+        with pytest.raises(ValueError, match="Configure connections and credentials"):
+            validate_upload_parser_options({key: "https://untrusted.example"})
+
+
+def test_parser_endpoint_overrides_use_shared_ssrf_policy(monkeypatch):
+    import rag_agentic.models.parser_engine as parser_engine
+
+    seen = []
+
+    def validate(url):
+        seen.append(url)
+        if "private" in url:
+            raise ValueError("host is private")
+
+    monkeypatch.setattr(parser_engine, "validate_url_for_ssrf", validate)
+    with pytest.raises(ValueError, match="mineru_endpoint failed SSRF validation"):
+        validate_parser_engine_override_urls(
+            {
+                "mineru_endpoint": "  http://private.example ",
+                "odl_hybrid_url": "https://public.example",
+            }
+        )
+    assert seen == ["http://private.example"]
 
 
 def test_tenant_config_maps_each_supported_override_key():
