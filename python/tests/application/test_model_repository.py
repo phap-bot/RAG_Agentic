@@ -416,3 +416,44 @@ def test_model_service_update_persists_builtin_runtime_override():
         assert persisted["name"] == "runtime-override"
     finally:
         engine.dispose()
+
+
+def test_model_service_credentials_round_trip_through_encrypted_sql_storage(
+    monkeypatch,
+):
+    monkeypatch.setenv("SYSTEM_AES_KEY", AES_KEY)
+    engine, repository = make_repository()
+    try:
+        repository.create(
+            {
+                "id": "credential-model",
+                "tenant_id": 31,
+                "name": "gpt-4o",
+                "type": "KnowledgeQA",
+                "source": "remote",
+                "parameters": {"api_key": "old-key", "app_secret": "old-secret"},
+            }
+        )
+        service = ModelService(repository)
+
+        updated = service.update_model_credentials(
+            31, "credential-model", api_key="rotated-key"
+        )
+        with sessionmaker(bind=engine)() as session:
+            stored = session.execute(
+                select(models.c.parameters).where(models.c.id == "credential-model")
+            ).scalar_one()
+
+        assert updated["parameters"]["api_key"] == "rotated-key"
+        assert updated["parameters"]["app_secret"] == "old-secret"
+        assert stored["api_key"].startswith("enc:v1:")
+        assert stored["app_secret"].startswith("enc:v1:")
+        assert "rotated-key" not in str(stored)
+
+        service.clear_model_credential(31, "credential-model", "app_secret")
+        assert repository.get_by_id(31, "credential-model")["parameters"] == {
+            "api_key": "rotated-key",
+            "app_secret": "",
+        }
+    finally:
+        engine.dispose()

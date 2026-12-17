@@ -143,6 +143,23 @@ def _sanitize_model_display_name(value: str) -> str:
     )
 
 
+def _require_model_credential_access(
+    model: Mapping[str, Any],
+    *,
+    system_admin: bool,
+    system_admin_builtin_only: bool,
+) -> None:
+    if model.get("is_builtin") is True:
+        if not system_admin:
+            raise ForbiddenModelMutationError(
+                "only system administrators can modify builtin model credentials"
+            )
+    elif system_admin_builtin_only:
+        raise ForbiddenModelMutationError(
+            "only workspace administrators can modify workspace model credentials"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class EmbeddingModelIdentity:
     """Resolved embedding identity and configured output dimension."""
@@ -315,7 +332,9 @@ class ModelService:
                     )
                 # UI edits override YAML-managed defaults; keep the shared
                 # platform tenant and stop startup reconciliation replacing it.
-                record["tenant_id"] = existing.get("tenant_id", record.get("tenant_id"))
+                record["tenant_id"] = existing.get(
+                    "tenant_id", record.get("tenant_id")
+                )
                 record["is_builtin"] = True
                 record["managed_by"] = ""
             elif system_admin_builtin_only:
@@ -334,6 +353,111 @@ class ModelService:
                 "failed to update model model_id=%s tenant_id=%s", model_id, tenant_id
             )
             raise
+
+    def update_model_credentials(
+        self,
+        tenant_id: int,
+        model_id: str,
+        api_key: str | None = None,
+        app_secret: str | None = None,
+        *,
+        system_admin: bool = False,
+        system_admin_builtin_only: bool = False,
+    ) -> Mapping[str, Any]:
+        """Set non-empty model credentials; omitted and blank values preserve them."""
+        try:
+            existing = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load model credentials model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+        if existing is None:
+            raise ModelNotFoundError()
+        _require_model_credential_access(
+            existing,
+            system_admin=system_admin,
+            system_admin_builtin_only=system_admin_builtin_only,
+        )
+
+        record = dict(existing)
+        parameters = record.get("parameters") or {}
+        if not isinstance(parameters, Mapping):
+            raise ValueError("model parameters must be an object")
+        updated_parameters = dict(parameters)
+        changed = False
+        for field, value in (("api_key", api_key), ("app_secret", app_secret)):
+            if value is not None and value != "" and value != updated_parameters.get(field, ""):
+                updated_parameters[field] = value
+                changed = True
+        if not changed:
+            return existing
+
+        record["parameters"] = updated_parameters
+        if record.get("is_builtin") is True:
+            # Credential edits are runtime overrides of YAML-managed values.
+            record["managed_by"] = ""
+        try:
+            self._repository.update(record)
+        except Exception:
+            logger.exception("failed to update model credentials model_id=%s", model_id)
+            raise
+        logger.info("model credentials updated model_id=%s", model_id)
+        return record
+
+    def clear_model_credential(
+        self,
+        tenant_id: int,
+        model_id: str,
+        field: str,
+        *,
+        system_admin: bool = False,
+        system_admin_builtin_only: bool = False,
+    ) -> None:
+        """Clear one stored credential field; clearing an empty field is idempotent."""
+        try:
+            existing = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load model credential model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+        if existing is None:
+            raise ModelNotFoundError()
+        _require_model_credential_access(
+            existing,
+            system_admin=system_admin,
+            system_admin_builtin_only=system_admin_builtin_only,
+        )
+
+        if field not in {"api_key", "app_secret"}:
+            raise ValueError(f"unknown credential field: {field}")
+        record = dict(existing)
+        parameters = record.get("parameters") or {}
+        if not isinstance(parameters, Mapping):
+            raise ValueError("model parameters must be an object")
+        updated_parameters = dict(parameters)
+        if not updated_parameters.get(field, ""):
+            return
+
+        updated_parameters[field] = ""
+        record["parameters"] = updated_parameters
+        if record.get("is_builtin") is True:
+            record["managed_by"] = ""
+        try:
+            self._repository.update(record)
+        except Exception:
+            logger.exception(
+                "failed to clear model credential model_id=%s field=%s",
+                model_id,
+                field,
+            )
+            raise
+        logger.info("model credential cleared model_id=%s field=%s", model_id, field)
 
     def _download_model_async(
         self, record: MutableMapping[str, Any], target: MutableMapping[str, Any]

@@ -335,6 +335,128 @@ def test_workspace_admin_can_update_tenant_model():
     assert update["managed_by"] == "tenant"
 
 
+def test_update_model_credentials_preserves_omitted_and_blank_fields():
+    existing = {
+        "id": "tenant-chat",
+        "tenant_id": 7,
+        "is_builtin": False,
+        "parameters": {"api_key": "old-key", "app_secret": "old-secret"},
+    }
+    repository = ModelRepository(model=existing)
+
+    returned = ModelService(repository).update_model_credentials(
+        7, "tenant-chat", api_key=None, app_secret=""
+    )
+
+    assert returned is existing
+    assert returned["parameters"] == {
+        "api_key": "old-key",
+        "app_secret": "old-secret",
+    }
+    assert repository.updated == []
+
+
+def test_update_model_credentials_persists_changes_and_clears_builtin_management():
+    repository = ModelRepository(
+        model={
+            "id": "builtin-chat",
+            "tenant_id": 10000,
+            "is_builtin": True,
+            "managed_by": "yaml",
+            "parameters": {"api_key": "old-key", "app_secret": "old-secret"},
+        }
+    )
+
+    updated = ModelService(repository).update_model_credentials(
+        7,
+        "builtin-chat",
+        api_key="new-key",
+        app_secret="new-secret",
+        system_admin=True,
+    )
+
+    assert updated["parameters"] == {
+        "api_key": "new-key",
+        "app_secret": "new-secret",
+    }
+    assert updated["managed_by"] == ""
+    assert repository.updated == [updated]
+
+
+@pytest.mark.parametrize(
+    "model, flags, message",
+    [
+        (
+            {"id": "builtin", "is_builtin": True, "parameters": {}},
+            {},
+            "system administrators",
+        ),
+        (
+            {"id": "tenant", "is_builtin": False, "parameters": {}},
+            {"system_admin": True, "system_admin_builtin_only": True},
+            "workspace administrators",
+        ),
+    ],
+)
+def test_update_model_credentials_enforces_builtin_and_workspace_permissions(
+    model, flags, message
+):
+    repository = ModelRepository(model=model)
+
+    with pytest.raises(ForbiddenModelMutationError, match=message):
+        ModelService(repository).update_model_credentials(
+            7, model["id"], api_key="new-key", **flags
+        )
+
+    assert repository.updated == []
+
+
+def test_clear_model_credential_is_idempotent_and_validates_field():
+    repository = ModelRepository(
+        model={
+            "id": "tenant-chat",
+            "is_builtin": False,
+            "parameters": {"api_key": "", "app_secret": "secret"},
+        }
+    )
+    service = ModelService(repository)
+
+    service.clear_model_credential(7, "tenant-chat", "api_key")
+    assert repository.updated == []
+
+    service.clear_model_credential(7, "tenant-chat", "app_secret")
+    assert repository.updated[0]["parameters"] == {
+        "api_key": "",
+        "app_secret": "",
+    }
+
+    with pytest.raises(ValueError, match="unknown credential field: password"):
+        service.clear_model_credential(7, "tenant-chat", "password")
+
+
+def test_clear_builtin_credential_requires_system_admin_and_resets_yaml_owner():
+    repository = ModelRepository(
+        model={
+            "id": "builtin-chat",
+            "tenant_id": 10000,
+            "is_builtin": True,
+            "managed_by": "yaml",
+            "parameters": {"api_key": "secret"},
+        }
+    )
+    service = ModelService(repository)
+
+    with pytest.raises(ForbiddenModelMutationError, match="system administrators"):
+        service.clear_model_credential(7, "builtin-chat", "api_key")
+    assert repository.updated == []
+
+    service.clear_model_credential(
+        7, "builtin-chat", "api_key", system_admin=True
+    )
+    assert repository.updated[0]["parameters"]["api_key"] == ""
+    assert repository.updated[0]["managed_by"] == ""
+
+
 def test_get_model_by_id_requires_active_tenant_visible_model():
     active = {"id": "active", "status": "active"}
     repository = ModelRepository(active)
