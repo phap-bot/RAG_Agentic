@@ -284,6 +284,38 @@ def test_unsupported_image_input_is_reported():
         )
 
 
+def test_empty_image_batch_follows_go_transport_behavior(monkeypatch):
+    object_client = _client(EmbeddingsSettings(image_field="image"))
+    requests = []
+    monkeypatch.setattr(
+        object_client.endpoint,
+        "post_json_with_retry",
+        lambda url, body, **_kwargs: requests.append((url, body)) or {"data": []},
+        raising=False,
+    )
+
+    assert object_client.embed_images([], EmbedInputType.DOCUMENT) == []
+    assert requests == [
+        (
+            "https://api.example/v1/embeddings",
+            {"model": "embed-model", "input": []},
+        )
+    ]
+
+    message_client = _client(
+        EmbeddingsSettings(image_format="messages", batch_messages=True)
+    )
+    monkeypatch.setattr(
+        message_client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Go's messages-format batch returns before making a request"
+        ),
+        raising=False,
+    )
+    assert message_client.embed_images([], EmbedInputType.DOCUMENT) == []
+
+
 def test_zero_request_timeout_remains_unbounded_like_go_http_client():
     client = _client(EmbeddingsSettings(request_timeout_seconds=0))
 

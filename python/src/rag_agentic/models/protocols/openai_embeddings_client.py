@@ -208,8 +208,6 @@ class OpenAIEmbeddingsClient:
     ) -> list[list[float]]:
         if not self.accepts_images():
             raise ValueError("this embedding endpoint declares no image input")
-        if not images:
-            return []
         image_format = self.settings.openai_image_format()
         if image_format == "object":
             return self._post(
