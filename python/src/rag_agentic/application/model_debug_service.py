@@ -1,4 +1,4 @@
-"""Execute saved chat models through the model-debug workflow.
+"""Execute saved models through the model-debug workflow.
 
 This ports the chat branch of ``internal/handler/model.go`` while keeping
 transport concerns outside the application service. Provider credentials stay
@@ -21,9 +21,8 @@ from rag_agentic.models.api import (
     parse_reasoning_effort,
 )
 from rag_agentic.models.chat_runtime import config_from_model as chat_config_from_model
-from rag_agentic.models.embedding_contracts import ImageInputLimits
+from rag_agentic.models.embedding_contracts import EmbedInputType, ImageInputLimits
 from rag_agentic.models.embedding_context import using_embed_input_type
-from rag_agentic.models.embedding_contracts import EmbedInputType
 from rag_agentic.models.imageprep import prepare_embedding_image
 from rag_agentic.models.model_debug import (
     ModelDebugOptions,
@@ -31,25 +30,29 @@ from rag_agentic.models.model_debug import (
     consume_model_debug_chat_stream,
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime, ResolvedChatModel
+from rag_agentic.models.transcription_contracts import TranscriptionResult
 
 
 @dataclass(frozen=True, slots=True)
-class ModelDebugChatInput:
+class ModelDebugInput:
     """Inputs already parsed by an HTTP or CLI adapter."""
 
     tenant_id: int
     model_id: str
     query: str
     options: ModelDebugOptions = ModelDebugOptions()
-    image: bytes = b""
+    file_bytes: bytes = b""
     file_name: str = ""
     documents: tuple[str, ...] = ()
     system_admin: bool = False
 
 
+ModelDebugChatInput = ModelDebugInput
+
+
 def execute_model_debug_chat(
     service: ModelService,
-    request: ModelDebugChatInput,
+    request: ModelDebugInput,
     *,
     runtime: ModelRuntime | None = None,
     started_at: float | None = None,
@@ -68,13 +71,13 @@ def execute_model_debug_chat(
     model = service.get_model_by_id(request.tenant_id, model_id)
     if model.get("type") != "KnowledgeQA":
         raise ValueError("model is not a chat model")
-    if request.image and not _accepts_images(model, active_runtime):
+    if request.file_bytes and not _accepts_images(model, active_runtime):
         raise ValueError("chat model does not accept images")
-    if not request.query.strip() and not request.image:
+    if not request.query.strip() and not request.file_bytes:
         raise ValueError("query cannot be empty")
     prepared_image = (
-        prepare_embedding_image(request.image, ImageInputLimits())
-        if request.image
+        prepare_embedding_image(request.file_bytes, ImageInputLimits())
+        if request.file_bytes
         else None
     )
 
@@ -84,7 +87,7 @@ def execute_model_debug_chat(
         list(request.documents),
         request.options,
         request.file_name,
-        len(request.image),
+        len(request.file_bytes),
         system_admin=request.system_admin,
     )
     observations: dict[str, Any] = {}
@@ -110,7 +113,7 @@ def execute_model_debug_chat(
 
 def execute_model_debug_embedding_similarity(
     service: ModelService,
-    request: ModelDebugChatInput,
+    request: ModelDebugInput,
     *,
     started_at: float | None = None,
 ) -> dict[str, Any]:
@@ -122,7 +125,7 @@ def execute_model_debug_embedding_similarity(
     model = service.get_model_by_id(request.tenant_id, model_id)
     if model.get("type") != "Embedding":
         raise ValueError("model is not an embedding model")
-    if not request.query.strip() or (not request.documents and not request.image):
+    if not request.query.strip() or (not request.documents and not request.file_bytes):
         raise ValueError("query and at least one candidate are required")
 
     preview = build_model_debug_preview(
@@ -131,7 +134,7 @@ def execute_model_debug_embedding_similarity(
         list(request.documents),
         request.options,
         request.file_name,
-        len(request.image),
+        len(request.file_bytes),
         system_admin=request.system_admin,
     )
     observations: dict[str, Any] = {}
@@ -143,13 +146,13 @@ def execute_model_debug_embedding_similarity(
         return _debug_result(started, preview, response, str(exc), observations)
 
     prepared_image = None
-    if request.image:
+    if request.file_bytes:
         accepts_images = getattr(embedder, "accepts_images", None)
         if accepts_images is None or not accepts_images():
             raise ValueError("embedding model does not accept images")
         limits = getattr(embedder, "image_limits", lambda: None)()
         prepared_image = prepare_embedding_image(
-            request.image, limits or ImageInputLimits()
+            request.file_bytes, limits or ImageInputLimits()
         )
 
     try:
@@ -206,7 +209,7 @@ def execute_model_debug_embedding_similarity(
 
 def execute_model_debug_embedding(
     service: ModelService,
-    request: ModelDebugChatInput,
+    request: ModelDebugInput,
     *,
     started_at: float | None = None,
 ) -> dict[str, Any]:
@@ -218,7 +221,7 @@ def execute_model_debug_embedding(
     model = service.get_model_by_id(request.tenant_id, model_id)
     if model.get("type") != "Embedding":
         raise ValueError("model is not an embedding model")
-    if not request.query.strip() and not request.image:
+    if not request.query.strip() and not request.file_bytes:
         raise ValueError("input cannot be empty")
 
     preview = build_model_debug_preview(
@@ -227,7 +230,7 @@ def execute_model_debug_embedding(
         list(request.documents),
         request.options,
         request.file_name,
-        len(request.image),
+        len(request.file_bytes),
         system_admin=request.system_admin,
     )
     observations: dict[str, Any] = {}
@@ -236,14 +239,16 @@ def execute_model_debug_embedding(
     except Exception as exc:
         return _debug_result(started, preview, None, str(exc), observations)
 
-    if request.image:
+    if request.file_bytes:
         if request.query.strip():
             raise ValueError("test either text or an image for embedding")
         accepts_images = getattr(embedder, "accepts_images", None)
         if accepts_images is None or not accepts_images():
             raise ValueError("embedding model does not accept images")
         limits = getattr(embedder, "image_limits", lambda: None)()
-        image = prepare_embedding_image(request.image, limits or ImageInputLimits())
+        image = prepare_embedding_image(
+            request.file_bytes, limits or ImageInputLimits()
+        )
         try:
             vectors = embedder.batch_embed_images([image])
             observations["result_count"] = len(vectors)
@@ -263,7 +268,7 @@ def execute_model_debug_embedding(
 
 def execute_model_debug_rerank(
     service: ModelService,
-    request: ModelDebugChatInput,
+    request: ModelDebugInput,
     *,
     started_at: float | None = None,
 ) -> dict[str, Any]:
@@ -275,7 +280,7 @@ def execute_model_debug_rerank(
     model = service.get_model_by_id(request.tenant_id, model_id)
     if model.get("type") != "Rerank":
         raise ValueError("model is not a rerank model")
-    if not request.query.strip() or (not request.documents and not request.image):
+    if not request.query.strip() or (not request.documents and not request.file_bytes):
         raise ValueError("query and documents cannot be empty")
 
     preview = build_model_debug_preview(
@@ -284,7 +289,7 @@ def execute_model_debug_rerank(
         list(request.documents),
         request.options,
         request.file_name,
-        len(request.image),
+        len(request.file_bytes),
         system_admin=request.system_admin,
     )
     observations: dict[str, Any] = {}
@@ -293,14 +298,16 @@ def execute_model_debug_rerank(
     except Exception as exc:
         return _debug_result(started, preview, None, str(exc), observations)
 
-    if request.image:
+    if request.file_bytes:
         if request.documents:
             raise ValueError("test either text documents or an image for reranking")
         accepts_images = getattr(reranker, "accepts_images", None)
         if accepts_images is None or not accepts_images():
             raise ValueError("rerank model does not accept images")
         limits = getattr(reranker, "image_limits", lambda: None)()
-        image = prepare_embedding_image(request.image, limits or ImageInputLimits())
+        image = prepare_embedding_image(
+            request.file_bytes, limits or ImageInputLimits()
+        )
         try:
             results = reranker.rerank_images(request.query, [image])
             observations["result_count"] = len(results)
@@ -320,7 +327,7 @@ def execute_model_debug_rerank(
 
 def execute_model_debug_vlm(
     service: ModelService,
-    request: ModelDebugChatInput,
+    request: ModelDebugInput,
     *,
     started_at: float | None = None,
 ) -> dict[str, Any]:
@@ -332,7 +339,7 @@ def execute_model_debug_vlm(
     model = service.get_model_by_id(request.tenant_id, model_id)
     if model.get("type") != "VLLM":
         raise ValueError("model is not a vision language model")
-    if not request.image:
+    if not request.file_bytes:
         raise ValueError("image file is required")
 
     preview = build_model_debug_preview(
@@ -341,7 +348,7 @@ def execute_model_debug_vlm(
         list(request.documents),
         request.options,
         request.file_name,
-        len(request.image),
+        len(request.file_bytes),
         system_admin=request.system_admin,
     )
     observations: dict[str, Any] = {}
@@ -351,9 +358,58 @@ def execute_model_debug_vlm(
         return _debug_result(started, preview, None, str(exc), observations)
 
     try:
-        answer = vlm.predict([request.image], request.query)
+        answer = vlm.predict([request.file_bytes], request.query)
         observations["answer_characters"] = len(answer)
         return _debug_result(started, preview, answer, None, observations)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+
+def execute_model_debug_asr(
+    service: ModelService,
+    request: ModelDebugInput,
+    *,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Transcribe the uploaded audio and preserve timed segments and duration."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    if model.get("type") != "ASR":
+        raise ValueError("model is not an ASR model")
+    if not request.file_bytes:
+        raise ValueError("audio file is required")
+
+    preview = build_model_debug_preview(
+        model,
+        request.query,
+        list(request.documents),
+        request.options,
+        request.file_name,
+        len(request.file_bytes),
+        system_admin=request.system_admin,
+    )
+    observations: dict[str, Any] = {}
+    try:
+        transcriber = service.get_asr_model(request.tenant_id, model_id)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+    try:
+        result = transcriber.transcribe(request.file_bytes, request.file_name)
+        if result is None:
+            return _debug_result(started, preview, None, None, observations)
+        observations["text_characters"] = len(result.text)
+        observations["segment_count"] = len(result.segments)
+        return _debug_result(
+            started,
+            preview,
+            _transcription_result_to_dict(result),
+            None,
+            observations,
+        )
     except Exception as exc:
         return _debug_result(started, preview, None, str(exc), observations)
 
@@ -397,7 +453,19 @@ def _rank_result_to_dict(result) -> dict[str, Any]:
     }
 
 
-def _chat_messages(request: ModelDebugChatInput, prepared_image=None) -> list[Message]:
+def _transcription_result_to_dict(result: TranscriptionResult) -> dict[str, Any]:
+    response: dict[str, Any] = {"text": result.text}
+    if result.segments:
+        response["segments"] = [
+            {"start": segment.start, "end": segment.end, "text": segment.text}
+            for segment in result.segments
+        ]
+    if result.duration:
+        response["duration"] = result.duration
+    return response
+
+
+def _chat_messages(request: ModelDebugInput, prepared_image=None) -> list[Message]:
     messages: list[Message] = []
     if request.options.system_prompt.strip():
         messages.append(Message(role="system", content=request.options.system_prompt))
@@ -504,9 +572,11 @@ def _chat_observations(
 
 __all__ = [
     "ModelDebugChatInput",
+    "ModelDebugInput",
     "execute_model_debug_chat",
     "execute_model_debug_embedding",
     "execute_model_debug_embedding_similarity",
     "execute_model_debug_rerank",
     "execute_model_debug_vlm",
+    "execute_model_debug_asr",
 ]

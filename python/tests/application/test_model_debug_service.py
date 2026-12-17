@@ -10,12 +10,17 @@ from rag_agentic.application.model_debug_service import (
     execute_model_debug_embedding_similarity,
     execute_model_debug_rerank,
     execute_model_debug_vlm,
+    execute_model_debug_asr,
 )
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
 from rag_agentic.models.model_debug import ModelDebugOptions
 from rag_agentic.models.stream import ResponseType, StreamResponse
+from rag_agentic.models.transcription_contracts import (
+    TranscriptionResult,
+    TranscriptionSegment,
+)
 
 
 def model_row(**parameter_updates):
@@ -126,7 +131,7 @@ def test_execute_model_debug_chat_accepts_image_only_query():
             tenant_id=1,
             model_id="chat-model",
             query="",
-            image=output.getvalue(),
+            file_bytes=output.getvalue(),
             file_name="tiny.png",
         ),
     )
@@ -147,7 +152,10 @@ def test_execute_model_debug_chat_rejects_unsupported_images_and_empty_input():
         execute_model_debug_chat(
             service,
             ModelDebugChatInput(
-                tenant_id=1, model_id="chat-model", query="question", image=b"image"
+                tenant_id=1,
+                model_id="chat-model",
+                query="question",
+                file_bytes=b"image",
             ),
         )
 
@@ -177,7 +185,7 @@ def test_execute_model_debug_chat_rejects_invalid_image_before_execution():
                 tenant_id=1,
                 model_id="chat-model",
                 query="question",
-                image=b"not-image",
+                file_bytes=b"not-image",
             ),
         )
 
@@ -257,7 +265,7 @@ def test_embedding_similarity_uses_query_and_document_contexts_and_sorts_results
             model_id="embedding-model",
             query="dog",
             documents=("car", "puppy"),
-            image=_png_image(),
+            file_bytes=_png_image(),
             file_name="candidate.png",
             options=ModelDebugOptions(similarity=True),
         ),
@@ -284,7 +292,7 @@ def test_embedding_similarity_reports_incompatible_vector_dimensions():
             tenant_id=4,
             model_id="embedding-model",
             query="dog",
-            image=_png_image(),
+            file_bytes=_png_image(),
         ),
     )
 
@@ -331,7 +339,7 @@ def test_regular_embedding_debug_embeds_text_or_image_and_records_dimensions():
             tenant_id=4,
             model_id="embedding-model",
             query="",
-            image=_png_image(),
+            file_bytes=_png_image(),
         ),
     )
     assert image_result["data"]["raw_response"] == [[0.6, 0.8, 0.0]]
@@ -349,7 +357,7 @@ def test_regular_embedding_debug_rejects_text_and_image_together():
                 tenant_id=4,
                 model_id="embedding-model",
                 query="dog",
-                image=_png_image(),
+                file_bytes=_png_image(),
             ),
         )
 
@@ -440,7 +448,7 @@ def test_model_debug_rerank_handles_image_candidate_and_refusals():
             tenant_id=7,
             model_id="rerank-model",
             query="question",
-            image=_png_image(),
+            file_bytes=_png_image(),
         ),
     )
     assert result["data"]["ok"] is True
@@ -455,7 +463,7 @@ def test_model_debug_rerank_handles_image_candidate_and_refusals():
                 model_id="rerank-model",
                 query="question",
                 documents=("document",),
-                image=_png_image(),
+                file_bytes=_png_image(),
             ),
         )
 
@@ -466,7 +474,7 @@ def test_model_debug_rerank_handles_image_candidate_and_refusals():
                 tenant_id=7,
                 model_id="rerank-model",
                 query="question",
-                image=_png_image(),
+                file_bytes=_png_image(),
             ),
         )
 
@@ -529,7 +537,7 @@ def test_model_debug_vlm_passes_image_and_prompt_and_counts_answer_characters():
             tenant_id=9,
             model_id="vlm-model",
             query="describe this",
-            image=image,
+            file_bytes=image,
             file_name="sample.png",
         ),
     )
@@ -553,9 +561,102 @@ def test_model_debug_vlm_requires_image_and_returns_provider_failure():
             tenant_id=9,
             model_id="vlm-model",
             query="describe",
-            image=_png_image(),
+            file_bytes=_png_image(),
         ),
     )
     assert result["data"]["ok"] is False
     assert result["data"]["raw_response"] is None
     assert result["data"]["error"] == "vision provider failed"
+
+
+class FakeTranscriber:
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+        self.calls = []
+
+    def transcribe(self, audio, file_name):
+        self.calls.append((audio, file_name))
+        if self.error:
+            raise self.error
+        return self.result
+
+
+class FakeASRService(FakeModelService):
+    def __init__(self, transcriber, model=None):
+        super().__init__(
+            model
+            or {
+                "id": "asr-model",
+                "name": "speech-model",
+                "type": "ASR",
+                "source": "remote",
+                "status": "active",
+                "parameters": {},
+            },
+            None,
+        )
+        self.transcriber = transcriber
+
+    def get_asr_model(self, tenant_id, model_id):
+        self.lookups.append(("asr", tenant_id, model_id))
+        return self.transcriber
+
+
+def test_model_debug_asr_preserves_timed_segments_and_duration():
+    transcriber = FakeTranscriber(
+        TranscriptionResult(
+            text="Hello world 🌱",
+            segments=[
+                TranscriptionSegment(start=0.1, end=0.8, text="Hello"),
+                TranscriptionSegment(start=0.9, end=1.6, text="world 🌱"),
+            ],
+            duration=1.7,
+        )
+    )
+    audio = b"audio-bytes"
+    result = execute_model_debug_asr(
+        FakeASRService(transcriber),
+        ModelDebugChatInput(
+            tenant_id=11,
+            model_id="asr-model",
+            query="",
+            file_bytes=audio,
+            file_name="speech.wav",
+        ),
+    )
+
+    assert result["data"]["ok"] is True
+    assert result["data"]["raw_response"] == {
+        "text": "Hello world 🌱",
+        "segments": [
+            {"start": 0.1, "end": 0.8, "text": "Hello"},
+            {"start": 0.9, "end": 1.6, "text": "world 🌱"},
+        ],
+        "duration": 1.7,
+    }
+    assert result["data"]["observations"] == {
+        "text_characters": len("Hello world 🌱"),
+        "segment_count": 2,
+    }
+    assert transcriber.calls == [(audio, "speech.wav")]
+
+
+def test_model_debug_asr_requires_audio_and_returns_transcriber_error():
+    with pytest.raises(ValueError, match="audio file is required"):
+        execute_model_debug_asr(
+            FakeASRService(FakeTranscriber()),
+            ModelDebugChatInput(tenant_id=11, model_id="asr-model", query=""),
+        )
+
+    result = execute_model_debug_asr(
+        FakeASRService(FakeTranscriber(error=RuntimeError("transcription failed"))),
+        ModelDebugChatInput(
+            tenant_id=11,
+            model_id="asr-model",
+            query="",
+            file_bytes=b"audio-bytes",
+        ),
+    )
+    assert result["data"]["ok"] is False
+    assert result["data"]["error"] == "transcription failed"
