@@ -13,6 +13,7 @@ from math import isfinite
 import logging
 import time
 from threading import Event, Lock
+from collections.abc import Mapping
 from typing import Callable, Sequence
 
 from sqlalchemy import bindparam, text
@@ -30,6 +31,7 @@ from rag_agentic.application.knowledge_search_plan import (
     RetrievalRequest,
 )
 from rag_agentic.application.postgres_indexing import PostgresIndexRepository
+from rag_agentic.application.postgres_hnsw import PostgresHNSWIndexManager
 
 logger = logging.getLogger(__name__)
 POSTGRES_RETRIEVER_ENGINE_TYPE = "postgres"
@@ -56,8 +58,19 @@ class PostgresRetrieveEngine:
         self._sessions = sessions
         self._keyword_score_function = ""
         self._keyword_score_lock = Lock()
+        self._hnsw_index_manager = (
+            None
+            if ensure_hnsw_index is not None
+            else PostgresHNSWIndexManager.from_sessionmaker(sessions)
+        )
+        index_callback = ensure_hnsw_index or (
+            self._hnsw_index_manager.ensure_index
+            if self._hnsw_index_manager is not None
+            else None
+        )
+        self._ensure_hnsw_index = index_callback
         self._index_repository = PostgresIndexRepository(
-            sessions, ensure_hnsw_index=ensure_hnsw_index
+            sessions, ensure_hnsw_index=index_callback
         )
 
     def engine_type(self) -> str:
@@ -78,10 +91,12 @@ class PostgresRetrieveEngine:
     def delete_by_knowledge_id_list(self, knowledge_ids: Sequence[str]) -> None:
         self._index_repository.delete_by_knowledge_id_list(knowledge_ids)
 
-    def batch_update_chunk_enabled_status(self, status_by_chunk) -> None:
+    def batch_update_chunk_enabled_status(
+        self, status_by_chunk: Mapping[str, bool]
+    ) -> None:
         self._index_repository.batch_update_chunk_enabled_status(status_by_chunk)
 
-    def batch_update_chunk_tag_id(self, tag_by_chunk) -> None:
+    def batch_update_chunk_tag_id(self, tag_by_chunk: Mapping[str, str]) -> None:
         self._index_repository.batch_update_chunk_tag_id(tag_by_chunk)
 
     def retrieve(
@@ -188,6 +203,8 @@ LIMIT :top_k"""
         dimension = len(request.embedding)
         if dimension == 0:
             return []
+        if self._ensure_hnsw_index is not None:
+            self._ensure_hnsw_index(dimension)
         if request.top_k <= 0:
             return []
         vector = _vector_literal(request.embedding)
