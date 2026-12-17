@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass
 from threading import Thread
 from typing import Any, Callable, Mapping, MutableMapping, Protocol
@@ -50,6 +51,13 @@ class ModelNotFoundError(LookupError):
 
     def __init__(self):
         super().__init__("model not found")
+
+
+class InvalidModelCopyError(ValueError):
+    """The requested model copy violates model naming or ownership rules."""
+
+
+MODEL_DISPLAY_NAME_MAX_LEN = 255
 
 
 class InvalidRerankModelError(ValueError):
@@ -120,6 +128,15 @@ def _model_integer(value: Any, field_name: str) -> int:
     if type(value) is not int or not -(1 << 63) <= value <= (1 << 63) - 1:
         raise ValueError(f"{field_name} must be an integer")
     return value
+
+
+def _sanitize_model_display_name(value: str) -> str:
+    """Match Go's log sanitizer: flatten newlines/tabs and drop C0 controls."""
+    return "".join(
+        " " if character in "\r\n\t" else character
+        for character in value
+        if ord(character) >= 32 or character in "\r\n\t"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +216,66 @@ class ModelService:
                 name=f"ollama-model-pull-{record.get('id', 'new')}",
                 daemon=True,
             ).start()
+
+    def copy_model(
+        self, tenant_id: int, source_id: str, display_name: str
+    ) -> MutableMapping[str, Any]:
+        """Copy a tenant model while retaining its provider name and credentials.
+
+        Runtime parameters are deep-copied so modifying the new configuration
+        cannot mutate the source model. Built-ins stay read-only. Active local
+        models reuse the already downloaded artifact; incomplete local copies
+        use the same background pull lifecycle as model creation.
+        """
+        if not isinstance(source_id, str):
+            raise InvalidModelCopyError("model ID must be a string")
+        source_id = source_id.strip()
+        if not source_id:
+            raise InvalidModelCopyError("model ID cannot be empty")
+        if not isinstance(display_name, str):
+            raise InvalidModelCopyError("display name must be a string")
+        display_name = _sanitize_model_display_name(display_name).strip()
+        if not display_name:
+            raise InvalidModelCopyError("display name is required")
+        if len(display_name) > MODEL_DISPLAY_NAME_MAX_LEN:
+            raise InvalidModelCopyError("display name is too long")
+
+        try:
+            source = self._repository.get_by_id(tenant_id, source_id)
+        except Exception:
+            logger.exception(
+                "failed to load model for copy model_id=%s tenant_id=%s",
+                source_id,
+                tenant_id,
+            )
+            raise
+        if source is None:
+            raise ModelNotFoundError()
+        if source.get("is_builtin") is True:
+            raise InvalidModelCopyError("builtin models cannot be copied")
+
+        parameters = source.get("parameters") or {}
+        if not isinstance(parameters, Mapping):
+            raise ValueError("model parameters must be an object")
+        model: MutableMapping[str, Any] = {
+            "tenant_id": tenant_id,
+            "name": source.get("name", ""),
+            "display_name": display_name,
+            "type": source.get("type", ""),
+            "source": source.get("source", ""),
+            "description": source.get("description", ""),
+            "parameters": deepcopy(dict(parameters)),
+            "is_default": False,
+            "is_builtin": False,
+            "managed_by": "",
+        }
+
+        if model["source"] != "local" or source.get("status") == "active":
+            model["status"] = "active"
+            self._repository.create(model)
+        else:
+            self.create_model(model)
+        return model
 
     def _download_model_async(
         self, record: MutableMapping[str, Any], target: MutableMapping[str, Any]

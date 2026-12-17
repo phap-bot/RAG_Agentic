@@ -352,3 +352,38 @@ def test_model_service_resolves_and_builds_embedding_from_sql_model_row(monkeypa
         assert built[0].dimensions == 1024
     finally:
         engine.dispose()
+
+
+def test_model_service_copies_sql_model_credentials_with_new_identity(monkeypatch):
+    monkeypatch.setenv("SYSTEM_AES_KEY", AES_KEY)
+    engine, repository = make_repository()
+    try:
+        repository.create(
+            {
+                "id": "source-model",
+                "tenant_id": 31,
+                "name": "gpt-4o",
+                "display_name": "Primary",
+                "type": "KnowledgeQA",
+                "source": "remote",
+                "status": "active",
+                "is_default": True,
+                "parameters": {
+                    "base_url": "https://api.example.test/v1",
+                    "api_key": "source-api-key",
+                },
+            }
+        )
+
+        copied = ModelService(repository).copy_model(31, "source-model", "Secondary")
+        persisted = repository.get_by_id(31, copied["id"])
+
+        assert copied["id"] != "source-model"
+        assert persisted["name"] == "gpt-4o"
+        assert persisted["display_name"] == "Secondary"
+        assert persisted["tenant_id"] == 31
+        assert persisted["is_default"] is False
+        assert persisted["parameters"]["api_key"] == "source-api-key"
+        assert repository.get_by_id(31, "source-model")["is_default"] is True
+    finally:
+        engine.dispose()

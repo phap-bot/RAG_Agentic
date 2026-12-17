@@ -4,6 +4,7 @@ import pytest
 
 from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
 from rag_agentic.application.model_service import (
+    InvalidModelCopyError,
     InvalidRerankModelError,
     ModelNotFoundError,
     ModelService,
@@ -140,6 +141,130 @@ def test_create_local_model_treats_final_status_write_as_best_effort():
     assert repository.updated_event.wait(1)
     assert repository.updated[0]["status"] == "active"
     assert model["status"] == "active"
+
+
+def test_copy_remote_model_keeps_name_and_credentials_but_isolates_parameters():
+    source = {
+        "id": "source",
+        "tenant_id": 7,
+        "name": "gpt-4o",
+        "display_name": "Production GPT",
+        "type": "KnowledgeQA",
+        "source": "remote",
+        "description": "primary",
+        "status": "active",
+        "is_default": True,
+        "is_builtin": False,
+        "parameters": {
+            "base_url": "https://api.example.test/v1",
+            "api_key": "sk-live",
+            "extra_config": {"region": "us", "secret_key": "stored-secret"},
+            "spec": {"compat": {"temperature": "0.2"}},
+        },
+    }
+    repository = ModelRepository(model=source)
+    ollama = FakeOllamaService()
+
+    copied = ModelService(repository, ollama_service=ollama).copy_model(
+        7, " source ", "  Production GPT copy\n"
+    )
+
+    assert repository.calls == [(7, "source")]
+    assert copied["id"] == "created-model"
+    assert copied["tenant_id"] == 7
+    assert copied["name"] == "gpt-4o"
+    assert copied["display_name"] == "Production GPT copy"
+    assert copied["status"] == "active"
+    assert copied["is_default"] is False
+    assert copied["is_builtin"] is False
+    assert copied["parameters"]["api_key"] == "sk-live"
+    assert copied["parameters"]["extra_config"]["secret_key"] == "stored-secret"
+    assert copied["parameters"] is not source["parameters"]
+    assert (
+        copied["parameters"]["extra_config"]
+        is not source["parameters"]["extra_config"]
+    )
+    assert ollama.calls == []
+
+    copied["parameters"]["extra_config"]["region"] = "eu"
+    assert source["parameters"]["extra_config"]["region"] == "us"
+
+
+def test_copy_active_local_model_reuses_download_without_starting_pull():
+    repository = ModelRepository(
+        model={
+            "id": "local-source",
+            "name": "qwen3:8b",
+            "type": "KnowledgeQA",
+            "source": "local",
+            "status": "active",
+            "parameters": {},
+        }
+    )
+    ollama = FakeOllamaService()
+
+    copied = ModelService(repository, ollama_service=ollama).copy_model(
+        7, "local-source", "Qwen copy"
+    )
+
+    assert copied["status"] == "active"
+    assert copied["source"] == "local"
+    assert ollama.calls == []
+    assert repository.updated == []
+
+
+def test_copy_incomplete_local_model_uses_background_download_lifecycle():
+    repository = ModelRepository(
+        model={
+            "id": "local-source",
+            "name": "qwen3:8b",
+            "type": "KnowledgeQA",
+            "source": "local",
+            "status": "download_failed",
+            "parameters": {},
+        }
+    )
+    release_pull = Event()
+    ollama = FakeOllamaService(release_pull=release_pull)
+
+    copied = ModelService(repository, ollama_service=ollama).copy_model(
+        7, "local-source", "Retry copy"
+    )
+
+    assert copied["status"] == "downloading"
+    assert ollama.started.wait(1)
+    assert ollama.calls == ["qwen3:8b"]
+    release_pull.set()
+    assert repository.updated_event.wait(1)
+    assert repository.updated[0]["status"] == "active"
+
+
+def test_copy_model_rejects_builtin_missing_and_invalid_display_name():
+    repository = ModelRepository(
+        model={
+            "id": "builtin",
+            "name": "gpt-4o",
+            "source": "remote",
+            "is_builtin": True,
+            "parameters": {},
+        }
+    )
+    service = ModelService(repository)
+
+    with pytest.raises(InvalidModelCopyError, match="builtin models"):
+        service.copy_model(7, "builtin", "Copy")
+    assert repository.created == []
+
+    repository.model = None
+    with pytest.raises(ModelNotFoundError, match="model not found"):
+        service.copy_model(7, "missing", "Copy")
+
+    with pytest.raises(InvalidModelCopyError, match="display name is required"):
+        service.copy_model(7, "builtin", "  \n\t")
+    with pytest.raises(InvalidModelCopyError, match="display name is too long"):
+        service.copy_model(7, "builtin", "x" * 256)
+    with pytest.raises(InvalidModelCopyError, match="model ID cannot be empty"):
+        service.copy_model(7, "  ", "Copy")
 
 
 def test_get_model_by_id_requires_active_tenant_visible_model():
