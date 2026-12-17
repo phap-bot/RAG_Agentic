@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
@@ -42,6 +43,9 @@ _knowledges = Table(
     Column("tenant_id", BigInteger, nullable=False),
     Column("knowledge_base_id", String(36), nullable=False),
     Column("parse_status", String(32), nullable=False),
+    Column("description", Text, nullable=False, default=""),
+    Column("profile", _json_type),
+    Column("custom_metadata", _json_type, nullable=False, default=dict),
     Column("pending_subtasks_count", Integer, nullable=False, default=0),
     Column("summary_status", String(32), nullable=False, default="none"),
     Column("metadata", _json_type),
@@ -58,6 +62,8 @@ _knowledge_bases = Table(
     Column("tenant_id", BigInteger, nullable=False),
     Column("type", String(32)),
     Column("summary_model_id", String(64)),
+    Column("embedding_model_id", String(64)),
+    Column("vector_store_id", String(64)),
     Column("indexing_strategy", _json_type),
     Column("question_generation_config", _json_type),
     Column("extract_config", _json_type),
@@ -89,6 +95,8 @@ _chunks = Table(
     Column("image_info", Text, nullable=False, default=""),
     Column("context_header", Text, nullable=False, default=""),
     Column("source_locators", _json_type),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
     Column("deleted_at", DateTime(timezone=True)),
 )
 
@@ -370,6 +378,203 @@ class SQLKnowledgePostProcessRepository:
                 )
                 .values(summary_status=status, updated_at=_now())
             )
+
+    def get_summary_knowledge(
+        self, tenant_id: int, knowledge_id: str
+    ) -> Mapping[str, Any] | None:
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledges.c.id,
+                        _knowledges.c.tenant_id,
+                        _knowledges.c.knowledge_base_id,
+                        _knowledges.c.parse_status,
+                        _knowledges.c.description,
+                        _knowledges.c.profile,
+                        _knowledges.c.custom_metadata,
+                    ).where(
+                        _knowledges.c.id == knowledge_id,
+                        _knowledges.c.tenant_id == tenant_id,
+                        _knowledges.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def get_summary_knowledge_base(
+        self, tenant_id: int, knowledge_base_id: str
+    ) -> Mapping[str, Any] | None:
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledge_bases.c.id,
+                        _knowledge_bases.c.tenant_id,
+                        _knowledge_bases.c.type,
+                        _knowledge_bases.c.summary_model_id,
+                        _knowledge_bases.c.embedding_model_id,
+                        _knowledge_bases.c.vector_store_id,
+                        _knowledge_bases.c.indexing_strategy,
+                    ).where(
+                        _knowledge_bases.c.id == knowledge_base_id,
+                        _knowledge_bases.c.tenant_id == tenant_id,
+                        _knowledge_bases.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def update_summary(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        *,
+        description: str,
+        profile: Mapping[str, Any] | None,
+        status: str,
+    ) -> bool:
+        with self._sessions.begin() as session:
+            result = session.execute(
+                update(_knowledges)
+                .where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.deleted_at.is_(None),
+                )
+                .values(
+                    description=description,
+                    profile=dict(profile) if profile is not None else None,
+                    summary_status=status,
+                    updated_at=_now(),
+                )
+            )
+        return result.rowcount == 1
+
+    def summary_source_is_current(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        custom_metadata: Any,
+        chunks: Sequence[ChunkRecord],
+    ) -> bool:
+        """Fence summary publication against metadata or edited chunk changes."""
+        with self._sessions() as session:
+            current_metadata = session.scalar(
+                select(_knowledges.c.custom_metadata).where(
+                    _knowledges.c.id == knowledge_id,
+                    _knowledges.c.tenant_id == tenant_id,
+                    _knowledges.c.deleted_at.is_(None),
+                )
+            )
+            if current_metadata != custom_metadata:
+                return False
+            for chunk in chunks:
+                row = session.execute(
+                    select(_chunks.c.content_revision, _chunks.c.is_enabled).where(
+                        _chunks.c.id == chunk.id,
+                        _chunks.c.tenant_id == tenant_id,
+                        _chunks.c.knowledge_id == knowledge_id,
+                        _chunks.c.deleted_at.is_(None),
+                    )
+                ).first()
+                if (
+                    row is None
+                    or int(row.content_revision or 0) != chunk.content_revision
+                    or bool(row.is_enabled) != chunk.enabled
+                ):
+                    return False
+        return True
+
+    def upsert_summary_chunk(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        knowledge_base_id: str,
+        parent_chunk_id: str,
+        content: str,
+    ) -> Mapping[str, Any]:
+        now = _now()
+        with self._sessions.begin() as session:
+            existing = session.execute(
+                select(_chunks.c.id, _chunks.c.chunk_index)
+                .where(
+                    _chunks.c.tenant_id == tenant_id,
+                    _chunks.c.knowledge_id == knowledge_id,
+                    _chunks.c.chunk_type == "summary",
+                    _chunks.c.deleted_at.is_(None),
+                )
+                .order_by(_chunks.c.chunk_index.asc())
+                .limit(1)
+            ).first()
+            if existing is not None:
+                session.execute(
+                    update(_chunks)
+                    .where(_chunks.c.id == existing.id)
+                    .values(
+                        content=content, parent_chunk_id=parent_chunk_id, updated_at=now
+                    )
+                )
+                identifier, index = str(existing.id), int(existing.chunk_index)
+            else:
+                index = (
+                    int(
+                        session.scalar(
+                            select(
+                                func.coalesce(func.max(_chunks.c.chunk_index), 0)
+                            ).where(
+                                _chunks.c.tenant_id == tenant_id,
+                                _chunks.c.knowledge_id == knowledge_id,
+                                _chunks.c.deleted_at.is_(None),
+                            )
+                        )
+                        or 0
+                    )
+                    + 1
+                )
+                identifier = str(uuid4())
+                session.execute(
+                    insert(_chunks).values(
+                        id=identifier,
+                        tenant_id=tenant_id,
+                        knowledge_id=knowledge_id,
+                        knowledge_base_id=knowledge_base_id,
+                        content=content,
+                        content_revision=0,
+                        chunk_index=index,
+                        is_enabled=True,
+                        index_status="",
+                        start_at=0,
+                        end_at=0,
+                        pre_chunk_id="",
+                        next_chunk_id="",
+                        chunk_type="summary",
+                        parent_chunk_id=parent_chunk_id,
+                        relation_chunks=None,
+                        metadata=None,
+                        image_info="",
+                        context_header="",
+                        source_locators=[],
+                        created_at=now,
+                        updated_at=now,
+                        deleted_at=None,
+                    )
+                )
+        return {
+            "id": identifier,
+            "tenant_id": tenant_id,
+            "knowledge_id": knowledge_id,
+            "knowledge_base_id": knowledge_base_id,
+            "content": content,
+            "chunk_index": index,
+            "is_enabled": True,
+            "chunk_type": "summary",
+            "parent_chunk_id": parent_chunk_id,
+        }
 
 
 def _chunk_record(row: Mapping[str, Any]) -> ChunkRecord:

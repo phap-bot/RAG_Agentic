@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from rag_agentic.application.chat_completion import ChatModelService
+from rag_agentic.application.knowledge_summary_generation import (
+    SummaryChunkIndexer,
+    SummaryGenerationConfig,
+    SummaryGenerationDependencies,
+)
 from rag_agentic.application.knowledge_post_process_config import (
     resolve_knowledge_post_process_policy,
 )
@@ -20,12 +26,20 @@ from rag_agentic.transport.knowledge_post_process_task import (
     KnowledgePostProcessTaskDependencies,
     register_knowledge_post_process_task,
 )
+from rag_agentic.transport.knowledge_summary_task import (
+    KnowledgeSummaryTaskDependencies,
+    register_knowledge_summary_task,
+)
 from rag_agentic.transport.sync_task import SyncTaskExecutor
 
 
 def register_sql_knowledge_post_process_runtime(
     executor: SyncTaskExecutor,
     sessions: sessionmaker[Session],
+    *,
+    summary_model_service: ChatModelService | None = None,
+    summary_config: SummaryGenerationConfig | None = None,
+    index_summary_chunk: SummaryChunkIndexer | None = None,
 ) -> SQLKnowledgePostProcessRepository:
     """Register the handler with the shared SQL schema and Go-compatible policy.
 
@@ -45,6 +59,18 @@ def register_sql_knowledge_post_process_runtime(
         executor,
         KnowledgePostProcessTaskDependencies(application=dependencies),
     )
+    if summary_model_service is not None and summary_config is not None:
+        register_knowledge_summary_task(
+            executor,
+            KnowledgeSummaryTaskDependencies(
+                application=SummaryGenerationDependencies(
+                    repository=repository,
+                    model_service=summary_model_service,
+                    config=summary_config,
+                    index_summary_chunk=index_summary_chunk,
+                )
+            ),
+        )
     return repository
 
 
