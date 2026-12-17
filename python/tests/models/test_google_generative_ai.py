@@ -299,6 +299,20 @@ def test_parse_response_rejects_non_integer_usage_counts():
 
 
 @pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"promptFeedback":{"blockReason":1}}',
+        b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}},{"finishReason":1}]}',
+        b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"error":{"code":9223372036854775808}}',
+        b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"totalTokenCount":9223372036854775808}}',
+    ],
+)
+def test_parse_response_rejects_malformed_known_fields_even_when_unused(payload):
+    with pytest.raises(ValueError, match="decode response"):
+        parse_response(payload)
+
+
+@pytest.mark.parametrize(
     ("reason", "has_tools", "expected"),
     [
         ("STOP", False, "stop"),
@@ -332,6 +346,18 @@ def test_process_stream_surfaces_prompt_feedback_block():
 
     assert events[-1].response_type == ResponseType.ERROR
     assert "blocked: SAFETY" in events[-1].content
+
+
+def test_process_stream_rejects_malformed_unused_candidate_fields():
+    stream = (
+        b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}},'
+        b'{"finishReason":1}]}'
+        b"\n\n"
+    )
+    events = list(process_stream(__import__("io").BytesIO(stream)))
+
+    assert events[-1].response_type == ResponseType.ERROR
+    assert "candidates[1].finishReason" in events[-1].content
 
 
 def test_process_stream_emits_thinking_answer_tool_and_terminal_usage():

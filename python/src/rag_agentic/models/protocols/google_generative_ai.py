@@ -460,6 +460,8 @@ def _json_object(value: Any) -> dict[str, Any] | None:
 
 
 def _candidate_parts(candidate: Any, label: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if candidate is None:
+        candidate = {}
     if not isinstance(candidate, dict):
         raise ValueError(f"{label}: candidate must be an object")
     content = candidate.get("content") or {}
@@ -470,6 +472,9 @@ def _candidate_parts(candidate: Any, label: str) -> tuple[dict[str, Any], list[d
         raise ValueError(f"{label}: candidate.content.parts must be an array")
     normalized = []
     for index, value in enumerate(parts):
+        if value is None:
+            normalized.append({})
+            continue
         if not isinstance(value, dict):
             raise ValueError(f"{label}: candidate.content.parts[{index}] must be an object")
         for field_name in ("text", "thoughtSignature"):
@@ -491,6 +496,85 @@ def _candidate_parts(candidate: Any, label: str) -> tuple[dict[str, Any], list[d
     if finish_reason is not None and not isinstance(finish_reason, str):
         raise ValueError(f"{label}: candidate.finishReason must be a string")
     return candidate, normalized
+
+
+def _validate_raw_envelope(envelope: Any, label: str) -> None:
+    """Match the typed fields decoded by Go's ``json.Unmarshal`` structs.
+
+    The adapter intentionally ignores unknown Gemini fields, as Go does, but
+    malformed known fields must fail even when their branch is not selected
+    (for example, a malformed second candidate or prompt feedback beside a
+    valid candidate).
+    """
+    if not isinstance(envelope, dict):
+        raise ValueError(f"{label}: expected a JSON object")
+
+    def optional_object(parent: Mapping[str, Any], key: str, path: str) -> dict[str, Any] | None:
+        value = parent.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f"{label}: {path} must be an object or null")
+        return value
+
+    def optional_string(parent: Mapping[str, Any], key: str, path: str) -> None:
+        value = parent.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{label}: {path} must be a string")
+
+    def optional_int(parent: Mapping[str, Any], key: str, path: str) -> None:
+        value = parent.get(key)
+        if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
+            raise ValueError(f"{label}: {path} must be an integer in Go's 64-bit range")
+
+    error = optional_object(envelope, "error", "error")
+    if error is not None:
+        optional_int(error, "code", "error.code")
+        optional_string(error, "message", "error.message")
+        optional_string(error, "status", "error.status")
+
+    feedback = optional_object(envelope, "promptFeedback", "promptFeedback")
+    if feedback is not None:
+        optional_string(feedback, "blockReason", "promptFeedback.blockReason")
+
+    usage = optional_object(envelope, "usageMetadata", "usageMetadata")
+    if usage is not None:
+        for field_name in (
+            "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
+            "toolUsePromptTokenCount", "totalTokenCount", "cachedContentTokenCount",
+        ):
+            optional_int(usage, field_name, f"usageMetadata.{field_name}")
+
+    candidates = envelope.get("candidates")
+    if candidates is not None and not isinstance(candidates, list):
+        raise ValueError(f"{label}: candidates must be an array or null")
+    for candidate_index, candidate in enumerate(candidates or []):
+        path = f"candidates[{candidate_index}]"
+        if candidate is None:  # Go accepts null into a value struct as its zero value.
+            continue
+        if not isinstance(candidate, dict):
+            raise ValueError(f"{label}: {path} must be an object")
+        optional_string(candidate, "finishReason", f"{path}.finishReason")
+        content = optional_object(candidate, "content", f"{path}.content")
+        if content is None:
+            continue
+        optional_string(content, "role", f"{path}.content.role")
+        parts = content.get("parts")
+        if parts is not None and not isinstance(parts, list):
+            raise ValueError(f"{label}: {path}.content.parts must be an array or null")
+        for part_index, part in enumerate(parts or []):
+            part_path = f"{path}.content.parts[{part_index}]"
+            if part is None:  # Also accepted by Go for a value struct slice.
+                continue
+            if not isinstance(part, dict):
+                raise ValueError(f"{label}: {part_path} must be an object")
+            optional_string(part, "text", f"{part_path}.text")
+            optional_string(part, "thoughtSignature", f"{part_path}.thoughtSignature")
+            thought = part.get("thought")
+            if thought is not None and type(thought) is not bool:
+                raise ValueError(f"{label}: {part_path}.thought must be a boolean")
+            function_call = optional_object(part, "functionCall", f"{part_path}.functionCall")
+            if function_call is not None:
+                optional_string(function_call, "id", f"{part_path}.functionCall.id")
+                optional_string(function_call, "name", f"{part_path}.functionCall.name")
 
 
 def map_finish_reason(reason: str, has_tool_calls: bool = False) -> str:
@@ -572,8 +656,7 @@ def parse_response(raw: bytes | str, *, settings: GoogleGenerativeAISettings | N
         envelope, raw_arguments = _decode_envelope(raw)
     except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
         raise ValueError(f"decode response: {exc}") from exc
-    if not isinstance(envelope, dict):
-        raise ValueError("decode response: expected a JSON object")
+    _validate_raw_envelope(envelope, "decode response")
     error_payload = envelope.get("error")
     if error_payload is not None and not isinstance(error_payload, dict):
         raise ValueError("decode response: error must be an object or null")
@@ -660,6 +743,11 @@ def process_stream(
             return
         if not isinstance(envelope, dict):
             yield from assembler.fail(ValueError("decode stream chunk: expected a JSON object"))
+            return
+        try:
+            _validate_raw_envelope(envelope, "decode stream chunk")
+        except ValueError as exc:
+            yield from assembler.fail(exc)
             return
         error_payload = envelope.get("error")
         if error_payload is not None and not isinstance(error_payload, dict):
