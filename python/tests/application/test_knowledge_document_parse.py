@@ -4,7 +4,15 @@ from types import SimpleNamespace
 import pytest
 
 from rag_agentic.application import knowledge_document_parse as parse_module
-from rag_agentic.application.knowledge_document_parse import parse_knowledge_document
+from rag_agentic.application.knowledge_document_parse import (
+    parse_knowledge_document,
+    prepare_knowledge_process_source,
+)
+from rag_agentic.application.knowledge_process_source import (
+    DocumentSourceKind,
+    DownloadedSource,
+)
+from rag_agentic.models.document_process import DocumentProcessPayload
 from rag_agentic.models.parser_engine import ChunkingConfig, ParserEngineRule
 
 
@@ -13,11 +21,17 @@ class FileStore:
         self.data = data
         self.refs = []
         self.source = None
+        self.saved = []
 
     def get_file(self, resource_ref):
         self.refs.append(resource_ref)
         self.source = BytesIO(self.data)
         return self.source
+
+    def save_bytes(self, data, tenant_id, file_name, temp=False):
+        self.saved.append((data, tenant_id, file_name, temp))
+        self.data = data
+        return f"tenant/{tenant_id}/{file_name}"
 
 
 class Reader:
@@ -110,6 +124,85 @@ def test_url_is_validated_before_reader_dispatch(monkeypatch):
         )
 
     assert calls == ["http://127.0.0.1/private"]
+    assert reader.requests == []
+
+
+def test_prepare_file_url_downloads_persists_and_parses(monkeypatch):
+    monkeypatch.setattr(
+        parse_module,
+        "download_file_url",
+        lambda *_args, **_kwargs: DownloadedSource(b"remote pdf", "report.pdf", "pdf"),
+    )
+    files = FileStore()
+    reader = Reader()
+    payload = DocumentProcessPayload(
+        request_id="request-1",
+        tenant_id=42,
+        file_url="https://files.example/report",
+        url="https://ignored.example",
+        passages=["also ignored"],
+    )
+
+    prepared = prepare_knowledge_process_source(
+        files, reader, payload, chunking_config=ChunkingConfig(), title="Annual report"
+    )
+
+    assert prepared.kind == DocumentSourceKind.FILE_URL
+    assert prepared.payload.file_path == "tenant/42/report.pdf"
+    assert prepared.payload.file_name == "report.pdf"
+    assert prepared.payload.file_type == "pdf"
+    assert files.saved == [(b"remote pdf", 42, "report.pdf", True)]
+    assert reader.requests[0][0].file_content == b"remote pdf"
+    assert reader.requests[0][0].title == "Annual report"
+
+
+def test_prepare_file_url_rejects_unsupported_type_before_storage(monkeypatch):
+    monkeypatch.setattr(
+        parse_module,
+        "download_file_url",
+        lambda *_args, **_kwargs: DownloadedSource(b"bad", "drop.exe", "exe"),
+    )
+    files = FileStore()
+    reader = Reader()
+    with pytest.raises(ValueError, match="unsupported file type: exe"):
+        prepare_knowledge_process_source(
+            files,
+            reader,
+            DocumentProcessPayload(tenant_id=42, file_url="https://files.example/drop"),
+            chunking_config=ChunkingConfig(),
+        )
+    assert files.saved == []
+    assert reader.requests == []
+
+
+def test_prepare_url_dispatches_parser_without_storage():
+    files = FileStore()
+    reader = Reader()
+    prepared = prepare_knowledge_process_source(
+        files,
+        reader,
+        DocumentProcessPayload(url="https://example.com/page"),
+        chunking_config=ChunkingConfig(),
+    )
+    assert prepared.kind == DocumentSourceKind.URL
+    assert reader.requests[0][0].url == "https://example.com/page"
+    assert files.saved == []
+    assert files.refs == []
+
+
+def test_prepare_passages_returns_direct_chunks_without_parser():
+    reader = Reader()
+    prepared = prepare_knowledge_process_source(
+        FileStore(),
+        reader,
+        DocumentProcessPayload(passages=["猫😀", "", "text"]),
+        chunking_config=ChunkingConfig(),
+    )
+    assert prepared.kind == DocumentSourceKind.PASSAGES
+    assert [(chunk.seq, chunk.start, chunk.end) for chunk in prepared.passage_chunks] == [
+        (0, 0, 2),
+        (2, 2, 6),
+    ]
     assert reader.requests == []
 
 
