@@ -24,7 +24,12 @@ from rag_agentic.application.document_summary import (
     reconstruct_summary_content,
     validate_summary_response,
 )
+from rag_agentic.application.knowledge_ingest import (
+    VECTOR_RETRIEVER_TYPE,
+    KnowledgeIndex,
+)
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
+from rag_agentic.application.knowledge_search_plan import KEYWORD_RETRIEVER
 from rag_agentic.models.api import Message, Options
 from rag_agentic.transport.sync_task import TaskExecutionContext
 
@@ -90,6 +95,60 @@ class SummaryRepository(Protocol):
 
 
 SummaryChunkIndexer = Callable[[Mapping[str, Any], Mapping[str, Any]], None]
+SummaryIndexResolver = Callable[[Mapping[str, Any]], KnowledgeIndex]
+
+
+class SummaryEmbeddingModelService(Protocol):
+    def get_embedding_model_for_tenant(self, tenant_id: int, model_id: str) -> Any: ...
+
+
+class KnowledgeSummaryChunkIndexer:
+    """Adapt one persisted summary chunk to the shared knowledge index port."""
+
+    def __init__(
+        self,
+        model_service: SummaryEmbeddingModelService,
+        resolve_indexer: SummaryIndexResolver,
+    ) -> None:
+        self._model_service = model_service
+        self._resolve_indexer = resolve_indexer
+
+    def __call__(
+        self, knowledge_base: Mapping[str, Any], chunk: Mapping[str, Any]
+    ) -> None:
+        tenant_id = _integer(knowledge_base.get("tenant_id"))
+        strategy = _mapping(knowledge_base.get("indexing_strategy"))
+        if strategy is None:
+            vector_enabled = keyword_enabled = True
+        else:
+            vector_enabled = strategy.get("vector_enabled") is True
+            keyword_enabled = strategy.get("keyword_enabled") is True
+        retriever_types = tuple(
+            name
+            for name, enabled in (
+                (VECTOR_RETRIEVER_TYPE, vector_enabled),
+                (KEYWORD_RETRIEVER, keyword_enabled),
+            )
+            if enabled
+        )
+        if not retriever_types:
+            return
+        model_id = str(knowledge_base.get("embedding_model_id") or "")
+        if tenant_id <= 0 or not model_id:
+            raise ValueError("summary index requires a tenant embedding model")
+        indexer = self._resolve_indexer(knowledge_base)
+        model = self._model_service.get_embedding_model_for_tenant(tenant_id, model_id)
+        row = {
+            "content": str(chunk.get("content") or ""),
+            "source_id": str(chunk.get("id") or ""),
+            "source_type": 0,
+            "chunk_id": str(chunk.get("id") or ""),
+            "knowledge_id": str(chunk.get("knowledge_id") or ""),
+            "knowledge_base_id": str(chunk.get("knowledge_base_id") or ""),
+            "tag_id": "",
+            "is_enabled": chunk.get("is_enabled") is True,
+        }
+        indexer.batch_index(model, (row,), retriever_types)
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +448,18 @@ def _profile_mapping(raw: object) -> Mapping[str, Any] | None:
     return None
 
 
+def _mapping(raw: object) -> Mapping[str, Any] | None:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, bytes | str):
+        try:
+            value = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return None
+        return value if isinstance(value, Mapping) else None
+    return None
+
+
 def _profile_to_mapping(profile: KnowledgeProfile | None) -> Mapping[str, Any] | None:
     if profile is None:
         return None
@@ -428,8 +499,11 @@ def _language_name(locale: str) -> str:
 
 
 __all__ = [
+    "KnowledgeSummaryChunkIndexer",
     "SummaryGenerationConfig",
     "SummaryGenerationDependencies",
     "SummaryGenerationResult",
+    "SummaryEmbeddingModelService",
+    "SummaryIndexResolver",
     "handle_summary_generation_task",
 ]

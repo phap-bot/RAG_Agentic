@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, insert, select, update
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.knowledge_summary_generation import (
+    KnowledgeSummaryChunkIndexer,
     SummaryGenerationConfig,
     SummaryGenerationDependencies,
     handle_summary_generation_task,
@@ -314,3 +315,84 @@ def test_new_chunk_revision_is_detected_by_sql_freshness_guard():
     assert not repo.summary_source_is_current(
         9, "doc-summary", {"owner": "R&D"}, (source,)
     )
+
+
+class _EmbeddingModelService:
+    def __init__(self):
+        self.lookups = []
+        self.model = object()
+
+    def get_embedding_model_for_tenant(self, tenant_id, model_id):
+        self.lookups.append((tenant_id, model_id))
+        return self.model
+
+
+class _KnowledgeIndex:
+    def __init__(self):
+        self.calls = []
+
+    def batch_index(self, model, rows, retriever_types):
+        self.calls.append((model, rows, retriever_types))
+
+
+def test_summary_index_adapter_routes_chunk_through_shared_index_contract():
+    model_service = _EmbeddingModelService()
+    indexer = _KnowledgeIndex()
+    kb = {
+        "tenant_id": 9,
+        "embedding_model_id": "embed-1",
+        "vector_store_id": "store-1",
+        "indexing_strategy": '{"vector_enabled":true,"keyword_enabled":true}',
+    }
+    chunk = {
+        "id": "summary-1",
+        "content": "# Summary\nPython backend migration",
+        "knowledge_id": "doc-summary",
+        "knowledge_base_id": "kb-summary",
+        "is_enabled": True,
+    }
+    adapter = KnowledgeSummaryChunkIndexer(
+        model_service,
+        lambda resolved_kb: indexer if resolved_kb is kb else None,
+    )
+
+    adapter(kb, chunk)
+
+    assert model_service.lookups == [(9, "embed-1")]
+    assert len(indexer.calls) == 1
+    model, rows, retrievers = indexer.calls[0]
+    assert model is model_service.model
+    assert list(rows) == [
+        {
+            "content": "# Summary\nPython backend migration",
+            "source_id": "summary-1",
+            "source_type": 0,
+            "chunk_id": "summary-1",
+            "knowledge_id": "doc-summary",
+            "knowledge_base_id": "kb-summary",
+            "tag_id": "",
+            "is_enabled": True,
+        }
+    ]
+    assert retrievers == ("vector", "keywords")
+
+
+def test_summary_index_adapter_skips_disabled_indexing_pipelines():
+    model_service = _EmbeddingModelService()
+    indexer = _KnowledgeIndex()
+    adapter = KnowledgeSummaryChunkIndexer(model_service, lambda _kb: indexer)
+
+    adapter(
+        {
+            "tenant_id": 9,
+            "embedding_model_id": "embed-1",
+            "indexing_strategy": {
+                "vector_enabled": False,
+                "keyword_enabled": False,
+            },
+        },
+        {"id": "summary-1"},
+    )
+
+    assert model_service.lookups == []
+    assert indexer.calls == []

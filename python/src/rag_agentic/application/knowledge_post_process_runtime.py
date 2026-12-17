@@ -6,9 +6,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.chat_completion import ChatModelService
 from rag_agentic.application.knowledge_summary_generation import (
+    KnowledgeSummaryChunkIndexer,
     SummaryChunkIndexer,
+    SummaryEmbeddingModelService,
     SummaryGenerationConfig,
     SummaryGenerationDependencies,
+    SummaryIndexResolver,
 )
 from rag_agentic.application.knowledge_post_process_config import (
     resolve_knowledge_post_process_policy,
@@ -40,6 +43,8 @@ def register_sql_knowledge_post_process_runtime(
     summary_model_service: ChatModelService | None = None,
     summary_config: SummaryGenerationConfig | None = None,
     index_summary_chunk: SummaryChunkIndexer | None = None,
+    summary_embedding_model_service: SummaryEmbeddingModelService | None = None,
+    summary_index_resolver: SummaryIndexResolver | None = None,
 ) -> SQLKnowledgePostProcessRepository:
     """Register the handler with the shared SQL schema and Go-compatible policy.
 
@@ -59,6 +64,16 @@ def register_sql_knowledge_post_process_runtime(
         executor,
         KnowledgePostProcessTaskDependencies(application=dependencies),
     )
+    if index_summary_chunk is not None and summary_index_resolver is not None:
+        raise ValueError("provide either a summary index callback or index resolver")
+    if summary_index_resolver is not None:
+        if summary_embedding_model_service is None:
+            raise ValueError(
+                "summary embedding model service is required with an index resolver"
+            )
+        index_summary_chunk = KnowledgeSummaryChunkIndexer(
+            summary_embedding_model_service, summary_index_resolver
+        )
     if summary_model_service is not None and summary_config is not None:
         register_knowledge_summary_task(
             executor,
