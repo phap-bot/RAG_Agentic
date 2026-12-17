@@ -10,7 +10,19 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, MetaData, String, Table, Text, insert
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    delete,
+    insert,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.types import JSON
@@ -59,6 +71,8 @@ _chunks = Table(
 class ChunkWriter(Protocol):
     def create_chunks(self, chunks: Sequence[PersistedKnowledgeChunk]) -> None: ...
 
+    def delete_chunks_by_id_list(self, chunk_ids: Sequence[str]) -> None: ...
+
 
 class SQLChunkWriter:
     """Insert prepared chunk rows atomically in bounded SQL batches."""
@@ -82,6 +96,18 @@ class SQLChunkWriter:
             statement = insert(_chunks)
             for start in range(0, len(values), self._batch_size):
                 session.execute(statement, values[start : start + self._batch_size])
+
+    def delete_chunks_by_id_list(self, chunk_ids: Sequence[str]) -> None:
+        if not chunk_ids:
+            return
+        unique_ids = tuple(dict.fromkeys(chunk_ids))
+        with self._sessions.begin() as session:
+            for start in range(0, len(unique_ids), self._batch_size):
+                session.execute(
+                    delete(_chunks).where(
+                        _chunks.c.id.in_(unique_ids[start : start + self._batch_size])
+                    )
+                )
 
 
 def _insert_values(chunk: PersistedKnowledgeChunk) -> dict[str, object]:
