@@ -9,14 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from rag_agentic.models.api import ALL_REASONING_EFFORTS
+from rag_agentic.models.api import ALL_REASONING_EFFORTS, LLMToolCall, TokenUsage
 from rag_agentic.models.provider_secrets import (
     DEFAULT_PROVIDER_SECRET_REGISTRY,
     ProviderSecretRegistry,
 )
+from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,33 @@ class ModelDebugOptions:
 
 class ModelDebugOptionsError(ValueError):
     """The model debug options are malformed or outside supported limits."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDebugChatResponse:
+    """Aggregated chat response plus the original provider-neutral events."""
+
+    content: str = ""
+    reasoning_content: str = ""
+    tool_calls: tuple[LLMToolCall, ...] = ()
+    finish_reason: str = ""
+    usage: TokenUsage | None = None
+    stream_events: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"content": self.content}
+        if self.reasoning_content:
+            result["reasoning_content"] = self.reasoning_content
+        if self.tool_calls:
+            result["tool_calls"] = [
+                _tool_call_to_dict(call) for call in self.tool_calls
+            ]
+        if self.finish_reason:
+            result["finish_reason"] = self.finish_reason
+        if self.usage is not None:
+            result["usage"] = _token_usage_to_dict(self.usage)
+        result["stream_events"] = list(self.stream_events)
+        return result
 
 
 def parse_model_debug_options(raw: str) -> ModelDebugOptions:
@@ -182,6 +210,57 @@ def build_model_debug_preview(
     return preview
 
 
+def consume_model_debug_chat_stream(
+    stream: Iterable[StreamResponse],
+) -> tuple[ModelDebugChatResponse, str | None]:
+    """Aggregate thinking/answer/tool events as Go's model debug handler does."""
+    content: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: tuple[LLMToolCall, ...] = ()
+    finish_reason = ""
+    usage = None
+    events: list[dict[str, Any]] = []
+    for event in stream:
+        events.append(_stream_response_to_dict(event))
+        response_type = _response_type(event.response_type)
+        if response_type == ResponseType.THINKING.value:
+            reasoning.append(event.content)
+        elif response_type == ResponseType.ANSWER.value:
+            content.append(event.content)
+            if event.tool_calls:
+                tool_calls = tuple(event.tool_calls)
+            if event.finish_reason:
+                finish_reason = event.finish_reason
+            if event.usage is not None:
+                usage = event.usage
+        elif response_type == ResponseType.TOOL_CALL.value:
+            if event.tool_calls:
+                tool_calls = tuple(event.tool_calls)
+        elif response_type == ResponseType.ERROR.value:
+            return (
+                ModelDebugChatResponse(
+                    "".join(content),
+                    "".join(reasoning),
+                    tool_calls,
+                    finish_reason,
+                    usage,
+                    tuple(events),
+                ),
+                event.content,
+            )
+    return (
+        ModelDebugChatResponse(
+            "".join(content),
+            "".join(reasoning),
+            tool_calls,
+            finish_reason,
+            usage,
+            tuple(events),
+        ),
+        None,
+    )
+
+
 def _case_insensitive_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """Match encoding/json's case-insensitive struct field lookup."""
     accepted = {
@@ -257,10 +336,65 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant {value}")
 
 
+def _response_type(value: ResponseType | str) -> str:
+    return value.value if isinstance(value, ResponseType) else value
+
+
+def _tool_call_to_dict(call: LLMToolCall) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": call.id,
+        "type": call.type,
+        "function": {"name": call.function.name, "arguments": call.function.arguments},
+    }
+    if call.provider_metadata:
+        result["provider_metadata"] = dict(call.provider_metadata)
+    return result
+
+
+def _token_usage_to_dict(usage: TokenUsage) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "cache_reported": usage.cache_reported,
+    }
+    for key, value in (
+        ("cached_tokens", usage.cached_tokens),
+        ("cache_read_tokens", usage.cache_read_tokens),
+        ("cache_write_tokens", usage.cache_write_tokens),
+        ("cache_miss_tokens", usage.cache_miss_tokens),
+        ("cache_status", usage.cache_status),
+        ("context_token_scale", usage.context_token_scale),
+    ):
+        if value:
+            result[key] = value
+    return result
+
+
+def _stream_response_to_dict(event: StreamResponse) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": event.id,
+        "response_type": _response_type(event.response_type),
+        "content": event.content,
+        "done": event.done,
+    }
+    if event.tool_calls:
+        result["tool_calls"] = [_tool_call_to_dict(call) for call in event.tool_calls]
+    if event.data:
+        result["data"] = event.data
+    if event.usage is not None:
+        result["usage"] = _token_usage_to_dict(event.usage)
+    if event.finish_reason:
+        result["finish_reason"] = event.finish_reason
+    return result
+
+
 __all__ = [
+    "ModelDebugChatResponse",
     "ModelDebugOptions",
     "ModelDebugOptionsError",
     "build_model_debug_preview",
+    "consume_model_debug_chat_stream",
     "parse_model_debug_options",
     "redact_debug_config",
 ]

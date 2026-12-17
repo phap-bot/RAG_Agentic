@@ -4,6 +4,7 @@ from rag_agentic.models.model_debug import (
     ModelDebugOptions,
     ModelDebugOptionsError,
     build_model_debug_preview,
+    consume_model_debug_chat_stream,
     parse_model_debug_options,
     redact_debug_config,
 )
@@ -11,6 +12,8 @@ from rag_agentic.models.provider_secrets import (
     ProviderSecretDefinition,
     ProviderSecretRegistry,
 )
+from rag_agentic.models.api import FunctionCall, LLMToolCall, TokenUsage
+from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
 def test_parse_preserves_explicit_false_zero_and_limits():
@@ -175,3 +178,69 @@ def test_model_debug_preview_hides_builtin_integration_metadata_from_non_admin()
         system_admin=True,
     )
     assert admin_preview["model_extra_config"] == {"secret_key": "[REDACTED]"}
+
+
+def test_consume_model_debug_chat_stream_aggregates_events_and_response_fields():
+    usage = TokenUsage(prompt_tokens=3, completion_tokens=4, total_tokens=7)
+    call = LLMToolCall(
+        id="call-1", type="function", function=FunctionCall("lookup", '{"q":"x"}')
+    )
+    response, error = consume_model_debug_chat_stream(
+        [
+            StreamResponse(response_type=ResponseType.THINKING, content="reason "),
+            StreamResponse(
+                response_type=ResponseType.THINKING, content="more", done=True
+            ),
+            StreamResponse(response_type=ResponseType.ANSWER, content="answer "),
+            StreamResponse(response_type=ResponseType.TOOL_CALL, tool_calls=[call]),
+            StreamResponse(
+                response_type=ResponseType.ANSWER,
+                content="done",
+                finish_reason="stop",
+                usage=usage,
+            ),
+        ]
+    )
+
+    assert error is None
+    assert response.content == "answer done"
+    assert response.reasoning_content == "reason more"
+    assert response.finish_reason == "stop"
+    assert response.tool_calls == (call,)
+    assert response.usage is usage
+    assert len(response.stream_events) == 5
+    assert response.to_dict() == {
+        "content": "answer done",
+        "reasoning_content": "reason more",
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"q":"x"}'},
+            }
+        ],
+        "finish_reason": "stop",
+        "usage": {
+            "prompt_tokens": 3,
+            "completion_tokens": 4,
+            "total_tokens": 7,
+            "cache_reported": False,
+        },
+        "stream_events": list(response.stream_events),
+    }
+
+
+def test_consume_model_debug_chat_stream_returns_partial_result_on_error_event():
+    response, error = consume_model_debug_chat_stream(
+        [
+            StreamResponse(response_type=ResponseType.THINKING, content="reason"),
+            StreamResponse(response_type=ResponseType.ANSWER, content="partial"),
+            StreamResponse(response_type=ResponseType.ERROR, content="provider failed"),
+            StreamResponse(response_type=ResponseType.ANSWER, content="ignored"),
+        ]
+    )
+
+    assert error == "provider failed"
+    assert response.content == "partial"
+    assert response.reasoning_content == "reason"
+    assert len(response.stream_events) == 3
