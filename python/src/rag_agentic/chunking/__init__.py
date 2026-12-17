@@ -42,7 +42,15 @@ from rag_agentic.chunking.strategy import (
     profile_document,
     resolve_chain_with_profile,
     select_strategy,
+    split,
+    split_with_diagnostics,
     validate_chunks,
+)
+from rag_agentic.chunking.heading_splitter import (
+    HeadingHierarchy,
+    coalesce_tiny_chunks,
+    common_heading_prefix,
+    split_by_headings,
 )
 from rag_agentic.chunking.legacy_splitter import (
     build_units_with_protection,
@@ -54,6 +62,7 @@ from rag_agentic.chunking.legacy_splitter import (
 
 __all__ = [
     "Chunk",
+    "HeadingHierarchy",
     "DEFAULT_CHUNK_OVERLAP",
     "DEFAULT_CHUNK_SIZE",
     "Diagnostics",
@@ -79,6 +88,8 @@ __all__ = [
     "approx_token_count_from_rune_len",
     "build_units_with_protection",
     "chars_for_token_limit",
+    "coalesce_tiny_chunks",
+    "common_heading_prefix",
     "detect_language",
     "derive_parent_child_configs",
     "default_config",
@@ -94,6 +105,9 @@ __all__ = [
     "select_strategy",
     "split_oversize_units",
     "split_by_separators",
+    "split_by_headings",
+    "split",
+    "split_with_diagnostics",
     "split_text",
     "token_budget_language",
     "token_rune_budget",

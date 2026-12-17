@@ -22,6 +22,7 @@ from rag_agentic.chunking.token_budget import (
     TokenBudgetConfig,
     detect_language,
     token_rune_budget,
+    enforce_chunk_budget,
 )
 
 STRATEGY_AUTO = "auto"
@@ -297,6 +298,77 @@ def validate_chunks(
     return ValidationResult(True)
 
 
+def split_with_diagnostics(
+    text: str, config: SplitterConfig
+) -> tuple[list[Chunk], Diagnostics]:
+    """Run adaptive tiers, retaining rejection reasons for preview surfaces."""
+    if not text:
+        return [], Diagnostics()
+    config = ensure_defaults(config)
+    chain, profile = resolve_chain_with_profile(text, config)
+    budget = token_rune_budget(config)
+    rejections: list[TierRejection] = []
+    last_legacy: list[Chunk] | None = None
+    for tier in chain:
+        if tier == TIER_HEADING:
+            from rag_agentic.chunking.heading_splitter import split_by_headings
+
+            chunks = split_by_headings(text, config, profile)
+        elif tier == TIER_LEGACY:
+            from rag_agentic.chunking.legacy_splitter import split_text
+
+            chunks = split_text(text, config)
+        else:
+            # The heuristic tier is migrated separately. An empty result
+            # forces the configured chain to continue to its legacy fallback.
+            chunks = []
+        if budget > 0:
+            chunks = enforce_chunk_budget(chunks, budget)
+        validation = validate_chunks(chunks, len(text), config.chunk_size)
+        if validation.ok:
+            return chunks, Diagnostics(tier, chain, tuple(rejections), profile)
+        rejections.append(TierRejection(tier, validation.reason))
+        if tier == TIER_LEGACY:
+            last_legacy = chunks
+    if last_legacy is not None:
+        return last_legacy, Diagnostics(TIER_LEGACY, chain, tuple(rejections), profile)
+    from rag_agentic.chunking.legacy_splitter import split_text
+
+    return split_text(text, config), Diagnostics(TIER_LEGACY, chain, tuple(rejections), profile)
+
+
+def split(text: str, config: SplitterConfig) -> list[Chunk]:
+    """Run the configured splitter chain without allocating diagnostics."""
+    if not text:
+        return []
+    config = ensure_defaults(config)
+    chain, profile = resolve_chain_with_profile(text, config)
+    budget = token_rune_budget(config)
+    last_legacy: list[Chunk] | None = None
+    for tier in chain:
+        if tier == TIER_HEADING:
+            from rag_agentic.chunking.heading_splitter import split_by_headings
+
+            chunks = split_by_headings(text, config, profile)
+        elif tier == TIER_LEGACY:
+            from rag_agentic.chunking.legacy_splitter import split_text
+
+            chunks = split_text(text, config)
+        else:
+            chunks = []
+        if budget > 0:
+            chunks = enforce_chunk_budget(chunks, budget)
+        if validate_chunks(chunks, len(text), config.chunk_size).ok:
+            return chunks
+        if tier == TIER_LEGACY:
+            last_legacy = chunks
+    if last_legacy is not None:
+        return last_legacy
+    from rag_agentic.chunking.legacy_splitter import split_text
+
+    return split_text(text, config)
+
+
 def normalize_line_endings(text: str) -> str:
     """Normalize CRLF and lone CR to LF before position-based chunking."""
     return text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text
@@ -390,5 +462,7 @@ __all__ = [
     "profile_document",
     "resolve_chain_with_profile",
     "select_strategy",
+    "split",
+    "split_with_diagnostics",
     "validate_chunks",
 ]
