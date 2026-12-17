@@ -4,6 +4,7 @@ import pytest
 
 from rag_agentic.application.audio_transcription import transcribe_audio_for_knowledge
 from rag_agentic.application.model_service import (
+    ForbiddenModelMutationError,
     InvalidModelCopyError,
     InvalidRerankModelError,
     ModelNotFoundError,
@@ -265,6 +266,73 @@ def test_copy_model_rejects_builtin_missing_and_invalid_display_name():
         service.copy_model(7, "builtin", "x" * 256)
     with pytest.raises(InvalidModelCopyError, match="model ID cannot be empty"):
         service.copy_model(7, "  ", "Copy")
+
+
+def test_update_builtin_requires_system_admin_and_persists_runtime_override():
+    stored = {
+        "id": "builtin-chat",
+        "tenant_id": 10000,
+        "is_builtin": True,
+        "managed_by": "yaml",
+    }
+    repository = ModelRepository(model=stored)
+    service = ModelService(repository)
+    update = {"id": "builtin-chat", "tenant_id": 7, "name": "edited"}
+
+    with pytest.raises(ForbiddenModelMutationError, match="system administrators"):
+        service.update_model(7, update)
+    assert repository.updated == []
+
+    service.update_model(7, update, system_admin=True)
+
+    assert update["tenant_id"] == 10000
+    assert update["is_builtin"] is True
+    assert update["managed_by"] == ""
+    assert repository.updated == [update]
+
+
+def test_builtin_only_system_admin_cannot_update_tenant_model():
+    repository = ModelRepository(
+        model={
+            "id": "tenant-chat",
+            "tenant_id": 7,
+            "is_builtin": False,
+        }
+    )
+    service = ModelService(repository)
+
+    with pytest.raises(ForbiddenModelMutationError, match="workspace administrators"):
+        service.update_model(
+            7,
+            {"id": "tenant-chat", "tenant_id": 7, "name": "changed"},
+            system_admin=True,
+            system_admin_builtin_only=True,
+        )
+
+    assert repository.updated == []
+
+
+def test_workspace_admin_can_update_tenant_model():
+    repository = ModelRepository(
+        model={
+            "id": "tenant-chat",
+            "tenant_id": 7,
+            "is_builtin": False,
+            "managed_by": "tenant",
+        }
+    )
+    update = {
+        "id": "tenant-chat",
+        "tenant_id": 7,
+        "is_builtin": False,
+        "managed_by": "tenant",
+        "name": "changed",
+    }
+
+    ModelService(repository).update_model(7, update)
+
+    assert repository.updated == [update]
+    assert update["managed_by"] == "tenant"
 
 
 def test_get_model_by_id_requires_active_tenant_visible_model():

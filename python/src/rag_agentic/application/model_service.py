@@ -57,6 +57,10 @@ class InvalidModelCopyError(ValueError):
     """The requested model copy violates model naming or ownership rules."""
 
 
+class ForbiddenModelMutationError(PermissionError):
+    """The caller cannot change this tenant or platform model."""
+
+
 MODEL_DISPLAY_NAME_MAX_LEN = 255
 
 
@@ -276,6 +280,60 @@ class ModelService:
         else:
             self.create_model(model)
         return model
+
+    def update_model(
+        self,
+        tenant_id: int,
+        model: Mapping[str, Any],
+        *,
+        system_admin: bool = False,
+        system_admin_builtin_only: bool = False,
+    ) -> None:
+        """Persist model changes while protecting platform and tenant ownership.
+
+        ``system_admin_builtin_only`` represents a system administrator who
+        passed the system-admin route gate without workspace-admin privileges.
+        The API boundary supplies these flags from its authenticated caller.
+        """
+        record = dict(model)
+        model_id = str(record.get("id") or "")
+        try:
+            existing = self._repository.get_by_id(tenant_id, model_id)
+        except Exception:
+            logger.exception(
+                "failed to load model before update model_id=%s tenant_id=%s",
+                model_id,
+                tenant_id,
+            )
+            raise
+
+        if existing is not None:
+            if existing.get("is_builtin") is True:
+                if not system_admin:
+                    raise ForbiddenModelMutationError(
+                        "only system administrators can update builtin models"
+                    )
+                # UI edits override YAML-managed defaults; keep the shared
+                # platform tenant and stop startup reconciliation replacing it.
+                record["tenant_id"] = existing.get("tenant_id", record.get("tenant_id"))
+                record["is_builtin"] = True
+                record["managed_by"] = ""
+            elif system_admin_builtin_only:
+                raise ForbiddenModelMutationError(
+                    "only workspace administrators can update workspace models"
+                )
+
+        # Go mutates the entity before issuing the write; preserve that
+        # observable behavior if the repository update subsequently fails.
+        if isinstance(model, MutableMapping):
+            model.update(record)
+        try:
+            self._repository.update(record)
+        except Exception:
+            logger.exception(
+                "failed to update model model_id=%s tenant_id=%s", model_id, tenant_id
+            )
+            raise
 
     def _download_model_async(
         self, record: MutableMapping[str, Any], target: MutableMapping[str, Any]

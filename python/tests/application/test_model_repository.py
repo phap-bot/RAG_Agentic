@@ -387,3 +387,32 @@ def test_model_service_copies_sql_model_credentials_with_new_identity(monkeypatc
         assert repository.get_by_id(31, "source-model")["is_default"] is True
     finally:
         engine.dispose()
+
+
+def test_model_service_update_persists_builtin_runtime_override():
+    engine, repository = make_repository()
+    try:
+        with sessionmaker(bind=engine).begin() as session:
+            session.execute(
+                insert(models),
+                model_row(
+                    "builtin-chat",
+                    10000,
+                    type="KnowledgeQA",
+                    is_builtin=True,
+                    managed_by="yaml",
+                ),
+            )
+
+        update = repository.get_by_id(7, "builtin-chat")
+        update["tenant_id"] = 7
+        update["name"] = "runtime-override"
+        ModelService(repository).update_model(7, update, system_admin=True)
+
+        persisted = repository.get_by_id(7, "builtin-chat")
+        assert persisted["tenant_id"] == 10000
+        assert persisted["is_builtin"] is True
+        assert persisted["managed_by"] == ""
+        assert persisted["name"] == "runtime-override"
+    finally:
+        engine.dispose()
