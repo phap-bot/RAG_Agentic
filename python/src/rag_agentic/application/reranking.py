@@ -11,13 +11,12 @@ from dataclasses import dataclass, field, replace
 import json
 import logging
 import math
-import unicodedata
 from threading import Event
 from typing import Callable, Protocol, Sequence
 
-import jieba
 from opentelemetry import context as otel_context
 
+from rag_agentic.application.search_text import tokenize_simple
 from rag_agentic.models.rerank_contracts import RankResult
 from rag_agentic.models.embedding_contracts import EmbeddingImage
 from rag_agentic.models.imageprep import prepare_embedding_image
@@ -745,7 +744,7 @@ def select_mmr(
         return [best]
 
     tokens = [
-        _tokenize_simple(enriched_passage(result.passage)) for result in results
+        tokenize_simple(enriched_passage(result.passage)) for result in results
     ]
     term_ids: dict[str, int] = {}
     token_ids: list[list[int]] = []
@@ -798,35 +797,6 @@ def select_mmr(
             max_redundancy[index] = max(max_redundancy[index], redundancy)
             intersections[index] = 0
     return selected
-
-
-def _tokenize_simple(text: str) -> set[str]:
-    text = text.strip().lower()
-    if not text:
-        return set()
-    words = (
-        jieba.cut_for_search(text, HMM=True)
-        if any(_is_han(character) for character in text)
-        else text.split()
-    )
-    return {
-        word
-        for raw_word in words
-        if (word := raw_word.strip())
-        and len(word) > 1
-        and not all(
-            character.isspace()
-            or unicodedata.category(character)[0] in {"P", "S", "Z"}
-            for character in word
-        )
-    }
-
-
-def _is_han(character: str) -> bool:
-    if character in {"々", "〇"}:
-        return True
-    name = unicodedata.name(character, "")
-    return "CJK UNIFIED IDEOGRAPH" in name or "CJK COMPATIBILITY IDEOGRAPH" in name
 
 
 def _format_float(value: float) -> str:
