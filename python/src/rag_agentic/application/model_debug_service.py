@@ -318,6 +318,46 @@ def execute_model_debug_rerank(
         return _debug_result(started, preview, None, str(exc), observations)
 
 
+def execute_model_debug_vlm(
+    service: ModelService,
+    request: ModelDebugChatInput,
+    *,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    """Run one uploaded image and prompt through the configured VLM."""
+    started = time.monotonic() if started_at is None else started_at
+    model_id = request.model_id.strip()
+    if not model_id:
+        raise ValueError("Model ID cannot be empty")
+    model = service.get_model_by_id(request.tenant_id, model_id)
+    if model.get("type") != "VLLM":
+        raise ValueError("model is not a vision language model")
+    if not request.image:
+        raise ValueError("image file is required")
+
+    preview = build_model_debug_preview(
+        model,
+        request.query,
+        list(request.documents),
+        request.options,
+        request.file_name,
+        len(request.image),
+        system_admin=request.system_admin,
+    )
+    observations: dict[str, Any] = {}
+    try:
+        vlm = service.get_vlm_model(request.tenant_id, model_id)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+    try:
+        answer = vlm.predict([request.image], request.query)
+        observations["answer_characters"] = len(answer)
+        return _debug_result(started, preview, answer, None, observations)
+    except Exception as exc:
+        return _debug_result(started, preview, None, str(exc), observations)
+
+
 def _debug_result(
     started: float,
     preview: dict[str, Any],
@@ -468,4 +508,5 @@ __all__ = [
     "execute_model_debug_embedding",
     "execute_model_debug_embedding_similarity",
     "execute_model_debug_rerank",
+    "execute_model_debug_vlm",
 ]

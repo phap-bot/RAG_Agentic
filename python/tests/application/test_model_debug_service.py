@@ -9,6 +9,7 @@ from rag_agentic.application.model_debug_service import (
     execute_model_debug_embedding,
     execute_model_debug_embedding_similarity,
     execute_model_debug_rerank,
+    execute_model_debug_vlm,
 )
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.embedding_context import current_embed_input_type
@@ -483,3 +484,78 @@ def test_model_debug_rerank_returns_provider_errors_in_result_envelope():
     assert result["data"]["ok"] is False
     assert result["data"]["raw_response"] is None
     assert result["data"]["error"] == "rerank provider failed"
+
+
+class FakeVLM:
+    def __init__(self, answer="图像清晰 🌱", error=None):
+        self.answer = answer
+        self.error = error
+        self.calls = []
+
+    def predict(self, images, prompt):
+        self.calls.append((images, prompt))
+        if self.error:
+            raise self.error
+        return self.answer
+
+
+class FakeVLMService(FakeModelService):
+    def __init__(self, vlm, model=None):
+        super().__init__(
+            model
+            or {
+                "id": "vlm-model",
+                "name": "vision-model",
+                "type": "VLLM",
+                "source": "remote",
+                "status": "active",
+                "parameters": {},
+            },
+            None,
+        )
+        self.vlm = vlm
+
+    def get_vlm_model(self, tenant_id, model_id):
+        self.lookups.append(("vlm", tenant_id, model_id))
+        return self.vlm
+
+
+def test_model_debug_vlm_passes_image_and_prompt_and_counts_answer_characters():
+    vlm = FakeVLM()
+    image = _png_image()
+    result = execute_model_debug_vlm(
+        FakeVLMService(vlm),
+        ModelDebugChatInput(
+            tenant_id=9,
+            model_id="vlm-model",
+            query="describe this",
+            image=image,
+            file_name="sample.png",
+        ),
+    )
+
+    assert result["data"]["ok"] is True
+    assert result["data"]["raw_response"] == "图像清晰 🌱"
+    assert result["data"]["observations"]["answer_characters"] == len("图像清晰 🌱")
+    assert vlm.calls == [([image], "describe this")]
+
+
+def test_model_debug_vlm_requires_image_and_returns_provider_failure():
+    with pytest.raises(ValueError, match="image file is required"):
+        execute_model_debug_vlm(
+            FakeVLMService(FakeVLM()),
+            ModelDebugChatInput(tenant_id=9, model_id="vlm-model", query="describe"),
+        )
+
+    result = execute_model_debug_vlm(
+        FakeVLMService(FakeVLM(error=RuntimeError("vision provider failed"))),
+        ModelDebugChatInput(
+            tenant_id=9,
+            model_id="vlm-model",
+            query="describe",
+            image=_png_image(),
+        ),
+    )
+    assert result["data"]["ok"] is False
+    assert result["data"]["raw_response"] is None
+    assert result["data"]["error"] == "vision provider failed"
