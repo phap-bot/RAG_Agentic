@@ -152,6 +152,11 @@ def test_upload_parser_options_are_allowlisted_and_merged_without_mutating_input
         with pytest.raises(ValueError, match="Configure connections and credentials"):
             validate_upload_parser_options({key: "https://untrusted.example"})
 
+    with pytest.raises(ValueError, match="string map"):
+        validate_upload_parser_options({"pdf_force_scanned": True})
+    with pytest.raises(ValueError, match="string map"):
+        merge_parser_engine_overrides({"mineru_endpoint": None}, None)
+
 
 def test_parser_endpoint_overrides_use_shared_ssrf_policy(monkeypatch):
     import rag_agentic.models.parser_engine as parser_engine

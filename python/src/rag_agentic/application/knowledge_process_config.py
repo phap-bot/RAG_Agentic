@@ -196,7 +196,7 @@ def resolve_process_config(
         image_pipeline_params=_copy_mapping(image_config.get("image_pipeline_params")),
     )
 
-    selected = _coerce_overrides(overrides)
+    selected = coerce_process_overrides(overrides)
     if selected is None:
         return effective
 
@@ -319,12 +319,152 @@ def _parse_process_overrides(raw: Mapping[str, Any]) -> ProcessOverrides:
     )
 
 
-def _coerce_overrides(
+def coerce_process_overrides(
     overrides: ProcessOverrides | Mapping[str, Any] | None,
 ) -> ProcessOverrides | None:
     if overrides is None or isinstance(overrides, ProcessOverrides):
         return overrides
     return _parse_process_overrides(overrides)
+
+
+def process_overrides_to_mapping(
+    overrides: ProcessOverrides | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Encode overrides using the Go metadata JSON keys and omit nil fields."""
+    selected = coerce_process_overrides(overrides)
+    if selected is None:
+        raise ValueError("process overrides are required")
+    encoded: dict[str, Any] = {}
+    for name in (
+        "summary_enabled",
+        "parser_engine_rules",
+        "parser_engine_overrides",
+        "chunking_config",
+        "enable_multimodel",
+        "vlm_config",
+        "asr_config",
+        "question_generation_config",
+        "graph_enabled",
+        "image_attrs_enabled",
+        "image_pipeline_id",
+        "image_pipeline_params",
+        "image_vector_enabled",
+        "image_actions",
+        "extract_config",
+    ):
+        value = getattr(selected, name)
+        if value is None:
+            continue
+        if name == "parser_engine_rules":
+            encoded[name] = [_parser_rule_to_mapping(rule) for rule in value]
+        elif name == "chunking_config":
+            encoded[name] = _chunking_override_to_mapping(value)
+        elif name == "image_pipeline_id":
+            encoded["image_pipeline"] = value
+        elif name == "image_actions":
+            encoded[name] = {
+                "ocr": {
+                    "on": [
+                        {"prop": condition.prop, "is": condition.is_value}
+                        for condition in value.ocr.on
+                    ]
+                }
+            }
+        elif name == "extract_config":
+            encoded[name] = _extract_config_to_mapping(value)
+        elif name in {
+            "vlm_config",
+            "asr_config",
+            "question_generation_config",
+        }:
+            encoded[name] = _config_dataclass_to_mapping(value)
+        elif name == "image_pipeline_params":
+            if value:
+                encoded[name] = dict(value)
+        elif name == "parser_engine_overrides":
+            if value:
+                encoded[name] = dict(value)
+        else:
+            encoded[name] = value
+    return encoded
+
+
+def _chunking_override_to_mapping(value: ChunkingConfigOverride) -> dict[str, Any]:
+    config = value.config
+    result: dict[str, Any] = {
+        "chunk_size": config.chunk_size,
+        "chunk_overlap": config.chunk_overlap,
+        "separators": list(config.separators),
+    }
+    if config.parser_engine_rules:
+        result["parser_engine_rules"] = [
+            _parser_rule_to_mapping(rule) for rule in config.parser_engine_rules
+        ]
+    if config.enable_parent_child:
+        result["enable_parent_child"] = True
+    for key in ("parent_chunk_size", "child_chunk_size", "strategy"):
+        item = getattr(config, key)
+        if item:
+            result[key] = item
+    if value.token_limit is not None:
+        result["token_limit"] = value.token_limit
+    if config.languages:
+        result["languages"] = list(config.languages)
+    if config.table_metadata_instructions:
+        result["table_metadata_instructions"] = config.table_metadata_instructions
+    return result
+
+
+def _parser_rule_to_mapping(value: ParserEngineRule) -> dict[str, Any]:
+    result: dict[str, Any] = {"file_types": list(value.file_types), "engine": value.engine}
+    if value.xlsx_first_row_as_header is not None:
+        result["xlsx_first_row_as_header"] = value.xlsx_first_row_as_header
+    return result
+
+
+def _config_dataclass_to_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, ProcessVLMConfig):
+        omit_empty = {"description_language", "custom_instructions"}
+    elif isinstance(value, ProcessASRConfig):
+        omit_empty = set()
+    else:
+        omit_empty = {"model_id", "custom_instructions"}
+    result = {}
+    for item in dataclass_fields(value):
+        field_value = getattr(value, item.name)
+        if item.name in omit_empty and not field_value:
+            continue
+        result[item.name] = field_value
+    return result
+
+
+def _extract_config_to_mapping(value: ExtractProcessConfig) -> dict[str, Any]:
+    result: dict[str, Any] = {"enabled": value.enabled}
+    for key in ("text", "custom_instructions"):
+        item = getattr(value, key)
+        if item:
+            result[key] = item
+    if value.tags:
+        result["tags"] = list(value.tags)
+    if value.nodes:
+        result["nodes"] = [
+            None
+            if item is None
+            else {
+                "name": item.name,
+                **({"chunks": list(item.chunks)} if item.chunks else {}),
+                **({"attributes": list(item.attributes)} if item.attributes else {}),
+            }
+            for item in value.nodes
+        ]
+    if value.relations:
+        result["relations"] = [
+            None
+            if item is None
+            else {"node1": item.node1, "node2": item.node2, "type": item.type}
+            for item in value.relations
+        ]
+    return result
 
 
 def _optional_chunking_override(value: Any) -> ChunkingConfigOverride | None:
@@ -902,6 +1042,8 @@ __all__ = [
     "ProcessOverrides",
     "ProcessVLMConfig",
     "QuestionGenerationProcessConfig",
+    "coerce_process_overrides",
     "process_overrides_from_metadata",
+    "process_overrides_to_mapping",
     "resolve_process_config",
 ]

@@ -156,7 +156,13 @@ def apply_parser_rule_overrides(
 
 def validate_upload_parser_options(options: Mapping[str, str] | None) -> None:
     """Reject document-level options that can change workspace connections."""
-    for key in options or {}:
+    if options is None:
+        return
+    if not isinstance(options, Mapping):
+        raise ValueError("per-document parser options must be a string map")
+    for key, value in options.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("per-document parser options must be a string map")
         if key not in UPLOAD_PARSER_OPTION_KEYS:
             raise ValueError(
                 "Unsupported per-document parser option. Configure connections "
@@ -170,6 +176,14 @@ def merge_parser_engine_overrides(
 ) -> dict[str, str]:
     """Copy workspace settings, then apply only the upload-safe overrides."""
     validate_upload_parser_options(upload_overrides)
+    if tenant_overrides is not None and (
+        not isinstance(tenant_overrides, Mapping)
+        or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in tenant_overrides.items()
+        )
+    ):
+        raise ValueError("tenant parser options must be a string map")
     merged = dict(tenant_overrides or {})
     merged.update(upload_overrides or {})
     return merged
