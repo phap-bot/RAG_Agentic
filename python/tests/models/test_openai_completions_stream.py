@@ -138,3 +138,24 @@ def test_stream_errors_on_bad_packets_or_provider_error_and_marks_unfinished_eof
 
     unfinished = list(process_stream(sse({"choices": [{"delta": {"content": "partial"}}]}, done=False)))
     assert unfinished[-1].finish_reason == FinishReasonIncomplete
+
+
+def test_stream_rejects_integer_fields_outside_go_range():
+    for chunk in (
+        {"choices": [{"index": 1 << 63, "delta": {}}]},
+        {"choices": [], "usage": {"prompt_tokens": 1 << 63}},
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": -(1 << 63) - 1, "function": {}}
+                        ]
+                    }
+                }
+            ]
+        },
+    ):
+        events = list(process_stream(sse(chunk)))
+        assert events[-1].response_type == ResponseType.ERROR
+        assert "64-bit range" in events[-1].content

@@ -36,7 +36,6 @@ from rag_agentic.models.protocols.openai_completions_dsml import DSMLFilter, ext
 from rag_agentic.models.sse import SSEReader
 from rag_agentic.models.stream import (
     Delta,
-    FinishReasonIncomplete,
     StreamAssembler,
     StreamResponse,
     ToolCallDelta,
@@ -322,9 +321,9 @@ def _wire_string(value: Any, field: str) -> str:
 def _wire_int(value: Any, field: str) -> int:
     if value is None:
         return 0
-    if type(value) is int:
+    if type(value) is int and -(1 << 63) <= value < (1 << 63):
         return value
-    raise ValueError(f"decode response: {field} must be an integer")
+    raise ValueError(f"decode response: {field} must be an integer in Go's 64-bit range")
 
 
 def _optional_int(obj: Mapping[str, Any], key: str, field: str) -> int | None:
