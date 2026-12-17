@@ -17,6 +17,7 @@ from typing import Protocol
 from rag_agentic.application.chat_merge_deduplication import capture_image_evidence
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
 from rag_agentic.application.knowledge_search_service import SearchHit
+from rag_agentic.searchutil import join_chunk_content
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +25,6 @@ _IMAGE_CHILD_TYPES = frozenset({"image_ocr", "image_caption", "image_vector"})
 _IMAGE_INFO_TYPES = frozenset({"image_ocr", "image_caption"})
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _HTML_IMAGE_SRC = re.compile(r"(?i)<img\b([^>]*?)\ssrc\s*=\s*(['\"])(.*?)\2([^>]*)>")
-_MIN_OVERLAP_RUNES = 12
-_SEARCH_SPAN = 400
 
 
 class ParentChunkStorage(Protocol):
@@ -158,34 +157,6 @@ class ChatParentChunkExpander:
                 )
             )
         return tuple(expanded)
-
-
-def join_chunk_content(acc: str, next_content: str, separator: str) -> str:
-    """Join current chunk bodies without trusting stale parser offsets."""
-    if not acc:
-        return next_content
-    if not next_content:
-        return acc
-    if _contains_chunk_content(acc, next_content):
-        return acc
-    if _contains_chunk_content(next_content, acc):
-        return next_content
-
-    acc_window = list(acc[-_SEARCH_SPAN:])
-    next_window = list(next_content[:_SEARCH_SPAN])
-    max_overlap = min(len(acc_window), len(next_window))
-    for overlap in range(max_overlap, _MIN_OVERLAP_RUNES - 1, -1):
-        if acc_window[-overlap:] == next_window[:overlap]:
-            return acc + next_content[overlap:]
-    return acc + separator + next_content
-
-
-def _contains_chunk_content(container: str, contained: str) -> bool:
-    return bool(
-        container
-        and contained
-        and (container == contained or (len(contained) >= _MIN_OVERLAP_RUNES and contained in container))
-    )
 
 
 def _unique(values: Iterable[str]) -> tuple[str, ...]:

@@ -16,10 +16,13 @@ from rag_agentic.application.chat_merge_deduplication import inherit_image_evide
 from rag_agentic.application.chat_parent_expansion import join_chunk_content
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.models.rerank_passage import validate_image_info
+from rag_agentic.searchutil import (
+    append_with_exact_overlap,
+    append_with_overlap,
+    contains_chunk_content,
+)
 
 logger = logging.getLogger(__name__)
-MIN_OVERLAP_RUNES = 12
-DEFAULT_SEARCH_SPAN = 400
 
 
 def group_and_merge_current_content(results: Sequence[SearchHit]) -> tuple[SearchHit, ...]:
@@ -95,12 +98,12 @@ def _classify_merge(last: SearchHit, last_index: int, current: SearchHit) -> str
             return "separate"
         if current.end_at > last.end_at:
             return "extend"
-        if _contains_chunk_content(last.passage.content, current.passage.content):
+        if contains_chunk_content(last.passage.content, current.passage.content):
             return "subsume"
         return "join_distinct"
 
-    text_contained = _contains_chunk_content(last.passage.content, current.passage.content) or (
-        _contains_chunk_content(current.passage.content, last.passage.content)
+    text_contained = contains_chunk_content(last.passage.content, current.passage.content) or (
+        contains_chunk_content(current.passage.content, last.passage.content)
     )
     if not text_contained and current.chunk_index != last_index + 1:
         return "separate"
@@ -116,54 +119,9 @@ def _chunk_trusted(chunk: SearchHit) -> bool:
     )
 
 
-def _contains_chunk_content(container: str, contained: str) -> bool:
-    return bool(
-        container
-        and contained
-        and (container == contained or (len(contained) >= MIN_OVERLAP_RUNES and contained in container))
-    )
-
-
 def _append_trusted_content(acc: str, next_content: str, position_overlap: int) -> str:
-    merged = _append_exact_overlap(acc, next_content, position_overlap)
-    if merged is not None:
-        return merged
-    return _append_with_overlap(acc, next_content, position_overlap)
-
-
-def _append_exact_overlap(acc: str, next_content: str, overlap: int) -> str | None:
-    if not acc:
-        return next_content
-    if not next_content:
-        return acc
-    if overlap < 0:
-        return None
-    if overlap == 0:
-        return acc + next_content
-    if overlap > len(acc) or overlap > len(next_content):
-        return None
-    if acc[-overlap:] != next_content[:overlap]:
-        return None
-    return acc + next_content[overlap:]
-
-
-def _append_with_overlap(acc: str, next_content: str, position_overlap: int) -> str:
-    if not acc:
-        return next_content
-    if not next_content:
-        return acc
-    if position_overlap <= 0:
-        return acc + next_content
-    acc_runes, next_runes = list(acc), list(next_content)
-    max_overlap = min(len(acc_runes), len(next_runes), max(position_overlap * 3, DEFAULT_SEARCH_SPAN))
-    head_slack = max(position_overlap * 2, 320)
-    for overlap in range(max_overlap, MIN_OVERLAP_RUNES - 1, -1):
-        needle = acc_runes[-overlap:]
-        search_end = min(len(next_runes), head_slack + len(needle))
-        for position in range(max(0, search_end - len(needle) + 1)):
-            if next_runes[position : position + overlap] == needle:
-                return acc + "".join(next_runes[position + overlap :])
-    return acc + next_content
+    merged, exact = append_with_exact_overlap(acc, next_content, position_overlap)
+    return merged if exact else append_with_overlap(acc, next_content, position_overlap)
 
 
 def _record_merged_child(
