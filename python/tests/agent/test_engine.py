@@ -144,6 +144,8 @@ class AgentLoopTests(unittest.TestCase):
         sent_user = next(message for message in chat.calls[0][0] if message.role == "user")
         self.assertIn('<runtime_context scope="this_turn">', sent_user.content)
         self.assertIn("Quarterly report", sent_user.content)
+        self.assertIn('knowledge_id="doc://1"', sent_user.content)
+        self.assertNotIn('knowledge_id="doc-1"', sent_user.content)
         self.assertTrue(sent_user.content.endswith("What is in this file?"))
         self.assertEqual("What is in this file?", state.turn_query)
         self.assertEqual("What is in this file?", messages[0].content)

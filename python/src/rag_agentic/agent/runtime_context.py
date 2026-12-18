@@ -15,6 +15,8 @@ from html import escape
 from typing import Any
 
 from rag_agentic.agent.system_prompt import format_knowledge_base_list
+from rag_agentic.models.model_context import ChunkReference
+from rag_agentic.models.model_context_registry import ModelContextRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,10 +107,69 @@ def build_must_use_block(
     return "<must_use>\n" + "\n".join(hints) + "\n" + footer + "\n</must_use>"
 
 
-def compose_user_turn_content(query: str, options: RuntimeContextOptions) -> str:
+def compose_user_turn_content(
+    query: str,
+    options: RuntimeContextOptions,
+    registry: ModelContextRegistry | None = None,
+) -> str:
     """Compose the ephemeral model payload, leaving the persisted query intact."""
-    parts = [render_runtime_context(options), build_must_use_block(options.pinned_mcp_services, options.pinned_skills), query]
+    runtime_context = (
+        render_runtime_context_for_model(options, registry)
+        if registry is not None
+        else render_runtime_context(options)
+    )
+    parts = [runtime_context, build_must_use_block(options.pinned_mcp_services, options.pinned_skills), query]
     return "\n\n".join(part for part in parts if part.strip())
+
+
+def register_runtime_references(options: RuntimeContextOptions, registry: ModelContextRegistry) -> None:
+    """Register every durable identifier present in the current context first."""
+    for knowledge_base in options.knowledge_bases:
+        if knowledge_base is None:
+            continue
+        knowledge_base_id = _field(knowledge_base, "id")
+        registry.register_knowledge_base(knowledge_base_id)
+        for document in _field(knowledge_base, "recent_docs", ()) or ():
+            knowledge_id = _field(document, "knowledge_id")
+            registry.register_document(knowledge_id)
+            chunk_id = _field(document, "chunk_id")
+            if chunk_id:
+                title = _field(document, "title") or _field(document, "file_name")
+                registry.register_context_chunk(ChunkReference(
+                    chunk_id=chunk_id,
+                    knowledge_id=knowledge_id,
+                    knowledge_base_id=_field(document, "knowledge_base_id") or knowledge_base_id,
+                    document_title=title,
+                    chunk_type=_field(document, "type"),
+                ))
+    for document in options.pinned_documents:
+        if document is not None:
+            registry.register_document(_field(document, "knowledge_id"))
+            registry.register_knowledge_base(_field(document, "knowledge_base_id"))
+    origin = options.question_origin
+    if origin is not None:
+        registry.register_knowledge_base(_field(origin, "knowledge_base_id"))
+        document = _field(origin, "document")
+        if document is not None:
+            registry.register_document(_field(document, "knowledge_id"))
+    page = options.page
+    if page is not None:
+        registry.register_knowledge_base(_field(page, "knowledge_base_id"))
+        document = _field(page, "document")
+        if document is not None:
+            registry.register_document(_field(document, "knowledge_id"))
+        for issue in _field(page, "wiki_issues", ()) or ():
+            if issue is not None:
+                registry.register_issue(_field(issue, "id"))
+
+
+def render_runtime_context_for_model(
+    options: RuntimeContextOptions, registry: ModelContextRegistry
+) -> str:
+    """Encode known durable IDs after registering this turn's context scope."""
+    register_runtime_references(options, registry)
+    content = registry.sources.compact_known_text(render_runtime_context(options))
+    return registry.issues.encode_known_text(content)
 
 
 def _question_origin(origin: Any | None) -> list[str]:

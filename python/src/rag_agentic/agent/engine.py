@@ -368,7 +368,11 @@ class AgentLoop:
                     )
                     if user_index is not None:
                         user_message = transcript[user_index]
-                        rendered = compose_user_turn_content(user_message.content, runtime_context)
+                        rendered = compose_user_turn_content(
+                            user_message.content,
+                            runtime_context,
+                            self.runner.model_context,
+                        )
                         runtime_context_originals[rendered] = user_message.content
                         transcript[user_index] = replace(user_message, content=rendered)
                 if collaboration_snapshot is not None:

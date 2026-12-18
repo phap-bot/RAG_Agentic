@@ -3,7 +3,9 @@ from rag_agentic.agent.runtime_context import (
     build_must_use_block,
     compose_user_turn_content,
     render_runtime_context,
+    render_runtime_context_for_model,
 )
+from rag_agentic.models.model_context_registry import ModelContextRegistry
 
 
 def test_runtime_context_escapes_untrusted_values_and_renders_current_turn_scope():
@@ -56,3 +58,28 @@ def test_runtime_user_payload_leaves_query_as_plain_final_section():
     )
 
     assert payload.endswith("</runtime_context>\n\nWhat does this say?")
+
+
+def test_runtime_context_registers_and_encodes_known_resource_ids():
+    registry = ModelContextRegistry()
+    options = RuntimeContextOptions(
+        knowledge_bases=[{
+            "id": "kb-uuid",
+            "recent_docs": [{"knowledge_id": "recent-doc-uuid", "chunk_id": "chunk-uuid", "title": "Recent"}],
+        }],
+        pinned_documents=[{"knowledge_id": "pinned-doc-uuid", "knowledge_base_id": "pinned-kb-uuid", "title": "Pinned"}],
+        page={
+            "knowledge_base_id": "page-kb-uuid",
+            "wiki_issues": [{"id": "issue-uuid", "slug": "issue", "status": "open"}],
+        },
+        current_date="2025-02-03",
+    )
+
+    block = render_runtime_context_for_model(options, registry)
+
+    assert 'id="kb://1"' in block
+    assert 'knowledge_id="doc://2" title="Pinned"' in block
+    assert 'knowledge_id="doc://1" chunk_id="chunk://1"' in block
+    assert 'issue_id="i1"' in block
+    for durable_id in ("kb-uuid", "pinned-doc-uuid", "recent-doc-uuid", "chunk-uuid", "issue-uuid"):
+        assert durable_id not in block
