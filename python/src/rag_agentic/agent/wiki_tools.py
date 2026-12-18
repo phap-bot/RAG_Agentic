@@ -21,6 +21,11 @@ from rag_agentic.agent.wiki_issue_tools import (
     WikiIssueService,
     WikiReadIssueToolSet,
 )
+from rag_agentic.agent.wiki_flag_issue import (
+    WikiFlagIssueService,
+    WikiFlagIssueToolSet,
+    WikiKnowledgeSourceService,
+)
 from rag_agentic.agent.wiki_search import (
     WikiPageSearchService,
     WikiRouteResolver,
@@ -44,6 +49,9 @@ class WikiToolSet:
         scopes: Sequence[WikiScope],
         *,
         issue_service: WikiIssueService | None = None,
+        flag_issue_service: WikiFlagIssueService | None = None,
+        knowledge_source_service: WikiKnowledgeSourceService | None = None,
+        search_targets: Sequence[WikiSearchTarget] = (),
         route_resolver: WikiRouteResolver | None = None,
         get_knowledge_tags: KnowledgeTagLookup | None = None,
         output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
@@ -68,6 +76,16 @@ class WikiToolSet:
         self.issue_tools: WikiReadIssueToolSet | None = None
         if issue_service is not None:
             self.issue_tools = WikiReadIssueToolSet(issue_service, self.scopes)
+        self.flag_issue_tools: WikiFlagIssueToolSet | None = None
+        if flag_issue_service is not None:
+            self.flag_issue_tools = WikiFlagIssueToolSet(
+                flag_issue_service,
+                [scope.knowledge_base_id for scope in self.scopes],
+                route_resolver=self.routes,
+                knowledge_service=knowledge_source_service,
+                search_targets=search_targets,
+                get_knowledge_tags=get_knowledge_tags,
+            )
         self.definitions: list[Tool] = [
             *self.search_tools.definitions,
             *self.read_tools.definitions,
@@ -79,6 +97,9 @@ class WikiToolSet:
         if self.issue_tools is not None:
             self.definitions.extend(self.issue_tools.definitions)
             self.handlers.update(self.issue_tools.handlers)
+        if self.flag_issue_tools is not None:
+            self.definitions.extend(self.flag_issue_tools.definitions)
+            self.handlers.update(self.flag_issue_tools.handlers)
         if allowed_tool_names is not None:
             allowed = set(allowed_tool_names)
             self.definitions = [
@@ -95,6 +116,9 @@ def bind_wiki_tools(
     scopes: Sequence[WikiScope],
     *,
     issue_service: WikiIssueService | None = None,
+    flag_issue_service: WikiFlagIssueService | None = None,
+    knowledge_source_service: WikiKnowledgeSourceService | None = None,
+    search_targets: Sequence[WikiSearchTarget] = (),
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
     output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
@@ -106,6 +130,9 @@ def bind_wiki_tools(
         read_service,
         scopes,
         issue_service=issue_service,
+        flag_issue_service=flag_issue_service,
+        knowledge_source_service=knowledge_source_service,
+        search_targets=search_targets,
         route_resolver=route_resolver,
         get_knowledge_tags=get_knowledge_tags,
         output_budget=output_budget,
@@ -120,6 +147,8 @@ def bind_wiki_tools_from_targets(
     wiki_knowledge_base_ids: Sequence[str],
     *,
     issue_service: WikiIssueService | None = None,
+    flag_issue_service: WikiFlagIssueService | None = None,
+    knowledge_source_service: WikiKnowledgeSourceService | None = None,
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
     output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
@@ -134,6 +163,9 @@ def bind_wiki_tools_from_targets(
         read_service,
         scopes,
         issue_service=issue_service,
+        flag_issue_service=flag_issue_service,
+        knowledge_source_service=knowledge_source_service,
+        search_targets=search_targets,
         route_resolver=route_resolver,
         get_knowledge_tags=get_knowledge_tags,
         output_budget=output_budget,

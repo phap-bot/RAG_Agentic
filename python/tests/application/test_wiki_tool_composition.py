@@ -99,6 +99,9 @@ class WikiAgentServiceStub:
     def get_index_view(self, knowledge_base_id, limit):
         return None
 
+    def create_issue(self, issue):
+        return issue
+
 
 def test_agent_turn_factory_passes_resolved_capabilities_into_runtime_tool_set():
     service = WikiAgentServiceStub()
@@ -135,3 +138,23 @@ def test_explicit_agent_tool_allowlist_is_preserved_during_wiki_registration():
 
     assert [tool.function.name for tool in tools.definitions] == ["wiki_search"]
     assert set(tools.handlers) == {"wiki_search"}
+
+
+def test_agent_turn_factory_registers_issue_flagging_only_when_allowed():
+    service = WikiAgentServiceStub()
+    repository = WikiKnowledgeBaseRepositoryStub({"kb-wiki": _record("kb-wiki", tenant_id=3)})
+    target = WikiSearchTarget("knowledge_base", "kb-wiki", tenant_id=3)
+
+    tools = bind_wiki_tools_for_agent_turn(
+        service,
+        service,
+        [target],
+        repository,
+        allowed_tool_names=["wiki_search", "wiki_flag_issue"],
+        flag_issue_service=service,
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_flag_issue"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_flag_issue"}

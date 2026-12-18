@@ -34,6 +34,7 @@ class WikiAgentServiceStub:
             return None
         return {
             "knowledge_base_id": knowledge_base_id,
+            "tenant_id": 1,
             "slug": slug,
             "title": f"Page in {knowledge_base_id}",
             "page_type": "concept",
@@ -49,6 +50,9 @@ class WikiAgentServiceStub:
 
     def list_issues(self, knowledge_base_id, slug, status):
         return []
+
+    def create_issue(self, issue):
+        return issue
 
 
 class ScriptedChat:
@@ -133,6 +137,33 @@ def test_issue_reading_is_added_only_when_service_and_agent_allowlist_include_it
     assert [tool.function.name for tool in tools.definitions] == [
         "wiki_search", "wiki_read_page", "wiki_read_issue"
     ]
+    assert set(denied.handlers) == {"wiki_search"}
+
+
+def test_issue_flagging_is_added_only_when_service_and_agent_allowlist_include_it():
+    service = WikiAgentServiceStub()
+    targets = [WikiSearchTarget("knowledge_base", "kb-2")]
+    enabled = bind_wiki_tools_from_targets(
+        service,
+        service,
+        targets,
+        ["kb-2"],
+        flag_issue_service=service,
+        allowed_tool_names=["wiki_search", "wiki_read_page", "wiki_flag_issue"],
+    )
+    denied = bind_wiki_tools_from_targets(
+        service,
+        service,
+        targets,
+        ["kb-2"],
+        flag_issue_service=service,
+        allowed_tool_names=["wiki_search"],
+    )
+
+    assert [tool.function.name for tool in enabled.definitions] == [
+        "wiki_search", "wiki_read_page", "wiki_flag_issue"
+    ]
+    assert "wiki_flag_issue" in enabled.handlers
     assert set(denied.handlers) == {"wiki_search"}
 
 
