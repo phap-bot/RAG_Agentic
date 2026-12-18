@@ -1,6 +1,6 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 
 import pytest
 
@@ -114,7 +114,12 @@ def test_jina_multimodal_rerank_sends_images_one_at_a_time(monkeypatch):
 
     def send(url, body, **_kwargs):
         requests.append((url, body))
-        score = (0.3, 0.9, 0.6)[len(requests) - 1]
+        image = body["documents"][0]["image"]
+        score = {
+            "data:image/png;base64,b25l": 0.3,
+            "data:image/png;base64,dHdv": 0.9,
+            "data:image/png;base64,dGhyZWU=": 0.6,
+        }[image]
         return {"results": [{"index": 0, "relevance_score": score}]}
 
     monkeypatch.setattr(reranker.inner.endpoint, "post_json_with_retry", send)
@@ -126,14 +131,112 @@ def test_jina_multimodal_rerank_sends_images_one_at_a_time(monkeypatch):
     results = reranker.rerank_images("which image?", images)
 
     assert len(requests) == 3
-    for (_, body), image in zip(requests, images, strict=True):
-        assert body == {
-            "model": "jina-reranker-m0",
-            "query": "which image?",
-            "documents": [{"image": image.data_uri()}],
-            "return_documents": False,
-        }
+    request_images = {body["documents"][0]["image"] for _, body in requests}
+    assert request_images == {image.data_uri() for image in images}
+    for _, body in requests:
+        assert set(body) == {"model", "query", "documents", "return_documents"}
+        assert body["model"] == "jina-reranker-m0"
+        assert body["query"] == "which image?"
+        assert body["return_documents"] is False
+        assert len(body["documents"]) == 1
     assert [result.index for result in results] == [1, 2, 0]
+
+
+def test_protocol_reranker_runs_image_batches_concurrently_and_matches_go_results():
+    from rag_agentic.models.rerank_contracts import (
+        ProtocolRerankResult,
+        RerankSettings,
+    )
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    active = 0
+    maximum_active = 0
+    active_lock = Lock()
+    two_started = Event()
+    release_batches = Event()
+
+    class ImageClient:
+        def accepts_images(self):
+            return True
+
+        def rerank_images(self, _query, images, *, cancellation_event=None):
+            nonlocal active, maximum_active
+            with active_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+                if active == 2:
+                    two_started.set()
+            try:
+                assert release_batches.wait(timeout=2)
+                image_index = int(images[0].data.decode())
+                return [
+                    ProtocolRerankResult(
+                        index=0, score=0.1 * (image_index + 1), text="discard this"
+                    )
+                ]
+            finally:
+                with active_lock:
+                    active -= 1
+
+    reranker = ProtocolReranker(
+        ImageClient(),
+        RerankSettings(
+            max_query_chars=1,
+            max_concurrency=2,
+            max_image_batch_size=1,
+            max_image_bytes=4,
+            image_mime_types=["image/png"],
+        ),
+        model_name="vision",
+        model_id="vision-row",
+        model_accepts_images=True,
+    )
+    images = [EmbeddingImage(str(index).encode(), "image/png") for index in range(3)]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(reranker.rerank_images, "long query", images)
+        assert two_started.wait(timeout=2), "image batches were not concurrent"
+        release_batches.set()
+        results = future.result(timeout=2)
+
+    assert maximum_active == 2
+    assert [result.index for result in results] == [2, 1, 0]
+    assert all(result.document.text == "" for result in results)
+
+
+def test_protocol_reranker_cancels_inflight_image_batch_after_sibling_failure():
+    from threading import Barrier
+
+    from rag_agentic.models.rerank_contracts import RerankSettings
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    siblings_started = Barrier(2)
+    slow_batch_cancelled = Event()
+
+    class ImageClient:
+        def accepts_images(self):
+            return True
+
+        def rerank_images(self, _query, images, *, cancellation_event=None):
+            siblings_started.wait(timeout=2)
+            if images[0].data == b"fail":
+                raise ConnectionError("image batch failed")
+            if cancellation_event.wait(timeout=2):
+                slow_batch_cancelled.set()
+            return []
+
+    reranker = ProtocolReranker(
+        ImageClient(),
+        RerankSettings(max_concurrency=2, max_image_batch_size=1),
+        model_name="vision",
+        model_id="vision-row",
+        model_accepts_images=True,
+    )
+    with pytest.raises(ConnectionError, match="image batch failed"):
+        reranker.rerank_images(
+            "q",
+            [EmbeddingImage(b"fail", "image/png"), EmbeddingImage(b"slow", "image/png")],
+        )
+    assert slow_batch_cancelled.is_set()
 
 
 def test_openrouter_rerank_uses_cohere_wire_and_gateway_endpoint(monkeypatch):
@@ -807,7 +910,7 @@ def test_nim_vl_rerank_checks_catalog_image_capability_and_batches(monkeypatch):
     results = reranker.rerank_images("q", images)
 
     assert len(results) == 513
-    assert [len(body["passages"]) for _, body in requests] == [512, 1]
+    assert sorted(len(body["passages"]) for _, body in requests) == [1, 512]
     assert requests[0][1]["passages"][0] == {"image": "data:image/png;base64,eA=="}
 
 

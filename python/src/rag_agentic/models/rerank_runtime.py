@@ -8,7 +8,7 @@ import json
 import logging
 import math
 from threading import Event, Lock, Thread
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from rag_agentic.models.embedding_contracts import (
@@ -52,6 +52,90 @@ def _compact_for_log(value: str, max_chars: int = 120) -> str:
     if len(normalized) <= max_chars:
         return normalized
     return normalized[:max_chars] + "...(truncated)"
+
+
+def _run_cancellable_batches(
+    batches: list[Any],
+    max_concurrency: int,
+    cancellation_event: Event | None,
+    run_batch: Callable[[Any, Event], Any],
+) -> list[Any]:
+    """Run independent provider batches with Go errgroup cancellation semantics."""
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise RerankCancelledError("rerank canceled")
+
+    canceled = Event()
+    failure_lock = Lock()
+    first_batch_failure: BaseException | None = None
+    stop_watcher = Event()
+    watcher = None
+    if cancellation_event is not None:
+        watcher = Thread(
+            target=_forward_cancellation,
+            args=(cancellation_event, canceled, stop_watcher),
+            daemon=True,
+        )
+        watcher.start()
+
+    def execute(batch):
+        nonlocal first_batch_failure
+        if canceled.is_set():
+            raise RerankCancelledError("rerank canceled")
+        try:
+            return run_batch(batch, canceled)
+        except BaseException as exc:
+            with failure_lock:
+                if first_batch_failure is None:
+                    first_batch_failure = exc
+                canceled.set()
+            raise
+
+    futures = {}
+    results: dict[int, Any] = {}
+    first_error: BaseException | None = None
+    with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
+        try:
+            futures = {
+                executor.submit(execute, batch): index
+                for index, batch in enumerate(batches)
+            }
+            for future in as_completed(futures):
+                batch_index = futures[future]
+                try:
+                    results[batch_index] = future.result()
+                except BaseException as exc:
+                    with failure_lock:
+                        failure = first_batch_failure or exc
+                    first_error = (
+                        RerankCancelledError("rerank canceled")
+                        if cancellation_event is not None
+                        and cancellation_event.is_set()
+                        else failure
+                    )
+                    canceled.set()
+                    for sibling in futures:
+                        sibling.cancel()
+                    break
+
+            if first_error is not None:
+                wait(futures)
+                raise first_error
+            if cancellation_event is not None and cancellation_event.is_set():
+                canceled.set()
+                raise RerankCancelledError("rerank canceled")
+        except BaseException:
+            canceled.set()
+            for future in futures:
+                future.cancel()
+            wait(futures)
+            raise
+        finally:
+            canceled.set()
+            stop_watcher.set()
+            if watcher is not None:
+                watcher.join()
+
+    return [results[index] for index in range(len(batches))]
 
 
 @dataclass
@@ -159,86 +243,22 @@ class ProtocolReranker:
             raise ValueError(f"{self._model_name} rerank: {exc}") from exc
 
         concurrency = self.settings.max_concurrency or 4
-        scored: dict[int, list[ProtocolRerankResult]] = {}
-        canceled = Event()
-        failure_lock = Lock()
-        first_batch_failure: BaseException | None = None
-        stop_watcher = Event()
-        watcher = None
-        if cancellation_event is not None:
-            watcher = Thread(
-                target=_forward_cancellation,
-                args=(cancellation_event, canceled, stop_watcher),
-                daemon=True,
-            )
-            watcher.start()
-
-        def rerank_batch(batch):
-            nonlocal first_batch_failure
-            if canceled.is_set():
-                raise RerankCancelledError("rerank canceled")
-            try:
-                return self.inner.rerank(
-                    query, batch.items, cancellation_event=canceled
-                )
-            except BaseException as exc:
-                with failure_lock:
-                    if first_batch_failure is None:
-                        first_batch_failure = exc
-                    canceled.set()
-                raise
-
-        futures = {}
-        first_error: BaseException | None = None
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            try:
-                futures = {
-                    executor.submit(rerank_batch, batch): (index, batch.start)
-                    for index, batch in enumerate(batches)
-                }
-                for future in as_completed(futures):
-                    batch_index, offset = futures[future]
-                    try:
-                        results = future.result()
-                    except BaseException as exc:
-                        with failure_lock:
-                            failure = first_batch_failure or exc
-                        first_error = (
-                            RerankCancelledError("rerank canceled")
-                            if cancellation_event is not None
-                            and cancellation_event.is_set()
-                            else failure
-                        )
-                        canceled.set()
-                        for sibling in futures:
-                            sibling.cancel()
-                        break
-                    scored[batch_index] = [
-                        ProtocolRerankResult(item.index + offset, item.score, item.text)
-                        for item in results
-                    ]
-
-                if first_error is not None:
-                    wait(futures)
-                    raise first_error
-                if cancellation_event is not None and cancellation_event.is_set():
-                    canceled.set()
-                    raise RerankCancelledError("rerank canceled")
-            except BaseException:
-                canceled.set()
-                for future in futures:
-                    future.cancel()
-                wait(futures)
-                raise
-            finally:
-                canceled.set()
-                stop_watcher.set()
-                if watcher is not None:
-                    watcher.join()
+        scored = _run_cancellable_batches(
+            batches,
+            concurrency,
+            cancellation_event,
+            lambda batch, canceled: self.inner.rerank(
+                query, batch.items, cancellation_event=canceled
+            ),
+        )
 
         output = []
         for batch_index in range(len(batches)):
-            for item in scored[batch_index]:
+            offset = batches[batch_index].start
+            for result in scored[batch_index]:
+                item = ProtocolRerankResult(
+                    result.index + offset, result.score, result.text
+                )
                 if item.index < 0 or item.index >= len(documents):
                     raise ValueError(
                         f"{self._model_name} rerank: index {item.index} out of range "
@@ -283,14 +303,6 @@ class ProtocolReranker:
             raise ValueError(f"{self._model_name}: rerank model does not accept images")
         if not images:
             return []
-        if (
-            self.settings.max_query_chars > 0
-            and len(query) > self.settings.max_query_chars
-        ):
-            raise ValueError(
-                f"{self._model_name} rerank: query is {len(query)} characters; "
-                f"the limit is {self.settings.max_query_chars}"
-            )
         limits = self.image_limits()
         for index, image in enumerate(images):
             try:
@@ -300,25 +312,36 @@ class ProtocolReranker:
                     f"{self._model_name} rerank: image {index}: {exc}"
                 ) from exc
         batch_size = self.settings.max_image_batch_size or 1
+        batches = [
+            (start, images[start : start + batch_size])
+            for start in range(0, len(images), batch_size)
+        ]
+        concurrency = self.settings.max_concurrency or 4
+        scored = _run_cancellable_batches(
+            batches,
+            concurrency,
+            cancellation_event,
+            lambda batch, canceled: self.inner.rerank_images(
+                query, batch[1], cancellation_event=canceled
+            ),
+        )
+
         output = []
-        for start in range(0, len(images), batch_size):
-            if cancellation_event is not None and cancellation_event.is_set():
-                raise RerankCancelledError("rerank canceled")
-            batch = images[start : start + batch_size]
-            results = self.inner.rerank_images(
-                query, batch, cancellation_event=cancellation_event
-            )
-            for item in results:
-                index = item.index + start
-                if index < 0 or index >= len(images):
+        for batch_index in range(len(batches)):
+            start = batches[batch_index][0]
+            for result in scored[batch_index]:
+                item = ProtocolRerankResult(
+                    result.index + start, result.score, result.text
+                )
+                if item.index < 0 or item.index >= len(images):
                     raise ValueError(
-                        f"{self._model_name} rerank: index {index} out of range "
+                        f"{self._model_name} rerank: index {item.index} out of range "
                         f"for {len(images)} images"
                     )
                 output.append(
                     RankResult(
-                        index=index,
-                        document=DocumentInfo(item.text),
+                        index=item.index,
+                        document=DocumentInfo(""),
                         relevance_score=self._normalize_score(
                             item.score, self.settings.score_scale
                         ),
