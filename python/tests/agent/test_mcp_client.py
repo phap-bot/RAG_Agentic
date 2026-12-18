@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 
+from rag_agentic.application.mcp_runtime import create_mcp_runtime_tools
 from rag_agentic.agent.mcp_catalog import (
     MCPCallAuthorizationDecision,
     MCPRequestScope,
@@ -123,17 +124,16 @@ def test_sdk_adapter_runs_mcp_over_ssrf_transport_and_preserves_json_numbers():
             api_key="secret-key",
         )
         provider = _ConnectionProvider(config)
-        adapter = SDKMCPDirectoryAdapter(provider)
         service = MCPService(id="orders", name="Orders")
         context = ToolCallContext(tool_call_id="call-1", iteration=0)
-        catalog = MCPCatalog(
+        catalog = create_mcp_runtime_tools(
             scope,
             [service],
-            adapter,
+            provider,
             scope_provider=lambda _context: scope,
         )
 
-        current = adapter.lookup_service(scope, "orders")
+        current = SDKMCPDirectoryAdapter(provider).lookup_service(scope, "orders")
         assert current is not None
         assert not hasattr(current, "api_key")
 
@@ -190,9 +190,9 @@ def _write_tool_catalog(server, authorizer=None):
         service_id="orders", name="Orders",
         url=f"http://127.0.0.1:{server.server_port}/mcp",
     )
-    adapter = SDKMCPDirectoryAdapter(_ConnectionProvider(config))
     catalog = MCPCatalog(
-        scope, [MCPService(id="orders", name="Orders")], adapter,
+        scope, [MCPService(id="orders", name="Orders")],
+        SDKMCPDirectoryAdapter(_ConnectionProvider(config)),
         scope_provider=lambda _context: scope,
         call_authorizer=authorizer,
     )
