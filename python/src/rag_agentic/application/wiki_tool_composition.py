@@ -20,6 +20,7 @@ from rag_agentic.agent.wiki_flag_issue import (
     WikiKnowledgeSourceService,
 )
 from rag_agentic.agent.wiki_write_page import WikiWritePageService
+from rag_agentic.agent.wiki_delete_page import WikiDeletePageService
 from rag_agentic.agent.wiki_search import WikiPageSearchService, WikiRouteResolver
 from rag_agentic.agent.wiki_read_page import WikiReadPageService
 from rag_agentic.agent.wiki_tools import WikiToolSet, bind_wiki_tools
@@ -91,6 +92,7 @@ def bind_wiki_tools_for_agent_turn(
     issue_service: WikiIssueService | None = None,
     flag_issue_service: WikiFlagIssueService | None = None,
     write_page_service: WikiWritePageService | None = None,
+    delete_page_service: WikiDeletePageService | None = None,
     knowledge_source_service: WikiKnowledgeSourceService | None = None,
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
@@ -105,6 +107,7 @@ def bind_wiki_tools_for_agent_turn(
         issue_service=issue_service,
         flag_issue_service=flag_issue_service,
         write_page_service=write_page_service,
+        delete_page_service=delete_page_service,
         knowledge_source_service=knowledge_source_service,
         search_targets=search_targets,
         allowed_tool_names=allowed_tool_names,

@@ -117,6 +117,12 @@ class WikiAgentServiceStub:
     def rebuild_index_page(self, knowledge_base_id):
         return None
 
+    def update_auto_linked_content(self, page):
+        return page
+
+    def delete_page(self, knowledge_base_id, slug):
+        return None
+
 
 def test_agent_turn_factory_passes_resolved_capabilities_into_runtime_tool_set():
     service = WikiAgentServiceStub()
@@ -193,3 +199,23 @@ def test_agent_turn_factory_registers_page_writing_only_for_allowed_wiki_scope()
         "wiki_search", "wiki_write_page"
     ]
     assert set(tools.handlers) == {"wiki_search", "wiki_write_page"}
+
+
+def test_agent_turn_factory_registers_page_deletion_for_resolved_wiki_scope():
+    service = WikiAgentServiceStub()
+    repository = WikiKnowledgeBaseRepositoryStub({"kb-wiki": _record("kb-wiki", tenant_id=3)})
+    target = WikiSearchTarget("knowledge_base", "kb-wiki", tenant_id=3)
+
+    tools = bind_wiki_tools_for_agent_turn(
+        service,
+        service,
+        [target],
+        repository,
+        allowed_tool_names=["wiki_search", "wiki_delete_page"],
+        delete_page_service=service,
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_delete_page"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_delete_page"}
