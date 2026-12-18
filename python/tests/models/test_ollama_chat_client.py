@@ -375,6 +375,70 @@ def test_service_chat_rejects_end_of_stream_before_done():
         api.close()
 
 
+def test_ollama_generate_streams_chunks_and_preserves_incomplete_eof_behavior():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            requests.append(
+                (self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(
+                b'{"response":"first","done":false}\n'
+                b'{"response":"last","done":false}\n'
+            )
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        service = OllamaService(base_url=api.url)
+        result = list(service.generate({"model": "m", "prompt": "hello"}))
+        assert [item["response"] for item in result] == ["first", "last"]
+        assert requests == [("/api/generate", {"model": "m", "prompt": "hello"})]
+    finally:
+        api.close()
+
+
+def test_ollama_generate_supports_non_streaming_and_provider_errors():
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+            if request.get("prompt") == "fail":
+                self.wfile.write(b'{"error":"model unavailable"}')
+            else:
+                self.wfile.write(b'{"response":"answer","done":true}')
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        service = OllamaService(base_url=api.url)
+        assert list(
+            service.generate(
+                {"model": "m", "prompt": "hello", "stream": False}
+            )
+        ) == [{"response": "answer", "done": True}]
+        with pytest.raises(RuntimeError, match="model unavailable"):
+            list(service.generate({"model": "m", "prompt": "fail"}))
+    finally:
+        api.close()
+
+
 def test_stream_decoder_rejects_invalid_ollama_created_at_timestamp():
     with pytest.raises(ValueError, match="created_at must be an RFC3339 timestamp"):
         validate_chat_chunk({"created_at": "not-a-timestamp", "done": True})

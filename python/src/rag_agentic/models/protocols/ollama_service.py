@@ -566,6 +566,64 @@ class OllamaService:
             if watcher is not None:
                 watcher.join()
 
+    def generate(
+        self,
+        request: Mapping[str, Any],
+        *,
+        stream: bool | None = None,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield raw ``/api/generate`` responses like Go's Generate callback.
+
+        A missing stream flag uses Ollama's streaming default. Unlike chat,
+        the Go Generate wrapper accepts EOF without a final ``done`` response;
+        this adapter preserves that behavior.
+        """
+        self.start_service(timeout=timeout, cancellation_event=cancellation_event)
+        should_stream = stream
+        if should_stream is None:
+            should_stream = request.get("stream") is not False
+        connection, response = self._open(
+            "POST", "/api/generate", request, timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_close_on_cancellation,
+                args=(connection, cancellation_event, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
+        try:
+            if should_stream:
+                for raw_line in response:
+                    if not raw_line.strip():
+                        continue
+                    item = _decode_response(raw_line)
+                    if item.get("error"):
+                        raise RuntimeError(str(item["error"]))
+                    yield item
+            else:
+                raw = response.read()
+                if raw.strip():
+                    item = _decode_response(raw)
+                    if item.get("error"):
+                        raise RuntimeError(str(item["error"]))
+                    yield item
+        except OSError as exc:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise OllamaRequestCancelled("Ollama request canceled") from exc
+            raise
+        finally:
+            stop_watcher.set()
+            response.close()
+            connection.close()
+            if watcher is not None:
+                watcher.join()
+
     def embeddings(
         self,
         request: Mapping[str, Any],
