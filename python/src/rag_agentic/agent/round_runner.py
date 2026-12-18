@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
 import hashlib
 import json
@@ -46,6 +47,12 @@ from rag_agentic.agent.response_policy import (
 from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
 from rag_agentic.agent.tool_output import DEFAULT_MAX_TOOL_OUTPUT, truncate_tool_output
+from rag_agentic.agent.tool_parameters import (
+    cast_parameters,
+    format_validation_errors,
+    normalize_tool_arguments,
+    validate_parameters,
+)
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.token_calibration import MIN_CALIBRATION_TOKENS, TokenCalibration
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
@@ -384,6 +391,11 @@ class AgentRoundRunner:
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
+        tool_schemas = {
+            tool.function.name: tool.function.parameters
+            for tool in (options.tools if options is not None else [])
+            if tool.function.name
+        }
         if state.turn_usage.context_token_scale > 0:
             self.token_calibration.estimator.set_scale(state.turn_usage.context_token_scale)
         elif self.token_calibration.estimator.scale != 1.0:
@@ -498,6 +510,7 @@ class AgentRoundRunner:
                 response,
                 step,
                 extra_tool_handlers=extra_tool_handlers,
+                tool_schemas=tool_schemas,
                 collaboration_snapshot=collaboration_snapshot,
                 session_id=session_id,
                 message_id=message_id,
@@ -580,6 +593,7 @@ class AgentRoundRunner:
                 response,
                 step,
                 extra_tool_handlers=extra_tool_handlers,
+                tool_schemas=tool_schemas,
                 collaboration_snapshot=collaboration_snapshot,
                 session_id=session_id,
                 message_id=message_id,
@@ -1204,6 +1218,7 @@ class AgentRoundRunner:
         step: AgentStep,
         *,
         extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
+        tool_schemas: Mapping[str, Any] | None = None,
         collaboration_snapshot: RunSnapshot | None = None,
         session_id: str = "",
         message_id: str = "",
@@ -1222,6 +1237,7 @@ class AgentRoundRunner:
                 result = self._execute_one_tool_call(
                     call, index, iteration=step.iteration, session_id=session_id,
                     message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    tool_schemas=tool_schemas,
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
                     ), cancellation_event=cancellation_event,
@@ -1240,6 +1256,7 @@ class AgentRoundRunner:
                 result = self._execute_one_tool_call(
                     calls[index], index, iteration=step.iteration, session_id=session_id,
                     message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    tool_schemas=tool_schemas,
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
                     ), cancellation_event=cancellation_event,
@@ -1266,6 +1283,7 @@ class AgentRoundRunner:
                         session_id=session_id,
                         message_id=message_id,
                         extra_tool_handlers=extra_tool_handlers,
+                        tool_schemas=tool_schemas,
                         snapshot_bytes=self._collaboration_wait_snapshot(
                             response, step, state, collaboration_snapshot, call_index, messages,
                         ),
@@ -1287,6 +1305,7 @@ class AgentRoundRunner:
         session_id: str = "",
         message_id: str = "",
         extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
+        tool_schemas: Mapping[str, Any] | None = None,
         snapshot_bytes: bytes | None = None,
         cancellation_event: Event | None = None,
     ) -> AgentToolCall:
@@ -1300,7 +1319,7 @@ class AgentRoundRunner:
             args: Mapping[str, Any] = {"_raw": call.function.arguments}
             result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
         elif call.unresolved_handles and not _web_fetch_validates_references(call):
-            args = arguments
+            args = normalize_tool_arguments(arguments)
             result = ToolResult(
                 success=False,
                 error=(
@@ -1309,18 +1328,51 @@ class AgentRoundRunner:
                 ),
             )
         elif name not in self.tool_handlers and name not in (extra_tool_handlers or {}):
-            args = arguments
+            args = normalize_tool_arguments(arguments)
             result = ToolResult(success=False, error=f"Unknown tool: {name}")
         else:
-            args = arguments
+            schema = (tool_schemas or {}).get(name)
+            args = normalize_tool_arguments(cast_parameters(arguments, schema))
+            handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
+            custom_validator = getattr(handler, "validate_arguments", None)
+            validation_message = ""
+            if callable(custom_validator):
+                try:
+                    custom_result = custom_validator(args)
+                    if isinstance(custom_result, str):
+                        validation_message = custom_result
+                except Exception as exc:
+                    validation_message = str(exc)
+                validation_message = (
+                    "Parameter validation failed: " + validation_message
+                    if validation_message
+                    else ""
+                )
+            else:
+                validation_message = format_validation_errors(
+                    validate_parameters(args, schema)
+                )
+            if validation_message:
+                validation_message += _tool_validation_hint(name)
+                result = ToolResult(
+                    success=False,
+                    error=validation_message,
+                )
+                return AgentToolCall(
+                    id=call_id,
+                    name=name,
+                    args=dict(args),
+                    result=result,
+                    duration=max(0, round((perf_counter() - started) * 1000)),
+                    provider_metadata=call.provider_metadata,
+                )
             execution_context: ToolCallContext | None = None
             timeout_seconds = DEFAULT_TOOL_EXECUTION_TIMEOUT
             try:
-                handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
                 output_budget = _handler_output_budget(
-                    handler, arguments, self.max_tool_output_chars
+                    handler, args, self.max_tool_output_chars
                 )
-                timeout_seconds = _handler_execution_timeout(name, arguments, handler)
+                timeout_seconds = _handler_execution_timeout(name, args, handler)
                 execution_context = ToolCallContext(
                     tool_call_id=call_id,
                     iteration=iteration,
@@ -1335,9 +1387,9 @@ class AgentRoundRunner:
                     output_budget=output_budget,
                 )
                 if hasattr(handler, "execute_with_context"):
-                    result = handler.execute_with_context(arguments, execution_context)
+                    result = handler.execute_with_context(args, execution_context)
                 else:
-                    result = handler(arguments)
+                    result = handler(args)
                 if not isinstance(result, ToolResult):
                     raise TypeError("tool handler must return ToolResult")
                 signal = execution_context.cancellation_event
@@ -1568,12 +1620,36 @@ class AgentRoundRunner:
 
 def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:
     try:
-        decoded = json.loads(raw or "{}")
+        # Keep decimal JSON tokens exact until schema casting has had a chance
+        # to convert them to strings or integers.
+        decoded = json.loads(raw or "{}", parse_float=Decimal)
     except (json.JSONDecodeError, TypeError) as exc:
         return {}, str(exc)
     if not isinstance(decoded, dict):
         return {}, "tool arguments must be a JSON object"
     return decoded, ""
+
+
+def _tool_validation_hint(name: str) -> str:
+    if name == "call_mcp_tool":
+        return (
+            " Pass arguments as a JSON object, not a JSON-encoded string. "
+            'For a tool with no parameters use {"tool_ref":"<describe reference>","arguments":{}}; '
+            "otherwise match its input_schema. If the definition is unavailable, use "
+            'discover_mcp_tools(mode="describe", server_id=..., tool_name=...).'
+        )
+    if name == "write_sandbox_file":
+        return (
+            "\nIf the previous call was truncated, retry with a complete JSON object: "
+            "put `path` first (e.g. /workspace/output/script.py), then `content`. Split large files."
+        )
+    if name == "edit_sandbox_file":
+        return (
+            "\nIf the previous call was truncated, retry with a complete JSON object: "
+            "put `path` first, then `edits` as an array of {old_string, new_string}. "
+            "Do not send the whole file — this tool replaces snippets."
+        )
+    return ""
 
 
 def _handler_output_budget(

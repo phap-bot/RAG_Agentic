@@ -33,7 +33,7 @@ from rag_agentic.models.agent import (
     BackgroundInjection,
     ToolResult,
 )
-from rag_agentic.models.api import FunctionCall, LLMToolCall, Message, Options, TokenUsage
+from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, TokenUsage, Tool
 from rag_agentic.models.model_context import ChunkReference
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -138,6 +138,80 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_tool_schema_casts_arguments_before_handler_execution(self):
+        received = []
+        runner = AgentRoundRunner(
+            FakeChat([[answer(calls=[llm_call(name="search", args='{"enabled":"yes"}')])]]),
+            {"search": lambda args: (received.append(args) or ToolResult(success=True))},
+        )
+        options = Options(tools=[Tool(
+            type="function",
+            function=FunctionDef("search", parameters={
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            }),
+        )])
+
+        state = AgentState()
+        runner.run_round([], state, options=options)
+
+        self.assertEqual([{"enabled": True}], received)
+        self.assertTrue(state.round_steps[0].tool_calls[0].result.success)
+
+    def test_invalid_tool_arguments_are_model_visible_and_skip_handler(self):
+        calls = []
+        runner = AgentRoundRunner(
+            FakeChat([[answer(calls=[llm_call(name="search", args='{"count":"many"}')])]]),
+            {"search": lambda args: (calls.append(args) or ToolResult(success=True))},
+        )
+        options = Options(tools=[Tool(
+            type="function",
+            function=FunctionDef("search", parameters={
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+            }),
+        )])
+
+        state = AgentState()
+        runner.run_round([], state, options=options)
+
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertFalse(result.success)
+        self.assertIn("should be type 'integer'", result.error)
+        self.assertEqual([], calls)
+
+    def test_tool_specific_validator_takes_precedence_over_schema(self):
+        class ValidatedTool:
+            def validate_arguments(self, _arguments):
+                raise ValueError("target-specific validation failed")
+
+            def __call__(self, _arguments):
+                self.called = True
+                return ToolResult(success=True)
+
+        handler = ValidatedTool()
+        runner = AgentRoundRunner(
+            FakeChat([[answer(calls=[llm_call(name="custom", args='{"count":1}')])]]),
+            {"custom": handler},
+        )
+        options = Options(tools=[Tool(
+            type="function",
+            function=FunctionDef("custom", parameters={
+                "type": "object",
+                "properties": {"count": {"type": "string"}},
+            }),
+        )])
+
+        state = AgentState()
+        runner.run_round([], state, options=options)
+
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertFalse(result.success)
+        self.assertIn("target-specific validation failed", result.error)
+        self.assertFalse(getattr(handler, "called", False))
+
     def test_tool_results_are_capped_and_handlers_receive_output_budget(self):
         class BudgetedTool:
             def output_limit_chars(self, _arguments):

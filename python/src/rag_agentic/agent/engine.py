@@ -707,6 +707,17 @@ class AgentLoop:
             if collaboration is not None
             else None
         )
+        tool_schemas = {
+            tool.function.name: tool.function.parameters
+            for tool in (options.tools if options is not None else [])
+            if tool.function.name
+        }
+        if collaboration_tools is not None:
+            tool_schemas.update({
+                tool.function.name: tool.function.parameters
+                for tool in collaboration_tools.definitions
+                if tool.function.name
+            })
         blocked_call = pending.calls[blocked]
         step.tool_calls.append(
             self._answered_tool_call(blocked_call, resolved_result)
@@ -745,6 +756,7 @@ class AgentLoop:
                 session_id=session_id,
                 message_id=message_id,
                 extra_tool_handlers=collaboration_tools.handlers if collaboration_tools is not None else None,
+                tool_schemas=tool_schemas,
                 snapshot_bytes=snapshot_bytes,
                 cancellation_event=cancellation_event,
             )
