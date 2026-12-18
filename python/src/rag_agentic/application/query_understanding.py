@@ -20,6 +20,7 @@ from typing import Any, Callable, Protocol
 
 from rag_agentic.application.chat_prompt import render_chat_prompt_placeholders
 from rag_agentic.application.chat_pipeline import EventManager, NextPlugin, PluginError
+from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.models.api import ChatResponse, Message, Options
 from rag_agentic.models.chat_langfuse import llm_call_metadata
 
@@ -59,41 +60,8 @@ class QueryUnderstandingOutput:
     image_description: str = ""
 
 
-@dataclass(slots=True)
-class QueryUnderstandingState:
-    """The mutable fields populated by the query-understanding stage."""
-
-    query: str = ""
-    session_id: str = ""
-    tenant_id: int = 0
-    user_message_id: str = ""
-    enable_rewrite: bool = False
-    max_rounds: int = 0
-    chat_model_id: str = ""
-    chat_model_tenant_id: int = 0
-    query_understand_model_id: str = ""
-    chat_model_supports_vision: bool = False
-    vlm_model_id: str = ""
-    images: Sequence[str] = ()
-    attachments: Sequence[ConversationAttachment] = ()
-    history: Sequence[ConversationTurn] = ()
-    history_loaded: bool = False
-    cancellation_event: CancellationEvent | None = None
-    rewrite_prompt_system: str = ""
-    rewrite_prompt_user: str = ""
-    language: str = ""
-    locale: str = "en-US"
-    web_search_enabled: bool = False
-    rewrite_query: str = ""
-    intent: str = ""
-    image_description: str = ""
-    system_prompt_override: str = ""
-    intent_prompt_overrides: Mapping[str, str] = field(default_factory=dict)
-
-    def needs_retrieval(self) -> bool:
-        if self.intent == "web_search":
-            return self.web_search_enabled
-        return self.intent in {"", "kb_search", "clarification"}
+# Compatibility name while callers migrate to the shared Go-compatible object.
+QueryUnderstandingState = ChatManage
 
 
 @dataclass(frozen=True, slots=True)
