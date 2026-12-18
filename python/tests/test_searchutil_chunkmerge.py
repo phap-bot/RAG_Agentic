@@ -4,6 +4,7 @@ from rag_agentic.searchutil import (
     append_with_exact_overlap,
     append_with_overlap,
     contains_chunk_content,
+    extract_snippet,
     join_chunk_content,
     merge_text_chunks,
 )
@@ -101,3 +102,29 @@ def test_join_chunk_content_handles_unicode_boundary_windows():
     acc = "旧" * 500 + overlap
     next_content = overlap + "新" * 500
     assert join_chunk_content(acc, next_content, "\n") == acc + "新" * 500
+
+
+def test_extract_snippet_uses_case_insensitive_unicode_codepoint_windows():
+    before = "前" * 59 + "🙂"
+    after = "🚀" + "后" * 59
+    matched = "中" * 99 + "🧪"
+    content = "outside" + before + matched + "界" + after + "outside"
+
+    assert extract_snippet(content, "中+🧪界") == f"... {before}{matched}...{after} ..."
+
+
+def test_extract_snippet_caps_match_and_normalizes_context_whitespace():
+    content = "start\n" + ("word " * 30) + "finish"
+    snippet = extract_snippet(content, "(word\\s*){20,}")
+
+    assert snippet.startswith("... ")
+    assert snippet.endswith(" ...")
+    assert "  " not in snippet
+    assert "\n" not in snippet
+    assert "..." in snippet[4:-4]
+
+
+def test_extract_snippet_returns_empty_for_invalid_or_empty_queries():
+    assert extract_snippet("hello world", "(") == ""
+    assert extract_snippet("", "hello") == ""
+    assert extract_snippet("hello", "") == ""

@@ -9,11 +9,45 @@ LICENSE.
 
 from __future__ import annotations
 
+import regex
 from typing import Protocol, Sequence
 
 
 _MIN_OVERLAP_RUNES = 12
 _DEFAULT_SEARCH_SPAN = 400
+_SNIPPET_REGEX_TIMEOUT_SECONDS = 0.25
+
+
+def extract_snippet(content: str, query: str) -> str:
+    """Return a bounded Unicode snippet around the first case-insensitive hit.
+
+    This follows Go ``searchutil.ExtractSnippet``: ``query`` is a regular
+    expression, invalid expressions and empty inputs produce an empty result,
+    and context is measured in Unicode code points. The timeout bounds work on
+    user-supplied expressions while keeping the search utility responsive.
+    """
+    if not content or not query:
+        return ""
+    try:
+        match = regex.search(
+            "(?i)" + query,
+            content,
+            timeout=_SNIPPET_REGEX_TIMEOUT_SECONDS,
+        )
+    except (regex.error, TimeoutError):
+        return ""
+    if match is None:
+        return ""
+
+    start = max(0, match.start() - 60)
+    end = min(len(content), match.end() + 60)
+    snippet = content[start:end]
+    if match.end() - match.start() > 100:
+        snippet = content[start : match.start() + 100] + "..." + content[match.end() : end]
+    snippet = snippet.replace("\n", " ")
+    while "  " in snippet:
+        snippet = snippet.replace("  ", " ")
+    return f"... {snippet.strip()} ..."
 
 
 def strip_markdown_images(markdown: str) -> str:

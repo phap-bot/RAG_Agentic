@@ -21,6 +21,7 @@ dependencies = [
     "tldextract>=5.3,<6",
     "cryptography>=43,<47",
     "PyYAML>=6.0,<7",
+    "regex>=2024.11.6,<2027",
 ]
 
 [project.optional-dependencies]
