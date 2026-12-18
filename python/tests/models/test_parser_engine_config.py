@@ -14,6 +14,8 @@ from rag_agentic.models.parser_engine import (
     resolve_chat_parser_engine,
     resolve_mineru_parse_method,
     resolve_parser_engine,
+    parser_engine_config_from_mapping,
+    merge_parser_engine_config_for_update,
     validate_parser_engine_override_urls,
     validate_upload_parser_options,
 )
@@ -373,3 +375,41 @@ def test_tenant_config_maps_each_supported_override_key():
         "paddleocr_vl_cloud_use_seal_recognition": "true",
         "paddleocr_vl_cloud_use_chart_recognition": "false",
     }
+
+
+def test_parser_engine_json_mapping_and_update_preserve_contract():
+    existing = ParserEngineConfig(
+        mineru_api_key="secret",
+        mineru_server_api_key="server-secret",
+        paddleocr_vl_cloud_token="cloud-secret",
+        chat_parser_engine_rules=[ParserEngineRule(("pdf",), "mineru")],
+    )
+    incoming = parser_engine_config_from_mapping(
+        {
+            "mineru_api_key": "***",
+            "mineru_server_api_key": "***",
+            "paddleocr_vl_cloud_token": "***",
+            "ignored_future_field": "ignored",
+        }
+    )
+    merged = merge_parser_engine_config_for_update(incoming, existing)
+    assert merged.mineru_api_key == "secret"
+    assert merged.mineru_server_api_key == "server-secret"
+    assert merged.paddleocr_vl_cloud_token == "cloud-secret"
+    assert merged.chat_parser_engine_rules == existing.chat_parser_engine_rules
+
+    clear_rules = parser_engine_config_from_mapping({"chat_parser_engine_rules": []})
+    assert merge_parser_engine_config_for_update(clear_rules, existing).chat_parser_engine_rules == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"mineru_enable_formula": "yes"},
+        {"chat_parser_engine_rules": {}},
+        {"chat_parser_engine_rules": [{"file_types": [1]}]},
+    ],
+)
+def test_parser_engine_json_mapping_rejects_type_mismatches(body):
+    with pytest.raises(ValueError):
+        parser_engine_config_from_mapping(body)

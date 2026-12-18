@@ -394,7 +394,7 @@ def validate_parser_engine_override_urls(overrides: Mapping[str, str] | None) ->
 class ParserEngineConfig:
     """Tenant overrides for parser engines, preserving Go pointer bools as ``None``."""
 
-    chat_parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] = field(
+    chat_parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] | None = field(
         default_factory=list
     )
     mineru_endpoint: str = ""
@@ -429,7 +429,7 @@ class ParserEngineConfig:
 
     def resolve_chat_parser_engine(self, file_type: str) -> str:
         """Resolve a chat attachment engine, preserving first-match semantics."""
-        return resolve_chat_parser_engine(self.chat_parser_engine_rules, file_type)
+        return resolve_chat_parser_engine(self.chat_parser_engine_rules or (), file_type)
 
     def to_overrides_map(self) -> dict[str, str] | None:
         """Return non-empty tenant settings as the docreader wire string map."""
@@ -483,6 +483,93 @@ class ParserEngineConfig:
         return overrides or None
 
 
+def parser_engine_config_from_mapping(value: Mapping[str, Any]) -> ParserEngineConfig:
+    """Parse the JSON fields accepted by Go ``ParserEngineConfig``.
+
+    Unknown fields are ignored like ``encoding/json``. Type mismatches fail
+    the whole request, and an omitted chat-rule field stays ``None`` so update
+    merging can distinguish omission from an explicit empty list.
+    """
+    string_fields = {
+        "mineru_endpoint", "mineru_api_key", "mineru_server_api_key", "mineru_tier",
+        "mineru_model", "mineru_effort", "mineru_vlm_server_url", "mineru_parse_method",
+        "mineru_language", "mineru_cloud_model", "mineru_cloud_language", "odl_hybrid",
+        "odl_hybrid_url", "odl_hybrid_mode", "paddleocr_vl_endpoint",
+        "paddleocr_vl_cloud_token", "paddleocr_vl_cloud_model",
+    }
+    bool_fields = {
+        "mineru_enable_formula", "mineru_enable_table", "mineru_enable_ocr",
+        "mineru_cloud_enable_formula", "mineru_cloud_enable_table",
+        "mineru_cloud_enable_ocr", "odl_hybrid_fallback", "odl_markdown_with_html",
+        "paddleocr_vl_use_seal_recognition", "paddleocr_vl_use_chart_recognition",
+        "paddleocr_vl_cloud_use_seal_recognition", "paddleocr_vl_cloud_use_chart_recognition",
+    }
+    values: dict[str, Any] = {}
+    for name in string_fields:
+        item = value.get(name, "")
+        if not isinstance(item, str):
+            raise ValueError(f"{name} must be a string")
+        values[name] = item
+    for name in bool_fields:
+        item = value.get(name)
+        if item is not None and not isinstance(item, bool):
+            raise ValueError(f"{name} must be a boolean")
+        values[name] = item
+
+    rules = value.get("chat_parser_engine_rules")
+    if "chat_parser_engine_rules" not in value:
+        values["chat_parser_engine_rules"] = None
+    elif rules is None:
+        values["chat_parser_engine_rules"] = None
+    elif not isinstance(rules, list):
+        raise ValueError("chat_parser_engine_rules must be an array")
+    else:
+        values["chat_parser_engine_rules"] = [
+            _parser_engine_rule_from_mapping(rule, index)
+            for index, rule in enumerate(rules)
+        ]
+    return ParserEngineConfig(**values)
+
+
+def _parser_engine_rule_from_mapping(value: Any, index: int) -> ParserEngineRule:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"chat_parser_engine_rules[{index}] must be an object")
+    file_types = value.get("file_types")
+    if file_types is None:
+        file_types = ()
+    if not isinstance(file_types, (list, tuple)) or any(
+        not isinstance(item, str) for item in file_types
+    ):
+        raise ValueError(f"chat_parser_engine_rules[{index}].file_types must be an array of strings")
+    engine = value.get("engine", "")
+    if not isinstance(engine, str):
+        raise ValueError(f"chat_parser_engine_rules[{index}].engine must be a string")
+    first_row = value.get("xlsx_first_row_as_header")
+    if first_row is not None and not isinstance(first_row, bool):
+        raise ValueError(
+            f"chat_parser_engine_rules[{index}].xlsx_first_row_as_header must be a boolean"
+        )
+    return ParserEngineRule(tuple(file_types), engine, first_row)
+
+
+def merge_parser_engine_config_for_update(
+    incoming: ParserEngineConfig,
+    existing: ParserEngineConfig | None,
+) -> ParserEngineConfig:
+    """Keep Go's redacted-secret and omitted chat-rule update semantics."""
+    merged = ParserEngineConfig(**vars(incoming))
+    previous = existing or ParserEngineConfig()
+    for field_name in (
+        "mineru_api_key", "mineru_server_api_key", "paddleocr_vl_cloud_token"
+    ):
+        if getattr(merged, field_name) == "***":
+            setattr(merged, field_name, getattr(previous, field_name))
+    if incoming.chat_parser_engine_rules is None and existing is not None:
+        rules = existing.chat_parser_engine_rules
+        merged.chat_parser_engine_rules = list(rules) if rules is not None else None
+    return merged
+
+
 @dataclass
 class ChunkingConfig:
     """Python counterpart of the parser/chunk fields in Go ChunkingConfig."""
@@ -524,9 +611,11 @@ __all__ = [
     "default_parser_engine",
     "local_parser_engine_catalog",
     "apply_parser_rule_overrides",
+    "merge_parser_engine_config_for_update",
     "merge_parser_engine_overrides",
     "merge_parser_engine_catalog",
     "normalize_parser_file_type",
+    "parser_engine_config_from_mapping",
     "resolve_mineru_parse_method",
     "resolve_chat_parser_engine",
     "resolve_parser_engine",
