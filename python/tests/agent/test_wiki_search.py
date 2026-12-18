@@ -1,0 +1,175 @@
+from rag_agentic.agent.wiki_scope import WikiScope
+from rag_agentic.agent.wiki_search import WikiRouteResolver, WikiSearchTool
+
+
+class WikiSearchStub:
+    def __init__(self, results=None, errors=None):
+        self.results = results or {}
+        self.errors = errors or {}
+        self.calls = []
+
+    def search_pages(self, knowledge_base_id, pattern, limit):
+        self.calls.append(("regex", knowledge_base_id, pattern, limit))
+        if knowledge_base_id in self.errors:
+            raise self.errors[knowledge_base_id]
+        return self.results.get(knowledge_base_id, [])[:limit]
+
+    def search_pages_literal(self, knowledge_base_id, query, limit):
+        self.calls.append(("literal", knowledge_base_id, query, limit))
+        if knowledge_base_id in self.errors:
+            raise self.errors[knowledge_base_id]
+        return self.results.get(knowledge_base_id, [])[:limit]
+
+
+def _page(kb="kb-1", slug="concept/target", **changes):
+    page = {
+        "knowledge_base_id": kb,
+        "slug": slug,
+        "title": slug,
+        "page_type": "concept",
+        "content": "A target page has useful context.",
+        "summary": "short summary",
+        "aliases": [],
+        "source_refs": [],
+        "in_links": [],
+        "out_links": [],
+    }
+    page.update(changes)
+    return page
+
+
+def test_search_keeps_regex_default_and_falls_back_to_literal_for_invalid_query():
+    service = WikiSearchStub()
+    tool = WikiSearchTool(service, [WikiScope("kb-1")])
+
+    regex_result = tool.execute({"query": "stardust|skyvault"})
+    literal_result = tool.execute({"query": "C++"})
+    forced_literal = tool.execute({"query": "a.b", "regex": False})
+    invalid_regex = tool.execute({"query": "C++", "regex": True})
+
+    assert regex_result.success and literal_result.success and forced_literal.success
+    assert not invalid_regex.success
+    assert "invalid regular expression" in invalid_regex.error
+    assert service.calls == [
+        ("regex", "kb-1", "stardust|skyvault", 10),
+        ("literal", "kb-1", "C++", 10),
+        ("literal", "kb-1", "a.b", 10),
+    ]
+
+
+def test_scoped_search_overfetches_filters_before_per_kb_limit_and_remembers_routes():
+    pages = [
+        _page(slug=f"other/{index}", content="target", source_refs=["doc-other|Other"])
+        for index in range(3)
+    ]
+    pages.append(
+        _page(
+            slug="wanted",
+            title="Wanted",
+            content="target",
+            source_refs=["doc-wanted|Wanted"],
+            out_links=["linked/page"],
+        )
+    )
+    service = WikiSearchStub({"kb-1": pages})
+    routes = WikiRouteResolver()
+    tool = WikiSearchTool(
+        service,
+        [WikiScope("kb-1", knowledge_ids=("doc-wanted",))],
+        route_resolver=routes,
+    )
+
+    result = tool.execute({"query": "target", "limit": 2})
+
+    assert result.success
+    assert "wanted" in result.output
+    assert result.data["found_kbs"]["wanted"] == ["kb-1"]
+    assert [scope.knowledge_base_id for scope in routes.scopes_for_slug(
+        "linked/page", [WikiScope("kb-2"), WikiScope("kb-1")]
+    )] == ["kb-1"]
+    assert service.calls[0] == ("regex", "kb-1", "target", 10)
+
+
+def test_requested_knowledge_base_outside_scope_is_rejected_before_storage_reads():
+    service = WikiSearchStub()
+    tool = WikiSearchTool(service, [WikiScope("kb-1")])
+
+    result = tool.execute({"query": "target", "knowledge_base_ids": ["kb-outside"]})
+
+    assert not result.success
+    assert "not within the current wiki scope" in result.error
+    assert service.calls == []
+
+
+def test_search_applies_tag_scope_and_rejects_a_result_from_another_kb():
+    service = WikiSearchStub(
+        {
+            "kb-1": [
+                _page(source_refs=["doc-tagged|Title"]),
+                _page(kb="kb-other", slug="outside", source_refs=["doc-tagged|Title"]),
+            ]
+        }
+    )
+    tool = WikiSearchTool(
+        service,
+        [WikiScope("kb-1", tag_ids=("tag-allowed",))],
+        get_knowledge_tags=lambda ids: {"doc-tagged": [{"id": "tag-allowed"}]},
+    )
+
+    result = tool.execute({"query": "target"})
+
+    assert result.success
+    assert "concept/target" in result.output
+    assert "[[outside|outside]]" not in result.output
+    assert "returned KB kb-other" in result.output
+
+
+def test_queries_legacy_alias_dedup_and_repeated_pages_omit_repeated_summary():
+    service = WikiSearchStub({"kb-1": [_page(summary="private summary")]})
+    tool = WikiSearchTool(service, [WikiScope("kb-1")])
+
+    first = tool.execute({"query": ["target", "target"], "queries": ["target"]})
+    repeated = tool.execute({"query": "target"})
+
+    assert first.success and repeated.success
+    assert "private summary" in first.output
+    assert "summary omitted, already seen" in repeated.output
+    assert len(service.calls) == 2
+
+
+def test_all_backend_failures_return_failure_and_partial_failures_are_reported():
+    failed = WikiSearchTool(
+        WikiSearchStub(errors={"kb-1": RuntimeError("database unavailable")}),
+        [WikiScope("kb-1")],
+    ).execute({"query": "target"})
+    assert not failed.success
+    assert "database unavailable" in failed.error
+
+    partial = WikiSearchTool(
+        WikiSearchStub(
+            results={"kb-2": [_page(kb="kb-2")]},
+            errors={"kb-1": RuntimeError("temporary outage")},
+        ),
+        [WikiScope("kb-1"), WikiScope("kb-2")],
+    ).execute({"query": "target"})
+    assert partial.success
+    assert "target" in partial.output
+    assert "temporary outage" in partial.output
+
+
+def test_output_budget_keeps_resource_refs_only_when_their_text_survives():
+    omitted_ref = "resource://" + "a" * 22
+    retained_ref = "resource://" + "b" * 22
+    page = _page(
+        summary="x" * 900 + omitted_ref + "y" * 900,
+        content="target " + retained_ref,
+    )
+    result = WikiSearchTool(
+        WikiSearchStub({"kb-1": [page]}), [WikiScope("kb-1")], output_budget=500
+    ).execute({"query": "target"})
+
+    assert result.success
+    assert len(result.output) <= 500
+    assert result.data["resource_references"] == [
+        {"knowledge_base_id": "kb-1", "url": retained_ref}
+    ]
