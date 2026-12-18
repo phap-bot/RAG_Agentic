@@ -8,12 +8,16 @@ from sqlalchemy.pool import StaticPool
 from rag_agentic.application.knowledge_post_process_runtime import (
     register_sql_knowledge_post_process_runtime,
 )
+from rag_agentic.application.knowledge_graph_extraction import (
+    GraphExtractionPromptConfig,
+)
 from rag_agentic.application.knowledge_question_generation import (
     QuestionGenerationConfig,
 )
 from rag_agentic.application.repository import knowledge_post_process as schema
 from rag_agentic.models.api import ChatResponse
 from rag_agentic.transport.knowledge_post_process_tasks import TYPE_QUESTION_GENERATION
+from rag_agentic.transport.knowledge_post_process_tasks import TYPE_CHUNK_EXTRACT
 from rag_agentic.transport.sync_task import SyncTaskExecutor, Task, TaskOptions
 
 
@@ -144,3 +148,98 @@ def test_sql_post_process_runtime_registers_and_runs_question_generation():
     assert len(indexed) == 1
     assert indexed[0][0][0]["content"] == "Runtime guide\nHow does the stored document work?"
     assert indexed[0][1] == ("vector",)
+
+
+def test_sql_post_process_runtime_registers_and_runs_graph_extraction():
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    schema._metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(schema._knowledges).values(
+                id="doc-graph-runtime",
+                tenant_id=17,
+                knowledge_base_id="kb-graph-runtime",
+                parse_status="finalizing",
+                metadata={},
+                deleted_at=None,
+            )
+        )
+        session.execute(
+            insert(schema._knowledge_bases).values(
+                id="kb-graph-runtime",
+                tenant_id=17,
+                summary_model_id="chat-graph-runtime",
+                indexing_strategy={"graph_enabled": True},
+                extract_config={"enabled": True, "tags": ["owns"]},
+                deleted_at=None,
+            )
+        )
+        session.execute(
+            insert(schema._chunks).values(
+                id="chunk-graph-runtime",
+                tenant_id=17,
+                knowledge_id="doc-graph-runtime",
+                knowledge_base_id="kb-graph-runtime",
+                content="Alice owns Acme.",
+                chunk_index=0,
+                is_enabled=True,
+                chunk_type="text",
+                deleted_at=None,
+            )
+        )
+
+    class GraphModel:
+        def chat(self, _messages, _options):
+            return ChatResponse(
+                content='[{"entity":"Alice"},{"entity1":"Alice",'
+                '"entity2":"Acme","relation":"owns"}]',
+                finish_reason="stop",
+            )
+
+    class GraphModelService:
+        def get_chat_model(self, _tenant_id, _model_id):
+            return GraphModel()
+
+    class GraphWriter:
+        def __init__(self):
+            self.done = Event()
+            self.calls = []
+
+        def add_graph(self, kb_id, knowledge_id, graph):
+            self.calls.append((kb_id, knowledge_id, graph))
+            self.done.set()
+
+    writer = GraphWriter()
+    executor = SyncTaskExecutor(sleeper=lambda _delay: None)
+    register_sql_knowledge_post_process_runtime(
+        executor,
+        sessions,
+        graph_model_service=GraphModelService(),
+        graph_writer=writer,
+        graph_extraction_prompt=GraphExtractionPromptConfig("Extract graph: %s"),
+    )
+
+    executor.enqueue(
+        Task(
+            TYPE_CHUNK_EXTRACT,
+            json.dumps(
+                {
+                    "tenant_id": 17,
+                    "knowledge_id": "doc-graph-runtime",
+                    "knowledge_base_id": "kb-graph-runtime",
+                    "chunk_id": "chunk-graph-runtime",
+                    "model_id": "chat-graph-runtime",
+                }
+            ).encode(),
+            TaskOptions(max_retry=0, timeout_seconds=5),
+        )
+    )
+
+    assert writer.done.wait(5)
+    assert writer.calls[0][:2] == ("kb-graph-runtime", "doc-graph-runtime")
+    assert writer.calls[0][2]["node"][0]["chunks"] == ["chunk-graph-runtime"]

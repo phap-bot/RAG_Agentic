@@ -259,12 +259,50 @@ class SQLKnowledgePostProcessRepository:
                         _knowledge_bases.c.embedding_model_id,
                         _knowledge_bases.c.indexing_strategy,
                         _knowledge_bases.c.question_generation_config,
+                        _knowledge_bases.c.extract_config,
                     ).where(
                         _knowledge_bases.c.id == knowledge_base_id,
                         _knowledge_bases.c.tenant_id == tenant_id,
                         _knowledge_bases.c.deleted_at.is_(None),
                     )
                 )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def get_graph_knowledge(
+        self, tenant_id: int, knowledge_id: str
+    ) -> Mapping[str, Any] | None:
+        """Read the attempt state and process overrides for graph extraction."""
+        return self.get_question_knowledge(tenant_id, knowledge_id)
+
+    def get_graph_knowledge_base(
+        self, tenant_id: int, knowledge_base_id: str
+    ) -> Mapping[str, Any] | None:
+        """Read graph extraction and model configuration for one workspace KB."""
+        return self.get_question_knowledge_base(tenant_id, knowledge_base_id)
+
+    def get_graph_chunk(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        knowledge_base_id: str,
+        chunk_id: str,
+    ) -> Mapping[str, Any] | None:
+        """Load a live source chunk, optionally using legacy task bindings."""
+        conditions = [
+            _chunks.c.id == chunk_id,
+            _chunks.c.tenant_id == tenant_id,
+            _chunks.c.deleted_at.is_(None),
+        ]
+        if knowledge_id:
+            conditions.append(_chunks.c.knowledge_id == knowledge_id)
+        if knowledge_base_id:
+            conditions.append(_chunks.c.knowledge_base_id == knowledge_base_id)
+        with self._sessions() as session:
+            row = (
+                session.execute(select(_chunks).where(*conditions))
                 .mappings()
                 .first()
             )

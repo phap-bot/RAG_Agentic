@@ -119,6 +119,35 @@ def test_read_methods_are_tenant_aware_and_map_chunk_types():
     ] == ["other-tenant"]
 
 
+def test_graph_reads_scope_chunk_and_include_extraction_config():
+    engine, repo = _repository()
+    with sessionmaker(bind=engine).begin() as session:
+        _insert(session, schema._knowledges, _knowledge())
+        _insert(session, schema._knowledge_bases, _kb(extract_config={"enabled": True}))
+        _insert(
+            session,
+            schema._chunks,
+            {
+                "id": "graph-chunk",
+                "tenant_id": 7,
+                "knowledge_id": "doc-1",
+                "knowledge_base_id": "kb-1",
+                "content": "Alice works at Acme.",
+                "chunk_type": "text",
+            },
+        )
+
+    assert repo.get_graph_knowledge(7, "doc-1")["parse_status"] == "processing"
+    assert repo.get_graph_knowledge_base(7, "kb-1")["extract_config"] == {
+        "enabled": True
+    }
+    assert repo.get_graph_chunk(7, "doc-1", "kb-1", "graph-chunk")["content"] == (
+        "Alice works at Acme."
+    )
+    assert repo.get_graph_chunk(8, "doc-1", "kb-1", "graph-chunk") is None
+    assert repo.get_graph_chunk(7, "missing-doc", "kb-1", "graph-chunk") is None
+
+
 def test_question_repository_reads_scoped_text_and_enabled_image_evidence_and_cas_writes():
     engine, repo = _repository()
     with sessionmaker(bind=engine).begin() as session:

@@ -17,6 +17,11 @@ from rag_agentic.application.knowledge_summary_generation import (
     SummaryIndexResolver,
 )
 from rag_agentic.application.knowledge_base_profile import KnowledgeBaseProfileService
+from rag_agentic.application.knowledge_graph_extraction import (
+    GraphExtractionDependencies,
+    GraphExtractionPromptConfig,
+    GraphWriter,
+)
 from rag_agentic.application.knowledge_post_process_config import (
     resolve_knowledge_post_process_policy,
 )
@@ -63,6 +68,10 @@ from rag_agentic.transport.knowledge_question_generation_task import (
     QuestionGenerationTaskDependencies,
     register_question_generation_task,
 )
+from rag_agentic.transport.knowledge_graph_extraction_task import (
+    GraphExtractionTaskDependencies,
+    register_graph_extraction_task,
+)
 from rag_agentic.transport.sync_task import SyncTaskExecutor
 
 
@@ -82,6 +91,9 @@ def register_sql_knowledge_post_process_runtime(
     question_index_resolver: QuestionIndexResolver | None = None,
     question_generation_config: QuestionGenerationConfig | None = None,
     validate_explicit_question_model: Callable[[int, str], str] | None = None,
+    graph_model_service: ChatModelService | None = None,
+    graph_writer: GraphWriter | None = None,
+    graph_extraction_prompt: GraphExtractionPromptConfig | None = None,
 ) -> SQLKnowledgePostProcessRepository:
     """Register the handler with the shared SQL schema and Go-compatible policy.
 
@@ -195,6 +207,32 @@ def register_sql_knowledge_post_process_runtime(
                     ),
                     config=question_generation_config,
                     validate_explicit_model=resolved_question_model_validator,
+                )
+            ),
+        )
+    resolved_graph_model_service = graph_model_service or summary_model_service
+    if any(
+        item is not None
+        for item in (graph_model_service, graph_writer, graph_extraction_prompt)
+    ):
+        if (
+            resolved_graph_model_service is None
+            or graph_writer is None
+            or graph_extraction_prompt is None
+        ):
+            raise ValueError(
+                "graph extraction requires chat, graph writer, and prompt services"
+            )
+        if not graph_extraction_prompt.description.strip():
+            raise ValueError("graph extraction prompt description must not be empty")
+        register_graph_extraction_task(
+            executor,
+            GraphExtractionTaskDependencies(
+                application=GraphExtractionDependencies(
+                    repository=repository,
+                    model_service=resolved_graph_model_service,
+                    graph_writer=graph_writer,
+                    prompt=graph_extraction_prompt,
                 )
             ),
         )
