@@ -1,7 +1,9 @@
 import pytest
 
 from rag_agentic.application.chat_model_selection import (
+    ChatModelRequestPolicy,
     NoChatModelAvailableError,
+    resolve_chat_model_for_knowledge_qa,
     select_chat_model_for_scope,
 )
 
@@ -176,3 +178,138 @@ def test_selector_raises_when_workspace_has_no_chat_model():
                 ]
             ),
         )
+
+
+def test_valid_request_override_wins_after_configured_agent_model_is_validated():
+    access = SelectionAccess()
+    models = SelectionModels(
+        models_by_tenant={
+            (3, "agent-chat"): {"id": "agent-chat", "type": "KnowledgeQA"},
+            (3, "request-chat"): {"id": "request-chat", "type": "KnowledgeQA"},
+        }
+    )
+
+    selected = resolve_chat_model_for_knowledge_qa(
+        3,
+        [],
+        [],
+        ChatModelRequestPolicy(
+            request_model_id=" request-chat ",
+            agent_id="agent-1",
+            agent_model_id=" agent-chat ",
+        ),
+        access=access,
+        model_service=models,
+    )
+
+    assert (selected.model_id, selected.tenant_id) == ("request-chat", 3)
+    assert models.model_calls == [(3, "agent-chat"), (3, "request-chat")]
+
+
+def test_invalid_request_override_falls_back_to_valid_agent_model():
+    models = SelectionModels(
+        models_by_tenant={(3, "agent-chat"): {"type": "KnowledgeQA"}}
+    )
+
+    selected = resolve_chat_model_for_knowledge_qa(
+        3,
+        [],
+        [],
+        ChatModelRequestPolicy(
+            request_model_id="stale-request-model",
+            agent_id="agent-1",
+            agent_model_id="agent-chat",
+        ),
+        access=SelectionAccess(),
+        model_service=models,
+    )
+
+    assert (selected.model_id, selected.tenant_id) == ("agent-chat", 3)
+    assert models.model_calls == [
+        (3, "agent-chat"),
+        (3, "stale-request-model"),
+    ]
+
+
+def test_shared_read_only_agent_ignores_request_model_override():
+    models = SelectionModels(
+        models_by_tenant={(3, "agent-chat"): {"type": "KnowledgeQA"}}
+    )
+
+    selected = resolve_chat_model_for_knowledge_qa(
+        3,
+        [],
+        [],
+        ChatModelRequestPolicy(
+            request_model_id="caller-model",
+            agent_id="shared-agent",
+            agent_model_id="agent-chat",
+            shared_agent_read_only=True,
+        ),
+        access=SelectionAccess(),
+        model_service=models,
+    )
+
+    assert (selected.model_id, selected.tenant_id) == ("agent-chat", 3)
+    assert models.model_calls == [(3, "agent-chat")]
+
+
+def test_invalid_agent_model_is_rejected_before_a_valid_request_override():
+    models = SelectionModels(
+        models_by_tenant={
+            (3, "agent-rerank"): {"type": "Rerank"},
+            (3, "request-chat"): {"type": "KnowledgeQA"},
+        }
+    )
+
+    with pytest.raises(ValueError, match="unavailable for agent agent-1"):
+        resolve_chat_model_for_knowledge_qa(
+            3,
+            [],
+            [],
+            ChatModelRequestPolicy(
+                request_model_id="request-chat",
+                agent_id="agent-1",
+                agent_model_id="agent-rerank",
+            ),
+            access=SelectionAccess(),
+            model_service=models,
+        )
+    assert models.model_calls == [(3, "agent-rerank")]
+
+
+def test_only_designated_builtin_agents_may_fall_back_without_model_id():
+    for is_builtin, expected_error in ((False, True), (True, False)):
+        policy = ChatModelRequestPolicy(
+            agent_id="builtin-wiki-fixer",
+            agent_is_builtin=is_builtin,
+        )
+        access = SelectionAccess(
+            knowledge_bases={"kb-owner": _kb("kb-owner", 8, "owner-chat")},
+            readable={"kb-owner"},
+        )
+        models = SelectionModels(
+            models_by_tenant={(8, "owner-chat"): {"source": "remote"}}
+        )
+
+        if expected_error:
+            with pytest.raises(ValueError, match="chat model is not configured"):
+                resolve_chat_model_for_knowledge_qa(
+                    3,
+                    ["kb-owner"],
+                    [],
+                    policy,
+                    access=access,
+                    model_service=models,
+                )
+            assert access.kb_calls == []
+        else:
+            selected = resolve_chat_model_for_knowledge_qa(
+                3,
+                ["kb-owner"],
+                [],
+                policy,
+                access=access,
+                model_service=models,
+            )
+            assert (selected.model_id, selected.tenant_id) == ("owner-chat", 8)

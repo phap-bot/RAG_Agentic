@@ -53,6 +53,22 @@ class NoChatModelAvailableError(LookupError):
     """No accessible KB or active workspace KnowledgeQA model was found."""
 
 
+@dataclass(frozen=True, slots=True)
+class ChatModelRequestPolicy:
+    """Resolved agent/request inputs used before KB model fallback."""
+
+    request_model_id: str = ""
+    agent_id: str = ""
+    agent_model_id: str = ""
+    agent_is_builtin: bool = False
+    shared_agent_read_only: bool = False
+
+
+_WORKSPACE_MODEL_FALLBACK_AGENT_IDS = frozenset(
+    {"builtin-wiki-fixer", "builtin-weknora-assistant"}
+)
+
+
 def _unique_nonempty(values: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     unique: list[str] = []
@@ -157,10 +173,83 @@ def select_chat_model_for_scope(
     )
 
 
+def resolve_chat_model_for_knowledge_qa(
+    tenant_id: int,
+    knowledge_base_ids: Sequence[str],
+    knowledge_ids: Sequence[str],
+    policy: ChatModelRequestPolicy,
+    *,
+    access: KnowledgeQASelectionAccess,
+    model_service: KnowledgeQASelectionModelService,
+) -> ChatModelSelection:
+    """Resolve request override, custom-agent model, then KB/workspace model.
+
+    This follows ``sessionService.resolveChatModelID`` ordering: validate a
+    configured agent model first, ignore request overrides for shared read-only
+    agent runs, then accept a valid request override, the configured agent
+    model, or finally the KB/workspace selector.
+    """
+    configured_agent_model_id = policy.agent_model_id.strip()
+    if policy.agent_id:
+        can_use_workspace_fallback = (
+            policy.agent_is_builtin
+            and policy.agent_id in _WORKSPACE_MODEL_FALLBACK_AGENT_IDS
+        )
+        if not configured_agent_model_id and not can_use_workspace_fallback:
+            raise ValueError(
+                "chat model is not configured: please set model_id on agent "
+                + policy.agent_id
+            )
+        if configured_agent_model_id:
+            try:
+                configured_model = model_service.get_model_by_id(
+                    tenant_id, configured_agent_model_id
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "configured chat model "
+                    + configured_agent_model_id
+                    + " is unavailable for agent "
+                    + policy.agent_id
+                ) from exc
+            if (
+                configured_model is None
+                or _value(configured_model, "type") != "KnowledgeQA"
+            ):
+                raise ValueError(
+                    "configured chat model "
+                    + configured_agent_model_id
+                    + " is unavailable for agent "
+                    + policy.agent_id
+                )
+
+    request_model_id = "" if policy.shared_agent_read_only else policy.request_model_id.strip()
+    if request_model_id:
+        try:
+            request_model = model_service.get_model_by_id(tenant_id, request_model_id)
+        except Exception:
+            request_model = None
+        if request_model is not None and _value(request_model, "type") == "KnowledgeQA":
+            return ChatModelSelection(request_model_id, tenant_id)
+
+    if configured_agent_model_id:
+        return ChatModelSelection(configured_agent_model_id, tenant_id)
+
+    return select_chat_model_for_scope(
+        tenant_id,
+        knowledge_base_ids,
+        knowledge_ids,
+        access=access,
+        model_service=model_service,
+    )
+
+
 __all__ = [
     "ChatModelSelection",
+    "ChatModelRequestPolicy",
     "KnowledgeQASelectionAccess",
     "KnowledgeQASelectionModelService",
     "NoChatModelAvailableError",
+    "resolve_chat_model_for_knowledge_qa",
     "select_chat_model_for_scope",
 ]
