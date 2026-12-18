@@ -7,7 +7,7 @@ LICENSE.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -95,6 +95,117 @@ class ParserEngineInfo:
     file_types: tuple[str, ...]
     available: bool
     unavailable_reason: str = ""
+
+
+def local_parser_engine_catalog(
+    docreader_connected: bool,
+    overrides: Mapping[str, str] | None = None,
+    *,
+    anydoc_available: bool = False,
+    anydoc_unavailable_reason: str = (
+        "anydoc engine not built into this binary "
+        "(rebuild with `make build-anydoc` / `-tags anydoc`; "
+        "Docker images need `--build-arg WITH_ANYDOC=1`)"
+    ),
+    availability_probes: Mapping[
+        str, Callable[[Mapping[str, str]], tuple[bool, str]]
+    ] | None = None,
+) -> list[ParserEngineInfo]:
+    """Describe engines registered locally by Go ``docparser.engines``.
+
+    Network-dependent checks are injected because their SSRF-safe probes are
+    separate engine responsibilities. A configured network engine with no
+    probe is reported unavailable with an explicit reason, never optimistic.
+    """
+    settings = overrides or {}
+    probes = availability_probes or {}
+    definitions = (
+        ("builtin", "DocReader built-in parser engine", (
+            "docx", "doc", "wps", "pdf", "md", "markdown", "xlsx", "xls", "et",
+            "pptx", "ppt", "dps", "epub", "html", "htm", "mhtml", "xmind",
+            "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp",
+            "mp3", "wav", "m4a", "flac", "ogg",
+        )),
+        ("simple", "Simple format & image parsing (no external service required)", (
+            "md", "markdown", "txt", "csv", "json", "jpg", "jpeg", "png", "gif",
+            "bmp", "tiff", "webp", "mp3", "wav", "m4a", "flac", "ogg",
+        )),
+        ("anydoc", "anydoc in-process office document converter (no external service required)", (
+            "csv", "doc", "docm", "docx", "dps", "epub", "et", "odp", "ods", "pdf",
+            "ppt", "pptm", "pptx", "rtf", "wps", "xls", "xlsm", "xlsx",
+        )),
+        ("weknoracloud", "WeKnoraCloud document reader", (
+            "docx", "doc", "pdf", "md", "markdown", "xlsx", "xls", "pptx", "ppt",
+        )),
+        ("mineru", "MinerU self-hosted service", (
+            "pdf", "jpg", "jpeg", "png", "bmp", "tiff", "doc", "docx", "ppt", "pptx", "xlsx",
+        )),
+        ("mineru_cloud", "MinerU Cloud API", (
+            "pdf", "jpg", "jpeg", "png", "bmp", "tiff", "doc", "docx", "ppt", "pptx",
+        )),
+        ("paddleocr_vl", "PaddleOCR-VL self-hosted service", (
+            "pdf", "jpg", "jpeg", "png", "bmp", "tiff",
+        )),
+        ("paddleocr_vl_cloud", "PaddleOCR-VL Cloud API", (
+            "pdf", "jpg", "jpeg", "png", "bmp", "tiff",
+        )),
+    )
+
+    engines: list[ParserEngineInfo] = []
+    for name, description, file_types in definitions:
+        available, reason = _local_engine_availability(
+            name,
+            docreader_connected,
+            settings,
+            anydoc_available,
+            anydoc_unavailable_reason,
+            probes,
+        )
+        engines.append(
+            ParserEngineInfo(name, description, file_types, available, reason)
+        )
+    return engines
+
+
+def _local_engine_availability(
+    name: str,
+    docreader_connected: bool,
+    overrides: Mapping[str, str],
+    anydoc_available: bool,
+    anydoc_unavailable_reason: str,
+    probes: Mapping[str, Callable[[Mapping[str, str]], tuple[bool, str]]],
+) -> tuple[bool, str]:
+    if name == "builtin":
+        return (True, "") if docreader_connected else (False, "DocReader service not connected")
+    if name == "simple":
+        return True, ""
+    if name == "anydoc":
+        return (True, "") if anydoc_available else (False, anydoc_unavailable_reason)
+    if name == "weknoracloud":
+        if overrides.get("weknoracloud_app_id", ""):
+            return True, ""
+        return False, (
+            "WeKnora Cloud credentials not configured. "
+            "Go to Settings → WeKnora Cloud to set up."
+        )
+
+    config_keys = {
+        "mineru": ("mineru_endpoint", "MinerU service not configured"),
+        "mineru_cloud": ("mineru_api_key", "MinerU API Key not configured"),
+        "paddleocr_vl": ("paddleocr_vl_endpoint", "PaddleOCR-VL service not configured"),
+        "paddleocr_vl_cloud": (
+            "paddleocr_vl_cloud_token", "PaddleOCR-VL Cloud Token not configured"
+        ),
+    }
+    config_key, missing_reason = config_keys[name]
+    if not overrides.get(config_key, "").strip():
+        return False, missing_reason
+    if name == "paddleocr_vl_cloud":
+        return True, ""
+    probe = probes.get(name)
+    if probe is None:
+        return False, f"{name} availability probe is not configured in Python"
+    return probe(overrides)
 
 
 def merge_parser_engine_catalog(
@@ -404,6 +515,7 @@ __all__ = [
     "ParserEngineConfig",
     "ParserEngineRule",
     "default_parser_engine",
+    "local_parser_engine_catalog",
     "apply_parser_rule_overrides",
     "merge_parser_engine_overrides",
     "merge_parser_engine_catalog",

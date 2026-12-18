@@ -9,6 +9,7 @@ from rag_agentic.models.parser_engine import (
     default_parser_engine,
     merge_parser_engine_overrides,
     merge_parser_engine_catalog,
+    local_parser_engine_catalog,
     normalize_parser_file_type,
     resolve_chat_parser_engine,
     resolve_mineru_parse_method,
@@ -75,6 +76,59 @@ def test_parser_engine_catalog_falls_back_to_local_metadata_and_keeps_remote_ord
         ParserEngineInfo("z", "Duplicate Z", ("zz",), False),
         ParserEngineInfo("b", "B", (), False),
     ]
+
+
+def test_local_parser_engine_catalog_matches_registered_engine_order_and_formats():
+    engines = local_parser_engine_catalog(False)
+
+    assert [engine.name for engine in engines] == [
+        "builtin", "simple", "anydoc", "weknoracloud", "mineru",
+        "mineru_cloud", "paddleocr_vl", "paddleocr_vl_cloud",
+    ]
+    assert engines[0].available is False
+    assert engines[1].available is True
+    assert engines[2].file_types == (
+        "csv", "doc", "docm", "docx", "dps", "epub", "et", "odp", "ods",
+        "pdf", "ppt", "pptm", "pptx", "rtf", "wps", "xls", "xlsm", "xlsx",
+    )
+    assert engines[2].available is False
+    assert engines[3].unavailable_reason.startswith("WeKnora Cloud credentials not configured")
+    assert engines[4].unavailable_reason == "MinerU service not configured"
+    assert engines[5].unavailable_reason == "MinerU API Key not configured"
+    assert engines[6].unavailable_reason == "PaddleOCR-VL service not configured"
+    assert engines[7].unavailable_reason == "PaddleOCR-VL Cloud Token not configured"
+
+
+def test_local_parser_engine_catalog_uses_config_and_injected_network_probe():
+    received = []
+
+    def mineru_probe(overrides):
+        received.append(overrides["mineru_endpoint"])
+        return False, "MinerU API Key invalid"
+
+    engines = local_parser_engine_catalog(
+        True,
+        {
+            "weknoracloud_app_id": "app-1",
+            "mineru_endpoint": "https://mineru.example",
+            "mineru_api_key": "key-1",
+            "paddleocr_vl_cloud_token": "token-1",
+        },
+        anydoc_available=True,
+        availability_probes={"mineru": mineru_probe},
+    )
+    by_name = {engine.name: engine for engine in engines}
+
+    assert by_name["builtin"].available is True
+    assert by_name["weknoracloud"].available is True
+    assert by_name["anydoc"].available is True
+    assert by_name["mineru"].available is False
+    assert by_name["mineru"].unavailable_reason == "MinerU API Key invalid"
+    assert by_name["mineru_cloud"].unavailable_reason == (
+        "mineru_cloud availability probe is not configured in Python"
+    )
+    assert by_name["paddleocr_vl_cloud"].available is True
+    assert received == ["https://mineru.example"]
 
 
 def test_parser_engine_rules_use_first_match_and_chat_trims_engine():
