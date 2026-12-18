@@ -80,6 +80,7 @@ class PreparedKnowledgeSource:
     parse_result: Any = None
     passage_chunks: tuple[PassageChunk, ...] = ()
     stored_images: tuple[StoredImage, ...] = ()
+    original_markdown: str = ""
 
 
 def parse_knowledge_document(
@@ -213,6 +214,7 @@ def prepare_knowledge_process_source(
         document_parser_overrides=document_parser_overrides,
         timeout=timeout,
     )
+    original_markdown = _result_markdown(parsed)
     stored_images: tuple[StoredImage, ...] = ()
     if image_resolver is not None and image_file_service is not None:
         stored_images = tuple(
@@ -230,6 +232,7 @@ def prepare_knowledge_process_source(
         payload=effective_payload,
         parse_result=parsed,
         stored_images=stored_images,
+        original_markdown=original_markdown,
     )
 
 
@@ -336,13 +339,20 @@ def _resource_tenant_id(resource: Any) -> int | None:
         return None
 
 
+def _result_markdown(result: Any) -> str:
+    value = result.get("markdown_content", "") if isinstance(result, Mapping) else getattr(
+        result, "markdown_content", ""
+    )
+    return value if isinstance(value, str) else ""
+
+
 __all__ = [
     "KnowledgeImageFileService",
     "KnowledgeImageResolver",
     "KnowledgeResourceCatalog",
     "KnowledgeFileStore",
-    "resolve_knowledge_document_images",
     "bind_knowledge_image_resources",
+    "resolve_knowledge_document_images",
     "PreparedKnowledgeSource",
     "parse_knowledge_document",
     "prepare_knowledge_process_source",
