@@ -13,12 +13,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 import logging
+import os
 from pathlib import Path
 import re
+from threading import Event
 from typing import Protocol
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from PIL import Image, ImageSequence, UnidentifiedImageError
+
+from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
 
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_INLINE_IMAGES = 1000
@@ -27,6 +32,9 @@ _MAX_INLINE_IMAGE_PIXELS = 16 * 1024 * 1024
 _MAX_INLINE_GIF_PIXELS = 32 * 1024 * 1024
 _MAX_INLINE_GIF_FRAMES = 256
 _MAX_MULTIMODAL_IMAGES = 30
+_MAX_REMOTE_IMAGES = 30
+_MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024
+_REMOTE_IMAGE_TIMEOUT = 15.0
 _IMAGE_OMITTED = "[image omitted]"
 _PROVIDER_SCHEMES = ("local://", "minio://", "cos://", "tos://", "s3://", "obs://")
 _LINKED_MARKDOWN_IMAGE = re.compile(
@@ -39,6 +47,7 @@ _HTML_DATA_URI_IMAGE = re.compile(
     r"[\"'][^>]*?/?\s*>"
 )
 _HTML_IMAGE_SRC = re.compile(r"(?i)<img\b([^>]*?)\ssrc\s*=\s*['\"]([^'\"]+)['\"]([^>]*)>")
+_MARKDOWN_IMAGE = re.compile(r"!\[(.*?)\]\(([^()\s]*(?:\([^)]*\)[^()\s]*)*)\)")
 _BARE_DATA_URI = re.compile(
     r"(?i)data:image/([^;\s]+);base64,[ \t\r\n]*([^\r\n\s\"'<>)]{1,})"
 )
@@ -404,6 +413,205 @@ def resolve_and_store(
     return markdown, sort_images_by_position(markdown, images)
 
 
+def resolve_remote_images(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    *,
+    http_client: SSRFHTTPClient | None = None,
+    id_factory: Callable[[], str] | None = None,
+    cancellation_event: Event | None = None,
+) -> tuple[str, list[StoredImage]]:
+    """Fetch remote Markdown and HTML images into tenant storage.
+
+    Each syntax gets its own 30-image budget. Invalid URLs, rejected content,
+    failed downloads, and storage errors leave their source references intact;
+    ingestion continues with the remaining images, matching Go's resolver.
+    """
+    markdown = unwrap_linked_markdown_images(markdown)
+    client = http_client or SSRFHTTPClient(
+        HTTPClientConfig(timeout=_REMOTE_IMAGE_TIMEOUT, max_redirects=5)
+    )
+    create_id = id_factory or (lambda: str(uuid4()))
+    markdown, markdown_images = _resolve_remote_pass(
+        markdown,
+        _MARKDOWN_IMAGE,
+        2,
+        "markdown",
+        file_service,
+        tenant_id,
+        client,
+        create_id,
+        cancellation_event,
+        html_source=False,
+    )
+    markdown, html_images = _resolve_remote_pass(
+        markdown,
+        _HTML_IMAGE_SRC,
+        2,
+        "html",
+        file_service,
+        tenant_id,
+        client,
+        create_id,
+        cancellation_event,
+        html_source=True,
+    )
+    return markdown, markdown_images + html_images
+
+
+def _resolve_remote_pass(
+    markdown: str,
+    pattern: re.Pattern[str],
+    url_group: int,
+    syntax: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    client: SSRFHTTPClient,
+    create_id: Callable[[], str],
+    cancellation_event: Event | None,
+    *,
+    html_source: bool,
+) -> tuple[str, list[StoredImage]]:
+    matches = list(pattern.finditer(markdown))
+    images: list[StoredImage] = []
+    resolved = 0
+    edits: list[tuple[int, int, str]] = []
+    for match in reversed(matches):
+        raw_url = match.group(url_group)
+        image_url = _html_attribute_source(raw_url) if html_source else raw_url
+        if not image_url.startswith(("http://", "https://")):
+            continue
+        if cancellation_event is not None and cancellation_event.is_set():
+            logger.warning("remote image resolution cancelled")
+            break
+        if resolved >= _MAX_REMOTE_IMAGES:
+            continue
+        try:
+            data, mime_type = _download_remote_image(
+                client, image_url, cancellation_event=cancellation_event
+            )
+            if is_icon_image(data):
+                logger.info("skipped %s remote image as icon", syntax)
+                continue
+            keep_original = _is_whitelisted_image_host(image_url)
+            if keep_original:
+                serving_url = image_url
+            else:
+                extension = _remote_extension(mime_type) or _remote_url_extension(image_url) or ".png"
+                serving_url = file_service.save_bytes(
+                    data, tenant_id, create_id() + extension, False
+                )
+        except Exception as error:
+            logger.warning("skipped %s remote image %s: %s", syntax, image_url, error)
+            continue
+
+        resolved += 1
+        images.append(
+            StoredImage(
+                original_ref=image_url,
+                serving_url=serving_url,
+                mime_type=mime_type,
+                inline=False,
+                newly_stored=False,
+            )
+        )
+        start, end = match.span(url_group)
+        edits.append((start, end, serving_url))
+
+    # Reverse scanning preserves offsets while matching Go's source-order
+    # replacement and reverse discovery order in the returned image slice.
+    for start, end, replacement in edits:
+        markdown = markdown[:start] + replacement + markdown[end:]
+    return markdown, images
+
+
+def _download_remote_image(
+    client: SSRFHTTPClient,
+    image_url: str,
+    *,
+    cancellation_event: Event | None = None,
+) -> tuple[bytes, str]:
+    response = client.request(
+        "GET",
+        image_url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; RAG_Agentic/1.0)"},
+        timeout=_REMOTE_IMAGE_TIMEOUT,
+        cancellation_event=cancellation_event,
+    )
+    try:
+        mime_type = _response_mime_type(response.headers)
+        if not mime_type.startswith("image/") and mime_type != "application/octet-stream":
+            raise ValueError(f"non-image content type: {mime_type}")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _MAX_REMOTE_IMAGE_BYTES:
+            chunk = response.read(min(64 * 1024, _MAX_REMOTE_IMAGE_BYTES + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        body = b"".join(chunks)
+        if len(body) > _MAX_REMOTE_IMAGE_BYTES:
+            raise ValueError(f"image exceeds {_MAX_REMOTE_IMAGE_BYTES} bytes limit")
+        if mime_type == "application/octet-stream":
+            detected = sniff_inline_image_mime(body)
+            if not detected:
+                raise ValueError("downloaded data is not an image")
+            mime_type = detected
+        return body, mime_type
+    finally:
+        response.close()
+
+
+def _response_mime_type(headers: Mapping[str, str]) -> str:
+    value = next(
+        (item for name, item in headers.items() if name.casefold() == "content-type"),
+        "",
+    )
+    mime_type = value.split(";", 1)[0].strip().casefold()
+    return mime_type or "application/octet-stream"
+
+
+def _is_whitelisted_image_host(image_url: str) -> bool:
+    try:
+        parsed = urlsplit(image_url)
+        host = parsed.netloc.casefold()
+        hostname = (parsed.hostname or "").casefold()
+    except ValueError:
+        return False
+    return any(
+        entry and (host == entry or hostname == entry)
+        for entry in (
+            value.strip().casefold()
+            for value in os.getenv("IMAGE_HOST_KEEP_URL", "").split(",")
+        )
+    )
+
+
+def _html_attribute_source(raw: str) -> str:
+    import html
+
+    source = html.unescape(raw.strip()).strip()
+    scheme_end = source.find("://")
+    if scheme_end > 0:
+        source = source[:scheme_end].lower() + source[scheme_end:]
+    return source
+
+
+def _remote_extension(mime_type: str) -> str:
+    return _MIME_EXTENSIONS.get(mime_type, "")
+
+
+def _remote_url_extension(image_url: str) -> str:
+    # Go's path.Ext receives the raw URL, so a query suffix intentionally
+    # prevents the extension from matching and falls back to the safe default.
+    suffix = image_url.rsplit("/", 1)[-1]
+    dot = suffix.rfind(".")
+    extension = suffix[dot:].casefold() if dot >= 0 else ""
+    return extension if extension in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"} else ""
+
+
 def sort_images_by_position(
     markdown: str, images: list[StoredImage]
 ) -> list[StoredImage]:
@@ -435,6 +643,24 @@ class KnowledgeImageResolver:
             file_service,
             tenant_id,
             id_factory=self._id_factory,
+        )
+
+    def resolve_remote_images(
+        self,
+        markdown: str,
+        file_service: ImageFileService,
+        tenant_id: int,
+        *,
+        http_client: SSRFHTTPClient | None = None,
+        cancellation_event: Event | None = None,
+    ) -> tuple[str, list[StoredImage]]:
+        return resolve_remote_images(
+            markdown,
+            file_service,
+            tenant_id,
+            http_client=http_client,
+            id_factory=self._id_factory,
+            cancellation_event=cancellation_event,
         )
 
 
@@ -1456,6 +1682,7 @@ __all__ = [
     "resolve_bare_base64_content",
     "resolve_html_data_uri_images",
     "resolve_markdown_data_uri_images",
+    "resolve_remote_images",
     "scan_markdown_image_targets",
     "sort_images_by_position",
     "sniff_inline_image_mime",

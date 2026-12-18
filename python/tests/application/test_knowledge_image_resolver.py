@@ -41,6 +41,41 @@ class FileService:
             raise self.delete_error
 
 
+class RemoteResponse:
+    def __init__(self, data, content_type="image/png"):
+        self.data = data
+        self.offset = 0
+        self.headers = {"Content-Type": content_type}
+        self.closed = False
+
+    def read(self, size=-1):
+        if size < 0:
+            size = len(self.data) - self.offset
+        chunk = self.data[self.offset : self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+    def close(self):
+        self.closed = True
+
+
+class RemoteClient:
+    def __init__(self, data=None, content_type="image/png", error=None):
+        self.data = data if data is not None else _png()
+        self.content_type = content_type
+        self.error = error
+        self.urls = []
+        self.responses = []
+
+    def request(self, method, url, **kwargs):
+        self.urls.append((method, url, kwargs))
+        if self.error:
+            raise self.error
+        response = RemoteResponse(self.data, self.content_type)
+        self.responses.append(response)
+        return response
+
+
 def test_parse_data_uri_and_flexible_base64_variants():
     mime, encoded = resolver.parse_image_data_uri("DATA:IMAGE/PNG;BASE64,QUJD")
     assert mime == "image/png"
@@ -685,3 +720,120 @@ def test_multimodal_budget_keeps_stored_images_but_skips_after_thirty():
     assert len(files.saved) == 32
     assert [image.skip_multimodal for image in images] == [False] * 30 + [True, True]
     assert updated.count("local://9/") == 32
+
+
+def test_resolve_remote_images_rewrites_markdown_and_html_with_separate_budgets():
+    client = RemoteClient()
+    files = FileService()
+    markdown = (
+        "![a](https://images.example/a.png)\n"
+        '<img class="chart" src="https://images.example/b.png" alt="chart">'
+    )
+
+    updated, images = resolver.resolve_remote_images(
+        markdown, files, 16, http_client=client, id_factory=lambda: "remote"
+    )
+
+    assert len(images) == 2
+    assert len(files.saved) == 2
+    assert "https://images.example" not in updated
+    assert '<img class="chart"' in updated and 'alt="chart">' in updated
+    assert [image.inline for image in images] == [False, False]
+    assert [image.newly_stored for image in images] == [False, False]
+    assert [entry[2] for entry in files.saved] == ["remote.png", "remote.png"]
+    assert all(response.closed for response in client.responses)
+    assert [call[1] for call in client.urls] == [
+        "https://images.example/a.png",
+        "https://images.example/b.png",
+    ]
+
+
+def test_resolve_remote_images_normalizes_html_source_but_not_markdown(monkeypatch):
+    client = RemoteClient()
+    files = FileService()
+    monkeypatch.setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
+    monkeypatch.setenv("IMAGE_HOST_KEEP_URL", "localhost")
+    markdown = (
+        "![x](HTTP://localhost/md.png) "
+        '<img src="  HTTP://localhost/html.png?a=1&amp;b=2  ">'
+    )
+
+    updated, images = resolver.resolve_remote_images(
+        markdown, files, 2, http_client=client
+    )
+
+    assert images[0].original_ref == "http://localhost/html.png?a=1&b=2"
+    assert images[0].serving_url == images[0].original_ref
+    assert images[0].newly_stored is False
+    assert len(images) == 1
+    assert len(client.urls) == 1
+    assert client.urls[0][1] == "http://localhost/html.png?a=1&b=2"
+    assert "HTTP://localhost/md.png" in updated
+    assert files.saved == []
+
+
+def test_resolve_remote_images_best_effort_on_policy_and_content_errors():
+    markdown = "![blocked](http://127.0.0.1/private.png)"
+
+    updated, images = resolver.resolve_remote_images(
+        markdown, FileService(), 4
+    )
+
+    assert updated == markdown
+    assert images == []
+
+    client = RemoteClient(b"<html>not image</html>", "text/html")
+    updated, images = resolver.resolve_remote_images(
+        markdown, FileService(), 4, http_client=client
+    )
+    assert updated == markdown
+    assert images == []
+
+
+def test_resolve_remote_images_sniffs_octet_stream_and_rejects_icons_or_oversize():
+    client = RemoteClient(_png(), "application/octet-stream")
+    files = FileService()
+    updated, images = resolver.resolve_remote_images(
+        "![image](https://cdn.example/a)", files, 5,
+        http_client=client, id_factory=lambda: "sniffed",
+    )
+    assert len(images) == 1
+    assert images[0].mime_type == "image/png"
+    assert files.saved[0][2] == "sniffed.png"
+    assert "local://5/sniffed.png" in updated
+
+    icon_client = RemoteClient(_png(16, 16))
+    icon_markdown = "![icon](https://cdn.example/icon.png)"
+    updated, images = resolver.resolve_remote_images(
+        icon_markdown, FileService(), 5, http_client=icon_client
+    )
+    assert updated == icon_markdown
+    assert images == []
+
+    oversized = RemoteClient(b"x" * (resolver._MAX_REMOTE_IMAGE_BYTES + 1))
+    large_markdown = "![large](https://cdn.example/large.png)"
+    updated, images = resolver.resolve_remote_images(
+        large_markdown, FileService(), 5, http_client=oversized
+    )
+    assert updated == large_markdown
+    assert images == []
+
+
+def test_resolve_remote_images_has_independent_thirty_image_budgets():
+    client = RemoteClient()
+    files = FileService()
+    markdown = "\n".join(
+        [f"![] (https://cdn.example/md{i}.png)" for i in range(35)]
+        + [f'<img src="https://cdn.example/html{i}.png">' for i in range(3)]
+    )
+    # Use valid Markdown delimiters for the remote scan.
+    markdown = markdown.replace("![] (", "![](")
+
+    updated, images = resolver.resolve_remote_images(markdown, files, 7, http_client=client)
+
+    assert len(images) == 33
+    assert len(client.urls) == 33
+    assert "https://cdn.example/md34.png" not in updated
+    assert "https://cdn.example/md0.png" in updated
+    assert "https://cdn.example/md5.png" not in updated
+    assert "https://cdn.example/html2.png" not in updated
