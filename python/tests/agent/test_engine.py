@@ -22,7 +22,7 @@ from rag_agentic.agent.engine import (
 from rag_agentic.agent.suspend import CollaborationDelivery, PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
-from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, TokenUsage, Tool
+from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, TokenUsage, Tool, ToolCall
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -149,6 +149,32 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("What is in this file?", messages[0].content)
         self.assertEqual(["https://example.test/image.png"], state.turn_image_urls)
         self.assertEqual("Document checked", result.state.final_answer)
+
+    def test_turn_redacts_stale_retrieval_history_unless_enabled(self):
+        historical = [
+            Message(role="assistant", tool_calls=[
+                ToolCall(id="old-call", type="function", function=FunctionCall(name="wiki_search", arguments="{}")),
+                ToolCall(id="math-call", type="function", function=FunctionCall(name="calculator", arguments="{}")),
+            ]),
+            Message(role="tool", name="wiki_search", content="old wiki results", tool_call_id="old-call"),
+            Message(role="tool", name="calculator", content="2", tool_call_id="math-call"),
+            Message(role="user", content="Follow up"),
+        ]
+        chat = FakeChat([[answer("Fresh results used")]])
+
+        AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(historical)
+
+        sent = chat.calls[0][0]
+        self.assertIn("Previous retrieval result omitted", next(m.content for m in sent if m.role == "tool"))
+        self.assertIn("2", [m.content for m in sent if m.role == "tool"])
+        self.assertEqual("old wiki results", historical[1].content)
+
+        retained_chat = FakeChat([[answer("History retained")]])
+        AgentLoop(AgentRoundRunner(retained_chat, {}), max_iterations=1).run_turn(
+            historical,
+            retain_retrieval_history=True,
+        )
+        self.assertEqual("old wiki results", next(m.content for m in retained_chat.calls[0][0] if m.role == "tool"))
 
     def test_turn_builds_agent_prompt_from_final_tool_registry(self):
         class RuntimeToolSetStub:

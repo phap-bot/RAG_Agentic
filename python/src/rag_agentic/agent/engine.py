@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from rag_agentic.agent.background import BackgroundRun, background_notices_content
+from rag_agentic.agent.history import history_as_sent
 from rag_agentic.agent.round_runner import (
     AgentRoundRunner,
     AgentStreamEvent,
@@ -221,6 +222,7 @@ class AgentLoop:
         agent_knowledge_bases: Sequence[KnowledgeBasePromptInfo | Mapping[str, Any] | None] = (),
         system_prompt_template: str | None = None,
         runtime_context: RuntimeContextOptions | None = None,
+        retain_retrieval_history: bool = False,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
@@ -235,7 +237,7 @@ class AgentLoop:
     ) -> AgentTurnResult:
         """Execute the turn and synthesize a text-only answer at the cap."""
         turn_state = state if state is not None else AgentState()
-        conversation = list(messages)
+        conversation = history_as_sent(messages, retain_retrieval_history)
         is_child = isinstance(collaboration, CollaborationChildBinding)
         is_parent = collaboration is not None and not is_child
         if collaboration is not None:
