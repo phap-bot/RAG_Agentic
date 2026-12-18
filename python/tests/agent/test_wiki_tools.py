@@ -47,6 +47,9 @@ class WikiAgentServiceStub:
     def get_index_view(self, knowledge_base_id, limit):
         return None
 
+    def list_issues(self, knowledge_base_id, slug, status):
+        return []
+
 
 class ScriptedChat:
     def __init__(self, responses):
@@ -112,6 +115,25 @@ def test_aggregated_wiki_tools_are_disabled_when_no_server_scope_resolves():
     assert tools.definitions == []
     assert tools.handlers == {}
     assert tools.scopes == ()
+
+
+def test_issue_reading_is_added_only_when_service_and_agent_allowlist_include_it():
+    service = WikiAgentServiceStub()
+    targets = [WikiSearchTarget("knowledge_base", "kb-2")]
+    allowed = ["wiki_search", "wiki_read_page", "wiki_read_issue"]
+    tools = bind_wiki_tools_from_targets(
+        service, service, targets, ["kb-2"], issue_service=service,
+        allowed_tool_names=allowed,
+    )
+    denied = bind_wiki_tools_from_targets(
+        service, service, targets, ["kb-2"], issue_service=service,
+        allowed_tool_names=["wiki_search"],
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_read_page", "wiki_read_issue"
+    ]
+    assert set(denied.handlers) == {"wiki_search"}
 
 
 def test_aggregated_wiki_tool_set_runs_through_agent_loop_runtime_composition():

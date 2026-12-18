@@ -14,6 +14,7 @@ from rag_agentic.agent.wiki_scope import (
     WikiSearchTarget,
     build_wiki_scopes_from_search_targets,
 )
+from rag_agentic.agent.wiki_issue_tools import WikiIssueService
 from rag_agentic.agent.wiki_search import WikiPageSearchService, WikiRouteResolver
 from rag_agentic.agent.wiki_read_page import WikiReadPageService
 from rag_agentic.agent.wiki_tools import WikiToolSet, bind_wiki_tools
@@ -82,6 +83,7 @@ def bind_wiki_tools_for_agent_turn(
     knowledge_bases: WikiKnowledgeBaseRepository,
     *,
     allowed_tool_names: Sequence[str],
+    issue_service: WikiIssueService | None = None,
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
     output_budget: int = 24_000,
@@ -92,6 +94,7 @@ def bind_wiki_tools_for_agent_turn(
         search_service,
         read_service,
         capabilities.scopes,
+        issue_service=issue_service,
         allowed_tool_names=allowed_tool_names,
         route_resolver=route_resolver,
         get_knowledge_tags=get_knowledge_tags,
