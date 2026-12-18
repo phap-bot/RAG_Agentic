@@ -1332,7 +1332,10 @@ class AgentRoundRunner:
             result = ToolResult(success=False, error=f"Unknown tool: {name}")
         else:
             schema = (tool_schemas or {}).get(name)
-            args = normalize_tool_arguments(cast_parameters(arguments, schema))
+            args = normalize_tool_arguments(
+                cast_parameters(arguments, schema),
+                preserve_keys=frozenset({"arguments"}) if name == "call_mcp_tool" else frozenset(),
+            )
             handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
             custom_validator = getattr(handler, "validate_arguments", None)
             validation_message = ""

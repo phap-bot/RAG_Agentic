@@ -4,6 +4,7 @@ from decimal import Decimal
 from rag_agentic.agent.tool_parameters import (
     cast_parameters,
     format_validation_errors,
+    normalize_tool_arguments,
     validate_parameters,
 )
 
@@ -47,6 +48,13 @@ class ToolParameterTests(unittest.TestCase):
             cast_parameters({"id": Decimal("9007199254740993.25")}, schema),
         )
         self.assertEqual({"id": "1"}, cast_parameters({"id": 1.0}, schema))
+
+    def test_mcp_proxy_arguments_can_preserve_nested_decimal_literals(self):
+        exact = Decimal("9007199254740993.25")
+        arguments = {"arguments": {"amount": exact}, "tool_ref": "ref"}
+        normalized = normalize_tool_arguments(arguments, preserve_keys=frozenset({"arguments"}))
+        self.assertIs(exact, normalized["arguments"]["amount"])
+        self.assertEqual("ref", normalized["tool_ref"])
 
     def test_validation_checks_required_types_enum_bounds_and_unicode_length(self):
         schema = {

@@ -21,7 +21,9 @@ class ParameterValidationError:
     message: str
 
 
-def cast_parameters(arguments: Mapping[str, Any], schema: Any) -> dict[str, Any]:
+def cast_parameters(
+    arguments: Mapping[str, Any], schema: Any, *, preserve_number_literals: bool = False
+) -> dict[str, Any]:
     """Safely coerce common LLM type mistakes using declared property types."""
     schema_object = _schema_object(schema)
     properties = schema_object.get("properties")
@@ -34,7 +36,7 @@ def cast_parameters(arguments: Mapping[str, Any], schema: Any) -> dict[str, Any]
         if not isinstance(prop, Mapping):
             continue
         target = prop.get("type")
-        result, changed = _cast_value(value, target)
+        result, changed = _cast_value(value, target, preserve_number_literals)
         if changed:
             converted[name] = result
     return converted
@@ -109,9 +111,14 @@ def format_validation_errors(errors: list[ParameterValidationError]) -> str:
     return "Parameter validation failed: " + "; ".join(item.message for item in errors)
 
 
-def normalize_tool_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_tool_arguments(
+    arguments: Mapping[str, Any], *, preserve_keys: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Restore Go's float64 handler contract after literal-aware schema casts."""
-    return {key: _normalize_json_numbers(value) for key, value in arguments.items()}
+    return {
+        key: value if key in preserve_keys else _normalize_json_numbers(value)
+        for key, value in arguments.items()
+    }
 
 
 def _schema_object(schema: Any) -> Mapping[str, Any]:
@@ -131,7 +138,9 @@ def _schema_object(schema: Any) -> Mapping[str, Any]:
     return {}
 
 
-def _cast_value(value: Any, target: Any) -> tuple[Any, bool]:
+def _cast_value(
+    value: Any, target: Any, preserve_number_literals: bool = False
+) -> tuple[Any, bool]:
     if target == "array" and isinstance(value, str):
         try:
             parsed = json.loads(value)
@@ -177,6 +186,8 @@ def _cast_value(value: Any, target: Any) -> tuple[Any, bool]:
             return value, False
         if not parsed.is_finite():
             return value, False
+        if preserve_number_literals:
+            return parsed, True
         # The Go registry decodes the cast JSON number into float64 before the
         # handler sees it. Match that handler contract while rejecting overflow.
         number = float(parsed)
