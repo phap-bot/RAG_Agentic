@@ -1,0 +1,121 @@
+"""Compose the per-turn wiki tools around one authorized scope and route cache."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, Protocol
+
+from rag_agentic.agent.wiki_read_page import (
+    DEFAULT_MAX_TOOL_OUTPUT,
+    WikiReadPageService,
+    WikiReadPageToolSet,
+    bind_wiki_read_page_tools,
+)
+from rag_agentic.agent.wiki_scope import (
+    KnowledgeTagLookup,
+    WikiScope,
+    WikiSearchTarget,
+    build_wiki_scopes_from_search_targets,
+)
+from rag_agentic.agent.wiki_search import (
+    WikiPageSearchService,
+    WikiRouteResolver,
+    WikiSearchToolSet,
+    bind_wiki_search_tools,
+)
+from rag_agentic.models.api import Tool
+
+
+class WikiAgentService(WikiPageSearchService, WikiReadPageService, Protocol):
+    """Storage capabilities required by the Python wiki agent tools."""
+
+
+class WikiToolSet:
+    """One runtime registration for scoped wiki search and page reading."""
+
+    def __init__(
+        self,
+        search_service: WikiPageSearchService,
+        read_service: WikiReadPageService,
+        scopes: Sequence[WikiScope],
+        *,
+        route_resolver: WikiRouteResolver | None = None,
+        get_knowledge_tags: KnowledgeTagLookup | None = None,
+        output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+    ) -> None:
+        self.scopes = tuple(scopes)
+        self.routes = route_resolver or WikiRouteResolver()
+        self.search_tools: WikiSearchToolSet = bind_wiki_search_tools(
+            search_service,
+            self.scopes,
+            route_resolver=self.routes,
+            get_knowledge_tags=get_knowledge_tags,
+            output_budget=output_budget,
+        )
+        self.read_tools: WikiReadPageToolSet = bind_wiki_read_page_tools(
+            read_service,
+            self.scopes,
+            route_resolver=self.routes,
+            get_knowledge_tags=get_knowledge_tags,
+            output_budget=output_budget,
+        )
+        self.definitions: list[Tool] = [
+            *self.search_tools.definitions,
+            *self.read_tools.definitions,
+        ]
+        self.handlers: dict[str, Any] = {
+            **self.search_tools.handlers,
+            **self.read_tools.handlers,
+        }
+
+
+def bind_wiki_tools(
+    search_service: WikiPageSearchService,
+    read_service: WikiReadPageService,
+    scopes: Sequence[WikiScope],
+    *,
+    route_resolver: WikiRouteResolver | None = None,
+    get_knowledge_tags: KnowledgeTagLookup | None = None,
+    output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+) -> WikiToolSet:
+    """Bind all current wiki agent tools to already resolved turn scopes."""
+    return WikiToolSet(
+        search_service,
+        read_service,
+        scopes,
+        route_resolver=route_resolver,
+        get_knowledge_tags=get_knowledge_tags,
+        output_budget=output_budget,
+    )
+
+
+def bind_wiki_tools_from_targets(
+    search_service: WikiPageSearchService,
+    read_service: WikiReadPageService,
+    search_targets: Sequence[WikiSearchTarget],
+    wiki_knowledge_base_ids: Sequence[str],
+    *,
+    route_resolver: WikiRouteResolver | None = None,
+    get_knowledge_tags: KnowledgeTagLookup | None = None,
+    output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+) -> WikiToolSet:
+    """Resolve authorized per-turn wiki scopes once, then compose tool handlers."""
+    scopes = build_wiki_scopes_from_search_targets(
+        search_targets, wiki_knowledge_base_ids
+    )
+    return bind_wiki_tools(
+        search_service,
+        read_service,
+        scopes,
+        route_resolver=route_resolver,
+        get_knowledge_tags=get_knowledge_tags,
+        output_budget=output_budget,
+    )
+
+
+__all__ = [
+    "WikiAgentService",
+    "WikiToolSet",
+    "bind_wiki_tools",
+    "bind_wiki_tools_from_targets",
+]
