@@ -54,6 +54,21 @@ class WikiAgentServiceStub:
     def create_issue(self, issue):
         return issue
 
+    def create_page(self, page):
+        return page
+
+    def update_page(self, page):
+        return page
+
+    def repair_content_links(self, knowledge_base_id, slug, content):
+        return content, False
+
+    def inject_cross_links(self, knowledge_base_id, slugs):
+        return None
+
+    def rebuild_index_page(self, knowledge_base_id):
+        return None
+
 
 class ScriptedChat:
     def __init__(self, responses):
@@ -164,6 +179,33 @@ def test_issue_flagging_is_added_only_when_service_and_agent_allowlist_include_i
         "wiki_search", "wiki_read_page", "wiki_flag_issue"
     ]
     assert "wiki_flag_issue" in enabled.handlers
+    assert set(denied.handlers) == {"wiki_search"}
+
+
+def test_page_writing_is_added_only_when_service_and_agent_allowlist_include_it():
+    service = WikiAgentServiceStub()
+    targets = [WikiSearchTarget("knowledge_base", "kb-2")]
+    enabled = bind_wiki_tools_from_targets(
+        service,
+        service,
+        targets,
+        ["kb-2"],
+        write_page_service=service,
+        allowed_tool_names=["wiki_search", "wiki_read_page", "wiki_write_page"],
+    )
+    denied = bind_wiki_tools_from_targets(
+        service,
+        service,
+        targets,
+        ["kb-2"],
+        write_page_service=service,
+        allowed_tool_names=["wiki_search"],
+    )
+
+    assert [tool.function.name for tool in enabled.definitions] == [
+        "wiki_search", "wiki_read_page", "wiki_write_page"
+    ]
+    assert "wiki_write_page" in enabled.handlers
     assert set(denied.handlers) == {"wiki_search"}
 
 
