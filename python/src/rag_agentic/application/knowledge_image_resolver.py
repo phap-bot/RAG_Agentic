@@ -1,17 +1,19 @@
 """Image ingestion primitives for permanent knowledge documents.
 
-This module begins the Python port of Tencent/WeKnora's
-``docparser.ImageResolver``. The current unit handles Markdown data-URI images;
-HTML, bare Base64, parser references, and remote images remain separate resolver
-passes. Upstream attribution and license terms are in the repository LICENSE.
+This module contains the Python port of Tencent/WeKnora's
+``docparser.ImageResolver`` for inline images and parser-provided image refs.
+Remote image fetching remains a separate resolver pass. Upstream attribution
+and license terms are in the repository LICENSE.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
+import logging
+from pathlib import Path
 import re
 from typing import Protocol
 from uuid import uuid4
@@ -26,6 +28,7 @@ _MAX_INLINE_GIF_PIXELS = 32 * 1024 * 1024
 _MAX_INLINE_GIF_FRAMES = 256
 _MAX_MULTIMODAL_IMAGES = 30
 _IMAGE_OMITTED = "[image omitted]"
+_PROVIDER_SCHEMES = ("local://", "minio://", "cos://", "tos://", "s3://", "obs://")
 _LINKED_MARKDOWN_IMAGE = re.compile(
     r"\[(!\[[^\]]*\]\([^()\s]*(?:\([^)]*\)[^()\s]*)*\))\]"
     r"\([^()\s]*(?:\([^)]*\)[^()\s]*)*\)"
@@ -35,6 +38,7 @@ _HTML_DATA_URI_IMAGE = re.compile(
     r"(?i)<img\s[^>]*?src\s*=\s*[\"'](data:image/[^;<>]+;base64,[^\"'<>]+)"
     r"[\"'][^>]*?/?\s*>"
 )
+_HTML_IMAGE_SRC = re.compile(r"(?i)<img\b([^>]*?)\ssrc\s*=\s*['\"]([^'\"]+)['\"]([^>]*)>")
 _BARE_DATA_URI = re.compile(
     r"(?i)data:image/([^;\s]+);base64,[ \t\r\n]*([^\r\n\s\"'<>)]{1,})"
 )
@@ -51,6 +55,7 @@ _MIME_EXTENSIONS = {
     "image/bmp": ".bmp",
     "image/svg+xml": ".svg",
 }
+logger = logging.getLogger(__name__)
 
 
 class ImageFileService(Protocol):
@@ -315,6 +320,297 @@ def resolve_bare_base64_content(
         raise
 
     return markdown, stored_images
+
+
+def resolve_and_store(
+    result: object,
+    file_service: ImageFileService,
+    tenant_id: int,
+    *,
+    id_factory: Callable[[], str] | None = None,
+) -> tuple[str, list[StoredImage]]:
+    """Resolve parser images and inline image syntax for a document result.
+
+    Pass order, best-effort parser-image storage, path reuse, and final image
+    ordering follow ``docparser.ImageResolver.ResolveAndStore``. Inline passes
+    share one storage quota; parser-provided image bytes do not consume it.
+    """
+    markdown = _result_field(result, "markdown_content", "") or ""
+    image_refs = list(_result_field(result, "image_refs", ()) or ())
+    quota = InlineImageQuota()
+    create_id = id_factory or (lambda: str(uuid4()))
+    images: list[StoredImage] = []
+    inline_images: list[StoredImage] = []
+
+    markdown = unwrap_linked_markdown_images(markdown)
+    try:
+        markdown, inline = resolve_markdown_data_uri_images(
+            markdown, file_service, tenant_id, quota=quota, id_factory=create_id
+        )
+        images.extend(inline)
+        inline_images.extend(inline)
+
+        markdown, inline = resolve_html_data_uri_images(
+            markdown, file_service, tenant_id, quota=quota, id_factory=create_id
+        )
+        images.extend(inline)
+        inline_images.extend(inline)
+
+        markdown, inline = resolve_bare_base64_content(
+            markdown, file_service, tenant_id, quota=quota, id_factory=create_id
+        )
+        images.extend(inline)
+        inline_images.extend(inline)
+    except (AmbiguousInlineImageError, ImageStorageError):
+        _rollback_stored_images(file_service, inline_images)
+        raise
+
+    if not image_refs:
+        return markdown, sort_images_by_position(markdown, images)
+
+    ref_map = {
+        _result_field(reference, "original_ref", ""): reference
+        for reference in image_refs
+    }
+    saved_refs: dict[str, StoredImage] = {}
+    for match in reversed(scan_markdown_image_targets(markdown)):
+        raw_target = markdown[match.target_start : match.target_end]
+        split = _split_markdown_image_target(raw_target, ref_map)
+        if split is None:
+            continue
+        ref_path, path_start, path_end = split
+        if ref_path.startswith(("http://", "https://")) or _is_provider_scheme(ref_path):
+            continue
+
+        stored = _save_referenced_image(
+            file_service,
+            tenant_id,
+            ref_path,
+            ref_map,
+            saved_refs,
+            create_id,
+        )
+        if stored is None:
+            continue
+        _append_stored_image(images, stored)
+        absolute_start = match.target_start + path_start
+        absolute_end = match.target_start + path_end
+        markdown = markdown[:absolute_start] + stored.serving_url + markdown[absolute_end:]
+
+    markdown, relative_images = _resolve_relative_html_images(
+        markdown, file_service, tenant_id, ref_map, saved_refs, create_id
+    )
+    images.extend(relative_images)
+    return markdown, sort_images_by_position(markdown, images)
+
+
+def sort_images_by_position(
+    markdown: str, images: list[StoredImage]
+) -> list[StoredImage]:
+    """Stably order stored images by their first occurrence in final Markdown."""
+    return sorted(
+        images,
+        key=lambda image: (
+            markdown.find(image.serving_url)
+            if image.serving_url and image.serving_url in markdown
+            else len(markdown)
+        ),
+    )
+
+
+class KnowledgeImageResolver:
+    """Adapter implementing ``temporary_document_parse.TemporaryImageResolver``."""
+
+    def __init__(self, *, id_factory: Callable[[], str] | None = None) -> None:
+        self._id_factory = id_factory
+
+    def resolve_and_store(
+        self,
+        result: object,
+        file_service: ImageFileService,
+        tenant_id: int,
+    ) -> tuple[str, list[StoredImage]]:
+        return resolve_and_store(
+            result,
+            file_service,
+            tenant_id,
+            id_factory=self._id_factory,
+        )
+
+
+def _save_referenced_image(
+    file_service: ImageFileService,
+    tenant_id: int,
+    ref_path: str,
+    ref_map: Mapping[str, object],
+    saved_refs: dict[str, StoredImage],
+    create_id: Callable[[], str],
+) -> StoredImage | None:
+    if ref_path in saved_refs:
+        return saved_refs[ref_path]
+    reference = ref_map.get(ref_path)
+    if reference is None:
+        return None
+    image_data = _result_field(reference, "image_data", b"")
+    if not image_data:
+        return None
+    data = bytes(image_data)
+    is_original = bool(_result_field(reference, "is_original", False))
+    if not is_original and is_icon_image(data):
+        return None
+
+    filename = _result_field(reference, "filename", "") or ""
+    mime_type = _result_field(reference, "mime_type", "") or ""
+    source_locators = tuple(_result_field(reference, "source_locators", ()) or ())
+    filename_key = "__filename__:" + filename if filename else ""
+    if filename_key and filename_key in saved_refs:
+        cached = saved_refs[filename_key]
+        stored = StoredImage(
+            original_ref=ref_path,
+            serving_url=cached.serving_url,
+            mime_type=cached.mime_type,
+            inline=False,
+            newly_stored=False,
+            source_locators=source_locators,
+        )
+        saved_refs[ref_path] = stored
+        return stored
+
+    extension = _MIME_EXTENSIONS.get(mime_type) or Path(filename).suffix or ".png"
+    try:
+        serving_url = file_service.save_bytes(
+            data, tenant_id, create_id() + extension, False
+        )
+    except Exception:
+        logger.warning("failed to save parser image %s", ref_path, exc_info=True)
+        return None
+
+    stored = StoredImage(
+        original_ref=ref_path,
+        serving_url=serving_url,
+        mime_type=mime_type,
+        inline=False,
+        newly_stored=True,
+        source_locators=source_locators,
+    )
+    saved_refs[ref_path] = stored
+    if filename_key:
+        saved_refs[filename_key] = stored
+    return stored
+
+
+def _resolve_relative_html_images(
+    markdown: str,
+    file_service: ImageFileService,
+    tenant_id: int,
+    ref_map: Mapping[str, object],
+    saved_refs: dict[str, StoredImage],
+    create_id: Callable[[], str],
+) -> tuple[str, list[StoredImage]]:
+    matches = list(_HTML_IMAGE_SRC.finditer(markdown))
+    images: list[StoredImage] = []
+    for match in reversed(matches):
+        source = match.group(2).strip()
+        if (
+            not source
+            or source.startswith(("http://", "https://"))
+            or _is_provider_scheme(source)
+            or source.casefold().startswith("data:image/")
+        ):
+            continue
+        stored = _save_referenced_image(
+            file_service,
+            tenant_id,
+            source,
+            ref_map,
+            saved_refs,
+            create_id,
+        )
+        if stored is None:
+            continue
+        _append_stored_image(images, stored)
+        markdown = markdown[: match.start(2)] + stored.serving_url + markdown[match.end(2) :]
+    return markdown, images
+
+
+def _split_markdown_image_target(
+    raw: str, ref_map: Mapping[str, object]
+) -> tuple[str, int, int] | None:
+    start, end = _trim_markdown_space_bounds(raw, 0, len(raw))
+    if start >= end:
+        return None
+    trimmed = raw[start:end]
+    if trimmed in ref_map:
+        return trimmed, start, end
+
+    if raw[start] == "<":
+        close = next(
+            (
+                index
+                for index in range(start + 1, end)
+                if raw[index] == ">" and not _is_escaped(raw, index)
+            ),
+            -1,
+        )
+        if close < 0:
+            return None
+        path = raw[start + 1 : close]
+        if path not in ref_map or not _empty_or_image_title_suffix(raw[close + 1 : end]):
+            return None
+        return path, start + 1, close
+
+    title_start = parse_markdown_image_title_suffix(trimmed)
+    if title_start is None:
+        return None
+    path_end = start + title_start
+    while path_end > start and raw[path_end - 1] in " \t\r\n":
+        path_end -= 1
+    if path_end == start:
+        return None
+    path = raw[start:path_end]
+    if path not in ref_map:
+        return None
+    return path, start, path_end
+
+
+def _empty_or_image_title_suffix(raw: str) -> bool:
+    start, end = _trim_markdown_space_bounds(raw, 0, len(raw))
+    if start == end:
+        return True
+    title_start = parse_markdown_image_title_suffix(raw[:end])
+    return title_start is not None and all(
+        character in " \t\r\n" for character in raw[:title_start]
+    )
+
+
+def _is_provider_scheme(path: str) -> bool:
+    return path.startswith(_PROVIDER_SCHEMES)
+
+
+def _result_field(result: object, name: str, default: object) -> object:
+    if isinstance(result, Mapping):
+        return result.get(name, default)
+    return getattr(result, name, default)
+
+
+def _append_stored_image(images: list[StoredImage], stored: StoredImage) -> None:
+    if any(
+        existing.original_ref == stored.original_ref
+        and existing.serving_url == stored.serving_url
+        for existing in images
+    ):
+        return
+    images.append(stored)
+
+
+def _rollback_stored_images(
+    file_service: ImageFileService, images: list[StoredImage]
+) -> None:
+    for image in images:
+        try:
+            file_service.delete_file(image.serving_url, timeout=5.0)
+        except Exception:
+            logger.warning("failed to rollback image %s", image.serving_url, exc_info=True)
 
 
 def _resolve_bare_data_uris(
@@ -1142,9 +1438,11 @@ def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 __all__ = [
+    "AmbiguousInlineImageError",
     "ImageFileService",
     "ImageStorageError",
     "InlineImageQuota",
+    "KnowledgeImageResolver",
     "MarkdownImageTarget",
     "StoredImage",
     "clean_base64_payload",
@@ -1154,8 +1452,12 @@ __all__ = [
     "markdown_code_literal_ranges",
     "oversized_inline_payload",
     "parse_image_data_uri",
+    "resolve_and_store",
+    "resolve_bare_base64_content",
+    "resolve_html_data_uri_images",
     "resolve_markdown_data_uri_images",
     "scan_markdown_image_targets",
+    "sort_images_by_position",
     "sniff_inline_image_mime",
     "unwrap_linked_markdown_images",
 ]

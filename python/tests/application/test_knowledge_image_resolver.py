@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from io import BytesIO
+from types import SimpleNamespace
 
 from PIL import Image
 import pytest
@@ -345,6 +346,240 @@ def test_shared_inline_storage_quota_applies_across_resolver_passes():
     assert resolver._IMAGE_OMITTED == bare_result
     assert html_images[0].serving_url in html_result
     assert len(files.saved) == 1
+
+
+def test_resolve_and_store_replaces_parser_refs_and_preserves_markdown_titles():
+    data = _png()
+    refs = [
+        SimpleNamespace(
+            filename="test.png",
+            original_ref="images/test.png",
+            mime_type="image/png",
+            image_data=data,
+            source_locators=({"type": "pdf", "page": 3},),
+            is_original=False,
+        )
+    ]
+    markdown = (
+        '![first](images/test.png "caption")\n'
+        "![angle](<images/test.png> 'other')"
+    )
+
+    updated, images = resolver.KnowledgeImageResolver(
+        id_factory=lambda: "parser-image"
+    ).resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=refs),
+        FileService(),
+        13,
+    )
+
+    assert updated == (
+        '![first](local://13/parser-image.png "caption")\n'
+        "![angle](<local://13/parser-image.png> 'other')"
+    )
+    assert len(images) == 1
+    assert images[0].original_ref == "images/test.png"
+    assert images[0].source_locators == ({"type": "pdf", "page": 3},)
+    assert images[0].newly_stored and not images[0].inline
+
+
+def test_resolve_and_store_deduplicates_parser_files_and_keeps_source_locators():
+    data = _png()
+    refs = [
+        SimpleNamespace(
+            filename="shared.png",
+            original_ref="images/shared.png",
+            mime_type="image/png",
+            image_data=data,
+            source_locators=({"type": "slide", "slide": 1},),
+            is_original=False,
+        ),
+        SimpleNamespace(
+            filename="shared.png",
+            original_ref="./images/shared.png",
+            mime_type="image/png",
+            image_data=data,
+            source_locators=({"type": "slide", "slide": 2},),
+            is_original=False,
+        ),
+    ]
+    markdown = "![](images/shared.png)\n![](./images/shared.png)"
+    files = FileService()
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=refs),
+        files,
+        15,
+        id_factory=lambda: "shared-image",
+    )
+
+    assert len(files.saved) == 1
+    assert updated.count("local://15/shared-image.png") == 2
+    assert len(images) == 2
+    by_ref = {image.original_ref: image for image in images}
+    assert by_ref["images/shared.png"].source_locators == (
+        {"type": "slide", "slide": 1},
+    )
+    assert by_ref["./images/shared.png"].source_locators == (
+        {"type": "slide", "slide": 2},
+    )
+    assert {image.newly_stored for image in images} == {False, True}
+
+
+def test_resolve_and_store_handles_relative_html_and_leaves_remote_refs_alone():
+    data = _png()
+    reference = SimpleNamespace(
+        filename="chart.png",
+        original_ref="assets/chart.png",
+        mime_type="image/png",
+        image_data=data,
+        source_locators=(),
+        is_original=False,
+    )
+    markdown = (
+        '<img class="chart" src="assets/chart.png" alt="saved">\n'
+        '<img src="https://example.test/chart.png">\n'
+        '<img src="local://tenant/already.png">'
+    )
+    files = FileService()
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=[reference]),
+        files,
+        16,
+        id_factory=lambda: "html-ref",
+    )
+
+    assert 'src="local://16/html-ref.png"' in updated
+    assert 'src="https://example.test/chart.png"' in updated
+    assert 'src="local://tenant/already.png"' in updated
+    assert len(images) == len(files.saved) == 1
+
+
+def test_resolve_and_store_sorts_inline_and_parser_images_by_final_position():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    ref = SimpleNamespace(
+        filename="parser.png",
+        original_ref="images/parser.png",
+        mime_type="image/png",
+        image_data=_png(),
+        source_locators=(),
+        is_original=False,
+    )
+    markdown = (
+        f"![](data:image/png;base64,{encoded})\n"
+        "![](images/parser.png)\n"
+        f'<img src="data:image/png;base64,{encoded}">'
+    )
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=[ref]),
+        FileService(),
+        17,
+        id_factory=lambda: "ordered",
+    )
+
+    positions = [updated.index(image.serving_url) for image in images]
+    assert positions == sorted(positions)
+    assert len(images) == 3
+
+
+def test_resolve_and_store_preserves_original_small_image_and_skips_unknown_refs():
+    icon = _png(16, 16)
+    refs = [
+        SimpleNamespace(
+            filename="icon.png",
+            original_ref="uploads/icon.png",
+            mime_type="image/png",
+            image_data=icon,
+            source_locators=(),
+            is_original=True,
+        ),
+        SimpleNamespace(
+            filename="missing.png",
+            original_ref="missing.png",
+            mime_type="image/png",
+            image_data=_png(),
+            source_locators=(),
+            is_original=False,
+        ),
+    ]
+    markdown = "![](uploads/icon.png)\n![](not-exported.png)"
+    files = FileService()
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=refs), files, 18
+    )
+
+    assert updated.startswith("![](local://18/")
+    assert updated.endswith("![](not-exported.png)")
+    assert len(images) == len(files.saved) == 1
+
+
+def test_resolve_and_store_keeps_parser_images_beyond_inline_ai_budget():
+    data = _png()
+    references = [
+        SimpleNamespace(
+            filename=f"image-{index}.png",
+            original_ref=f"image-{index}.png",
+            mime_type="image/png",
+            image_data=data,
+            source_locators=(),
+            is_original=False,
+        )
+        for index in range(61)
+    ]
+    markdown = "".join(f"![]({reference.original_ref})\n" for reference in references)
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=references),
+        FileService(),
+        20,
+        id_factory=lambda: "parser",
+    )
+
+    assert len(images) == 61
+    assert all(not image.skip_multimodal for image in images)
+    assert "data:image/" not in updated
+    assert "](image-60.png)" not in updated
+
+
+def test_resolve_and_store_treats_parser_storage_errors_as_best_effort():
+    reference = SimpleNamespace(
+        filename="chart.png",
+        original_ref="chart.png",
+        mime_type="image/png",
+        image_data=_png(),
+        source_locators=(),
+        is_original=False,
+    )
+    markdown = "![](chart.png)"
+
+    updated, images = resolver.resolve_and_store(
+        SimpleNamespace(markdown_content=markdown, image_refs=[reference]),
+        FileService(fail_at=1),
+        21,
+    )
+
+    assert updated == markdown
+    assert images == []
+
+
+def test_resolve_and_store_rolls_back_inline_images_on_ambiguous_bare_payload():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    markdown = (
+        f"![](data:image/png;base64,{encoded})\n"
+        f"base64,{encoded[:76]}\n{encoded[76:152]}\nPayment terms are net 30 days."
+    )
+    files = FileService()
+
+    with pytest.raises(resolver.AmbiguousInlineImageError):
+        resolver.resolve_and_store(
+            SimpleNamespace(markdown_content=markdown, image_refs=[]), files, 19
+        )
+
+    assert len(files.saved) == 1
+    assert files.deleted == [(files.saved[0][4], 5.0)]
 
 
 def test_indented_code_examples_are_preserved_but_list_images_are_resolved():
