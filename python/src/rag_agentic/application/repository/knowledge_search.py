@@ -38,6 +38,7 @@ search_knowledges = Table(
     Column("source", Text, nullable=False),
     Column("channel", String(50), nullable=False),
     Column("file_name", Text, nullable=False),
+    Column("enable_status", String(16), nullable=True, default="enabled"),
     Column("metadata", _json_type),
     Column("custom_metadata", _json_type),
     Column("deleted_at", DateTime(timezone=True)),
