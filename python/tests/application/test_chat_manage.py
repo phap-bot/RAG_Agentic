@@ -24,6 +24,11 @@ def test_chat_manage_clone_copies_request_and_retained_state_without_runtime_han
     state = ChatManage(
         query="question",
         knowledge_base_ids=["kb-1"],
+        query_image=b"private image bytes",
+        query_image_media_type="image/png",
+        faq_priority_enabled=True,
+        faq_direct_answer_threshold=0.8,
+        faq_score_boost=0.2,
         images=["data:image/png;base64,abc"],
         intent_prompt_overrides={"greeting": "custom"},
         rewrite_query="rewritten",
@@ -42,6 +47,11 @@ def test_chat_manage_clone_copies_request_and_retained_state_without_runtime_han
     assert cloned is not state
     assert cloned.query == "question"
     assert cloned.knowledge_base_ids == ["kb-1"]
+    assert cloned.query_image == b""
+    assert cloned.query_image_media_type == ""
+    assert not cloned.faq_priority_enabled
+    assert cloned.faq_direct_answer_threshold == 0
+    assert cloned.faq_score_boost == 0
     assert cloned.rewrite_query == "rewritten"
     assert cloned.intent == "kb_search"
     assert cloned.entity == ["entity"]

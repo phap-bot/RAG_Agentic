@@ -135,8 +135,16 @@ class ChatManage(PipelineRequest, PipelineState, PipelineContext):
         results, rendered content and response are not shared with the clone.
         """
         clone = ChatManage()
+        omitted_request_fields = {
+            "query_image",
+            "query_image_media_type",
+            "faq_priority_enabled",
+            "faq_direct_answer_threshold",
+            "faq_score_boost",
+        }
         for item in fields(PipelineRequest):
-            setattr(clone, item.name, deepcopy(getattr(self, item.name)))
+            if item.name not in omitted_request_fields:
+                setattr(clone, item.name, deepcopy(getattr(self, item.name)))
         retained_state = {
             "rewrite_query",
             "intent",
