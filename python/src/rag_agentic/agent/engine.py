@@ -34,6 +34,11 @@ from rag_agentic.agent.suspend import (
     RunSnapshot,
     decode_run_snapshot,
 )
+from rag_agentic.agent.system_prompt import (
+    BuildSystemPromptOptions,
+    KnowledgeBasePromptInfo,
+    build_system_prompt,
+)
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options, Tool
 from rag_agentic.models.agent_collaboration import CollaborationEvent
@@ -211,6 +216,9 @@ class AgentLoop:
         *,
         state: AgentState | None = None,
         options: Options | None = None,
+        agent_prompt_options: BuildSystemPromptOptions | None = None,
+        agent_knowledge_bases: Sequence[KnowledgeBasePromptInfo | Mapping[str, Any] | None] = (),
+        system_prompt_template: str | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
@@ -250,6 +258,33 @@ class AgentLoop:
         turn_tool_handlers = dict(runtime_handlers)
         if collaboration_tools is not None:
             turn_tool_handlers.update(collaboration_tools.handlers)
+        if agent_prompt_options is not None:
+            prompt_tools = [*(options.tools if options is not None else ()), *runtime_definitions]
+            if collaboration_tools is not None:
+                prompt_tools.extend(collaboration_tools.definitions)
+            prompt_options = replace(
+                agent_prompt_options,
+                selected_tools=tuple(dict.fromkeys(tool.function.name for tool in prompt_tools)),
+            )
+            existing_system_index = next(
+                (index for index, message in enumerate(conversation) if message.role == "system"),
+                None,
+            )
+            base_template = system_prompt_template
+            if base_template is None and existing_system_index is not None:
+                base_template = conversation[existing_system_index].content
+            system_prompt = build_system_prompt(
+                agent_knowledge_bases,
+                web_search_enabled=False,
+                options=prompt_options,
+                system_prompt_template=base_template or "",
+            )
+            if existing_system_index is None:
+                conversation.insert(0, Message(role="system", content=system_prompt))
+            else:
+                conversation[existing_system_index] = replace(
+                    conversation[existing_system_index], content=system_prompt
+                )
         deliveries = list(collaboration_deliveries or [])
         held_final_event: AgentStreamEvent | None = None
 

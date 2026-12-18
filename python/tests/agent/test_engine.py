@@ -9,6 +9,7 @@ from rag_agentic.agent.background import BackgroundDelivery
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
+from rag_agentic.agent.system_prompt import BuildSystemPromptOptions, KnowledgeBasePromptInfo
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.page_navigation_tools import OpenPageToolContext, bind_page_navigation_tools
 from rag_agentic.agent.page_tools import PageToolContext, bind_page_tools
@@ -124,6 +125,28 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_turn_builds_agent_prompt_from_final_tool_registry(self):
+        class RuntimeToolSetStub:
+            definitions = [Tool(type="function", function=FunctionDef(name="wiki_search"))]
+            handlers = {"wiki_search": object()}
+
+        chat = FakeChat([[answer("Completed")]])
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1)
+        loop.run_turn(
+            [Message(role="system", content="Custom role: {{web_search_status}}"),
+             Message(role="user", content="Question")],
+            options=Options(tools=[Tool(type="function", function=FunctionDef(name="web_search"))]),
+            runtime_tool_sets=[RuntimeToolSetStub()],
+            agent_prompt_options=BuildSystemPromptOptions(language="English"),
+            agent_knowledge_bases=[KnowledgeBasePromptInfo(id="kb-1")],
+        )
+
+        system_prompt = next(message.content for message in chat.calls[0][0] if message.role == "system")
+        assert "Custom role: Enabled" in system_prompt
+        assert "web_search is available" in system_prompt
+        assert "wiki_search" in system_prompt
+        assert [tool.function.name for tool in chat.calls[0][1].tools] == ["web_search", "wiki_search"]
+
     def test_parent_final_answer_waits_for_children_and_saves_recoverable_checkpoint(self):
         child_result = CollaborationEvent(
             1,
