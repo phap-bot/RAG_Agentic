@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import json
 from typing import Any
 from uuid import uuid4
 
@@ -218,6 +219,182 @@ class SQLKnowledgePostProcessRepository:
             )
         return tuple(_chunk_record(row) for row in rows)
 
+    def get_question_knowledge(
+        self, tenant_id: int, knowledge_id: str
+    ) -> Mapping[str, Any] | None:
+        """Read the bounded document fields needed by question enrichment."""
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledges.c.id,
+                        _knowledges.c.tenant_id,
+                        _knowledges.c.knowledge_base_id,
+                        _knowledges.c.parse_status,
+                        _knowledges.c.title,
+                        _knowledges.c.metadata,
+                    ).where(
+                        _knowledges.c.id == knowledge_id,
+                        _knowledges.c.tenant_id == tenant_id,
+                        _knowledges.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def get_question_knowledge_base(
+        self, tenant_id: int, knowledge_base_id: str
+    ) -> Mapping[str, Any] | None:
+        """Read question model, embedding model, and indexing policy."""
+        with self._sessions() as session:
+            row = (
+                session.execute(
+                    select(
+                        _knowledge_bases.c.id,
+                        _knowledge_bases.c.tenant_id,
+                        _knowledge_bases.c.type,
+                        _knowledge_bases.c.summary_model_id,
+                        _knowledge_bases.c.embedding_model_id,
+                        _knowledge_bases.c.indexing_strategy,
+                        _knowledge_bases.c.question_generation_config,
+                    ).where(
+                        _knowledge_bases.c.id == knowledge_base_id,
+                        _knowledge_bases.c.tenant_id == tenant_id,
+                        _knowledge_bases.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    def get_question_chunks(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        knowledge_base_id: str,
+        chunk_ids: Sequence[str],
+    ) -> tuple[ChunkRecord, ...]:
+        if not chunk_ids:
+            return ()
+        with self._sessions() as session:
+            rows = (
+                session.execute(
+                    select(_chunks).where(
+                        _chunks.c.tenant_id == tenant_id,
+                        _chunks.c.knowledge_id == knowledge_id,
+                        _chunks.c.knowledge_base_id == knowledge_base_id,
+                        _chunks.c.id.in_(tuple(dict.fromkeys(chunk_ids))),
+                        _chunks.c.chunk_type == "text",
+                        _chunks.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(_chunk_record(row) for row in rows)
+
+    def list_question_chunks(
+        self, tenant_id: int, knowledge_id: str, knowledge_base_id: str
+    ) -> tuple[ChunkRecord, ...]:
+        """Read all live text chunks for legacy whole-document task payloads."""
+        with self._sessions() as session:
+            rows = (
+                session.execute(
+                    select(_chunks).where(
+                        _chunks.c.tenant_id == tenant_id,
+                        _chunks.c.knowledge_id == knowledge_id,
+                        _chunks.c.knowledge_base_id == knowledge_base_id,
+                        _chunks.c.chunk_type == "text",
+                        _chunks.c.deleted_at.is_(None),
+                    ).order_by(_chunks.c.start_at.asc(), _chunks.c.id.asc())
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(_chunk_record(row) for row in rows)
+
+    def get_question_image_info(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        knowledge_base_id: str,
+        parent_chunk_ids: Sequence[str],
+    ) -> Mapping[str, str]:
+        if not parent_chunk_ids:
+            return {}
+        with self._sessions() as session:
+            rows = (
+                session.execute(
+                    select(_chunks.c.parent_chunk_id, _chunks.c.image_info).where(
+                        _chunks.c.tenant_id == tenant_id,
+                        _chunks.c.knowledge_id == knowledge_id,
+                        _chunks.c.knowledge_base_id == knowledge_base_id,
+                        _chunks.c.parent_chunk_id.in_(tuple(dict.fromkeys(parent_chunk_ids))),
+                        _chunks.c.chunk_type.in_(("image_ocr", "image_caption")),
+                        _chunks.c.is_enabled.is_(True),
+                        _chunks.c.deleted_at.is_(None),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        grouped: dict[str, list[Any]] = {}
+        for row in rows:
+            parent_id = str(row["parent_chunk_id"] or "")
+            try:
+                infos = json.loads(row["image_info"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(infos, list):
+                grouped.setdefault(parent_id, []).extend(
+                    item for item in infos if isinstance(item, Mapping)
+                )
+        result: dict[str, str] = {}
+        for parent_id, infos in grouped.items():
+            by_url: dict[str, dict[str, Any]] = {}
+            for raw in infos:
+                item = dict(raw)
+                key = str(item.get("url") or item.get("original_url") or "")
+                if not key:
+                    continue
+                existing = by_url.setdefault(key, item)
+                for field in ("ocr_text", "caption"):
+                    if item.get(field):
+                        existing[field] = item[field]
+            result[parent_id] = json.dumps(
+                [by_url[key] for key in sorted(by_url)],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        return result
+
+    def update_generated_questions(
+        self,
+        tenant_id: int,
+        knowledge_id: str,
+        chunk_id: str,
+        expected_revision: int,
+        metadata: Mapping[str, Any],
+    ) -> bool:
+        """CAS question metadata against the body revision read by the worker."""
+        with self._sessions.begin() as session:
+            result = session.execute(
+                update(_chunks)
+                .where(
+                    _chunks.c.id == chunk_id,
+                    _chunks.c.tenant_id == tenant_id,
+                    _chunks.c.knowledge_id == knowledge_id,
+                    _chunks.c.chunk_type == "text",
+                    _chunks.c.content_revision == expected_revision,
+                    _chunks.c.deleted_at.is_(None),
+                )
+                .values(metadata=dict(metadata), updated_at=_now())
+            )
+        return result.rowcount == 1
+
     def complete_processing_without_subtasks(
         self, tenant_id: int, knowledge_id: str
     ) -> bool:
@@ -403,8 +580,10 @@ class SQLKnowledgePostProcessRepository:
                         _knowledges.c.tenant_id,
                         _knowledges.c.knowledge_base_id,
                         _knowledges.c.parse_status,
+                        _knowledges.c.title,
                         _knowledges.c.description,
                         _knowledges.c.profile,
+                        _knowledges.c.metadata,
                         _knowledges.c.custom_metadata,
                     ).where(
                         _knowledges.c.id == knowledge_id,
@@ -431,6 +610,7 @@ class SQLKnowledgePostProcessRepository:
                         _knowledge_bases.c.embedding_model_id,
                         _knowledge_bases.c.vector_store_id,
                         _knowledge_bases.c.indexing_strategy,
+                        _knowledge_bases.c.question_generation_config,
                     ).where(
                         _knowledge_bases.c.id == knowledge_base_id,
                         _knowledge_bases.c.tenant_id == tenant_id,

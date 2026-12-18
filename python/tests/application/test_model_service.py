@@ -7,6 +7,7 @@ from rag_agentic.application.model_service import (
     BuiltinModelDeleteError,
     ForbiddenModelMutationError,
     InvalidModelCopyError,
+    InvalidQuestionGenerationModelError,
     InvalidRerankModelError,
     ModelNotFoundError,
     ModelInUseError,
@@ -586,6 +587,27 @@ def test_resolve_rerank_model_prefers_valid_request_and_checks_tenant_row():
     )
     assert repository.calls == [(42, "rerank-row")]
     assert repository.list_calls == []
+
+
+def test_validate_question_generation_model_requires_active_tenant_chat_model():
+    repository = ModelRepository(
+        {"id": "chat", "type": "KnowledgeQA", "status": "active"}
+    )
+    service = ModelService(repository)
+
+    assert service.validate_question_generation_model(42, " chat ") == "chat"
+    assert service.validate_question_generation_model(42, "") == ""
+    assert repository.calls == [(42, "chat")]
+
+    for row in (
+        None,
+        {"id": "inactive", "type": "KnowledgeQA", "status": "downloading"},
+        {"id": "embedding", "type": "Embedding", "status": "active"},
+    ):
+        with pytest.raises(InvalidQuestionGenerationModelError):
+            ModelService(ModelRepository(row)).validate_question_generation_model(
+                42, "requested"
+            )
 
 
 @pytest.mark.parametrize(

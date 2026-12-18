@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -22,6 +22,13 @@ from rag_agentic.application.knowledge_post_process_config import (
 )
 from rag_agentic.application.knowledge_post_process_handler import (
     KnowledgePostProcessDependencies,
+)
+from rag_agentic.application.knowledge_question_generation import (
+    KnowledgeQuestionChunkIndexer,
+    QuestionGenerationConfig,
+    QuestionGenerationDependencies,
+    QuestionEmbeddingModelService,
+    QuestionIndexResolver,
 )
 from rag_agentic.application.knowledge_transfer_state import (
     validate_processing_knowledge,
@@ -52,6 +59,10 @@ from rag_agentic.transport.knowledge_auto_tag_task import (
     KnowledgeAutoTagTaskDependencies,
     register_knowledge_auto_tag_task,
 )
+from rag_agentic.transport.knowledge_question_generation_task import (
+    QuestionGenerationTaskDependencies,
+    register_question_generation_task,
+)
 from rag_agentic.transport.sync_task import SyncTaskExecutor
 
 
@@ -66,6 +77,11 @@ def register_sql_knowledge_post_process_runtime(
     summary_index_resolver: SummaryIndexResolver | None = None,
     profile_model_service: ChatModelService | None = None,
     profile_prompt_template: str = "",
+    question_model_service: ChatModelService | None = None,
+    question_embedding_model_service: QuestionEmbeddingModelService | None = None,
+    question_index_resolver: QuestionIndexResolver | None = None,
+    question_generation_config: QuestionGenerationConfig | None = None,
+    validate_explicit_question_model: Callable[[int, str], str] | None = None,
 ) -> SQLKnowledgePostProcessRepository:
     """Register the handler with the shared SQL schema and Go-compatible policy.
 
@@ -147,6 +163,38 @@ def register_sql_knowledge_post_process_runtime(
                     config=summary_config,
                     index_summary_chunk=index_summary_chunk,
                     request_knowledge_base_profile_refresh=request_profile_refresh,
+                )
+            ),
+        )
+    resolved_question_model_service = question_model_service or summary_model_service
+    resolved_question_model_validator = validate_explicit_question_model or getattr(
+        resolved_question_model_service, "validate_question_generation_model", None
+    )
+    resolved_question_embedding_service = (
+        question_embedding_model_service or summary_embedding_model_service
+    )
+    resolved_question_index_resolver = question_index_resolver or summary_index_resolver
+    if question_generation_config is not None:
+        if (
+            resolved_question_model_service is None
+            or resolved_question_embedding_service is None
+            or resolved_question_index_resolver is None
+        ):
+            raise ValueError(
+                "question generation requires chat, embedding, and index services"
+            )
+        register_question_generation_task(
+            executor,
+            QuestionGenerationTaskDependencies(
+                application=QuestionGenerationDependencies(
+                    repository=repository,
+                    model_service=resolved_question_model_service,
+                    embedding_model_service=resolved_question_embedding_service,
+                    index_questions=KnowledgeQuestionChunkIndexer(
+                        resolved_question_index_resolver
+                    ),
+                    config=question_generation_config,
+                    validate_explicit_model=resolved_question_model_validator,
                 )
             ),
         )

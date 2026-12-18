@@ -105,6 +105,10 @@ class InvalidRerankModelError(ValueError):
     """An explicitly requested model is not an active rerank model."""
 
 
+class InvalidQuestionGenerationModelError(ValueError):
+    """An explicit question model is not an active tenant chat model."""
+
+
 @dataclass(frozen=True)
 class RerankModelSelection:
     """Persisted model choice and the source that selected it."""
@@ -744,6 +748,27 @@ class ModelService:
         if not model_id:
             return RerankModelSelection()
         return RerankModelSelection(model_id, RERANK_MODEL_SOURCE_AUTO)
+
+    def validate_question_generation_model(self, tenant_id: int, model_id: str) -> str:
+        """Require an explicit question model to be active and tenant-visible."""
+        model_id = model_id.strip()
+        if not model_id:
+            return ""
+        try:
+            model = self._repository.get_by_id(tenant_id, model_id)
+        except Exception as exc:
+            raise InvalidQuestionGenerationModelError(
+                "question model must be an active chat model in this workspace"
+            ) from exc
+        if (
+            model is None
+            or model.get("status") != "active"
+            or model.get("type") != "KnowledgeQA"
+        ):
+            raise InvalidQuestionGenerationModelError(
+                "question model must be an active chat model in this workspace"
+            )
+        return model_id
 
     def get_asr_model(self, tenant_id: int, model_id: str) -> Transcriber:
         """Build the ASR client for a model visible to the given tenant.

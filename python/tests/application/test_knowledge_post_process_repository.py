@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.exc import StatementError
@@ -115,6 +117,81 @@ def test_read_methods_are_tenant_aware_and_map_chunk_types():
             8, "doc-1", ("text",)
         )
     ] == ["other-tenant"]
+
+
+def test_question_repository_reads_scoped_text_and_enabled_image_evidence_and_cas_writes():
+    engine, repo = _repository()
+    with sessionmaker(bind=engine).begin() as session:
+        _insert(session, schema._knowledges, _knowledge(title="Migration", metadata={}))
+        _insert(
+            session,
+            schema._knowledge_bases,
+            _kb(embedding_model_id="embed-1"),
+        )
+        session.execute(
+            insert(schema._chunks).values(
+                id="text-1",
+                tenant_id=7,
+                knowledge_id="doc-1",
+                knowledge_base_id="kb-1",
+                content="Current body",
+                content_revision=2,
+                chunk_index=0,
+                is_enabled=True,
+                chunk_type="text",
+                metadata={"old": "value"},
+                deleted_at=None,
+            )
+        )
+        for chunk_id, child_type, enabled, caption, ocr in (
+            ("caption", "image_caption", True, "A diagram", ""),
+            ("ocr", "image_ocr", True, "", "Scanned words"),
+            ("disabled", "image_ocr", False, "", "removed text"),
+        ):
+            session.execute(
+                insert(schema._chunks).values(
+                    id=chunk_id,
+                    tenant_id=7,
+                    knowledge_id="doc-1",
+                    knowledge_base_id="kb-1",
+                    content=caption or ocr,
+                    chunk_index=1,
+                    is_enabled=enabled,
+                    chunk_type=child_type,
+                    parent_chunk_id="text-1",
+                    image_info=json.dumps(
+                        [{"url": "image://1", "caption": caption, "ocr_text": ocr}]
+                    ),
+                    deleted_at=None,
+                )
+            )
+
+    knowledge = repo.get_question_knowledge(7, "doc-1")
+    kb = repo.get_question_knowledge_base(7, "kb-1")
+    chunks = repo.get_question_chunks(7, "doc-1", "kb-1", ["text-1"])
+    images = repo.get_question_image_info(7, "doc-1", "kb-1", ["text-1"])
+
+    assert knowledge["title"] == "Migration"
+    assert kb["embedding_model_id"] == "embed-1"
+    assert [chunk.id for chunk in chunks] == ["text-1"]
+    assert chunks[0].content_revision == 2
+    merged_image = json.loads(images["text-1"])
+    assert merged_image == [
+        {"url": "image://1", "caption": "A diagram", "ocr_text": "Scanned words"}
+    ]
+    metadata = {
+        "generated_questions": [
+            {"id": "q-1", "question": "What is current?", "content_revision": 2}
+        ],
+        "generated_questions_revision": 2,
+    }
+    assert repo.update_generated_questions(7, "doc-1", "text-1", 2, metadata)
+    assert not repo.update_generated_questions(7, "doc-1", "text-1", 1, metadata)
+    with sessionmaker(bind=engine)() as session:
+        stored = session.execute(
+            select(schema._chunks.c.metadata).where(schema._chunks.c.id == "text-1")
+        ).scalar_one()
+    assert stored == metadata
 
 
 def test_set_finalizing_is_a_tenant_scoped_compare_and_swap():
