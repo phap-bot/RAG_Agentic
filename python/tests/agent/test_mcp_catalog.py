@@ -228,6 +228,7 @@ class MCPCatalogTests(unittest.TestCase):
                 "required": ["id"],
                 "additionalProperties": False,
             },
+            annotations=MCPToolAnnotations(read_only_hint=True),
         )
         self.adapter.tools = [tool]
         described = self.describe("strict_order")
@@ -252,6 +253,7 @@ class MCPCatalogTests(unittest.TestCase):
                 "properties": {"amount": {"type": "number"}},
                 "required": ["amount"],
             },
+            annotations=MCPToolAnnotations(read_only_hint=True),
         )
         self.adapter.tools = [tool]
         described = self.describe("decimal_order")

@@ -25,7 +25,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from rag_agentic.agent.mcp_risk import MCPTool, MCPToolAnnotations
-from rag_agentic.agent.policy import ACCESS_READ_ONLY, offered
+from rag_agentic.agent.policy import ACCESS_READ_ONLY, RISK_READ, offered
 from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.tool_parameters import (
     cast_parameters,
@@ -211,6 +211,31 @@ class MCPDirectoryAdapter(Protocol):
     ) -> ToolResult: ...
 
 
+@dataclass(frozen=True)
+class MCPCallAuthorizationDecision:
+    """Host decision for a call that may change external state."""
+
+    approved: bool = False
+    arguments: Mapping[str, Any] | None = None
+    reason: str = ""
+    pending_id: str = ""
+    suspend: Any = None
+
+
+class MCPCallAuthorizer(Protocol):
+    """Request-scoped approval port; identity and event delivery stay host-owned."""
+
+    def authorize(
+        self,
+        scope: MCPRequestScope,
+        target: MCPDirectoryTool,
+        arguments: Mapping[str, Any],
+        context: ToolCallContext,
+    ) -> MCPCallAuthorizationDecision: ...
+
+    def mark_executed(self, pending_id: str) -> None: ...
+
+
 class MCPPolicyAdapter(Protocol):
     def is_enabled(self, tenant_id: int, service_id: str, tool_name: str) -> bool: ...
     def tool_risks(
@@ -238,6 +263,7 @@ class MCPCatalog:
         *,
         scope_provider: Callable[[ToolCallContext | None], MCPRequestScope] | None = None,
         policy: MCPPolicyAdapter | None = None,
+        call_authorizer: MCPCallAuthorizer | None = None,
         output_budget: int = 24_000,
     ) -> None:
         if scope.tenant_id <= 0 or not scope.principal:
@@ -246,6 +272,7 @@ class MCPCatalog:
         self._scope_provider = scope_provider
         self._adapter = adapter
         self._policy = policy
+        self._call_authorizer = call_authorizer
         self._output_budget = max(1, output_budget)
         self._servers: dict[str, _ServerSnapshot] = {}
         self._described: set[str] = set()
@@ -467,11 +494,89 @@ class MCPCatalog:
             return _failure(f"Parameter validation failed: MCP input schema cannot be validated: {exc}", "error")
         if target_schema_error:
             return _failure("Parameter validation failed: " + target_schema_error, "error")
+        call_arguments = cast
+        approval_pending_id = ""
+        requires_approval = _declared_risk(current.definition) != RISK_READ
+        if self._policy is not None:
+            risk_reader = getattr(self._policy, "tool_risks", None)
+            if callable(risk_reader):
+                try:
+                    risks = risk_reader(
+                        scope.tenant_id,
+                        current.service.id,
+                        [_risk_tool(current.definition)],
+                    )
+                    requires_approval = risks.get(current.definition.name, "write") != RISK_READ
+                except Exception:
+                    logger.warning(
+                        "MCP risk policy failed for service %s tool %s",
+                        current.service.id,
+                        current.definition.name,
+                        exc_info=True,
+                    )
+                    return _failure("MCP tool permissions are temporarily unavailable", "unavailable")
+        if requires_approval:
+            if self._call_authorizer is None:
+                return _failure(
+                    "MCP tool changes data and cannot run because request-scoped approval is unavailable",
+                    "unavailable",
+                )
+            try:
+                decision = self._call_authorizer.authorize(scope, current, cast, context)
+            except Exception:
+                logger.warning(
+                    "MCP approval failed for service %s tool %s",
+                    current.service.id,
+                    current.definition.name,
+                    exc_info=True,
+                )
+                return _failure("MCP tool approval could not be completed", "error")
+            if not isinstance(decision, MCPCallAuthorizationDecision):
+                return _failure("MCP authorizer must return an authorization decision", "error")
+            if not decision.approved:
+                return ToolResult(
+                    success=False,
+                    error=decision.reason or "MCP tool was not run because approval was not granted",
+                    suspend=decision.suspend,
+                    data={"status": "unavailable"},
+                )
+            if decision.arguments is not None:
+                if not isinstance(decision.arguments, Mapping):
+                    return _failure("Approved MCP arguments must be an object", "error")
+                try:
+                    call_arguments = cast_parameters(
+                        decision.arguments, schema, preserve_number_literals=True,
+                    )
+                    edited_error = format_validation_errors(
+                        validate_parameters(call_arguments, schema)
+                    )
+                    if edited_error:
+                        return ToolResult(
+                            success=False,
+                            error="Approved MCP arguments are invalid: " + edited_error,
+                            data={"status": "error"},
+                        )
+                    target_schema_error = _validate_mcp_schema(
+                        current.definition.schema_bytes(), call_arguments
+                    )
+                except Exception as exc:
+                    return _failure(
+                        f"Approved MCP arguments cannot be validated: {exc}", "error"
+                    )
+                if target_schema_error:
+                    return _failure(
+                        "Approved MCP arguments are invalid: " + target_schema_error,
+                        "error",
+                    )
+            approval_pending_id = decision.pending_id
         try:
-            result = self._adapter.call_tool(scope, current, cast, context)
+            result = self._adapter.call_tool(scope, current, call_arguments, context)
         except Exception:
             logger.warning("MCP proxy execution failed for service %s tool %s", current.service.id, current.definition.name, exc_info=True)
             return _failure("MCP tool execution failed", "error")
+        finally:
+            if approval_pending_id and self._call_authorizer is not None:
+                self._call_authorizer.mark_executed(approval_pending_id)
         if not isinstance(result, ToolResult):
             return _failure("MCP adapter must return ToolResult", "error")
         with self._state_lock:
