@@ -52,6 +52,31 @@ class FakeChat:
         yield from result
 
 
+class PromptDeltaChat:
+    """Report prompt growth from appended transcript messages between calls."""
+
+    def __init__(self, estimator, first_response, base_prompt_tokens=1_000):
+        self.estimator = estimator
+        self.first_response = first_response
+        self.base_prompt_tokens = base_prompt_tokens
+        self.previous_sent_count = 0
+        self.calls = []
+
+    def chat_stream(self, messages, options=None, *, cancellation_event=None):
+        self.calls.append((list(messages), options, cancellation_event))
+        if len(self.calls) == 1:
+            self.previous_sent_count = len(messages)
+            yield self.first_response
+            return
+        appended = messages[self.previous_sent_count :]
+        estimated = sum(self.estimator.estimate_message(message) for message in appended)
+        prompt_tokens = self.base_prompt_tokens + round(estimated * 0.6)
+        yield answer(
+            "Done",
+            usage=TokenUsage(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens + 20),
+        )
+
+
 class NoWaitRoundRunner(AgentRoundRunner):
     def _wait_for_retry(self, delay_seconds, cancellation_event):
         return cancellation_event is not None and cancellation_event.is_set()
@@ -113,6 +138,43 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_live_rounds_calibrate_context_estimator_from_provider_prompt_deltas(self):
+        estimator = Estimator()
+        settings = CompactionSettings(
+            enabled=False,
+            max_context_tokens=100_000,
+            reserve_tokens=1_000,
+            keep_recent_tokens=10_000,
+        ).normalize()
+        controller = ContextWindowController(None, estimator, settings=settings)
+        first_response = answer(
+            calls=[llm_call()],
+            finish="tool_calls",
+            usage=TokenUsage(prompt_tokens=1_000, total_tokens=1_020),
+        )
+        chat = PromptDeltaChat(estimator.unscaled(), first_response)
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _args: ToolResult(
+                success=True,
+                output="合同约定乙方应在验收合格后三十日内支付剩余款项。" * 80,
+            )},
+            context_controller=controller,
+        )
+        state = AgentState()
+        messages = [
+            Message(role="system", content="Agent instructions"),
+            Message(role="user", content="When is the payment due?"),
+        ]
+
+        first = runner.run_round(messages, state)
+        self.assertEqual(RoundAction.CONTINUE, first.action)
+        second = runner.run_round(first.messages, state)
+
+        self.assertEqual(RoundAction.FINISH, second.action)
+        self.assertAlmostEqual(0.6, estimator.scale, places=2)
+        self.assertAlmostEqual(0.6, state.turn_usage.context_token_scale, places=2)
+
     def test_contextual_tool_handler_receives_stable_call_and_turn_identity(self):
         chat = FakeChat([
             [answer(calls=[llm_call("provider-call-17", "wait_agent", '{"timeout_ms":1000}')])],

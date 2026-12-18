@@ -45,6 +45,8 @@ from rag_agentic.agent.response_policy import (
 )
 from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.agent.token import Estimator
+from rag_agentic.agent.token_calibration import MIN_CALIBRATION_TOKENS, TokenCalibration
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.agent.tool_timeouts import DEFAULT_TOOL_EXECUTION_TIMEOUT, tool_execution_timeout
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
@@ -345,6 +347,9 @@ class AgentRoundRunner:
         self.empty_retry = EmptyResponseRetryPolicy(max_retries=max_empty_response_retries)
         self.tool_failure_guard = FailedToolCallGuard(limit=max_consecutive_failed_tool_calls)
         self.context_controller = context_controller
+        self.token_calibration = TokenCalibration(
+            context_controller.estimator if context_controller is not None else Estimator()
+        )
         self.model_context = model_context or ModelContextRegistry()
         self.chat_model_supports_vision = chat_model_supports_vision
         self.tool_image_describer = tool_image_describer
@@ -373,6 +378,10 @@ class AgentRoundRunner:
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
+        if state.turn_usage.context_token_scale > 0:
+            self.token_calibration.estimator.set_scale(state.turn_usage.context_token_scale)
+        elif self.token_calibration.estimator.scale != 1.0:
+            state.turn_usage.context_token_scale = self.token_calibration.estimator.scale
         if cancellation_event is not None and cancellation_event.is_set():
             response = ChatResponse(cancelled=True)
             step = AgentStep(iteration=state.current_round, timestamp=datetime.now(timezone.utc))
@@ -392,6 +401,19 @@ class AgentRoundRunner:
             cancellation_event=cancellation_event,
             before_model_request=before_model_request,
         )
+        calibrated_scale = self.token_calibration.observe(
+            messages=conversation,
+            sent_count=len(conversation),
+            tools=options.tools if options is not None else [],
+            prompt_tokens=response.usage.prompt_tokens,
+            context_rewrites=(
+                self.context_controller.context_rewrites
+                if self.context_controller is not None
+                else 0
+            ),
+        )
+        if self.token_calibration.estimated_tokens >= MIN_CALIBRATION_TOKENS:
+            state.turn_usage.context_token_scale = calibrated_scale
         if response.usage.total_tokens > 0:
             state.turn_usage.accumulate(response.usage)
 
