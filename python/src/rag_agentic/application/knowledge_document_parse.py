@@ -24,6 +24,7 @@ from rag_agentic.application.document_reader_call import (
     DocumentReader,
     call_document_reader,
 )
+from rag_agentic.application.csv_document_parser import csv_to_markdown
 from rag_agentic.application.knowledge_image_resolver import (
     StoredImage,
     has_unresolved_inline_image_payload,
@@ -138,11 +139,16 @@ def parse_knowledge_document(
         request.file_content = source.read()
     finally:
         source.close()
-    if (
-        engine_file_type.strip().lower().removeprefix(".") == "json"
-        and parser_engine in ("", "simple")
-    ):
-        return DocumentReadResult(markdown_content=json_to_markdown(request.file_content))
+    normalized_type = engine_file_type.strip().lower().removeprefix(".")
+    if parser_engine in ("", "simple"):
+        if normalized_type == "json":
+            return DocumentReadResult(
+                markdown_content=json_to_markdown(request.file_content)
+            )
+        if normalized_type == "csv":
+            return DocumentReadResult(
+                markdown_content=csv_to_markdown(request.file_content)
+            )
     return call_document_reader(document_reader, request, timeout=timeout)
 
 

@@ -145,6 +145,43 @@ def test_json_uses_native_semantic_parser_when_simple_engine_is_selected():
     assert reader.requests == []
 
 
+def test_csv_uses_native_table_converter_for_default_simple_engine():
+    files = FileStore(b"name,qty\npen,2\n")
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/export.csv",
+        file_name="export.csv",
+        file_type=".CSV",
+        chunking_config=ChunkingConfig(),
+    )
+
+    assert result.markdown_content == "| name | qty |\n| --- | --- |\n| pen | 2 |\n"
+    assert files.source.closed
+    assert reader.requests == []
+
+
+def test_csv_explicit_builtin_engine_keeps_document_reader_route():
+    files = FileStore(b"name,qty\npen,2\n")
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/export.csv",
+        file_name="export.csv",
+        file_type="csv",
+        chunking_config=ChunkingConfig(
+            parser_engine_rules=[ParserEngineRule(file_types=("csv",), engine="builtin")]
+        ),
+    )
+
+    assert result is reader.result
+    assert reader.requests[0][0].parser_engine == "builtin"
+
+
 def test_explicit_builtin_engine_keeps_json_on_document_reader():
     files = FileStore(b'{"value":1}')
     reader = Reader()
