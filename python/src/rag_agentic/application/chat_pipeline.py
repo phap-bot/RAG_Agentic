@@ -176,6 +176,7 @@ class EventManager:
         chat_manage: Any,
         *,
         cancellation_event: Event | None = None,
+        before_stage: Callable[[Any, EventType, Any], None] | None = None,
         on_search_nothing: Callable[[Any, Any], None] | None = None,
     ) -> PluginError | None:
         """Run stages in order, stopping on cancellation or the first error.
@@ -188,6 +189,10 @@ class EventManager:
         for event_type in event_types:
             if cancellation_event is not None and cancellation_event.is_set():
                 raise CancelledError("chat pipeline cancelled")
+            if before_stage is not None:
+                before_stage(context, event_type, chat_manage)
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise CancelledError("chat pipeline cancelled")
             error = self.trigger(context, event_type, chat_manage)
             # Cancellation takes precedence over ERR_SEARCH_NOTHING, matching
             # KnowledgeQAByEvent's ctx.Err() check before fallback handling.
