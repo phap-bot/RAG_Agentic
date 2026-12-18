@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Event, Lock, Thread
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import urljoin, urlsplit
 
 
@@ -442,6 +442,7 @@ class OllamaService:
         *,
         timeout: float | None = None,
         cancellation_event: Event | None = None,
+        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         self.start_service(timeout=timeout, cancellation_event=cancellation_event)
         if not self.is_available and self.optional:
@@ -476,6 +477,8 @@ class OllamaService:
                     raise ValueError(f"decode Ollama pull progress: {exc}") from exc
                 if isinstance(progress, dict) and progress.get("error"):
                     raise RuntimeError(f"failed to pull model: {progress['error']}")
+                if isinstance(progress, dict) and progress_callback is not None:
+                    progress_callback(progress)
         except OSError as exc:
             if cancellation_event is not None and cancellation_event.is_set():
                 raise OllamaRequestCancelled("Ollama request canceled") from exc
