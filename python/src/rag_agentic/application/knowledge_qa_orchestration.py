@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from rag_agentic.application.chat_manage import ChatManage
+from rag_agentic.application.knowledge_qa_request import (
+    KnowledgeQABuildResult,
+    KnowledgeQASetupDependencies,
+    KnowledgeQASetupRequest,
+    KnowledgeQASetupSettings,
+    build_knowledge_qa_chat_manage,
+)
 from rag_agentic.application.chat_pipeline import (
     CHAT_COMPLETION_STREAM,
     CHUNK_MERGE,
@@ -43,6 +50,14 @@ class KnowledgeQAPipelinePlan:
     stages: tuple[EventType, ...]
     has_knowledge_scope: bool
     uses_retrieval: bool
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeQARunResult:
+    """Resolved request state and the plugin pipeline outcome."""
+
+    setup: KnowledgeQABuildResult
+    plugin_error: PluginError | None
 
 
 def has_knowledge_retrieval_scope(chat_manage: ChatManage) -> bool:
@@ -141,9 +156,28 @@ class KnowledgeQARunner:
             on_search_nothing=on_search_nothing,
         )
 
+    def run_request(
+        self,
+        context: Any,
+        request: KnowledgeQASetupRequest,
+        settings: KnowledgeQASetupSettings,
+        dependencies: KnowledgeQASetupDependencies,
+        *,
+        on_search_nothing: Callable[[Any, ChatManage], None] | None = None,
+    ) -> KnowledgeQARunResult:
+        """Resolve request setup, then execute the same registered QA pipeline."""
+        setup = build_knowledge_qa_chat_manage(request, settings, dependencies)
+        plugin_error = self.run(
+            context,
+            setup.chat_manage,
+            on_search_nothing=on_search_nothing,
+        )
+        return KnowledgeQARunResult(setup, plugin_error)
+
 
 __all__ = [
     "KnowledgeQAPipelinePlan",
+    "KnowledgeQARunResult",
     "KnowledgeQARunner",
     "build_knowledge_qa_plan",
     "has_knowledge_retrieval_scope",

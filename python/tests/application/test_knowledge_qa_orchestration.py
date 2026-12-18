@@ -16,6 +16,8 @@ from rag_agentic.application.knowledge_qa_orchestration import (
     build_knowledge_qa_plan,
     has_knowledge_retrieval_scope,
 )
+from rag_agentic.application.knowledge_qa_request import KnowledgeQABuildResult
+from rag_agentic.application import knowledge_qa_orchestration
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.application.query_understanding import ConversationAttachment
 
@@ -120,6 +122,46 @@ def test_runner_emits_references_immediately_before_stream_stage():
         ("stage", MEMORY_RECALL),
         ("references", state),
         ("stage", CHAT_COMPLETION_STREAM),
+    ]
+
+
+def test_runner_resolves_request_then_runs_constructed_chat_state(monkeypatch):
+    manager = EventManager()
+    observed = []
+
+    class StagePlugin:
+        def activation_events(self):
+            return [MEMORY_RECALL, CHAT_COMPLETION_STREAM]
+
+        def on_event(self, context, event_type, chat_manage, next_plugin):
+            observed.append((event_type, chat_manage.query))
+            return next_plugin()
+
+    manager.register(StagePlugin())
+    state = ChatManage(query="resolved query")
+    setup = KnowledgeQABuildResult(state, memory_enabled=False)
+    factory_calls = []
+
+    def build(request, settings, dependencies):
+        factory_calls.append((request, settings, dependencies))
+        return setup
+
+    monkeypatch.setattr(
+        knowledge_qa_orchestration, "build_knowledge_qa_chat_manage", build
+    )
+    request, settings, dependencies = object(), object(), object()
+    runner = KnowledgeQARunner(manager)
+
+    result = runner.run_request(
+        "context", request, settings, dependencies
+    )
+
+    assert result.setup is setup
+    assert result.plugin_error is None
+    assert factory_calls == [(request, settings, dependencies)]
+    assert observed == [
+        (MEMORY_RECALL, "resolved query"),
+        (CHAT_COMPLETION_STREAM, "resolved query"),
     ]
 
 
