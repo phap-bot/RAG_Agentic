@@ -1,12 +1,13 @@
 from threading import Event
 
 from rag_agentic.agent.round_runner import ToolCallContext
-from rag_agentic.agent.wiki_scope import WikiScope
+from rag_agentic.agent.wiki_scope import WikiScope, WikiSearchTarget
 from rag_agentic.agent.wiki_search import (
     TOOL_WIKI_SEARCH,
     WikiRouteResolver,
     WikiSearchTool,
     bind_wiki_search_tools,
+    bind_wiki_search_tools_from_targets,
 )
 
 
@@ -204,6 +205,21 @@ def test_runtime_tool_is_disabled_without_resolved_wiki_scope():
 
     assert tools.definitions == []
     assert tools.handlers == {}
+
+
+def test_runtime_binder_builds_scope_from_server_targets_and_wiki_capabilities():
+    service = WikiSearchStub({"kb-1": [_page(source_refs=["doc-allowed|source"])]})
+    tools = bind_wiki_search_tools_from_targets(
+        service,
+        [WikiSearchTarget("knowledge", "kb-1", knowledge_ids=("doc-allowed",))],
+        ["kb-1", "kb-not-wiki"],
+    )
+
+    assert len(tools.definitions) == 1
+    assert tools.handlers[TOOL_WIKI_SEARCH].execute_with_context(
+        {"query": "target"}, ToolCallContext("call-1", 1)
+    ).success
+    assert [call[1] for call in service.calls] == ["kb-1"]
 
 
 def test_runtime_wiki_search_observes_turn_cancellation_before_storage_read():

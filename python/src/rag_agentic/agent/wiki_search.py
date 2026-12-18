@@ -14,7 +14,13 @@ from threading import Lock
 from typing import Any, Protocol
 
 from rag_agentic.agent.round_runner import ToolCallContext
-from rag_agentic.agent.wiki_scope import KnowledgeTagLookup, WikiScope, page_passes_wiki_scope
+from rag_agentic.agent.wiki_scope import (
+    KnowledgeTagLookup,
+    WikiScope,
+    WikiSearchTarget,
+    build_wiki_scopes_from_search_targets,
+    page_passes_wiki_scope,
+)
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
 from rag_agentic.searchutil import extract_snippet
@@ -340,6 +346,28 @@ def bind_wiki_search_tools(
     )
 
 
+def bind_wiki_search_tools_from_targets(
+    wiki_service: WikiPageSearchService,
+    search_targets: Sequence[WikiSearchTarget],
+    wiki_knowledge_base_ids: Sequence[str],
+    *,
+    route_resolver: WikiRouteResolver | None = None,
+    get_knowledge_tags: KnowledgeTagLookup | None = None,
+    output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+) -> WikiSearchToolSet:
+    """Resolve per-turn scopes, then bind wiki search using server-owned targets."""
+    scopes = build_wiki_scopes_from_search_targets(
+        search_targets, wiki_knowledge_base_ids
+    )
+    return bind_wiki_search_tools(
+        wiki_service,
+        scopes,
+        route_resolver=route_resolver,
+        get_knowledge_tags=get_knowledge_tags,
+        output_budget=output_budget,
+    )
+
+
 class _WikiSearchHandler:
     def __init__(self, tool: WikiSearchTool) -> None:
         self.tool = tool
@@ -517,5 +545,6 @@ __all__ = [
     "WikiSearchTool",
     "WikiSearchToolSet",
     "bind_wiki_search_tools",
+    "bind_wiki_search_tools_from_targets",
     "wiki_search_tool_definitions",
 ]

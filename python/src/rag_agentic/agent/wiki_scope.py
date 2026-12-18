@@ -25,6 +25,76 @@ class WikiScope:
     tag_ids: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class WikiSearchTarget:
+    """Authorized search target fields needed to derive a wiki scope.
+
+    This is the narrow Python boundary corresponding to Go's SearchTarget;
+    callers should populate it only from request authorization results.
+    """
+
+    type: str
+    knowledge_base_id: str
+    knowledge_ids: tuple[str, ...] = ()
+    tag_ids: tuple[str, ...] = ()
+    scope_tag_ids: tuple[str, ...] = ()
+
+
+def build_wiki_scopes_from_search_targets(
+    search_targets: Sequence[WikiSearchTarget],
+    wiki_knowledge_base_ids: Sequence[str],
+) -> tuple[WikiScope, ...]:
+    """Merge authorized target alternatives for knowledge bases with Wiki enabled.
+
+    A target's resolved document IDs take precedence over its tag fields because
+    those IDs already represent the document/tag intersection. Alternatives
+    across targets are unioned. A whole-KB target supersedes narrower targets.
+    """
+    wiki_ids = _deduplicate_nonempty(wiki_knowledge_base_ids)
+    allowed = set(wiki_ids)
+    documents_by_kb: dict[str, list[str]] = {}
+    tags_by_kb: dict[str, list[str]] = {}
+    unrestricted: set[str] = set()
+
+    for target in search_targets:
+        if target is None or target.knowledge_base_id not in allowed:
+            continue
+        kb_id = target.knowledge_base_id
+        knowledge_ids = _deduplicate_nonempty(target.knowledge_ids)
+        tag_ids = _deduplicate_nonempty((*target.tag_ids, *target.scope_tag_ids))
+        if knowledge_ids:
+            _extend_unique(documents_by_kb.setdefault(kb_id, []), knowledge_ids)
+        elif tag_ids:
+            _extend_unique(tags_by_kb.setdefault(kb_id, []), tag_ids)
+        elif target.type == "knowledge_base":
+            unrestricted.add(kb_id)
+        # An empty "knowledge" target is malformed and grants no access.
+
+    scopes: list[WikiScope] = []
+    for kb_id in wiki_ids:
+        if kb_id in unrestricted:
+            scopes.append(WikiScope(kb_id))
+        elif kb_id in documents_by_kb or kb_id in tags_by_kb:
+            scopes.append(WikiScope(
+                kb_id,
+                tuple(documents_by_kb.get(kb_id, ())),
+                tuple(tags_by_kb.get(kb_id, ())),
+            ))
+    return tuple(scopes)
+
+
+def _deduplicate_nonempty(values: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(value for value in values if value))
+
+
+def _extend_unique(destination: list[str], values: Sequence[str]) -> None:
+    present = set(destination)
+    for value in values:
+        if value and value not in present:
+            destination.append(value)
+            present.add(value)
+
+
 def source_knowledge_ids(page: Mapping[str, Any]) -> tuple[str, ...]:
     """Parse IDs from stored ``source_refs`` entries (``id`` or ``id|title``)."""
     refs = page.get("source_refs") or ()
@@ -84,4 +154,11 @@ def _tag_id(tag: str | Mapping[str, Any] | Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-__all__ = ["KnowledgeTagLookup", "WikiScope", "page_passes_wiki_scope", "source_knowledge_ids"]
+__all__ = [
+    "KnowledgeTagLookup",
+    "WikiScope",
+    "WikiSearchTarget",
+    "build_wiki_scopes_from_search_targets",
+    "page_passes_wiki_scope",
+    "source_knowledge_ids",
+]
