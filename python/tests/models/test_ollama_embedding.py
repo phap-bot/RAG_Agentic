@@ -335,6 +335,24 @@ def test_ollama_embedding_http_request_closes_when_cancelled():
             request.result(timeout=2)
 
 
+def test_embedding_cancellation_prevents_ollama_health_check(monkeypatch):
+    service = OllamaService(optional=True)
+    cancellation_event = Event()
+    cancellation_event.set()
+    attempted_requests = []
+
+    def open_request(method, path, *_args, **_kwargs):
+        attempted_requests.append((method, path))
+        raise AssertionError("a canceled embedding request must not contact Ollama")
+
+    monkeypatch.setattr(service, "_open", open_request)
+
+    with pytest.raises(OllamaRequestCancelled, match="Ollama request canceled"):
+        service.embeddings({}, cancellation_event=cancellation_event)
+
+    assert attempted_requests == []
+
+
 def test_ensure_model_available_propagates_cancellation_to_check_and_pull(monkeypatch):
     service = OllamaService(optional=False)
     service._available = True

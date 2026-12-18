@@ -635,7 +635,7 @@ class OllamaService:
         cancellation_event: Event | None = None,
     ) -> dict[str, Any]:
         """Call Ollama's non-streaming ``/api/embed`` endpoint."""
-        self.start_service(timeout=timeout)
+        self.start_service(timeout=timeout, cancellation_event=cancellation_event)
         raw = self._request_bytes(
             "POST",
             "/api/embed",
