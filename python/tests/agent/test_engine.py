@@ -572,6 +572,47 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("approval consumed", [message.content for message in sent])
         self.assertIn("later result", [message.content for message in sent])
 
+    def test_resume_preserves_runtime_tool_sets_for_remaining_calls_and_next_round(self):
+        class RuntimeToolSetStub:
+            definitions = [Tool(type="function", function=FunctionDef(
+                name="runtime_lookup",
+                parameters={"type": "object", "properties": {"q": {"type": "string"}}},
+            ))]
+
+            def __init__(self, calls):
+                self.handlers = {
+                    "runtime_lookup": lambda args: calls.append(args)
+                    or ToolResult(success=True, output="runtime result"),
+                }
+
+        snapshot = RunSnapshot(
+            query="Question",
+            pending_round=PendingRound(
+                step=AgentStep(iteration=0),
+                calls=[
+                    PendingCall("blocked", "approval", "{}"),
+                    PendingCall("runtime-call", "runtime_lookup", '{"q":"next"}'),
+                ],
+                blocked_index=0,
+            ),
+        )
+        runtime_calls = []
+        chat = FakeChat([[answer("Done")]])
+        loop = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=3)
+
+        result = loop.resume_turn(
+            snapshot,
+            [Message(role="system", content="system")],
+            answered_call_id="blocked",
+            answered_result=ToolResult(success=True, output="approved"),
+            runtime_tool_sets=[RuntimeToolSetStub(runtime_calls)],
+        )
+
+        self.assertEqual("Done", result.state.final_answer)
+        self.assertEqual([{"q": "next"}], runtime_calls)
+        self.assertIn("runtime result", [message.content for message in chat.calls[0][0]])
+        self.assertIn("runtime_lookup", [tool.function.name for tool in chat.calls[0][1].tools])
+
     def test_resume_rejects_mismatched_answer_and_unsupported_collaboration_wait(self):
         snapshot = RunSnapshot(
             query="Question",

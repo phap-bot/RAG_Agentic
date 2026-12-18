@@ -636,6 +636,7 @@ class AgentLoop:
         background_run: BackgroundRun | None = None,
         collaboration: CollaborationParentBinding | CollaborationChildBinding | None = None,
         collaboration_resolver: Callable[[str], str] | None = None,
+        runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -707,9 +708,16 @@ class AgentLoop:
             if collaboration is not None
             else None
         )
+        runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
+            runtime_tool_sets,
+            base_handlers=self.runner.tool_handlers,
+            configured_tools=options.tools if options is not None else (),
+            additional_handlers=collaboration_tools.handlers if collaboration_tools is not None else {},
+            additional_definitions=collaboration_tools.definitions if collaboration_tools is not None else (),
+        )
         tool_schemas = {
             tool.function.name: tool.function.parameters
-            for tool in (options.tools if options is not None else [])
+            for tool in [*(options.tools if options is not None else []), *runtime_definitions]
             if tool.function.name
         }
         if collaboration_tools is not None:
@@ -755,7 +763,10 @@ class AgentLoop:
                 iteration=state.current_round,
                 session_id=session_id,
                 message_id=message_id,
-                extra_tool_handlers=collaboration_tools.handlers if collaboration_tools is not None else None,
+                extra_tool_handlers={
+                    **runtime_handlers,
+                    **(collaboration_tools.handlers if collaboration_tools is not None else {}),
+                } or None,
                 tool_schemas=tool_schemas,
                 snapshot_bytes=snapshot_bytes,
                 cancellation_event=cancellation_event,
@@ -792,6 +803,7 @@ class AgentLoop:
             collaboration_resolver=collaboration_resolver,
             suspend_request=saved.request if collaboration is not None else None,
             collaboration_deliveries=collaboration_deliveries,
+            runtime_tool_sets=runtime_tool_sets,
             session_id=session_id,
             message_id=message_id,
         )
@@ -808,6 +820,7 @@ class AgentLoop:
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
         collaboration_resolver: Callable[[str], str] | None = None,
+        runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -880,6 +893,7 @@ class AgentLoop:
             collaboration_resolver=collaboration_resolver,
             suspend_request=saved.request,
             collaboration_deliveries=deliveries,
+            runtime_tool_sets=runtime_tool_sets,
             session_id=session_id,
             message_id=message_id,
         )
@@ -896,6 +910,7 @@ class AgentLoop:
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
         background_run: BackgroundRun | None = None,
+        runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
     ) -> AgentTurnResult:
@@ -949,6 +964,7 @@ class AgentLoop:
             cancellation_event=cancellation_event,
             steer_sink=steer_sink,
             background_run=background_run,
+            runtime_tool_sets=runtime_tool_sets,
             session_id=session_id,
             message_id=message_id,
         )
