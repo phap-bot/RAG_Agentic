@@ -10,6 +10,7 @@ from rag_agentic.application.chat_completion_stream import (
     start_knowledge_chat_stream,
 )
 from rag_agentic.models import chat_langfuse
+from rag_agentic.models.chat_langfuse import current_llm_usage_attribution
 from rag_agentic.models.api import Message, TokenUsage
 from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.stream import ResponseType, StreamResponse
@@ -115,19 +116,21 @@ def test_stream_keeps_call_metadata_during_lazy_provider_iteration(caplog):
 
             return source()
 
-    list(
-        start_knowledge_chat_stream(
-            ModelService(LoggingStreamChat()),
-            17,
-            "knowledge-chat",
-            "session-stream",
-            ChatCompletionConfig(),
-            [Message(role="system", content="Answer carefully.")],
-        )
+    stream = start_knowledge_chat_stream(
+        ModelService(LoggingStreamChat()),
+        17,
+        "knowledge-chat",
+        "session-stream",
+        ChatCompletionConfig(),
+        [Message(role="system", content="Answer carefully.")],
     )
+    next(stream)
 
     assert "model=stream-model, purpose=knowledge_qa, prompt_prefix=" in caplog.text
+    assert "session_id=session-stream" in caplog.text
     assert chat_langfuse.current_llm_call_metadata() == ("", "")
+    assert current_llm_usage_attribution() == ("", "", "")
+    stream.close()
 
 
 @pytest.mark.parametrize("reason", ["length", "max_tokens", "max_output_tokens"])

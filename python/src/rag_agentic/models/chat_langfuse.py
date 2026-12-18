@@ -26,6 +26,9 @@ from rag_agentic.tracing.langfuse import (
 _llm_call_metadata: ContextVar[tuple[str, str]] = ContextVar(
     "rag_agentic_llm_call_metadata", default=("", "")
 )
+_llm_usage_attribution: ContextVar[tuple[str, str, str]] = ContextVar(
+    "rag_agentic_llm_usage_attribution", default=("", "", "")
+)
 _DISCOVER_MCP_TOOLS = "discover_mcp_tools"
 _MCP_CATALOG_MAX_RUNES = 8000
 
@@ -43,6 +46,25 @@ def llm_call_metadata(purpose: str = "", prefix_fingerprint: str = ""):
 def current_llm_call_metadata() -> tuple[str, str]:
     """Return the labels for the current provider call, if orchestration set them."""
     return _llm_call_metadata.get()
+
+
+@contextmanager
+def llm_usage_attribution(
+    session_id: str = "", principal_type: str = "", principal_id: str = ""
+):
+    """Attach a session and resolved caller identity to provider usage logs."""
+    token = _llm_usage_attribution.set(
+        (session_id.strip(), principal_type.strip(), principal_id.strip())
+    )
+    try:
+        yield
+    finally:
+        _llm_usage_attribution.reset(token)
+
+
+def current_llm_usage_attribution() -> tuple[str, str, str]:
+    """Return session and principal attribution for the current provider call."""
+    return _llm_usage_attribution.get()
 
 
 def _describe_image(image: str) -> str:

@@ -1,6 +1,10 @@
 import logging
 
-from rag_agentic.models.chat_langfuse import llm_call_metadata
+from rag_agentic.models.chat_langfuse import (
+    current_llm_usage_attribution,
+    llm_call_metadata,
+    llm_usage_attribution,
+)
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.usage_log import log_usage
 
@@ -39,3 +43,29 @@ def test_usage_log_ignores_missing_usage(caplog):
     log_usage("test-model", None)
 
     assert caplog.text == ""
+
+
+def test_usage_log_includes_session_and_principal_attribution(caplog):
+    caplog.set_level(logging.INFO, logger="rag_agentic.models.api")
+
+    with llm_usage_attribution(
+        session_id="sess-123",
+        principal_type="api_external_user",
+        principal_id="10000:42",
+    ):
+        log_usage("session-model", TokenUsage(prompt_tokens=3))
+
+    assert (
+        "cache_status=, session_id=sess-123, "
+        "principal=api_external_user:10000:42"
+    ) in caplog.text
+    assert current_llm_usage_attribution() == ("", "", "")
+
+
+def test_usage_log_supports_session_without_resolved_principal(caplog):
+    caplog.set_level(logging.INFO, logger="rag_agentic.models.api")
+
+    with llm_usage_attribution(session_id="sess-9"):
+        log_usage("session-model", TokenUsage())
+
+    assert "cache_status=, session_id=sess-9" in caplog.text

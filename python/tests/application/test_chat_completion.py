@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 import re
 
 import pytest
@@ -13,6 +14,7 @@ from rag_agentic.application.chat_completion import (
 from rag_agentic.models import chat_langfuse
 from rag_agentic.models.api import ChatResponse, Message, Options
 from rag_agentic.models.model_context_registry import ModelContextRegistry
+from rag_agentic.models.usage_log import log_usage
 
 
 @dataclass
@@ -23,6 +25,7 @@ class RecordingChat:
         self.messages = messages
         self.options = options
         self.metadata = chat_langfuse._llm_call_metadata.get()
+        log_usage("chat-model", self.response.usage)
         return self.response
 
 
@@ -116,7 +119,8 @@ def test_provider_failure_propagates_and_call_metadata_is_reset():
     assert chat_langfuse._llm_call_metadata.get() == ("", "")
 
 
-def test_knowledge_completion_resolves_tenant_model_and_applies_session_settings():
+def test_knowledge_completion_resolves_tenant_model_and_applies_session_settings(caplog):
+    caplog.set_level(logging.INFO, logger="rag_agentic.models.api")
     model = RecordingChat(ChatResponse(content="answer"))
 
     class ModelService:
@@ -137,3 +141,4 @@ def test_knowledge_completion_resolves_tenant_model_and_applies_session_settings
     assert model.options.max_completion_tokens == 512
     assert model.options.reasoning_effort == "high"
     assert model.options.prompt_cache_key == "session-42"
+    assert "session_id=session-42" in caplog.text

@@ -22,7 +22,7 @@ from rag_agentic.models.api import (
     Options,
     sanitize_reasoning_effort,
 )
-from rag_agentic.models.chat_langfuse import llm_call_metadata
+from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attribution
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 
 
@@ -179,7 +179,8 @@ def complete_knowledge_chat(
     """Resolve the tenant model and execute a knowledge-answer completion."""
     model = model_service.get_chat_model(tenant_id, model_id)
     options = build_chat_options(config, session_id)
-    return complete_chat(model, messages, options, model_context=model_context)
+    with llm_usage_attribution(session_id=session_id):
+        return complete_chat(model, messages, options, model_context=model_context)
 
 
 __all__ = [

@@ -9,6 +9,7 @@ usage trailers, and cancellation.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from threading import Event
 from typing import Any, Mapping, Protocol
@@ -21,7 +22,7 @@ from rag_agentic.application.chat_completion import (
     prompt_prefix_fingerprint,
 )
 from rag_agentic.models.api import Message, Options, TokenUsage
-from rag_agentic.models.chat_langfuse import llm_call_metadata
+from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attribution
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
 
@@ -99,17 +100,33 @@ def start_knowledge_chat_stream(
     if stream is None:
         raise RuntimeError("chat stream returned nil channel")
     return _consume_stream(
-        _with_call_metadata(stream, "knowledge_qa", fingerprint),
+        _with_call_metadata(stream, "knowledge_qa", fingerprint, session_id),
         session_id=session_id,
         registry=registry,
         cancellation_event=cancellation_event,
     )
 
 
-def _with_call_metadata(stream, purpose: str, fingerprint: str):
-    """Keep provider-call metadata active while a lazy stream is consumed."""
-    with llm_call_metadata(purpose, fingerprint):
-        yield from stream
+def _with_call_metadata(stream, purpose: str, fingerprint: str, session_id: str):
+    """Keep provider metadata on the stream without leaking it to its consumer."""
+
+    def source():
+        with llm_call_metadata(purpose, fingerprint), llm_usage_attribution(
+            session_id=session_id
+        ):
+            yield from stream
+
+    iterator = iter(source())
+    context = copy_context()
+    try:
+        while True:
+            try:
+                item = context.run(next, iterator)
+            except StopIteration:
+                return
+            yield item
+    finally:
+        context.run(iterator.close)
 
 
 def _consume_stream(
