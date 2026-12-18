@@ -182,6 +182,44 @@ def test_csv_explicit_builtin_engine_keeps_document_reader_route():
     assert reader.requests[0][0].parser_engine == "builtin"
 
 
+@pytest.mark.parametrize("file_type", ["md", "markdown", "txt", "text"])
+def test_simple_text_formats_use_native_text_decoder(file_type):
+    files = FileStore(b"\xef\xbb\xbf# Title\n")
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref=f"tenant/document.{file_type}",
+        file_name=f"document.{file_type}",
+        file_type=file_type,
+        chunking_config=ChunkingConfig(),
+    )
+
+    assert result.markdown_content == "\ufeff# Title\n"
+    assert files.source.closed
+    assert reader.requests == []
+
+
+def test_simple_text_explicit_builtin_engine_keeps_document_reader_route():
+    files = FileStore(b"plain text")
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/document.txt",
+        file_name="document.txt",
+        file_type="txt",
+        chunking_config=ChunkingConfig(
+            parser_engine_rules=[ParserEngineRule(file_types=("txt",), engine="builtin")]
+        ),
+    )
+
+    assert result is reader.result
+    assert reader.requests[0][0].parser_engine == "builtin"
+
+
 def test_explicit_builtin_engine_keeps_json_on_document_reader():
     files = FileStore(b'{"value":1}')
     reader = Reader()

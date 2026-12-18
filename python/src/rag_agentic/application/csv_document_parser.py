@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 from io import StringIO
 
+from rag_agentic.application.simple_text_parser import decode_text_content
+
 
 MAX_CSV_MARKDOWN_BYTES = 64 << 20
 _CELL_ESCAPES = (("\\", "\\\\"), ("|", "\\|"), ("\r\n", "<br />"), ("\n", "<br />"), ("\r", "<br />"))
@@ -54,27 +56,7 @@ def _read_rows(text: str):
 def _decode_text(data: bytes | str) -> str:
     if isinstance(data, str):
         return data
-    if not isinstance(data, bytes):
-        raise TypeError("CSV content must be bytes or string")
-
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return data.decode("utf-16")
-        except UnicodeDecodeError:
-            pass
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-
-    for encoding in ("gb18030", "cp1252"):
-        try:
-            decoded = data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in decoded:
-            return decoded
-    return data.decode("latin-1")
+    return decode_text_content(data)
 
 
 def _escape_cell(value: str) -> str:

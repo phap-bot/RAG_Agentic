@@ -33,6 +33,7 @@ from rag_agentic.application.knowledge_image_resolver import (
 from rag_agentic.models.document_reader import DocumentReadRequest, DocumentReadResult
 from rag_agentic.models.document_process import DocumentProcessPayload
 from rag_agentic.application.json_document_parser import json_to_markdown
+from rag_agentic.application.simple_text_parser import decode_text_content
 from rag_agentic.models.http_transport import SSRFHTTPClient
 from rag_agentic.models.parser_engine import (
     ChunkingConfig,
@@ -141,6 +142,10 @@ def parse_knowledge_document(
         source.close()
     normalized_type = engine_file_type.strip().lower().removeprefix(".")
     if parser_engine in ("", "simple"):
+        if normalized_type in {"md", "markdown", "txt", "text"}:
+            return DocumentReadResult(
+                markdown_content=decode_text_content(request.file_content)
+            )
         if normalized_type == "json":
             return DocumentReadResult(
                 markdown_content=json_to_markdown(request.file_content)
