@@ -515,7 +515,7 @@ class MCPCatalog:
                         exc_info=True,
                     )
                     return _failure("MCP tool permissions are temporarily unavailable", "unavailable")
-        if requires_approval:
+        if requires_approval or self._call_authorizer is not None:
             if self._call_authorizer is None:
                 return _failure(
                     "MCP tool changes data and cannot run because request-scoped approval is unavailable",
