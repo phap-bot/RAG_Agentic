@@ -35,6 +35,7 @@ class WikiSearchTarget:
 
     type: str
     knowledge_base_id: str
+    tenant_id: int = 0
     knowledge_ids: tuple[str, ...] = ()
     tag_ids: tuple[str, ...] = ()
     scope_tag_ids: tuple[str, ...] = ()
