@@ -1,14 +1,18 @@
 from datetime import datetime, timedelta, timezone
+from threading import Event
 
+from rag_agentic.application.chat_pipeline import EventManager
 from rag_agentic.application.query_understanding import (
     ConversationAttachment,
     ConversationImage,
     ConversationTurn,
     QueryUnderstandMemoryContext,
     QueryUnderstandModelRequest,
+    QueryUnderstandPluginConfig,
     QueryUnderstandPromptConfig,
     QueryUnderstandPromptRequest,
     QueryUnderstandingState,
+    QueryUnderstandingPlugin,
     StoredConversationMessage,
     apply_intent_prompt_override,
     apply_query_understanding_output,
@@ -22,6 +26,7 @@ from rag_agentic.application.query_understanding import (
     parse_query_understanding_output,
     select_query_understanding_model,
 )
+from rag_agentic.models.api import ChatResponse
 
 
 def test_structured_output_normalizes_aliases_and_intent_labels():
@@ -348,3 +353,225 @@ def test_memory_background_is_advisory_context_and_omits_empty_profile():
         "\nWorks in medical imaging\n长期关注：MRI、segmentation"
         "\n常查资料：Protocol handbook\n</asker_background>"
     )
+
+
+class QueryModel:
+    def __init__(self, response=None, error=None):
+        self.response = response or ChatResponse()
+        self.error = error
+        self.calls = []
+        self.cancellation_events = []
+
+    def chat(self, messages, options, *, cancellation_event=None):
+        self.calls.append((messages, options))
+        self.cancellation_events.append(cancellation_event)
+        if self.error:
+            raise self.error
+        return self.response
+
+
+class StageModelService:
+    def __init__(self, models):
+        self.models = models
+        self.calls = []
+
+    def get_chat_model(self, tenant_id, model_id):
+        self.calls.append((tenant_id, model_id))
+        model = self.models.get((tenant_id, model_id))
+        if model is None:
+            raise LookupError(model_id)
+        return model
+
+
+class StageMessageService(HistoryReader):
+    def __init__(self, messages=(), current=None, error=None):
+        super().__init__(messages, error)
+        self.current = current
+        self.updated_images = None
+
+    def get_message(self, session_id, message_id):
+        self.current_call = (session_id, message_id)
+        return self.current
+
+    def update_message_images(self, session_id, message_id, images):
+        self.updated_images = (session_id, message_id, list(images))
+
+
+class MemoryContextProvider:
+    def retrieval_context_for(self, context):
+        self.context = context
+        return QueryUnderstandMemoryContext(background="works with MRI")
+
+
+def test_query_understanding_plugin_runs_pipeline_and_persists_image_caption():
+    at = datetime(2026, 9, 29, 10, tzinfo=timezone.utc)
+    messages = [
+        StoredConversationMessage("previous", "user", "Earlier question", at),
+        StoredConversationMessage("previous", "assistant", "Earlier answer", at),
+        StoredConversationMessage(
+            "image-only",
+            "user",
+            created_at=at + timedelta(minutes=1),
+            images=[ConversationImage("MRI scan")],
+        ),
+        StoredConversationMessage(
+            "image-only", "assistant", "Image answer", at + timedelta(minutes=2)
+        ),
+    ]
+    current = StoredConversationMessage(
+        "current", "user", "question", at,
+        images=[ConversationImage("old caption"), ConversationImage("second image")],
+    )
+    message_service = StageMessageService(messages, current)
+    model = QueryModel(
+        ChatResponse(
+            content=(
+                '{"rewrite_query":"resolved question","intent":"chitchat",'
+                '"image_description":"a measurement chart"}'
+            )
+        )
+    )
+    models = StageModelService({(9, "vision"): model})
+    memory = MemoryContextProvider()
+    background = []
+    manager = EventManager()
+    QueryUnderstandingPlugin(
+        manager,
+        models,
+        message_service,
+        QueryUnderstandPluginConfig(
+            prompts=QueryUnderstandPromptConfig(
+                system_prompt="History={{conversation}}",
+                user_prompt="{{query}}",
+            ),
+            intent_system_prompts={"chitchat": "global chitchat prompt"},
+        ),
+        memory_service=memory,
+        background_runner=background.append,
+    )
+    state = QueryUnderstandingState(
+        query="What does the chart say?",
+        session_id="session",
+        tenant_id=9,
+        user_message_id="user-message",
+        enable_rewrite=True,
+        max_rounds=5,
+        chat_model_id="chat",
+        vlm_model_id="vision",
+        images=("data:image/png;base64,abc",),
+        language="English",
+        locale="zh-CN",
+    )
+
+    assert manager.trigger(None, "query_understand", state) is None
+    assert state.rewrite_query == "resolved question"
+    assert state.intent == "chitchat"
+    assert state.image_description == "a measurement chart"
+    assert state.system_prompt_override == "global chitchat prompt"
+    assert state.history_loaded
+    assert state.history == [
+        ConversationTurn("Earlier question", "Earlier answer"),
+        ConversationTurn(
+            "请根据我上传的内容回答。\n\n[用户上传图片内容]\nMRI scan",
+            "Image answer",
+        ),
+    ]
+    assert models.calls == [(9, "vision")]
+    assert len(model.calls) == 1
+    sent_messages, options = model.calls[0]
+    assert "User question: Earlier question" in sent_messages[0].content
+    assert "请根据我上传的内容回答。" in sent_messages[0].content
+    assert "works with MRI" in sent_messages[1].content
+    assert '<images_uploaded count="1" />' in sent_messages[1].content
+    assert sent_messages[1].images == ["data:image/png;base64,abc"]
+    assert options.max_completion_tokens == 2048
+    assert len(background) == 1
+    background.pop()()
+    assert message_service.current_call == ("session", "user-message")
+    assert message_service.updated_images == (
+        "session",
+        "user-message",
+        [ConversationImage("a measurement chart"), ConversationImage("second image")],
+    )
+
+
+def test_query_understanding_plugin_skips_disabled_text_and_continues():
+    message_service = StageMessageService(error=AssertionError("history should not load"))
+    models = StageModelService({})
+    manager = EventManager()
+    QueryUnderstandingPlugin(
+        manager,
+        models,
+        message_service,
+        QueryUnderstandPluginConfig(),
+    )
+    state = QueryUnderstandingState(query="original", rewrite_query="stale")
+    seen = []
+
+    class Tail:
+        def activation_events(self):
+            return ["query_understand"]
+
+        def on_event(self, context, event_type, chat_manage, next_plugin):
+            seen.append(chat_manage.rewrite_query)
+            return next_plugin()
+
+    manager.register(Tail())
+    assert manager.trigger(None, "query_understand", state) is None
+    assert state.rewrite_query == "original"
+    assert seen == ["original"]
+    assert models.calls == []
+    assert message_service.calls == []
+
+
+def test_query_understanding_plugin_model_call_failure_keeps_original_query():
+    model = QueryModel(error=RuntimeError("provider unavailable"))
+    manager = EventManager()
+    QueryUnderstandingPlugin(
+        manager,
+        StageModelService({(9, "chat"): model}),
+        StageMessageService(),
+        QueryUnderstandPluginConfig(),
+    )
+    state = QueryUnderstandingState(
+        query="original", enable_rewrite=True, max_rounds=0,
+        tenant_id=9, chat_model_id="chat", intent="kb_search",
+    )
+    assert manager.trigger(None, "query_understand", state) is None
+    assert state.rewrite_query == "original"
+    assert state.intent == "kb_search"
+
+
+def test_query_understanding_state_keeps_go_retrieval_intent_rules():
+    state = QueryUnderstandingState()
+    assert state.needs_retrieval()
+    state.intent = "clarification"
+    assert state.needs_retrieval()
+    state.intent = "greeting"
+    assert not state.needs_retrieval()
+    state.intent = "web_search"
+    assert not state.needs_retrieval()
+    state.web_search_enabled = True
+    assert state.needs_retrieval()
+
+
+def test_query_understanding_plugin_forwards_request_cancellation_to_model():
+    model = QueryModel(ChatResponse(content="not json"))
+    manager = EventManager()
+    QueryUnderstandingPlugin(
+        manager,
+        StageModelService({(9, "chat"): model}),
+        StageMessageService(),
+        QueryUnderstandPluginConfig(),
+    )
+    cancelled = Event()
+    state = QueryUnderstandingState(
+        query="question",
+        enable_rewrite=True,
+        max_rounds=0,
+        tenant_id=9,
+        chat_model_id="chat",
+        cancellation_event=cancelled,
+    )
+    assert manager.trigger(None, "query_understand", state) is None
+    assert model.cancellation_events == [cancelled]

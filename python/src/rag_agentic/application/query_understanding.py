@@ -1,24 +1,27 @@
-"""Structured query-understanding output and intent helpers.
+"""Query-understanding parsing, history, model, and event-stage orchestration.
 
-Ports the parsing and prompt-selection behavior from
-``internal/application/service/chat_pipeline/query_understand.go``. Model
-selection, history loading, and the plugin lifecycle are handled by the
-query-understanding stage unit.
+Ports ``PluginQueryUnderstand`` and its supporting history/prompt helpers from
+``internal/application/service/chat_pipeline/query_understand.go`` and
+``common.go``. Message persistence remains behind a narrow service protocol.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import html
 import json
 import logging
 import re
-from typing import Protocol
+from threading import Event as CancellationEvent, Thread
+from typing import Any, Callable, Protocol
 
 from rag_agentic.application.chat_prompt import render_chat_prompt_placeholders
-from rag_agentic.models.api import Message, Options
+from rag_agentic.application.chat_pipeline import EventManager, NextPlugin, PluginError
+from rag_agentic.models.api import ChatResponse, Message, Options
+from rag_agentic.models.chat_langfuse import llm_call_metadata
 
 
 QUERY_INTENTS = frozenset(
@@ -60,11 +63,37 @@ class QueryUnderstandingOutput:
 class QueryUnderstandingState:
     """The mutable fields populated by the query-understanding stage."""
 
+    query: str = ""
+    session_id: str = ""
+    tenant_id: int = 0
+    user_message_id: str = ""
+    enable_rewrite: bool = False
+    max_rounds: int = 0
+    chat_model_id: str = ""
+    chat_model_tenant_id: int = 0
+    query_understand_model_id: str = ""
+    chat_model_supports_vision: bool = False
+    vlm_model_id: str = ""
+    images: Sequence[str] = ()
+    attachments: Sequence[ConversationAttachment] = ()
+    history: Sequence[ConversationTurn] = ()
+    history_loaded: bool = False
+    cancellation_event: CancellationEvent | None = None
+    rewrite_prompt_system: str = ""
+    rewrite_prompt_user: str = ""
+    language: str = ""
+    locale: str = "en-US"
+    web_search_enabled: bool = False
     rewrite_query: str = ""
     intent: str = ""
     image_description: str = ""
     system_prompt_override: str = ""
     intent_prompt_overrides: Mapping[str, str] = field(default_factory=dict)
+
+    def needs_retrieval(self) -> bool:
+        if self.intent == "web_search":
+            return self.web_search_enabled
+        return self.intent in {"", "kb_search", "clarification"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,11 +149,32 @@ class ConversationHistoryReader(Protocol):
         self, session_id: str, limit: int
     ) -> Sequence[StoredConversationMessage]: ...
 
+    def get_message(
+        self, session_id: str, message_id: str
+    ) -> StoredConversationMessage | None: ...
+
+    def update_message_images(
+        self,
+        session_id: str,
+        message_id: str,
+        images: Sequence[ConversationImage],
+    ) -> None: ...
+
+
+class QueryUnderstandChatClient(Protocol):
+    def chat(
+        self,
+        messages: Sequence[Message],
+        options: Options,
+        *,
+        cancellation_event: CancellationEvent | None = None,
+    ) -> ChatResponse: ...
+
 
 class QueryUnderstandChatModelService(Protocol):
     """Tenant-scoped model lookup used by Go's query-understanding stage."""
 
-    def get_chat_model(self, tenant_id: int, model_id: str): ...
+    def get_chat_model(self, tenant_id: int, model_id: str) -> QueryUnderstandChatClient: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +192,7 @@ class QueryUnderstandModelRequest:
 
 @dataclass(frozen=True, slots=True)
 class QueryUnderstandModelSelection:
-    model: object | None
+    model: QueryUnderstandChatClient | None
     use_images: bool
 
 
@@ -150,6 +200,12 @@ class QueryUnderstandModelSelection:
 class QueryUnderstandPromptConfig:
     system_prompt: str = ""
     user_prompt: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandPluginConfig:
+    prompts: QueryUnderstandPromptConfig = field(default_factory=QueryUnderstandPromptConfig)
+    intent_system_prompts: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +229,10 @@ class QueryUnderstandMemoryContext:
     interests: Sequence[str] = ()
     documents: Sequence[str] = ()
     items: Sequence[object] = ()
+
+
+class QueryUnderstandMemoryService(Protocol):
+    def retrieval_context_for(self, context: Any) -> QueryUnderstandMemoryContext: ...
 
 
 def normalize_query_intent(raw: str) -> str:
@@ -485,6 +545,185 @@ def format_memory_background(context: QueryUnderstandMemoryContext | None) -> st
     return "".join(parts)
 
 
+class QueryUnderstandingPlugin:
+    """Run query rewrite/classification as an EventManager middleware stage."""
+
+    event_type = "query_understand"
+
+    def __init__(
+        self,
+        event_manager: EventManager,
+        model_service: QueryUnderstandChatModelService,
+        message_service: ConversationHistoryReader,
+        config: QueryUnderstandPluginConfig,
+        *,
+        memory_service: QueryUnderstandMemoryService | None = None,
+        background_runner: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        self._model_service = model_service
+        self._message_service = message_service
+        self._config = config
+        self._memory_service = memory_service
+        self._background_runner = background_runner or _run_in_background
+        event_manager.register(self)
+
+    def activation_events(self) -> list[str]:
+        return [self.event_type]
+
+    def on_event(
+        self,
+        context: Any,
+        event_type: str,
+        chat_manage: QueryUnderstandingState,
+        next_plugin: NextPlugin,
+    ) -> PluginError | None:
+        chat_manage.rewrite_query = chat_manage.query
+        has_images = bool(chat_manage.images)
+        if not chat_manage.enable_rewrite and not has_images:
+            _logger.info(
+                "query-understanding skipped session_id=%s reason=rewrite_disabled_no_images",
+                chat_manage.session_id,
+            )
+            return next_plugin()
+
+        if chat_manage.history or chat_manage.history_loaded:
+            history = chat_manage.history
+        elif chat_manage.max_rounds <= 0:
+            history = ()
+        else:
+            try:
+                history = load_and_process_conversation_history(
+                    self._message_service,
+                    chat_manage.session_id,
+                    chat_manage.max_rounds,
+                    20,
+                    locale=chat_manage.locale or "en-US",
+                )
+                chat_manage.history = history
+                chat_manage.history_loaded = True
+            except Exception as exc:
+                _logger.warning(
+                    "query-understanding history fetch failed session_id=%s: %s",
+                    chat_manage.session_id,
+                    exc,
+                )
+                history = ()
+
+        selection = select_query_understanding_model(
+            self._model_service,
+            QueryUnderstandModelRequest(
+                tenant_id=chat_manage.tenant_id,
+                chat_model_id=chat_manage.chat_model_id,
+                query_understand_model_id=chat_manage.query_understand_model_id,
+                chat_model_tenant_id=chat_manage.chat_model_tenant_id,
+                has_images=has_images,
+                chat_model_supports_vision=chat_manage.chat_model_supports_vision,
+                vlm_model_id=chat_manage.vlm_model_id,
+            ),
+        )
+        if selection.model is None:
+            _logger.error(
+                "query-understanding model unavailable session_id=%s model_id=%s",
+                chat_manage.session_id,
+                chat_manage.chat_model_id,
+            )
+            return next_plugin()
+
+        memory_background = ""
+        if self._memory_service is not None:
+            try:
+                memory_context = self._memory_service.retrieval_context_for(context)
+                memory_background = format_memory_background(memory_context)
+            except Exception:
+                _logger.warning(
+                    "query-understanding memory context unavailable session_id=%s",
+                    chat_manage.session_id,
+                    exc_info=True,
+                )
+
+        prompt_messages = build_query_understanding_messages(
+            self._config.prompts,
+            QueryUnderstandPromptRequest(
+                query=chat_manage.query,
+                language=chat_manage.language,
+                history=history,
+                images=chat_manage.images,
+                use_images=selection.use_images,
+                attachments_prompt=build_conversation_attachment_prompt(
+                    chat_manage.attachments
+                ),
+                rewrite_system_prompt=chat_manage.rewrite_prompt_system,
+                rewrite_user_prompt=chat_manage.rewrite_prompt_user,
+                memory_background=memory_background,
+            ),
+        )
+        try:
+            options = build_query_understanding_options(use_images=selection.use_images)
+            with llm_call_metadata("query_rewrite", ""):
+                if chat_manage.cancellation_event is None:
+                    response = selection.model.chat(prompt_messages, options)
+                else:
+                    response = selection.model.chat(
+                        prompt_messages,
+                        options,
+                        cancellation_event=chat_manage.cancellation_event,
+                    )
+        except Exception as exc:
+            _logger.error(
+                "query-understanding model call failed session_id=%s: %s",
+                chat_manage.session_id,
+                exc,
+            )
+            return next_plugin()
+
+        apply_query_understanding_output(chat_manage, response.content)
+        if chat_manage.image_description and chat_manage.user_message_id:
+            session_id = chat_manage.session_id
+            message_id = chat_manage.user_message_id
+            image_description = chat_manage.image_description
+            self._background_runner(
+                lambda: self._persist_image_caption(
+                    session_id, message_id, image_description
+                )
+            )
+
+        if not chat_manage.needs_retrieval():
+            apply_intent_prompt_override(
+                chat_manage, self._config.intent_system_prompts
+            )
+        _logger.info(
+            "query-understanding complete session_id=%s intent=%s has_image_description=%s has_prompt_override=%s",
+            chat_manage.session_id,
+            chat_manage.intent,
+            bool(chat_manage.image_description),
+            bool(chat_manage.system_prompt_override),
+        )
+        return next_plugin()
+
+    def _persist_image_caption(
+        self, session_id: str, message_id: str, image_description: str
+    ) -> None:
+        try:
+            message = self._message_service.get_message(session_id, message_id)
+            if message is None or not message.images:
+                return
+            images = list(message.images)
+            images[0] = replace(images[0], caption=image_description)
+            self._message_service.update_message_images(session_id, message_id, images)
+        except Exception:
+            _logger.warning(
+                "query-understanding image caption update failed session_id=%s message_id=%s",
+                session_id,
+                message_id,
+                exc_info=True,
+            )
+
+
+def _run_in_background(callback: Callable[[], None]) -> None:
+    context = copy_context()
+    Thread(target=context.run, args=(callback,), daemon=True).start()
+
+
 def _parse_structured_output(content: str) -> QueryUnderstandingOutput | None:
     parsed = _parse_json_object(content)
     if parsed is not None:
@@ -554,13 +793,17 @@ __all__ = [
     "ConversationImage",
     "ConversationTurn",
     "QueryUnderstandChatModelService",
+    "QueryUnderstandChatClient",
     "QueryUnderstandModelRequest",
     "QueryUnderstandModelSelection",
     "QueryUnderstandMemoryContext",
+    "QueryUnderstandMemoryService",
+    "QueryUnderstandPluginConfig",
     "QueryUnderstandingOutput",
     "QueryUnderstandingState",
     "QueryUnderstandPromptConfig",
     "QueryUnderstandPromptRequest",
+    "QueryUnderstandingPlugin",
     "StoredConversationMessage",
     "apply_intent_prompt_override",
     "apply_query_understanding_output",
