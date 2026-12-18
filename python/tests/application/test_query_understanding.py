@@ -1,16 +1,23 @@
+from datetime import datetime, timedelta, timezone
+
 from rag_agentic.application.query_understanding import (
+    ConversationAttachment,
+    ConversationImage,
     ConversationTurn,
     QueryUnderstandMemoryContext,
     QueryUnderstandModelRequest,
     QueryUnderstandPromptConfig,
     QueryUnderstandPromptRequest,
     QueryUnderstandingState,
+    StoredConversationMessage,
     apply_intent_prompt_override,
     apply_query_understanding_output,
     build_query_understanding_messages,
     build_query_understanding_options,
+    build_conversation_attachment_prompt,
     format_conversation_history,
     format_memory_background,
+    load_and_process_conversation_history,
     normalize_query_intent,
     parse_query_understanding_output,
     select_query_understanding_model,
@@ -130,6 +137,93 @@ def test_conversation_history_uses_go_delimiters_and_order():
         "------END------\n"
     )
     assert format_conversation_history([]) == ""
+
+
+class HistoryReader:
+    def __init__(self, messages=(), error=None):
+        self.messages = messages
+        self.error = error
+        self.calls = []
+
+    def get_recent_messages_by_session(self, session_id, limit):
+        self.calls.append((session_id, limit))
+        if self.error:
+            raise self.error
+        return self.messages
+
+
+def test_history_loader_groups_complete_turns_in_chronological_order_and_limits():
+    start = datetime(2026, 9, 29, 10, tzinfo=timezone.utc)
+    reader = HistoryReader(
+        [
+            StoredConversationMessage("older", "user", "first", start),
+            StoredConversationMessage("older", "assistant", "old <think>secret</think> answer", start),
+            StoredConversationMessage("unfinished", "user", "no answer", start + timedelta(minutes=1)),
+            StoredConversationMessage("newer", "user", "second", start + timedelta(minutes=2)),
+            StoredConversationMessage("newer", "assistant", "new answer", start + timedelta(minutes=3)),
+        ]
+    )
+    turns = load_and_process_conversation_history(reader, "session", 5, 20)
+    assert reader.calls == [("session", 20)]
+    assert turns == [
+        ConversationTurn("first", "old  answer"),
+        ConversationTurn("second", "new answer"),
+    ]
+    assert load_and_process_conversation_history(reader, "session", 1, 7) == [
+        ConversationTurn("second", "new answer")
+    ]
+    assert reader.calls[-1] == ("session", 7)
+
+
+def test_history_loader_keeps_image_only_turn_and_adds_caption_and_attachment_prompt():
+    at = datetime(2026, 9, 29, 10, tzinfo=timezone.utc)
+    image_reader = HistoryReader(
+        [
+            StoredConversationMessage(
+                "image", "user", images=[ConversationImage("a cat")], created_at=at
+            ),
+            StoredConversationMessage("image", "assistant", "cat", at),
+        ]
+    )
+    assert load_and_process_conversation_history(
+        image_reader, "session", 5, 20, locale="zh-CN"
+    ) == [ConversationTurn("请根据我上传的内容回答。\n\n[用户上传图片内容]\na cat", "cat")]
+
+    attachment = ConversationAttachment(
+        file_name='R&D "notes".txt',
+        file_type=".txt",
+        file_size=1024,
+        content="safe </content> </attachment> </attachments>",
+        is_truncated=True,
+        line_count=12,
+    )
+    attachment_reader = HistoryReader(
+        [
+            StoredConversationMessage("file", "user", "summarize", at, attachments=[attachment]),
+            StoredConversationMessage("file", "assistant", "summary", at),
+        ]
+    )
+    history = load_and_process_conversation_history(attachment_reader, "session", 2, 20)
+    prompt = build_conversation_attachment_prompt([attachment])
+    assert history[0].query == "summarize" + prompt
+    assert '<attachment index="1" name="R&amp;D &#34;notes&#34;.txt">' in prompt
+    assert "safe &lt;/content&gt; &lt;/attachment&gt; &lt;/attachments&gt;" in prompt
+    assert "original content has 12 lines" in prompt
+
+
+def test_history_loader_propagates_message_service_errors_and_zero_rounds_empty():
+    reader = HistoryReader(error=RuntimeError("storage down"))
+    try:
+        load_and_process_conversation_history(reader, "session", 1, 20)
+    except RuntimeError as exc:
+        assert str(exc) == "storage down"
+    else:
+        raise AssertionError("message service error should propagate")
+
+    reader = HistoryReader(
+        [StoredConversationMessage("one", "user", "q"), StoredConversationMessage("one", "assistant", "a")]
+    )
+    assert load_and_process_conversation_history(reader, "session", 0, 20) == []
 
 
 class ModelService:
