@@ -5,9 +5,12 @@ from rag_agentic.agent.wiki_scope import WikiScope, WikiSearchTarget
 from rag_agentic.agent.wiki_search import (
     TOOL_WIKI_SEARCH,
     WikiRouteResolver,
+    WikiPageAmbiguousError,
+    WikiPageNotFoundInScopeError,
     WikiSearchTool,
     bind_wiki_search_tools,
     bind_wiki_search_tools_from_targets,
+    resolve_unique_wiki_page,
 )
 
 
@@ -235,3 +238,83 @@ def test_runtime_wiki_search_observes_turn_cancellation_before_storage_read():
     assert not result.success
     assert result.error == "wiki search cancelled"
     assert service.calls == []
+
+
+class WikiPageRouteStub:
+    def __init__(self, pages=None, errors=None):
+        self.pages = pages or {}
+        self.errors = errors or {}
+        self.calls = []
+
+    def get_page_by_slug(self, knowledge_base_id, slug):
+        self.calls.append((knowledge_base_id, slug))
+        if knowledge_base_id in self.errors:
+            raise self.errors[knowledge_base_id]
+        return self.pages.get((knowledge_base_id, slug))
+
+
+def test_slug_route_cache_orders_lookups_without_hiding_ambiguous_pages():
+    routes = WikiRouteResolver()
+    routes.remember("same", "kb-2")
+    service = WikiPageRouteStub({
+        ("kb-1", "same"): _page("kb-1", "same"),
+        ("kb-2", "same"): _page("kb-2", "same"),
+    })
+
+    try:
+        resolve_unique_wiki_page(
+            service, " same ", [WikiScope("kb-1"), WikiScope("kb-2")], routes
+        )
+    except WikiPageAmbiguousError as exc:
+        assert "kb-2, kb-1" in str(exc)
+    else:
+        raise AssertionError("ambiguous slug should fail closed")
+
+    assert service.calls == [("kb-2", "same"), ("kb-1", "same")]
+
+
+def test_slug_route_returns_the_single_allowed_hit_and_remembers_its_neighbours():
+    routes = WikiRouteResolver()
+    service = WikiPageRouteStub({
+        ("kb-1", "same"): _page("kb-1", "same", out_links=["neighbor"]),
+    })
+
+    page, kb_id = resolve_unique_wiki_page(
+        service, "same", [WikiScope("kb-1"), WikiScope("kb-2")], routes
+    )
+
+    assert page["slug"] == "same"
+    assert kb_id == "kb-1"
+    assert [scope.knowledge_base_id for scope in routes.scopes_for_slug(
+        "neighbor", [WikiScope("kb-2"), WikiScope("kb-1")]
+    )] == ["kb-1"]
+    assert service.calls == [("kb-1", "same"), ("kb-2", "same")]
+
+
+def test_slug_route_reports_missing_pages_and_backend_failures():
+    routes = WikiRouteResolver()
+    missing = WikiPageRouteStub()
+    try:
+        resolve_unique_wiki_page(missing, "absent", [WikiScope("kb-1")], routes)
+    except WikiPageNotFoundInScopeError:
+        pass
+    else:
+        raise AssertionError("missing page should produce a scoped not-found error")
+
+    failed = WikiPageRouteStub(errors={"kb-1": RuntimeError("database unavailable")})
+    try:
+        resolve_unique_wiki_page(failed, "page", [WikiScope("kb-1")], routes)
+    except RuntimeError as exc:
+        assert "database unavailable" in str(exc)
+    else:
+        raise AssertionError("backend errors should propagate")
+
+    wrong_kb = WikiPageRouteStub({
+        ("kb-1", "page"): _page("kb-other", "page"),
+    })
+    try:
+        resolve_unique_wiki_page(wrong_kb, "page", [WikiScope("kb-1")], routes)
+    except RuntimeError as exc:
+        assert "returned knowledge base kb-other" in str(exc)
+    else:
+        raise AssertionError("a page from another KB must be rejected")

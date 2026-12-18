@@ -60,6 +60,22 @@ class WikiPageSearchService(Protocol):
     def search_pages_literal(self, knowledge_base_id: str, query: str, limit: int): ...
 
 
+class WikiPageRouteService(Protocol):
+    def get_page_by_slug(self, knowledge_base_id: str, slug: str) -> Mapping[str, Any] | None: ...
+
+
+class WikiPageRouteError(LookupError):
+    """Base error for resolving a wiki slug inside the current turn scope."""
+
+
+class WikiPageNotFoundInScopeError(WikiPageRouteError):
+    """No allowed wiki knowledge base contains the requested slug."""
+
+
+class WikiPageAmbiguousError(WikiPageRouteError):
+    """The requested slug exists in more than one allowed knowledge base."""
+
+
 class WikiRouteResolver:
     """Remember request-local wiki slug owners without expanding active scope."""
 
@@ -97,6 +113,48 @@ class WikiRouteResolver:
         with self._lock:
             owners = self._by_slug.get(slug, set()).copy()
         return tuple(scope for scope in scopes if scope.knowledge_base_id in owners)
+
+
+def resolve_unique_wiki_page(
+    wiki_service: WikiPageRouteService,
+    slug: str,
+    scopes: Sequence[WikiScope],
+    routes: WikiRouteResolver,
+) -> tuple[Mapping[str, Any], str]:
+    """Resolve a slug across every allowed KB; cached provenance only orders lookups."""
+    slug = slug.strip()
+    if not slug:
+        raise ValueError("slug is required")
+
+    preferred = routes.scopes_for_slug(slug, scopes)
+    preferred_ids = {scope.knowledge_base_id for scope in preferred}
+    ordered = (*preferred, *(scope for scope in scopes if scope.knowledge_base_id not in preferred_ids))
+    hits: list[tuple[Mapping[str, Any], str]] = []
+    for scope in ordered:
+        kb_id = scope.knowledge_base_id
+        if not kb_id:
+            continue
+        page = wiki_service.get_page_by_slug(kb_id, slug)
+        if page is None:
+            continue
+        page_kb_id = _string(page.get("knowledge_base_id"))
+        if page_kb_id and page_kb_id != kb_id:
+            raise RuntimeError(
+                f"wiki page {slug} returned knowledge base {page_kb_id} "
+                f"while resolving allowed scope {kb_id}"
+            )
+        hits.append((page, kb_id))
+        routes.remember_page(page, kb_id)
+
+    if not hits:
+        raise WikiPageNotFoundInScopeError(f"wiki page not found in current scope: {slug}")
+    if len(hits) > 1:
+        owners = ", ".join(kb_id for _page, kb_id in hits)
+        raise WikiPageAmbiguousError(
+            f"slug {slug} exists in multiple knowledge bases: {owners}; "
+            "specify knowledge_base_id to select the target"
+        )
+    return hits[0]
 
 
 class WikiSearchTool:
@@ -541,10 +599,15 @@ def _collect_resource_refs(
 __all__ = [
     "TOOL_WIKI_SEARCH",
     "WikiPageSearchService",
+    "WikiPageRouteService",
+    "WikiPageRouteError",
+    "WikiPageNotFoundInScopeError",
+    "WikiPageAmbiguousError",
     "WikiRouteResolver",
     "WikiSearchTool",
     "WikiSearchToolSet",
     "bind_wiki_search_tools",
     "bind_wiki_search_tools_from_targets",
+    "resolve_unique_wiki_page",
     "wiki_search_tool_definitions",
 ]
