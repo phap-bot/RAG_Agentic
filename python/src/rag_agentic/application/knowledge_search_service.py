@@ -7,6 +7,7 @@ rerank model nor search storage is constructed here.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 import logging
 from threading import Event
@@ -15,10 +16,12 @@ from typing import Mapping, Protocol, Sequence
 from rag_agentic.application.knowledge_search import (
     MAX_RETRIEVAL_POOL_SIZE,
     DEFAULT_RETRIEVAL_TOP_K,
+    KnowledgeSearchTarget,
     RetrievalConfig,
     RerankOptions as SearchRerankOptions,
     SearchParams,
     effective_rerank_threshold,
+    normalized_match_count,
 )
 from rag_agentic.application.knowledge_search_fusion import SearchIndexHit
 from rag_agentic.application.knowledge_search_access import (
@@ -34,6 +37,7 @@ from rag_agentic.application.reranking import (
     rerank,
 )
 from rag_agentic.models.rerank_passage import PassageSource
+from rag_agentic.application.query_expansion import expand_query_variants
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +317,101 @@ class KnowledgeSearchService:
             mapped,
             authorization_context,
         )
+
+    def expand_low_recall(
+        self,
+        *,
+        current_result_count: int,
+        rewrite_query: str,
+        original_query: str,
+        targets: Sequence[KnowledgeSearchTarget | None],
+        embedding_top_k: int,
+        rerank_top_k: int,
+        vector_threshold: float,
+        keyword_threshold: float,
+        enabled: bool = True,
+        disable_keywords_match: bool = False,
+        cancellation_event: Event | None = None,
+        authorization_context: KnowledgeSearchAuthorizationContext | None = None,
+    ) -> tuple[SearchHit, ...]:
+        """Run Go's keyword-only fallback after the initial chat recall is low.
+
+        Chat orchestration decides when this optional stage is enabled. Each
+        expanded query searches every valid target concurrently, up to the Go
+        worker limit, without rerunning vector recall or context enrichment.
+        """
+        if not enabled or current_result_count >= max(1, embedding_top_k):
+            return ()
+        if disable_keywords_match:
+            logger.info("query expansion skipped reason=keyword_match_disabled")
+            return ()
+        expansions = expand_query_variants(rewrite_query, original_query)
+        if not expansions:
+            return ()
+
+        expansion_top_k = max(embedding_top_k * 2, rerank_top_k * 2)
+        expansion_top_k = normalized_match_count(expansion_top_k)
+        expansion_keyword_threshold = keyword_threshold * 0.8
+        jobs = [(query, target) for query in expansions for target in targets]
+        concurrency = min(max(1, len(jobs)), 16)
+        results: list[SearchHit] = []
+
+        def search_one(query: str, target: KnowledgeSearchTarget | None) -> tuple[SearchHit, ...]:
+            if target is None or not target.knowledge_base_id:
+                return ()
+            vector, keyword = target.recall_thresholds(
+                vector_threshold, expansion_keyword_threshold
+            )
+            params = SearchParams(
+                query_text=query,
+                vector_threshold=vector,
+                keyword_threshold=keyword,
+                match_count=expansion_top_k,
+                disable_vector_match=True,
+                knowledge_ids=(
+                    target.knowledge_ids if target.target_type == "knowledge" else ()
+                ),
+                tag_ids=target.tag_ids,
+                scope_tag_ids=target.scope_tag_ids,
+                skip_context_enrichment=True,
+            ).with_normalized_match_count()
+            try:
+                raw = self._backend.hybrid_search_candidates(
+                    target.tenant_id,
+                    target.knowledge_base_id,
+                    params,
+                    authorization_context=authorization_context,
+                    cancellation_event=cancellation_event,
+                )
+                if not raw:
+                    return ()
+                hydrated = self._backend.process_search_results(
+                    target.tenant_id,
+                    raw,
+                    expansion_top_k,
+                    True,
+                    authorization_context=authorization_context,
+                )
+                return tuple(
+                    replace(result, knowledge_base_id=target.knowledge_base_id)
+                    for result in hydrated
+                )
+            except Exception:
+                logger.warning(
+                    "query expansion search failed kb_id=%s query=%s",
+                    target.knowledge_base_id,
+                    query,
+                    exc_info=True,
+                )
+                return ()
+
+        with ThreadPoolExecutor(
+            max_workers=concurrency, thread_name_prefix="query-expansion"
+        ) as executor:
+            futures = [executor.submit(search_one, query, target) for query, target in jobs]
+            for future in as_completed(futures):
+                results.extend(future.result())
+        return tuple(results)
 
     def _search_without_rerank(
         self,

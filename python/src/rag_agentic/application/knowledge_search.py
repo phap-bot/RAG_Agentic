@@ -79,6 +79,24 @@ class SearchParams:
 
 
 @dataclass(frozen=True, slots=True)
+class KnowledgeSearchTarget:
+    """One tenant-owned KB or document scope from Go's SearchTarget."""
+
+    knowledge_base_id: str
+    tenant_id: int
+    target_type: str = "knowledge_base"
+    knowledge_ids: tuple[str, ...] = ()
+    tag_ids: tuple[str, ...] = ()
+    scope_tag_ids: tuple[str, ...] = ()
+    disable_recall_thresholds: bool = False
+
+    def recall_thresholds(self, vector_threshold: float, keyword_threshold: float) -> tuple[float, float]:
+        if self.disable_recall_thresholds:
+            return 0.0, 0.0
+        return vector_threshold, keyword_threshold
+
+
+@dataclass(frozen=True, slots=True)
 class RetrievalConfig:
     """Tenant retrieval defaults, matching Go's effective-value methods."""
 

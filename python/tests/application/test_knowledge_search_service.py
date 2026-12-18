@@ -1,6 +1,13 @@
 from dataclasses import replace
+from threading import Lock
+import time
 
-from rag_agentic.application.knowledge_search import RetrievalConfig, RerankOptions, SearchParams
+from rag_agentic.application.knowledge_search import (
+    KnowledgeSearchTarget,
+    RetrievalConfig,
+    RerankOptions,
+    SearchParams,
+)
 from rag_agentic.application.knowledge_search_access import (
     KnowledgeSearchAuthorizationContext,
     SearchCaller,
@@ -12,6 +19,7 @@ from rag_agentic.application.knowledge_search_service import (
     SearchRerankDiagnostics,
 )
 from rag_agentic.application.model_service import RerankModelSelection
+from rag_agentic.application.query_expansion import expand_query_variants
 from rag_agentic.application.reranking import RerankDiagnostics, RerankResultSet
 from rag_agentic.models.rerank_passage import PassageSource
 
@@ -240,3 +248,132 @@ def test_model_unavailable_falls_back_to_retrieval_order_and_can_skip_enrichment
     assert result.rerank.outcome == "model_unavailable"
     assert result.rerank.error == "offline"
     assert len(backend.process_calls) == 1
+
+
+def test_low_recall_expansion_searches_targets_keyword_only_and_keeps_scope():
+    backend = SearchBackendStub([index_hit("a")])
+    service = KnowledgeSearchService(backend, ModelServiceStub())
+    authorization = KnowledgeSearchAuthorizationContext(SearchCaller(7, "caller", "viewer"))
+    targets = (
+        KnowledgeSearchTarget(
+            "kb-docs",
+            7,
+            target_type="knowledge",
+            knowledge_ids=("doc-1", "doc-2"),
+            tag_ids=("tag-a",),
+            scope_tag_ids=("scope-a",),
+            disable_recall_thresholds=True,
+        ),
+        KnowledgeSearchTarget("kb-shared", 41),
+    )
+
+    results = service.expand_low_recall(
+        current_result_count=2,
+        rewrite_query="如何查找 RAG 向量数据库配置",
+        original_query="请找出 RAG 向量数据库配置",
+        targets=targets,
+        embedding_top_k=5,
+        rerank_top_k=3,
+        vector_threshold=0.7,
+        keyword_threshold=0.5,
+        authorization_context=authorization,
+    )
+
+    variants = expand_query_variants(
+        "如何查找 RAG 向量数据库配置", "请找出 RAG 向量数据库配置"
+    )
+    assert len(backend.candidate_calls) == len(variants) * len(targets)
+    assert len(results) == len(backend.candidate_calls)
+    assert {row.knowledge_base_id for row in results} == {"kb-docs", "kb-shared"}
+    for tenant_id, kb_id, params in backend.candidate_calls:
+        assert params.disable_vector_match is True
+        assert params.disable_keywords_match is False
+        assert params.match_count == 10
+        assert params.skip_context_enrichment is True
+        assert params.keyword_threshold == (0.0 if kb_id == "kb-docs" else 0.4)
+        assert params.vector_threshold == (0.0 if kb_id == "kb-docs" else 0.7)
+        assert params.tag_ids == (("tag-a",) if kb_id == "kb-docs" else ())
+        assert params.scope_tag_ids == (("scope-a",) if kb_id == "kb-docs" else ())
+        assert params.knowledge_ids == (("doc-1", "doc-2") if kb_id == "kb-docs" else ())
+        assert tenant_id == (7 if kb_id == "kb-docs" else 41)
+    assert all(call[5] is authorization for call in backend.process_calls)
+
+
+def test_low_recall_expansion_obeys_trigger_and_keyword_disable_guards():
+    backend = SearchBackendStub([index_hit("a")])
+    service = KnowledgeSearchService(backend, ModelServiceStub())
+    shared = dict(
+        rewrite_query="How to search vector databases",
+        original_query="Find vector databases",
+        targets=(KnowledgeSearchTarget("kb", 7),),
+        embedding_top_k=4,
+        rerank_top_k=2,
+        vector_threshold=0.2,
+        keyword_threshold=0.3,
+    )
+
+    assert service.expand_low_recall(current_result_count=4, **shared) == ()
+    assert service.expand_low_recall(
+        current_result_count=0, enabled=False, **shared
+    ) == ()
+    assert service.expand_low_recall(
+        current_result_count=0, disable_keywords_match=True, **shared
+    ) == ()
+    assert backend.candidate_calls == []
+
+
+def test_low_recall_expansion_caps_parallel_search_jobs_at_sixteen():
+    class ConcurrentBackend(SearchBackendStub):
+        def __init__(self):
+            super().__init__([])
+            self.lock = Lock()
+            self.active = 0
+            self.maximum = 0
+
+        def hybrid_search_candidates(self, *_args, **_kwargs):
+            with self.lock:
+                self.active += 1
+                self.maximum = max(self.maximum, self.active)
+            time.sleep(0.005)
+            with self.lock:
+                self.active -= 1
+            return []
+
+    backend = ConcurrentBackend()
+    service = KnowledgeSearchService(backend, ModelServiceStub())
+    targets = tuple(KnowledgeSearchTarget(f"kb-{i}", 7) for i in range(20))
+
+    assert service.expand_low_recall(
+        current_result_count=0,
+        rewrite_query='Find "vector search" behavior, across many knowledge databases',
+        original_query="find vector search",
+        targets=targets,
+        embedding_top_k=5,
+        rerank_top_k=3,
+        vector_threshold=0.2,
+        keyword_threshold=0.3,
+    ) == ()
+    assert backend.maximum > 1
+    assert backend.maximum <= 16
+
+
+def test_low_recall_expansion_keeps_search_errors_local_to_one_job():
+    class PartiallyFailingBackend(SearchBackendStub):
+        def hybrid_search_candidates(self, tenant_id, knowledge_base_id, params, **kwargs):
+            if knowledge_base_id == "kb-failing":
+                raise RuntimeError("store unavailable")
+            return [index_hit("ok")]
+
+    service = KnowledgeSearchService(PartiallyFailingBackend([]), ModelServiceStub())
+    results = service.expand_low_recall(
+        current_result_count=0,
+        rewrite_query="How to search knowledge bases",
+        original_query="search knowledge bases",
+        targets=(KnowledgeSearchTarget("kb-failing", 7), KnowledgeSearchTarget("kb-ok", 7)),
+        embedding_top_k=5,
+        rerank_top_k=3,
+        vector_threshold=0.2,
+        keyword_threshold=0.3,
+    )
+    assert results
+    assert all(result.knowledge_base_id == "kb-ok" for result in results)
