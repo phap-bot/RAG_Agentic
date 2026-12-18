@@ -80,11 +80,11 @@ class ContextAwareTool:
         return ToolResult(success=True, output=str(arguments))
 
 
-def compaction_result(messages, before=12_000, after=5_000):
+def compaction_result(messages, before=12_000, after=5_000, reason=CompactionReason.THRESHOLD):
     return CompactionResult(
         messages=messages,
         summary="short summary",
-        reason=CompactionReason.THRESHOLD,
+        reason=reason,
         tokens_before=before,
         tokens_after=after,
         messages_before=3,
@@ -939,15 +939,26 @@ class RoundRunnerTests(unittest.TestCase):
         controller = ContextWindowController(compactor, Estimator())
         chat = FakeChat([[answer("done", usage=TokenUsage(total_tokens=100))]])
         state = AgentState()
+        events = []
         original = [Message(role="system", content="system"), Message(role="user", content="old " * 25_000)]
 
-        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(original, state)
+        outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
+            original, state, on_event=events.append
+        )
 
         self.assertEqual(RoundAction.FINISH, outcome.action)
         self.assertEqual(CompactionReason.THRESHOLD, compactor.calls[0][1])
         self.assertEqual("summary", chat.calls[0][0][1].content)
         self.assertEqual(2, controller.last_sent_count)
         self.assertEqual(100, controller.last_usage.total_tokens)
+        compacted_event = next(event for event in events if event.kind == "context_compacted")
+        self.assertEqual("threshold", compacted_event.data["reason"])
+        self.assertEqual(1, compacted_event.data["round"])
+        self.assertEqual(13_000, compacted_event.data["tokens_before"])
+        self.assertEqual(6_000, compacted_event.data["tokens_after"])
+        self.assertEqual("short summary", compacted_event.data["summary"])
+        self.assertFalse(compacted_event.data["degraded"])
+        self.assertFalse(compacted_event.data["split_turn"])
 
     def test_provider_overflow_compacts_and_retries_once(self):
         settings = CompactionSettings(
@@ -957,7 +968,9 @@ class RoundRunnerTests(unittest.TestCase):
             keep_recent_tokens=1_000,
         ).normalize()
         compacted = [Message(role="system", content="system"), Message(role="user", content="compressed")]
-        compactor = StubCompactor(settings, [compaction_result(compacted)])
+        compactor = StubCompactor(
+            settings, [compaction_result(compacted, reason=CompactionReason.OVERFLOW)]
+        )
         controller = ContextWindowController(compactor, Estimator(), settings=settings)
         chat = FakeChat([RuntimeError("prompt is too long for this model"), [answer("recovered")]])
         outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
@@ -1001,7 +1014,9 @@ class RoundRunnerTests(unittest.TestCase):
             keep_recent_tokens=1_000,
         ).normalize()
         compacted = [Message(role="system", content="system"), Message(role="user", content="compressed")]
-        compactor = StubCompactor(settings, [compaction_result(compacted)])
+        compactor = StubCompactor(
+            settings, [compaction_result(compacted, reason=CompactionReason.OVERFLOW)]
+        )
         controller = ContextWindowController(
             compactor,
             Estimator(),
@@ -1023,6 +1038,8 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("complete after compaction", outcome.state.final_answer)
         self.assertTrue(controller.overflow_recovered)
         self.assertTrue(any(event.reset_answer for event in events))
+        compacted_event = next(event for event in events if event.kind == "context_compacted")
+        self.assertEqual("overflow", compacted_event.data["reason"])
         self.assertEqual("compressed", chat.calls[1][0][1].content)
 
     def test_protocol_answer_guard_suppresses_artifacts_across_every_chunk_boundary(self):

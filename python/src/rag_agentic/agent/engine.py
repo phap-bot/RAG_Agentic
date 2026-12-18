@@ -21,6 +21,7 @@ from rag_agentic.agent.round_runner import (
     RoundOutcome,
     ResponseVerdict,
     StreamEventSinkError,
+    emit_context_compaction,
 )
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
@@ -1229,6 +1230,9 @@ class AgentLoop:
                     FINAL_SYNTHESIS_NOTICE,
                     completion_budget=requested_budget,
                     cancellation_event=cancellation_event,
+                    on_compaction=lambda result: emit_context_compaction(
+                        result, state.current_round, on_event
+                    ),
                 )
                 messages[:] = prepared
                 final_options.max_completion_tokens = completion_budget

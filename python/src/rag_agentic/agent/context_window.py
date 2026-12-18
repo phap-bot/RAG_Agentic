@@ -6,7 +6,7 @@ from collections.abc import Callable
 from threading import Event
 
 from rag_agentic.agent.compaction import CompactionSettings
-from rag_agentic.agent.compactor import CompactionCancelled, CompactionReason
+from rag_agentic.agent.compactor import CompactionCancelled, CompactionReason, CompactionResult
 from rag_agentic.agent.compaction_overflow import response_hit_context_limit
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.tool_result_budget import (
@@ -54,11 +54,15 @@ class ContextWindowController:
         current_tokens: int,
         *,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], bool]:
         if not self.settings.should_compact(current_tokens):
             return messages, False
         compacted, changed = self.run_compaction(
-            messages, CompactionReason.THRESHOLD, cancellation_event=cancellation_event
+            messages,
+            CompactionReason.THRESHOLD,
+            cancellation_event=cancellation_event,
+            on_compaction=on_compaction,
         )
         if changed:
             current_tokens = self.estimator.estimate_messages(compacted)
@@ -73,6 +77,7 @@ class ContextWindowController:
         reason: CompactionReason | str,
         *,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], bool]:
         if self.compactor is None:
             return messages, False
@@ -94,6 +99,8 @@ class ContextWindowController:
             return messages, False
 
         self._save_checkpoint(result.checkpoint)
+        if on_compaction is not None:
+            on_compaction(result)
         self.context_rewrites += 1
         self.last_usage = None
         self.last_sent_count = 0
@@ -105,11 +112,13 @@ class ContextWindowController:
         messages: list[Message],
         *,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> list[Message]:
         compacted, changed = self.run_compaction(
             messages,
             CompactionReason.OVERFLOW,
             cancellation_event=cancellation_event,
+            on_compaction=on_compaction,
         )
         if changed:
             return compacted
@@ -133,6 +142,7 @@ class ContextWindowController:
         *,
         completion_budget: int,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], int]:
         """Compact final-synthesis history and fit its output budget to the window."""
         max_context = self.settings.max_context_tokens
@@ -145,6 +155,7 @@ class ContextWindowController:
                 messages,
                 CompactionReason.THRESHOLD,
                 cancellation_event=cancellation_event,
+                on_compaction=on_compaction,
             )
             messages = compacted
             input_tokens = self.final_answer_input_tokens(messages, notice)
@@ -168,6 +179,7 @@ class ContextWindowController:
         *,
         completion_budget: int | None = None,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], bool]:
         """Give final synthesis its own overflow repair, independent of ReAct."""
         if self.settings.max_context_tokens <= 0:
@@ -177,6 +189,7 @@ class ContextWindowController:
             messages,
             CompactionReason.OVERFLOW,
             cancellation_event=cancellation_event,
+            on_compaction=on_compaction,
         )
         input_budget = max(
             self.settings.max_context_tokens
@@ -219,12 +232,17 @@ class ContextWindowController:
         messages: list[Message],
         *,
         cancellation_event: Event | None = None,
+        on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], bool]:
         """Allow exactly one forced compact-and-retry path per agent turn."""
         if self.overflow_recovered:
             return messages, False
         self.overflow_recovered = True
-        recovered = self.force_compaction(messages, cancellation_event=cancellation_event)
+        recovered = self.force_compaction(
+            messages,
+            cancellation_event=cancellation_event,
+            on_compaction=on_compaction,
+        )
         return recovered, recovered is not messages
 
     def estimate_current_tokens(self, messages: list[Message]) -> int:

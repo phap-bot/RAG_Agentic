@@ -266,6 +266,28 @@ class AgentStreamEvent:
     reset_answer: bool = False
 
 
+def emit_context_compaction(result, iteration: int, on_event) -> None:
+    """Expose successful context rewrites through the agent event stream."""
+    if on_event is None:
+        return
+    reason = getattr(result.reason, "value", result.reason)
+    on_event(AgentStreamEvent(
+        kind="context_compacted",
+        iteration=iteration,
+        data={
+            "reason": str(reason),
+            "round": iteration + 1,
+            "tokens_before": result.tokens_before,
+            "tokens_after": result.tokens_after,
+            "messages_before": result.messages_before,
+            "messages_after": result.messages_after,
+            "summary": result.summary,
+            "degraded": result.degraded,
+            "split_turn": result.split_turn,
+        },
+    ))
+
+
 @dataclass
 class RoundOutcome:
     action: RoundAction
@@ -624,6 +646,9 @@ class AgentRoundRunner:
                 messages,
                 current_tokens,
                 cancellation_event=cancellation_event,
+                on_compaction=lambda result: emit_context_compaction(
+                    result, iteration, on_event
+                ),
             )
             if changed:
                 messages[:] = managed
@@ -679,11 +704,17 @@ class AgentRoundRunner:
                                 options.runtime_notice if options is not None else "",
                                 completion_budget=final_answer_completion_budget,
                                 cancellation_event=cancellation_event,
+                                on_compaction=lambda result: emit_context_compaction(
+                                    result, iteration, on_event
+                                ),
                             )
                         else:
                             recovered, changed = self.context_controller.recover_overflow(
                                 messages,
                                 cancellation_event=cancellation_event,
+                                on_compaction=lambda result: emit_context_compaction(
+                                    result, iteration, on_event
+                                ),
                             )
                         if changed or not independent_overflow_recovery:
                             messages[:] = recovered
@@ -747,11 +778,17 @@ class AgentRoundRunner:
                         options.runtime_notice if options is not None else "",
                         completion_budget=final_answer_completion_budget,
                         cancellation_event=cancellation_event,
+                        on_compaction=lambda result: emit_context_compaction(
+                            result, iteration, on_event
+                        ),
                     )
                 else:
                     recovered, changed = self.context_controller.recover_overflow(
                         messages,
                         cancellation_event=cancellation_event,
+                        on_compaction=lambda result: emit_context_compaction(
+                            result, iteration, on_event
+                        ),
                     )
                 if changed:
                     messages[:] = recovered

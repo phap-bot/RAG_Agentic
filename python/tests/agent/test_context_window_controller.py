@@ -87,11 +87,17 @@ class ContextWindowControllerTests(unittest.TestCase):
             [result(messages, 10_000, 9_600, checkpoint)],
         )
         saved = []
+        emitted = []
         controller = ContextWindowController(compactor, self.estimator, checkpoint_sink=saved.append)
-        same, changed = controller.run_compaction(messages, CompactionReason.THRESHOLD)
+        same, changed = controller.run_compaction(
+            messages,
+            CompactionReason.THRESHOLD,
+            on_compaction=emitted.append,
+        )
         self.assertIs(messages, same)
         self.assertFalse(changed)
         self.assertEqual([checkpoint], saved)
+        self.assertEqual([], emitted)
         self.assertEqual(1, controller.compaction_exhausted_at)
         controller.run_compaction(messages, CompactionReason.THRESHOLD)
         self.assertEqual(1, len(compactor.calls))
