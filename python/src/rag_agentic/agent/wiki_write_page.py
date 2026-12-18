@@ -11,8 +11,6 @@ from rag_agentic.agent.wiki_scope import (
     KnowledgeTagLookup,
     WikiScope,
     WikiSearchTarget,
-    build_wiki_scopes_from_search_targets,
-    page_passes_wiki_scope,
 )
 from rag_agentic.agent.wiki_search import (
     WikiPageRouteService,
@@ -21,6 +19,12 @@ from rag_agentic.agent.wiki_search import (
     resolve_unique_wiki_page,
 )
 from rag_agentic.agent.wiki_validation import normalize_and_validate_wiki_slug
+from rag_agentic.agent.wiki_source_refs import (
+    WikiSourceDocument,
+    resolve_wiki_source_documents,
+    wiki_source_knowledge_base_hints,
+    wiki_source_refs,
+)
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
 
@@ -98,14 +102,14 @@ class WikiWritePageTool:
         # A missing source_refs key preserves the page's existing provenance;
         # an explicit empty list clears it. Source titles supplied by the model
         # are discarded and rebuilt from the server's knowledge record.
-        source_docs: list[dict[str, str]] = []
+        source_docs: tuple[WikiSourceDocument, ...] = ()
         resolved_refs: list[str] | None = None
         if raw_refs is not None:
             try:
                 source_docs = self._resolve_source_documents(raw_refs)
             except (RuntimeError, ValueError) as exc:
                 return ToolResult(success=False, error=f"Invalid source_refs: {exc}")
-            resolved_refs = [_format_source_ref(doc["id"], doc["title"]) for doc in source_docs]
+            resolved_refs = wiki_source_refs(source_docs)
 
         try:
             page, knowledge_base_id = resolve_unique_wiki_page(
@@ -118,7 +122,7 @@ class WikiWritePageTool:
         except WikiPageNotFoundInScopeError:
             existing_page = None
             try:
-                hints = self._source_knowledge_base_hints(source_docs)
+                hints = wiki_source_knowledge_base_hints(source_docs, self._knowledge_base_ids)
                 knowledge_base_id = self._resolve_create_knowledge_base(slug, allowed_kbs, hints)
             except ValueError as exc:
                 return ToolResult(success=False, error=f"Failed to resolve wiki target: {exc}")
@@ -207,67 +211,13 @@ class WikiWritePageTool:
             return f"knowledge base {requested_kb} is not within the current writable wiki scope"
         return (requested_kb,)
 
-    def _resolve_source_documents(self, refs: Sequence[str]) -> list[dict[str, str]]:
-        if not refs:
-            return []
-        if self._knowledge_service is None:
-            raise RuntimeError("knowledge service is unavailable")
-        target_kbs = tuple(dict.fromkeys(
-            target.knowledge_base_id for target in self._search_targets
-            if target is not None and target.knowledge_base_id
-        ))
-        scopes = build_wiki_scopes_from_search_targets(self._search_targets, target_kbs)
-        scopes_by_kb = {scope.knowledge_base_id: scope for scope in scopes}
-        resolved: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for ref in refs:
-            knowledge_id = ref.strip().split("|", 1)[0].strip()
-            if not knowledge_id or knowledge_id in seen:
-                continue
-            seen.add(knowledge_id)
-            try:
-                record = self._knowledge_service.get_knowledge_by_id_only(knowledge_id)
-            except Exception as exc:
-                raise RuntimeError(f"document {knowledge_id} not found: {exc}") from exc
-            if not isinstance(record, Mapping) or not isinstance(record.get("id"), str) or not record["id"]:
-                raise RuntimeError(f"document {knowledge_id} not found: empty result")
-            actual_id = record["id"]
-            if actual_id != knowledge_id:
-                raise RuntimeError(f"document lookup for {knowledge_id} returned mismatched id {actual_id}")
-            kb_id = record.get("knowledge_base_id")
-            scope = scopes_by_kb.get(kb_id) if isinstance(kb_id, str) else None
-            if scope is None:
-                raise RuntimeError(f"knowledge base {kb_id or ''} is not within the current Agent scope")
-            try:
-                allowed = page_passes_wiki_scope(
-                    {"page_type": "concept", "source_refs": [actual_id]}, scope, self._get_knowledge_tags
-                )
-            except Exception as exc:
-                raise RuntimeError(f"failed to validate document scope: {exc}") from exc
-            if not allowed:
-                raise RuntimeError(f"document {actual_id} is not within the current @mention scope")
-            title = record.get("title")
-            if not isinstance(title, str) or not title.strip():
-                title = record.get("file_name")
-            resolved.append({
-                "id": actual_id,
-                "title": title.strip() if isinstance(title, str) else "",
-                "knowledge_base_id": kb_id,
-            })
-        return resolved
-
-    def _source_knowledge_base_hints(self, source_docs: Sequence[Mapping[str, str]]) -> tuple[str, ...]:
-        allowed = set(self._knowledge_base_ids)
-        hints: list[str] = []
-        for doc in source_docs:
-            kb_id = doc.get("knowledge_base_id", "")
-            if kb_id and kb_id not in allowed:
-                raise ValueError(
-                    f"source document {doc['id']} belongs to knowledge base {kb_id}, which is outside the Wiki scope"
-                )
-            if kb_id:
-                hints.append(kb_id)
-        return tuple(dict.fromkeys(hints))
+    def _resolve_source_documents(self, refs: Sequence[str]) -> tuple[WikiSourceDocument, ...]:
+        return resolve_wiki_source_documents(
+            refs,
+            self._knowledge_service,
+            self._search_targets,
+            self._get_knowledge_tags,
+        )
 
     def _resolve_create_knowledge_base(
         self, slug: str, allowed_kbs: Sequence[str], source_hints: Sequence[str]
@@ -370,11 +320,6 @@ def _optional_string_list(params: Mapping[str, Any], key: str) -> list[str] | No
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"{key} must be an array of strings")
     return value
-
-
-def _format_source_ref(knowledge_id: str, title: str) -> str:
-    knowledge_id, title = knowledge_id.strip(), title.strip()
-    return f"{knowledge_id}|{title}" if title else knowledge_id
 
 
 def wiki_write_page_tool_definitions() -> list[Tool]:

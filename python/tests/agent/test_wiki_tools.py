@@ -57,7 +57,7 @@ class WikiAgentServiceStub:
     def create_page(self, page):
         return page
 
-    def update_page(self, page):
+    def update_page(self, page, *, allow_shrink=False):
         return page
 
     def repair_content_links(self, knowledge_base_id, slug, content):
@@ -240,6 +240,23 @@ def test_page_deletion_is_added_only_when_service_and_agent_allowlist_include_it
     ]
     assert "wiki_delete_page" in enabled.handlers
     assert set(denied.handlers) == {"wiki_search"}
+
+
+def test_exact_text_replacement_uses_authorized_runtime_registration():
+    service = WikiAgentServiceStub()
+    tools = bind_wiki_tools_from_targets(
+        service,
+        service,
+        [WikiSearchTarget("knowledge_base", "kb-2")],
+        ["kb-2"],
+        replace_text_service=service,
+        allowed_tool_names=["wiki_search", "wiki_replace_text"],
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_replace_text"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_replace_text"}
 
 
 def test_aggregated_wiki_tool_set_runs_through_agent_loop_runtime_composition():

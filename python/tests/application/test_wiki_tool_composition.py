@@ -105,7 +105,7 @@ class WikiAgentServiceStub:
     def create_page(self, page):
         return page
 
-    def update_page(self, page):
+    def update_page(self, page, *, allow_shrink=False):
         return page
 
     def repair_content_links(self, knowledge_base_id, slug, content):
@@ -219,3 +219,23 @@ def test_agent_turn_factory_registers_page_deletion_for_resolved_wiki_scope():
         "wiki_search", "wiki_delete_page"
     ]
     assert set(tools.handlers) == {"wiki_search", "wiki_delete_page"}
+
+
+def test_agent_turn_factory_registers_exact_text_replacement_only_when_allowed():
+    service = WikiAgentServiceStub()
+    repository = WikiKnowledgeBaseRepositoryStub({"kb-wiki": _record("kb-wiki", tenant_id=3)})
+    target = WikiSearchTarget("knowledge_base", "kb-wiki", tenant_id=3)
+
+    tools = bind_wiki_tools_for_agent_turn(
+        service,
+        service,
+        [target],
+        repository,
+        allowed_tool_names=["wiki_search", "wiki_replace_text"],
+        replace_text_service=service,
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_replace_text"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_replace_text"}

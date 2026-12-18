@@ -10,8 +10,6 @@ from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.wiki_scope import (
     WikiScope,
     WikiSearchTarget,
-    build_wiki_scopes_from_search_targets,
-    page_passes_wiki_scope,
 )
 from rag_agentic.agent.wiki_search import (
     KnowledgeTagLookup,
@@ -20,6 +18,10 @@ from rag_agentic.agent.wiki_search import (
     resolve_unique_wiki_page,
 )
 from rag_agentic.agent.wiki_validation import normalize_and_validate_wiki_slug
+from rag_agentic.agent.wiki_source_refs import (
+    resolve_wiki_source_documents,
+    wiki_source_knowledge_ids,
+)
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
 
@@ -147,48 +149,13 @@ class WikiFlagIssueTool:
         return (requested_kb,)
 
     def _resolve_suspected_knowledge_ids(self, refs: Sequence[str]) -> list[str]:
-        if not refs:
-            return []
-        if self._knowledge_service is None:
-            raise RuntimeError("knowledge service is unavailable")
-        target_kb_ids = tuple(dict.fromkeys(
-            target.knowledge_base_id
-            for target in self._search_targets
-            if target is not None and target.knowledge_base_id
-        ))
-        scopes = build_wiki_scopes_from_search_targets(self._search_targets, target_kb_ids)
-        scopes_by_kb = {scope.knowledge_base_id: scope for scope in scopes}
-        resolved: list[str] = []
-        seen: set[str] = set()
-        for ref in refs:
-            knowledge_id = ref.split("|", 1)[0].strip()
-            if not knowledge_id or knowledge_id in seen:
-                continue
-            seen.add(knowledge_id)
-            try:
-                knowledge = self._knowledge_service.get_knowledge_by_id_only(knowledge_id)
-            except Exception as exc:
-                raise RuntimeError(f"document {knowledge_id} not found: {exc}") from exc
-            if not isinstance(knowledge, Mapping) or not _string(knowledge.get("id")):
-                raise RuntimeError(f"document {knowledge_id} not found: empty result")
-            actual_id = _string(knowledge.get("id"))
-            if actual_id != knowledge_id:
-                raise RuntimeError(
-                    f"document lookup for {knowledge_id} returned mismatched id {actual_id}"
-                )
-            kb_id = _string(knowledge.get("knowledge_base_id"))
-            scope = scopes_by_kb.get(kb_id)
-            if scope is None:
-                raise RuntimeError(f"knowledge base {kb_id} is not within the current Agent scope")
-            page = {"page_type": "concept", "source_refs": [actual_id]}
-            try:
-                allowed = page_passes_wiki_scope(page, scope, self._get_knowledge_tags)
-            except Exception as exc:
-                raise RuntimeError(f"failed to validate document scope: {exc}") from exc
-            if not allowed:
-                raise RuntimeError(f"document {actual_id} is not within the current @mention scope")
-            resolved.append(actual_id)
-        return resolved
+        documents = resolve_wiki_source_documents(
+            refs,
+            self._knowledge_service,
+            self._search_targets,
+            self._get_knowledge_tags,
+        )
+        return wiki_source_knowledge_ids(documents)
 
 
 def wiki_flag_issue_tool_definitions() -> list[Tool]:
@@ -256,10 +223,6 @@ def _optional_string(params: Mapping[str, Any], name: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
     return value
-
-
-def _string(value: Any) -> str:
-    return value if isinstance(value, str) else ""
 
 
 def _integer(value: Any) -> int:
