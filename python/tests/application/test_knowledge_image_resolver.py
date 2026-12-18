@@ -84,6 +84,16 @@ def test_parse_data_uri_and_flexible_base64_variants():
     assert resolver.clean_base64_payload("Q U\nJ\tD\r") == "QUJD"
 
 
+def test_unresolved_inline_payload_guard_ignores_prose_and_code():
+    encoded = base64.b64encode(_png()).decode("ascii")
+    assert resolver.has_unresolved_inline_image_payload(
+        f"data:image/png;base64,{encoded}"
+    )
+    assert not resolver.has_unresolved_inline_image_payload(
+        f"Tutorial: base64,{encoded[:32]}\n\n`data:image/png;base64,{encoded}`"
+    )
+
+
 def test_scanner_handles_titles_nested_parentheses_and_escaped_markers():
     markdown = r"escaped \![](data:image/png;base64,AAA) ![x](path_(1).png \"caption\")"
     matches = resolver.scan_markdown_image_targets(markdown)

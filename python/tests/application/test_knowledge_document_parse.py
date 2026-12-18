@@ -1,6 +1,9 @@
 from io import BytesIO
+import base64
+from itertools import count
 from types import SimpleNamespace
 
+from PIL import Image
 import pytest
 
 from rag_agentic.application import knowledge_document_parse as parse_module
@@ -14,6 +17,10 @@ from rag_agentic.application.knowledge_process_source import (
 )
 from rag_agentic.models.document_process import DocumentProcessPayload
 from rag_agentic.models.parser_engine import ChunkingConfig, ParserEngineRule
+from rag_agentic.application.knowledge_image_resolver import (
+    KnowledgeImageResolver,
+    StoredImage,
+)
 
 
 class FileStore:
@@ -22,6 +29,7 @@ class FileStore:
         self.refs = []
         self.source = None
         self.saved = []
+        self.deleted = []
 
     def get_file(self, resource_ref):
         self.refs.append(resource_ref)
@@ -32,6 +40,38 @@ class FileStore:
         self.saved.append((data, tenant_id, file_name, temp))
         self.data = data
         return f"tenant/{tenant_id}/{file_name}"
+
+    def delete_file(self, storage_ref, *, timeout):
+        self.deleted.append((storage_ref, timeout))
+
+
+class RemoteResponse:
+    def __init__(self, data):
+        self.data = BytesIO(data)
+        self.headers = {"Content-Type": "image/png"}
+        self.closed = False
+
+    def read(self, size=-1):
+        return self.data.read(size)
+
+    def close(self):
+        self.closed = True
+
+
+class RemoteImageClient:
+    def __init__(self, data):
+        self.data = data
+        self.urls = []
+
+    def request(self, method, url, **kwargs):
+        self.urls.append((method, url, kwargs))
+        return RemoteResponse(self.data)
+
+
+def _png():
+    output = BytesIO()
+    Image.new("RGB", (128, 96), "blue").save(output, format="PNG")
+    return output.getvalue()
 
 
 class Reader:
@@ -204,6 +244,83 @@ def test_prepare_passages_returns_direct_chunks_without_parser():
         (2, 2, 6),
     ]
     assert reader.requests == []
+
+
+def test_prepare_source_resolves_inline_and_remote_images_before_ingestion():
+    inline = "data:image/png;base64," + base64.b64encode(_png()).decode("ascii")
+    result = SimpleNamespace(
+        markdown_content=f"![inline]({inline})\n![remote](https://cdn.example/chart.png)",
+        image_refs=[],
+        metadata={},
+        error="",
+    )
+    files = FileStore()
+    remote_client = RemoteImageClient(_png())
+    ids = count(1)
+    image_resolver = KnowledgeImageResolver(
+        id_factory=lambda: f"image-{next(ids)}",
+        http_client=remote_client,
+    )
+
+    prepared = prepare_knowledge_process_source(
+        files,
+        Reader(result),
+        DocumentProcessPayload(tenant_id=42, file_path="source/file.pdf"),
+        chunking_config=ChunkingConfig(),
+        image_resolver=image_resolver,
+        image_file_service=files,
+    )
+
+    assert len(prepared.stored_images) == 2
+    assert [image.inline for image in prepared.stored_images] == [True, False]
+    assert [image.original_ref for image in prepared.stored_images] == [
+        inline,
+        "https://cdn.example/chart.png",
+    ]
+    assert prepared.parse_result.markdown_content == (
+        "![inline](tenant/42/image-1.png)\n"
+        "![remote](tenant/42/image-2.png)"
+    )
+    assert len(remote_client.urls) == 1
+    assert [entry[2] for entry in files.saved] == ["image-1.png", "image-2.png"]
+
+
+def test_prepare_source_requires_image_dependencies_as_a_pair():
+    with pytest.raises(ValueError, match="configured together"):
+        prepare_knowledge_process_source(
+            FileStore(),
+            Reader(),
+            DocumentProcessPayload(tenant_id=1),
+            chunking_config=ChunkingConfig(),
+            image_resolver=KnowledgeImageResolver(),
+        )
+
+
+def test_unresolved_inline_payload_rolls_back_images_before_remote_resolution():
+    inline = "data:image/png;base64," + base64.b64encode(_png()).decode("ascii")
+    result = SimpleNamespace(markdown_content=f"![example]({inline})")
+    files = FileStore()
+
+    class IncompleteResolver:
+        def resolve_and_store(self, _result, _file_service, _tenant_id):
+            return result.markdown_content, [
+                StoredImage(
+                    original_ref="page-image",
+                    serving_url="tenant/7/page-image.png",
+                    mime_type="image/png",
+                    newly_stored=True,
+                )
+            ]
+
+        def resolve_remote_images(self, *_args):
+            pytest.fail("remote image pass must not run after unresolved inline payload")
+
+    with pytest.raises(ValueError, match="unresolved inline image base64 payload"):
+        parse_module.resolve_knowledge_document_images(
+            result, files, 7, IncompleteResolver()
+        )
+
+    assert files.deleted == [("tenant/7/page-image.png", 5.0)]
 
 
 def test_file_is_closed_when_reading_fails():

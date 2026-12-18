@@ -54,6 +54,10 @@ _BARE_DATA_URI = re.compile(
 _BARE_BASE64_PREFIX = re.compile(
     r"base64,[ \t\r\n]*([^\r\n\s\"'<>)]{32,})"
 )
+_UNRESOLVED_IMAGE_DATA_URI = re.compile(
+    r"(?i)data:image/[^;\s\"'<>)]*;base64,\s*[^\s\"'<>)]{1,}"
+)
+_UNRESOLVED_BARE_BASE64_IMAGE = re.compile(r"(?i)base64,([A-Za-z0-9+/_=-]{64,})")
 _LIST_ITEM_PREFIX = re.compile(r"^(?:[-*+]|[0-9]+[.)])[ \t]")
 _ATX_HEADING = re.compile(r"^#{1,6}(?:[ \t]|$)")
 _MIME_EXTENSIONS = {
@@ -413,6 +417,33 @@ def resolve_and_store(
     return markdown, sort_images_by_position(markdown, images)
 
 
+def has_unresolved_inline_image_payload(markdown: str) -> bool:
+    """Detect image-looking Base64 still present at the chunking boundary.
+
+    Fenced, inline, and HTML code examples are ignored, as are ordinary
+    ``base64,`` examples that do not decode to a recognizable image.
+    """
+    if not re.search(r"base64,", markdown, re.IGNORECASE):
+        return False
+    protected = markdown_code_literal_ranges(markdown)
+    if protected:
+        chars = list(markdown)
+        for start, end in protected:
+            for index in range(start, end):
+                if chars[index] != "\n":
+                    chars[index] = " "
+        markdown = "".join(chars)
+
+    for match in _UNRESOLVED_IMAGE_DATA_URI.finditer(markdown):
+        payload = re.split(r"base64,", match.group(), maxsplit=1, flags=re.IGNORECASE)[-1]
+        if _looks_like_image_base64(payload.strip()):
+            return True
+    return any(
+        _looks_like_image_base64(match.group(1))
+        for match in _UNRESOLVED_BARE_BASE64_IMAGE.finditer(markdown)
+    )
+
+
 def resolve_remote_images(
     markdown: str,
     file_service: ImageFileService,
@@ -627,10 +658,16 @@ def sort_images_by_position(
 
 
 class KnowledgeImageResolver:
-    """Adapter implementing ``temporary_document_parse.TemporaryImageResolver``."""
+    """Adapter for temporary previews and permanent knowledge ingestion."""
 
-    def __init__(self, *, id_factory: Callable[[], str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        id_factory: Callable[[], str] | None = None,
+        http_client: SSRFHTTPClient | None = None,
+    ) -> None:
         self._id_factory = id_factory
+        self._http_client = http_client
 
     def resolve_and_store(
         self,
@@ -658,7 +695,7 @@ class KnowledgeImageResolver:
             markdown,
             file_service,
             tenant_id,
-            http_client=http_client,
+            http_client=http_client or self._http_client,
             id_factory=self._id_factory,
             cancellation_event=cancellation_event,
         )
@@ -1673,6 +1710,7 @@ __all__ = [
     "StoredImage",
     "clean_base64_payload",
     "decode_base64_flexible",
+    "has_unresolved_inline_image_payload",
     "is_complete_inline_image",
     "is_icon_image",
     "markdown_code_literal_ranges",

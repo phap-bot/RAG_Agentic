@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import logging
 from typing import Any, BinaryIO, Protocol
 
 from rag_agentic.application.knowledge_process_source import (
@@ -23,6 +24,11 @@ from rag_agentic.application.document_reader_call import (
     DocumentReader,
     call_document_reader,
 )
+from rag_agentic.application.knowledge_image_resolver import (
+    StoredImage,
+    has_unresolved_inline_image_payload,
+    sort_images_by_position,
+)
 from rag_agentic.models.document_reader import DocumentReadRequest
 from rag_agentic.models.document_process import DocumentProcessPayload
 from rag_agentic.models.http_transport import SSRFHTTPClient
@@ -34,6 +40,8 @@ from rag_agentic.models.parser_engine import (
 )
 from rag_agentic.models.security import validate_url_for_ssrf
 
+logger = logging.getLogger(__name__)
+
 
 class KnowledgeFileStore(Protocol):
     def get_file(self, resource_ref: str) -> BinaryIO: ...
@@ -41,6 +49,20 @@ class KnowledgeFileStore(Protocol):
     def save_bytes(
         self, data: bytes, tenant_id: int, file_name: str, temp: bool = False
     ) -> str: ...
+
+
+class KnowledgeImageFileService(KnowledgeFileStore, Protocol):
+    def delete_file(self, storage_ref: str, *, timeout: float) -> None: ...
+
+
+class KnowledgeImageResolver(Protocol):
+    def resolve_and_store(
+        self, result: object, file_service: KnowledgeImageFileService, tenant_id: int
+    ) -> tuple[str, list[StoredImage]]: ...
+
+    def resolve_remote_images(
+        self, markdown: str, file_service: KnowledgeImageFileService, tenant_id: int
+    ) -> tuple[str, list[StoredImage]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +73,7 @@ class PreparedKnowledgeSource:
     payload: DocumentProcessPayload
     parse_result: Any = None
     passage_chunks: tuple[PassageChunk, ...] = ()
+    stored_images: tuple[StoredImage, ...] = ()
 
 
 def parse_knowledge_document(
@@ -121,6 +144,8 @@ def prepare_knowledge_process_source(
     document_parser_overrides: Mapping[str, str] | None = None,
     timeout: float | None = None,
     http_client: SSRFHTTPClient | None = None,
+    image_resolver: KnowledgeImageResolver | None = None,
+    image_file_service: KnowledgeImageFileService | None = None,
 ) -> PreparedKnowledgeSource:
     """Select, materialize, and parse one source from a Go process payload.
 
@@ -128,8 +153,12 @@ def prepare_knowledge_process_source(
     DocReader access. The returned payload carries the resolved file metadata
     and storage reference for downstream state persistence by the worker.
     ``file_url`` deliberately takes precedence over URL and passage fields.
+    Parser images are stored after text parsing, before chunking or indexing,
+    when the resolver and image file-service adapters are configured.
     """
     kind = select_document_source(payload)
+    if (image_resolver is None) != (image_file_service is None):
+        raise ValueError("image_resolver and image_file_service must be configured together")
     if kind == DocumentSourceKind.PASSAGES:
         return PreparedKnowledgeSource(
             kind=kind,
@@ -177,14 +206,78 @@ def prepare_knowledge_process_source(
         document_parser_overrides=document_parser_overrides,
         timeout=timeout,
     )
+    stored_images: tuple[StoredImage, ...] = ()
+    if image_resolver is not None and image_file_service is not None:
+        stored_images = tuple(
+            resolve_knowledge_document_images(
+                parsed,
+                image_file_service,
+                payload.tenant_id,
+                image_resolver,
+            )
+        )
     return PreparedKnowledgeSource(
-        kind=kind, payload=effective_payload, parse_result=parsed
+        kind=kind,
+        payload=effective_payload,
+        parse_result=parsed,
+        stored_images=stored_images,
     )
 
 
+def resolve_knowledge_document_images(
+    result: Any,
+    file_service: KnowledgeImageFileService,
+    tenant_id: int,
+    image_resolver: KnowledgeImageResolver,
+) -> list[StoredImage]:
+    """Resolve parser-provided, inline, then remote images before ingestion.
+
+    Inline storage errors propagate because the Markdown may still contain an
+    unbound payload. Remote downloads are best-effort, consistent with the Go
+    knowledge-processing stage. Successful images are returned in document
+    order for resource binding and multimodal fan-out by the worker.
+    """
+    markdown, images = image_resolver.resolve_and_store(result, file_service, tenant_id)
+    if markdown is None:
+        markdown = ""
+    if not isinstance(markdown, str):
+        raise TypeError("image resolver must return Markdown text")
+    setattr(result, "markdown_content", markdown)
+    if has_unresolved_inline_image_payload(markdown):
+        for image in images:
+            if image.newly_stored:
+                try:
+                    file_service.delete_file(image.serving_url, timeout=5.0)
+                except Exception:
+                    logger.warning(
+                        "failed to rollback unbound image %s",
+                        image.serving_url,
+                        exc_info=True,
+                    )
+        raise ValueError("unresolved inline image base64 payload remains before chunking")
+
+    try:
+        updated_markdown, remote_images = image_resolver.resolve_remote_images(
+            markdown, file_service, tenant_id
+        )
+    except Exception:
+        logger.warning("remote knowledge image resolution failed", exc_info=True)
+    else:
+        if remote_images:
+            markdown = updated_markdown or ""
+            setattr(result, "markdown_content", markdown)
+            images.extend(remote_images)
+
+    return sort_images_by_position(markdown, images)
+
+
 __all__ = [
+    "KnowledgeImageFileService",
+    "KnowledgeImageResolver",
     "KnowledgeFileStore",
+    "resolve_knowledge_document_images",
     "PreparedKnowledgeSource",
     "parse_knowledge_document",
     "prepare_knowledge_process_source",
+    "resolve_knowledge_document_images",
 ]
