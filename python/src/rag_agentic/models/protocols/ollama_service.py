@@ -11,6 +11,8 @@ import http.client
 import json
 import os
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from threading import Event, Lock, Thread
 from typing import Any, Iterator, Mapping
 from urllib.parse import urljoin, urlsplit
@@ -19,6 +21,16 @@ from urllib.parse import urljoin, urlsplit
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_CONNECT_TIMEOUT = 10.0
 MAX_REDIRECTS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaModelInfo:
+    """The stable model inventory fields exposed by Go's Ollama service."""
+
+    name: str
+    size: int
+    digest: str
+    modified_at: datetime
 
 
 class OllamaHTTPError(RuntimeError):
@@ -56,6 +68,202 @@ class OllamaService:
     def is_available(self) -> bool:
         with self._availability_lock:
             return self._available
+
+    def get_version(
+        self,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> str:
+        """Return the Ollama version, or ``unavailable`` in optional mode."""
+        if not self.is_available and self.optional:
+            return "unavailable"
+        raw = self._request_bytes(
+            "GET", "/api/version", timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"failed to get Ollama version: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Ollama version response must be an object")
+        version = payload.get("version", "")
+        if not isinstance(version, str):
+            raise ValueError("Ollama version response contains an invalid version")
+        return version
+
+    def create_model(
+        self,
+        name: str,
+        modelfile: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> None:
+        """Create a model from the supplied Modelfile template."""
+        self._consume_progress(
+            "/api/create",
+            {"model": name, "template": modelfile},
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+            operation="create model",
+        )
+
+    def get_model_info(
+        self,
+        model_name: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> dict[str, Any]:
+        """Return the Ollama ``/api/show`` response as decoded JSON."""
+        raw = self._request_bytes(
+            "POST", "/api/show",
+            {
+                "model": "", "system": "", "template": "", "verbose": False,
+                "options": None, "name": model_name,
+            },
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"failed to get model information: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Ollama model information must be an object")
+        return payload
+
+    def list_models(
+        self,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> list[str]:
+        """List installed model names in the order returned by Ollama."""
+        models = self._list_model_payload(timeout, cancellation_event)
+        names = []
+        for index, model in enumerate(models):
+            name = model.get("name", "")
+            if not isinstance(name, str):
+                raise ValueError(f"Ollama model at index {index} has an invalid name")
+            names.append(name)
+        return names
+
+    def list_models_detailed(
+        self,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> list[OllamaModelInfo]:
+        """List installed models with the fields returned by Go's info type."""
+        models = self._list_model_payload(timeout, cancellation_event)
+        result: list[OllamaModelInfo] = []
+        for index, model in enumerate(models):
+            try:
+                name = model.get("name", "")
+                size = model.get("size", 0)
+                digest = model.get("digest", "")
+                modified = model.get("modified_at", "")
+                if not isinstance(name, str) or type(size) is not int:
+                    raise TypeError
+                if not isinstance(digest, str) or not isinstance(modified, str):
+                    raise TypeError
+                parsed_modified = (
+                    datetime.min.replace(tzinfo=timezone.utc)
+                    if not modified
+                    else datetime.fromisoformat(
+                        modified[:-1] + "+00:00" if modified.endswith("Z") else modified
+                    )
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"invalid Ollama model at index {index}") from exc
+            result.append(OllamaModelInfo(name, size, digest, parsed_modified))
+        return result
+
+    def delete_model(
+        self,
+        model_name: str,
+        *,
+        timeout: float | None = None,
+        cancellation_event: Event | None = None,
+    ) -> None:
+        self._request_bytes(
+            "DELETE", "/api/delete", {"model": "", "name": model_name},
+            timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+
+    @staticmethod
+    def is_valid_model_name(name: str) -> bool:
+        """Match Go's deliberately minimal nonempty/no-space validation."""
+        return bool(name) and " " not in name
+
+    def _list_model_payload(
+        self, timeout: float | None, cancellation_event: Event | None
+    ) -> list[Any]:
+        raw = self._request_bytes(
+            "GET", "/api/tags", timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"failed to get model list: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Ollama model list must contain a models array")
+        models = payload.get("models")
+        if models is None:
+            return []
+        if not isinstance(models, list):
+            raise ValueError("Ollama model list must contain a models array")
+        if any(not isinstance(model, dict) for model in models):
+            raise ValueError("Ollama model list contains an invalid model")
+        return models
+
+    def _consume_progress(
+        self,
+        path: str,
+        request: Mapping[str, Any],
+        *,
+        timeout: float | None,
+        cancellation_event: Event | None,
+        operation: str,
+    ) -> None:
+        connection, response = self._open(
+            "POST", path, request, timeout=timeout,
+            cancellation_event=cancellation_event,
+        )
+        stop_watcher = Event()
+        watcher = None
+        if cancellation_event is not None:
+            watcher = Thread(
+                target=_close_on_cancellation,
+                args=(connection, cancellation_event, stop_watcher),
+                daemon=True,
+            )
+            watcher.start()
+        try:
+            for raw_line in response:
+                if not raw_line.strip():
+                    continue
+                try:
+                    item = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise ValueError(f"decode Ollama {operation} progress: {exc}") from exc
+                if isinstance(item, dict) and item.get("error"):
+                    raise RuntimeError(f"failed to {operation}: {item['error']}")
+        except OSError as exc:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise OllamaRequestCancelled("Ollama request canceled") from exc
+            raise
+        finally:
+            stop_watcher.set()
+            response.close()
+            connection.close()
+            if watcher is not None:
+                watcher.join()
 
     def _open(
         self,
@@ -186,7 +394,7 @@ class OllamaService:
         with self._availability_lock:
             try:
                 self._request_bytes(
-                    "GET", "/", timeout=timeout, cancellation_event=cancellation_event
+                    "HEAD", "/", timeout=timeout, cancellation_event=cancellation_event
                 )
             except OllamaRequestCancelled:
                 raise

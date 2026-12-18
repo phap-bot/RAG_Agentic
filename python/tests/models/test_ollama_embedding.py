@@ -25,11 +25,93 @@ class LocalAPI:
         self.thread.join(timeout=2)
 
 
+def test_ollama_model_management_operations_match_service_contract():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                self.send_response(200)
+                self.end_headers()
+            elif self.path == "/api/version":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"version":"0.6.2"}')
+            elif self.path == "/api/tags":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    b'{"models":[{"name":"llama3:latest","size":42,'
+                    b'"digest":"abc","modified_at":"2025-01-02T03:04:05Z"},{}]}'
+                )
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            self.send_response(200)
+            self.end_headers()
+            if self.path == "/api/show":
+                self.wfile.write(b'{"modelfile":"FROM llama3"}')
+            elif self.path == "/api/create":
+                self.wfile.write(b'{"status":"creating"}\n{"status":"success"}\n')
+            else:
+                self.send_error(404)
+
+        def do_DELETE(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        service = OllamaService(base_url=api.url)
+        assert service.get_version() == "0.6.2"
+        assert service.list_models() == ["llama3:latest", ""]
+        detailed = service.list_models_detailed()
+        assert detailed[0].name == "llama3:latest"
+        assert detailed[0].size == 42
+        assert detailed[0].digest == "abc"
+        assert detailed[0].modified_at.isoformat() == "2025-01-02T03:04:05+00:00"
+        assert detailed[1].modified_at.year == 1
+        assert service.get_model_info("llama3") == {"modelfile": "FROM llama3"}
+        service.create_model("custom", "FROM llama3")
+        service.delete_model("custom")
+        assert OllamaService.is_valid_model_name("llama3:latest")
+        assert not OllamaService.is_valid_model_name("")
+        assert not OllamaService.is_valid_model_name("model name")
+        assert requests == [
+            ("/api/show", {
+                "model": "", "system": "", "template": "", "verbose": False,
+                "options": None, "name": "llama3",
+            }),
+            ("/api/create", {"model": "custom", "template": "FROM llama3"}),
+            ("/api/delete", {"model": "", "name": "custom"}),
+        ]
+    finally:
+        api.close()
+
+
+def test_optional_ollama_version_reports_unavailable_without_network_call():
+    service = OllamaService(base_url="http://127.0.0.1:1", optional=True)
+    assert service.get_version() == "unavailable"
+
+
 def test_batch_embed_sends_ollama_options_and_returns_float32_vectors():
     requests = []
     lifecycle = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            lifecycle.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             lifecycle.append(self.path)
             self.send_response(200)
@@ -93,6 +175,11 @@ def test_batch_embed_pulls_missing_model_before_embedding():
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            calls.append(("HEAD", self.path))
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             calls.append(("GET", self.path))
             self.send_response(200)
@@ -121,13 +208,13 @@ def test_batch_embed_pulls_missing_model_before_embedding():
 
         assert embedder.batch_embed(["text"]) == [[0.5]]
         assert [call[:2] for call in calls] == [
-            ("GET", "/"),
+            ("HEAD", "/"),
             ("GET", "/api/tags"),
-            ("GET", "/"),
-            ("GET", "/"),
+            ("HEAD", "/"),
+            ("HEAD", "/"),
             ("GET", "/api/tags"),
             ("POST", "/api/pull"),
-            ("GET", "/"),
+            ("HEAD", "/"),
             ("POST", "/api/embed"),
         ]
         assert calls[5][2] == {"name": "missing-model", "stream": True}
@@ -137,6 +224,10 @@ def test_batch_embed_pulls_missing_model_before_embedding():
 
 def test_embedding_request_uses_dial_timeout_without_limiting_model_runtime():
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
@@ -360,6 +451,10 @@ def test_embed_returns_one_vector_and_rejects_empty_response():
 )
 def test_ollama_embedding_rejects_invalid_response_shapes(response):
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             self.send_response(200)
             self.end_headers()

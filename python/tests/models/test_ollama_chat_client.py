@@ -186,6 +186,10 @@ def test_chat_checks_service_and_parses_response_and_usage():
     captured = {}
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             if self.path == "/":
                 self.send_response(200)
@@ -234,6 +238,11 @@ def test_chat_pulls_a_missing_model_before_requesting_chat():
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            calls.append(("HEAD", self.path))
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             calls.append((self.path, None))
             if self.path == "/":
@@ -275,6 +284,10 @@ def test_chat_pulls_a_missing_model_before_requesting_chat():
 
 def test_stream_accumulates_complete_tool_frames_and_propagates_finish_reason():
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             if self.path == "/":
                 self.send_response(200)
@@ -334,6 +347,10 @@ def test_stream_accumulates_complete_tool_frames_and_propagates_finish_reason():
 
 def test_service_chat_rejects_end_of_stream_before_done():
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
