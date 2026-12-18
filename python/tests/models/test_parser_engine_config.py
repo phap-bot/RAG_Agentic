@@ -131,6 +131,29 @@ def test_local_parser_engine_catalog_uses_config_and_injected_network_probe():
     assert received == ["https://mineru.example"]
 
 
+def test_local_parser_engine_catalog_uses_default_ssrf_safe_probes(monkeypatch):
+    import rag_agentic.models.parser_engine_availability as availability
+
+    received = []
+
+    def probe(overrides):
+        received.append(overrides["mineru_api_key"])
+        return True, ""
+
+    monkeypatch.setattr(
+        availability,
+        "default_parser_engine_availability_probes",
+        lambda: {"mineru_cloud": probe},
+    )
+    engines = local_parser_engine_catalog(
+        True,
+        {"mineru_api_key": "configured"},
+    )
+
+    assert next(engine for engine in engines if engine.name == "mineru_cloud").available
+    assert received == ["configured"]
+
+
 def test_parser_engine_rules_use_first_match_and_chat_trims_engine():
     rules = [
         ParserEngineRule(file_types=("pdf", ".docx"), engine=" mineru "),

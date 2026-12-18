@@ -118,7 +118,14 @@ def local_parser_engine_catalog(
     probe is reported unavailable with an explicit reason, never optimistic.
     """
     settings = overrides or {}
-    probes = availability_probes or {}
+    if availability_probes is None:
+        from rag_agentic.models.parser_engine_availability import (
+            default_parser_engine_availability_probes,
+        )
+
+        probes = default_parser_engine_availability_probes()
+    else:
+        probes = availability_probes
     definitions = (
         ("builtin", "DocReader built-in parser engine", (
             "docx", "doc", "wps", "pdf", "md", "markdown", "xlsx", "xls", "et",
