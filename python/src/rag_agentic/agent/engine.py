@@ -39,6 +39,7 @@ from rag_agentic.agent.system_prompt import (
     KnowledgeBasePromptInfo,
     build_system_prompt,
 )
+from rag_agentic.agent.runtime_context import RuntimeContextOptions, compose_user_turn_content
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
 from rag_agentic.models.api import ChatResponse, FunctionCall, LLMToolCall, Message, Options, Tool
 from rag_agentic.models.agent_collaboration import CollaborationEvent
@@ -219,6 +220,7 @@ class AgentLoop:
         agent_prompt_options: BuildSystemPromptOptions | None = None,
         agent_knowledge_bases: Sequence[KnowledgeBasePromptInfo | Mapping[str, Any] | None] = (),
         system_prompt_template: str | None = None,
+        runtime_context: RuntimeContextOptions | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
         steer_sink: SteerSink | None = None,
@@ -326,7 +328,8 @@ class AgentLoop:
         steer_overruns = 0
         collaboration_snapshot: RunSnapshot | None = None
         before_model_request: Callable[[list[Message]], None] | None = None
-        if steer_sink is not None or background_run is not None or collaboration is not None:
+        runtime_context_originals: dict[str, str] = {}
+        if steer_sink is not None or background_run is not None or collaboration is not None or runtime_context is not None:
             def drain_before_model_request(transcript: list[Message]) -> None:
                 if steer_sink is not None:
                     self._drain_steer_messages(
@@ -356,6 +359,16 @@ class AgentLoop:
                             before_step=len(turn_state.round_steps),
                             before_users=False,
                         )
+                if runtime_context is not None:
+                    user_index = next(
+                        (index for index in range(len(transcript) - 1, -1, -1) if transcript[index].role == "user"),
+                        None,
+                    )
+                    if user_index is not None:
+                        user_message = transcript[user_index]
+                        rendered = compose_user_turn_content(user_message.content, runtime_context)
+                        runtime_context_originals[rendered] = user_message.content
+                        transcript[user_index] = replace(user_message, content=rendered)
                 if collaboration_snapshot is not None:
                     collaboration_snapshot.query = turn_state.turn_query
                     collaboration_snapshot.completed_steps = deepcopy(turn_state.round_steps)
@@ -440,6 +453,13 @@ class AgentLoop:
                     session_id=session_id,
                     message_id=message_id,
                 )
+                if runtime_context_originals:
+                    last_round.messages[:] = [
+                        replace(message, content=runtime_context_originals[message.content])
+                        if message.content in runtime_context_originals
+                        else message
+                        for message in last_round.messages
+                    ]
             except Exception as exc:
                 if (
                     not _has_tool_results(turn_state)

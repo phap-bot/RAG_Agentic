@@ -10,6 +10,7 @@ from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
 from rag_agentic.agent.system_prompt import BuildSystemPromptOptions, KnowledgeBasePromptInfo
+from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.page_navigation_tools import OpenPageToolContext, bind_page_navigation_tools
 from rag_agentic.agent.page_tools import PageToolContext, bind_page_tools
@@ -125,6 +126,30 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_turn_injects_runtime_context_into_model_user_message_only(self):
+        chat = FakeChat([[answer("Document checked")]])
+        messages = [Message(role="user", content="What is in this file?", images=["https://example.test/image.png"])]
+        state = AgentState()
+
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(
+            messages,
+            state=state,
+            runtime_context=RuntimeContextOptions(
+                session_id="session-1",
+                pinned_documents=[{"knowledge_id": "doc-1", "title": "Quarterly report"}],
+                current_date="2025-02-03",
+            ),
+        )
+
+        sent_user = next(message for message in chat.calls[0][0] if message.role == "user")
+        self.assertIn('<runtime_context scope="this_turn">', sent_user.content)
+        self.assertIn("Quarterly report", sent_user.content)
+        self.assertTrue(sent_user.content.endswith("What is in this file?"))
+        self.assertEqual("What is in this file?", state.turn_query)
+        self.assertEqual("What is in this file?", messages[0].content)
+        self.assertEqual(["https://example.test/image.png"], state.turn_image_urls)
+        self.assertEqual("Document checked", result.state.final_answer)
+
     def test_turn_builds_agent_prompt_from_final_tool_registry(self):
         class RuntimeToolSetStub:
             definitions = [Tool(type="function", function=FunctionDef(name="wiki_search"))]
