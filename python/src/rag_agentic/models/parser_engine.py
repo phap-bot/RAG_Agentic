@@ -86,6 +86,75 @@ class ParserEngineRule:
     xlsx_first_row_as_header: bool | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ParserEngineInfo:
+    """Parser metadata returned by the Go engine catalog contract."""
+
+    name: str
+    description: str
+    file_types: tuple[str, ...]
+    available: bool
+    unavailable_reason: str = ""
+
+
+def merge_parser_engine_catalog(
+    local_engines: Sequence[ParserEngineInfo | Mapping[str, Any]],
+    remote_engines: Sequence[ParserEngineInfo | Mapping[str, Any]],
+) -> list[ParserEngineInfo]:
+    """Merge local engine state with DocReader discovery in Go registry order.
+
+    A matching remote engine may supply a nonempty description and file-type
+    list, while local availability remains authoritative. Unknown remote
+    engines are appended as-is; duplicate unknown names remain duplicated to
+    preserve the Go registry's iteration semantics.
+    """
+    remote_by_name = {_engine_field(engine, "name"): engine for engine in remote_engines}
+    local_names: set[str] = set()
+    merged: list[ParserEngineInfo] = []
+
+    for local in local_engines:
+        local_info = _engine_info(local)
+        local_names.add(local_info.name)
+        remote = remote_by_name.get(local_info.name)
+        if remote is None:
+            merged.append(local_info)
+            continue
+        remote_info = _engine_info(remote)
+        merged.append(
+            ParserEngineInfo(
+                name=local_info.name,
+                description=remote_info.description or local_info.description,
+                file_types=remote_info.file_types or local_info.file_types,
+                available=local_info.available,
+                unavailable_reason=local_info.unavailable_reason,
+            )
+        )
+
+    merged.extend(_engine_info(engine) for engine in remote_engines
+                  if _engine_field(engine, "name") not in local_names)
+    return merged
+
+
+def _engine_field(engine: ParserEngineInfo | Mapping[str, Any], name: str) -> Any:
+    if isinstance(engine, Mapping):
+        go_name = "".join(part.capitalize() for part in name.split("_"))
+        return engine.get(name, engine.get(go_name))
+    return getattr(engine, name)
+
+
+def _engine_info(engine: ParserEngineInfo | Mapping[str, Any]) -> ParserEngineInfo:
+    if isinstance(engine, ParserEngineInfo):
+        return engine
+    file_types = _engine_field(engine, "file_types") or ()
+    return ParserEngineInfo(
+        name=str(_engine_field(engine, "name") or ""),
+        description=str(_engine_field(engine, "description") or ""),
+        file_types=tuple(file_types),
+        available=bool(_engine_field(engine, "available")),
+        unavailable_reason=str(_engine_field(engine, "unavailable_reason") or ""),
+    )
+
+
 def resolve_parser_engine_rule(
     rules: Sequence[ParserEngineRule | Mapping[str, Any]], file_type: str
 ) -> ParserEngineRule | Mapping[str, Any] | None:
@@ -328,6 +397,7 @@ __all__ = [
     "MINERU_PARSE_METHOD_OCR",
     "MINERU_PARSE_METHOD_TEXT",
     "PARSER_OUTBOUND_URL_KEYS",
+    "ParserEngineInfo",
     "UPLOAD_PARSER_OPTION_KEYS",
     "XLSX_FIRST_ROW_AS_HEADER_OVERRIDE",
     "ChunkingConfig",
@@ -336,6 +406,7 @@ __all__ = [
     "default_parser_engine",
     "apply_parser_rule_overrides",
     "merge_parser_engine_overrides",
+    "merge_parser_engine_catalog",
     "normalize_parser_file_type",
     "resolve_mineru_parse_method",
     "resolve_chat_parser_engine",

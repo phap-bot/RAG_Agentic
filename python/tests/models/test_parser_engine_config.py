@@ -3,10 +3,12 @@ import pytest
 from rag_agentic.models.parser_engine import (
     ChunkingConfig,
     ParserEngineConfig,
+    ParserEngineInfo,
     ParserEngineRule,
     apply_parser_rule_overrides,
     default_parser_engine,
     merge_parser_engine_overrides,
+    merge_parser_engine_catalog,
     normalize_parser_file_type,
     resolve_chat_parser_engine,
     resolve_mineru_parse_method,
@@ -21,6 +23,58 @@ def test_parser_engine_defaults_and_file_type_normalization():
     assert default_parser_engine(".PPTX") == "markitdown"
     assert default_parser_engine("dps") == "markitdown"
     assert default_parser_engine("pdf") == ""
+
+
+def test_parser_engine_catalog_prefers_nonempty_remote_metadata_but_local_status():
+    local = [
+        ParserEngineInfo("builtin", "Local description", ("pdf",), False, "offline"),
+        ParserEngineInfo("simple", "Simple", ("csv",), True),
+    ]
+    remote = [
+        {
+            "Name": "builtin",
+            "Description": "Remote description",
+            "FileTypes": ["pdf", "docx"],
+            "Available": True,
+            "UnavailableReason": "",
+        },
+        {
+            "Name": "remote-only",
+            "Description": "Remote engine",
+            "FileTypes": ["xlsx"],
+            "Available": True,
+            "UnavailableReason": "",
+        },
+    ]
+
+    result = merge_parser_engine_catalog(local, remote)
+
+    assert result == [
+        ParserEngineInfo(
+            "builtin", "Remote description", ("pdf", "docx"), False, "offline"
+        ),
+        local[1],
+        ParserEngineInfo("remote-only", "Remote engine", ("xlsx",), True, ""),
+    ]
+
+
+def test_parser_engine_catalog_falls_back_to_local_metadata_and_keeps_remote_order():
+    local = [ParserEngineInfo("a", "Local A", ("txt",), True)]
+    remote = [
+        ParserEngineInfo("a", "", (), False, "remote offline"),
+        ParserEngineInfo("z", "Z", ("z",), True),
+        ParserEngineInfo("z", "Duplicate Z", ("zz",), False),
+        {"Name": "b", "Description": "B", "FileTypes": [], "Available": False},
+    ]
+
+    result = merge_parser_engine_catalog(local, remote)
+
+    assert result == [
+        local[0],
+        ParserEngineInfo("z", "Z", ("z",), True),
+        ParserEngineInfo("z", "Duplicate Z", ("zz",), False),
+        ParserEngineInfo("b", "B", (), False),
+    ]
 
 
 def test_parser_engine_rules_use_first_match_and_chat_trims_engine():
