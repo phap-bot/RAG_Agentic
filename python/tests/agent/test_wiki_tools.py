@@ -259,6 +259,23 @@ def test_exact_text_replacement_uses_authorized_runtime_registration():
     assert set(tools.handlers) == {"wiki_search", "wiki_replace_text"}
 
 
+def test_page_rename_uses_authorized_runtime_registration():
+    service = WikiAgentServiceStub()
+    tools = bind_wiki_tools_from_targets(
+        service,
+        service,
+        [WikiSearchTarget("knowledge_base", "kb-2")],
+        ["kb-2"],
+        rename_page_service=service,
+        allowed_tool_names=["wiki_search", "wiki_rename_page"],
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_rename_page"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_rename_page"}
+
+
 def test_aggregated_wiki_tool_set_runs_through_agent_loop_runtime_composition():
     service = WikiAgentServiceStub()
     tools = bind_wiki_tools_from_targets(

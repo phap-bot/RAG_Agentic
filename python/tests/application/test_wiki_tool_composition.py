@@ -239,3 +239,23 @@ def test_agent_turn_factory_registers_exact_text_replacement_only_when_allowed()
         "wiki_search", "wiki_replace_text"
     ]
     assert set(tools.handlers) == {"wiki_search", "wiki_replace_text"}
+
+
+def test_agent_turn_factory_registers_page_rename_for_wiki_scope():
+    service = WikiAgentServiceStub()
+    repository = WikiKnowledgeBaseRepositoryStub({"kb-wiki": _record("kb-wiki", tenant_id=3)})
+    target = WikiSearchTarget("knowledge_base", "kb-wiki", tenant_id=3)
+
+    tools = bind_wiki_tools_for_agent_turn(
+        service,
+        service,
+        [target],
+        repository,
+        allowed_tool_names=["wiki_search", "wiki_rename_page"],
+        rename_page_service=service,
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_rename_page"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_rename_page"}

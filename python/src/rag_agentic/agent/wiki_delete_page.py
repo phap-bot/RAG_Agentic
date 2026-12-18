@@ -8,6 +8,11 @@ import re
 from typing import Any, Protocol
 
 from rag_agentic.agent.round_runner import ToolCallContext
+from rag_agentic.agent.wiki_link_mutations import (
+    apply_incoming_wiki_content_rewrite,
+    join_wiki_mutation_errors,
+    rollback_wiki_content_changes,
+)
 from rag_agentic.agent.wiki_scope import WikiScope
 from rag_agentic.agent.wiki_search import (
     WikiPageRouteService,
@@ -79,53 +84,28 @@ class WikiDeletePageTool:
         readable_name = slug.rsplit("/", 1)[-1].replace("-", " ")
         plain_link = f"[[{slug}]]"
         pipe_link = re.compile(r"\[\[" + re.escape(slug) + r"\|([^\]]+)\]\]")
-        changes: list[tuple[dict[str, Any], str]] = []
-        updated_slugs: list[str] = []
-        for source_slug in dict.fromkeys(link for link in incoming_links if link):
-            try:
-                incoming_page = self._wiki_service.get_page_by_slug(kb_id, source_slug)
-                if incoming_page is None:
-                    raise RuntimeError("empty result")
-            except Exception as exc:
-                rollback_error = self._rollback(changes)
-                return ToolResult(
-                    success=False,
-                    error="Delete aborted while cleaning incoming links: "
-                    + _join_errors(f"load incoming page {source_slug}: {exc}", rollback_error),
-                )
-            if not isinstance(incoming_page, Mapping):
-                rollback_error = self._rollback(changes)
-                return ToolResult(
-                    success=False,
-                    error="Delete aborted while cleaning incoming links: "
-                    + _join_errors(f"load incoming page {source_slug}: invalid page record", rollback_error),
-                )
-            original_content = _string(incoming_page.get("content"))
-            updated_content = pipe_link.sub(r"\1", original_content).replace(plain_link, readable_name)
-            if updated_content == original_content:
-                continue
-            mutable_page = dict(incoming_page)
-            mutable_page["content"] = updated_content
-            try:
-                self._wiki_service.update_auto_linked_content(mutable_page)
-            except Exception as exc:
-                rollback_error = self._rollback(changes)
-                return ToolResult(
-                    success=False,
-                    error="Delete aborted while cleaning incoming links: "
-                    + _join_errors(f"update incoming page {source_slug}: {exc}", rollback_error),
-                )
-            changes.append((mutable_page, original_content))
-            updated_slugs.append(source_slug)
+        changes, updated_slugs, rewrite_error = apply_incoming_wiki_content_rewrite(
+            self._wiki_service,
+            kb_id,
+            incoming_links,
+            lambda content: pipe_link.sub(r"\1", content).replace(plain_link, readable_name),
+        )
+        if rewrite_error:
+            rollback_error = rollback_wiki_content_changes(self._wiki_service, changes)
+            return ToolResult(
+                success=False,
+                error="Delete aborted while cleaning incoming links: "
+                + join_wiki_mutation_errors(rewrite_error, rollback_error),
+            )
 
         try:
             self._wiki_service.delete_page(kb_id, slug)
         except Exception as exc:
-            rollback_error = self._rollback(changes)
+            rollback_error = rollback_wiki_content_changes(self._wiki_service, changes)
             return ToolResult(
                 success=False,
                 error="Delete aborted because the page could not be removed: "
-                + _join_errors(str(exc), rollback_error),
+                + join_wiki_mutation_errors(str(exc), rollback_error),
             )
 
         self.routes.forget(slug, kb_id)
@@ -148,18 +128,6 @@ class WikiDeletePageTool:
                 "affected_pages": updated_slugs,
             },
         )
-
-    def _rollback(self, changes: Sequence[tuple[Mapping[str, Any], str]]) -> str | None:
-        failures: list[str] = []
-        for page, original_content in reversed(changes):
-            rollback_page = dict(page)
-            rollback_page["content"] = original_content
-            try:
-                self._wiki_service.update_auto_linked_content(rollback_page)
-            except Exception as exc:
-                failures.append(f"{_string(rollback_page.get('slug'))}: {exc}")
-        return f"failed to roll back incoming pages: {'; '.join(failures)}" if failures else None
-
 
 class WikiDeletePageToolSet:
     def __init__(self, service: WikiDeletePageService, knowledge_base_ids: Sequence[str], **kwargs: Any) -> None:
@@ -214,10 +182,6 @@ def _string_sequence(value: Any) -> tuple[str, ...]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         return ()
     return tuple(item for item in value if isinstance(item, str))
-
-
-def _join_errors(primary: str, rollback_error: str | None) -> str:
-    return f"{primary}; {rollback_error}" if rollback_error else primary
 
 
 def wiki_delete_page_tool_definitions() -> list[Tool]:
