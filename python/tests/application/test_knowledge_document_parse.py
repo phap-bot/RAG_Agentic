@@ -11,6 +11,7 @@ from rag_agentic.application.knowledge_document_parse import (
     bind_knowledge_image_resources,
     parse_knowledge_document,
     prepare_knowledge_process_source,
+    resolve_knowledge_document_images,
 )
 from rag_agentic.application.knowledge_process_source import (
     DocumentSourceKind,
@@ -218,6 +219,52 @@ def test_simple_text_explicit_builtin_engine_keeps_document_reader_route():
 
     assert result is reader.result
     assert reader.requests[0][0].parser_engine == "builtin"
+
+
+def test_standalone_image_uses_native_image_reference():
+    files = FileStore(_png())
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/chart.png",
+        file_name="chart.png",
+        file_type="png",
+        chunking_config=ChunkingConfig(),
+    )
+
+    assert result.markdown_content == "![chart.png](images/chart.png)"
+    assert result.image_refs[0].image_data == files.data
+    assert result.image_refs[0].is_original is True
+    assert reader.requests == []
+
+    stored = resolve_knowledge_document_images(
+        result, files, 42, KnowledgeImageResolver()
+    )
+    assert len(stored) == 1
+    assert stored[0].original_ref == "images/chart.png"
+    assert result.markdown_content.startswith("![chart.png](tenant/42/")
+    assert files.saved[0][0] == files.data
+
+
+def test_standalone_audio_uses_native_asr_result():
+    files = FileStore(b"audio payload")
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/speech.m4a",
+        file_name="speech.m4a",
+        file_type="m4a",
+        chunking_config=ChunkingConfig(),
+    )
+
+    assert result.markdown_content == "[Audio file: speech.m4a]"
+    assert result.audio_data == files.data
+    assert result.is_audio is True
+    assert reader.requests == []
 
 
 def test_explicit_builtin_engine_keeps_json_on_document_reader():

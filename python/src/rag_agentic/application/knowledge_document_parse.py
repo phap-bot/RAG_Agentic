@@ -25,6 +25,12 @@ from rag_agentic.application.document_reader_call import (
     call_document_reader,
 )
 from rag_agentic.application.csv_document_parser import csv_to_markdown
+from rag_agentic.application.simple_media_parser import (
+    AUDIO_FORMATS,
+    IMAGE_FORMATS,
+    audio_to_result,
+    image_to_result,
+)
 from rag_agentic.application.knowledge_image_resolver import (
     StoredImage,
     has_unresolved_inline_image_payload,
@@ -142,6 +148,10 @@ def parse_knowledge_document(
         source.close()
     normalized_type = engine_file_type.strip().lower().removeprefix(".")
     if parser_engine in ("", "simple"):
+        if normalized_type in IMAGE_FORMATS:
+            return image_to_result(file_name, request.file_content)
+        if normalized_type in AUDIO_FORMATS:
+            return audio_to_result(file_name, request.file_content)
         if normalized_type in {"md", "markdown", "txt", "text"}:
             return DocumentReadResult(
                 markdown_content=decode_text_content(request.file_content)
