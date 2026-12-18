@@ -125,6 +125,45 @@ def test_file_parse_resolves_engine_merges_overrides_and_closes_file(monkeypatch
     assert timeout == 17
 
 
+def test_json_uses_native_semantic_parser_when_simple_engine_is_selected():
+    files = FileStore(b'{"records":[{"id":1},{"id":2}]}')
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/export.json",
+        file_name="export.json",
+        file_type=".JSON",
+        chunking_config=ChunkingConfig(),
+    )
+
+    assert result.markdown_content.startswith("```json\n")
+    assert '"records"' in result.markdown_content
+    assert result.metadata == {}
+    assert files.source.closed
+    assert reader.requests == []
+
+
+def test_explicit_builtin_engine_keeps_json_on_document_reader():
+    files = FileStore(b'{"value":1}')
+    reader = Reader()
+
+    result = parse_knowledge_document(
+        files,
+        reader,
+        resource_ref="tenant/export.json",
+        file_name="export.json",
+        file_type="json",
+        chunking_config=ChunkingConfig(
+            parser_engine_rules=[ParserEngineRule(file_types=("json",), engine="builtin")]
+        ),
+    )
+
+    assert result is reader.result
+    assert reader.requests[0][0].parser_engine == "builtin"
+
+
 def test_url_parse_uses_url_engine_rule_without_loading_a_file(monkeypatch):
     monkeypatch.setattr(parse_module, "validate_url_for_ssrf", lambda _: None)
     monkeypatch.setattr(parse_module, "validate_parser_engine_override_urls", lambda _: None)

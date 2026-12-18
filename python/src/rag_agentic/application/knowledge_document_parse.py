@@ -29,8 +29,9 @@ from rag_agentic.application.knowledge_image_resolver import (
     has_unresolved_inline_image_payload,
     sort_images_by_position,
 )
-from rag_agentic.models.document_reader import DocumentReadRequest
+from rag_agentic.models.document_reader import DocumentReadRequest, DocumentReadResult
 from rag_agentic.models.document_process import DocumentProcessPayload
+from rag_agentic.application.json_document_parser import json_to_markdown
 from rag_agentic.models.http_transport import SSRFHTTPClient
 from rag_agentic.models.parser_engine import (
     ChunkingConfig,
@@ -137,6 +138,11 @@ def parse_knowledge_document(
         request.file_content = source.read()
     finally:
         source.close()
+    if (
+        engine_file_type.strip().lower().removeprefix(".") == "json"
+        and parser_engine in ("", "simple")
+    ):
+        return DocumentReadResult(markdown_content=json_to_markdown(request.file_content))
     return call_document_reader(document_reader, request, timeout=timeout)
 
 
