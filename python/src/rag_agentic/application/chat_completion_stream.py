@@ -99,11 +99,17 @@ def start_knowledge_chat_stream(
     if stream is None:
         raise RuntimeError("chat stream returned nil channel")
     return _consume_stream(
-        stream,
+        _with_call_metadata(stream, "knowledge_qa", fingerprint),
         session_id=session_id,
         registry=registry,
         cancellation_event=cancellation_event,
     )
+
+
+def _with_call_metadata(stream, purpose: str, fingerprint: str):
+    """Keep provider-call metadata active while a lazy stream is consumed."""
+    with llm_call_metadata(purpose, fingerprint):
+        yield from stream
 
 
 def _consume_stream(

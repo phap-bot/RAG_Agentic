@@ -11,6 +11,7 @@ from rag_agentic.application.chat_completion_stream import (
 )
 from rag_agentic.models import chat_langfuse
 from rag_agentic.models.api import Message, TokenUsage
+from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 
@@ -101,6 +102,32 @@ def test_stream_waits_for_usage_trailer_and_suppresses_duplicate_terminal_chunks
         ("hel", False, None),
         ("lo", True, usage),
     ]
+
+
+def test_stream_keeps_call_metadata_during_lazy_provider_iteration(caplog):
+    caplog.set_level("INFO", logger="rag_agentic.models.api")
+
+    class LoggingStreamChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                log_usage("stream-model", TokenUsage(prompt_tokens=8))
+                yield StreamResponse(response_type=ResponseType.ANSWER, done=True)
+
+            return source()
+
+    list(
+        start_knowledge_chat_stream(
+            ModelService(LoggingStreamChat()),
+            17,
+            "knowledge-chat",
+            "session-stream",
+            ChatCompletionConfig(),
+            [Message(role="system", content="Answer carefully.")],
+        )
+    )
+
+    assert "model=stream-model, purpose=knowledge_qa, prompt_prefix=" in caplog.text
+    assert chat_langfuse.current_llm_call_metadata() == ("", "")
 
 
 @pytest.mark.parametrize("reason", ["length", "max_tokens", "max_output_tokens"])
