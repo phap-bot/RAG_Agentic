@@ -42,6 +42,7 @@ class WikiToolSet:
         route_resolver: WikiRouteResolver | None = None,
         get_knowledge_tags: KnowledgeTagLookup | None = None,
         output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+        allowed_tool_names: Sequence[str] | None = None,
     ) -> None:
         self.scopes = tuple(scopes)
         self.routes = route_resolver or WikiRouteResolver()
@@ -67,6 +68,14 @@ class WikiToolSet:
             **self.search_tools.handlers,
             **self.read_tools.handlers,
         }
+        if allowed_tool_names is not None:
+            allowed = set(allowed_tool_names)
+            self.definitions = [
+                tool for tool in self.definitions if tool.function.name in allowed
+            ]
+            self.handlers = {
+                name: handler for name, handler in self.handlers.items() if name in allowed
+            }
 
 
 def bind_wiki_tools(
@@ -77,6 +86,7 @@ def bind_wiki_tools(
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
     output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+    allowed_tool_names: Sequence[str] | None = None,
 ) -> WikiToolSet:
     """Bind all current wiki agent tools to already resolved turn scopes."""
     return WikiToolSet(
@@ -86,6 +96,7 @@ def bind_wiki_tools(
         route_resolver=route_resolver,
         get_knowledge_tags=get_knowledge_tags,
         output_budget=output_budget,
+        allowed_tool_names=allowed_tool_names,
     )
 
 
@@ -98,6 +109,7 @@ def bind_wiki_tools_from_targets(
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
     output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+    allowed_tool_names: Sequence[str] | None = None,
 ) -> WikiToolSet:
     """Resolve authorized per-turn wiki scopes once, then compose tool handlers."""
     scopes = build_wiki_scopes_from_search_targets(
@@ -110,6 +122,7 @@ def bind_wiki_tools_from_targets(
         route_resolver=route_resolver,
         get_knowledge_tags=get_knowledge_tags,
         output_budget=output_budget,
+        allowed_tool_names=allowed_tool_names,
     )
 
 
