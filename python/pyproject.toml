@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 http = ["fastapi>=0.115,<1", "python-multipart>=0.0.18,<1"]
+graph = ["neo4j>=5.20,<7"]
 test = ["fakeredis[lua]>=2.26,<3", "fastapi>=0.115,<1", "python-multipart>=0.0.18,<1"]
 
 [tool.setuptools.packages.find]
