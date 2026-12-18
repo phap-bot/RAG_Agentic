@@ -29,6 +29,7 @@ from rag_agentic.agent.wiki_flag_issue import (
 from rag_agentic.agent.wiki_delete_page import WikiDeletePageService, WikiDeletePageToolSet
 from rag_agentic.agent.wiki_replace_text import WikiReplaceTextService, WikiReplaceTextToolSet
 from rag_agentic.agent.wiki_rename_page import WikiRenamePageService, WikiRenamePageToolSet
+from rag_agentic.agent.wiki_update_issue import WikiUpdateIssueService, WikiUpdateIssueToolSet
 from rag_agentic.agent.wiki_write_page import WikiWritePageService, WikiWritePageToolSet
 from rag_agentic.agent.wiki_search import (
     WikiPageSearchService,
@@ -58,6 +59,7 @@ class WikiToolSet:
         delete_page_service: WikiDeletePageService | None = None,
         replace_text_service: WikiReplaceTextService | None = None,
         rename_page_service: WikiRenamePageService | None = None,
+        update_issue_service: WikiUpdateIssueService | None = None,
         knowledge_source_service: WikiKnowledgeSourceService | None = None,
         search_targets: Sequence[WikiSearchTarget] = (),
         route_resolver: WikiRouteResolver | None = None,
@@ -84,6 +86,9 @@ class WikiToolSet:
         self.issue_tools: WikiReadIssueToolSet | None = None
         if issue_service is not None:
             self.issue_tools = WikiReadIssueToolSet(issue_service, self.scopes)
+        self.update_issue_tools: WikiUpdateIssueToolSet | None = None
+        if update_issue_service is not None:
+            self.update_issue_tools = WikiUpdateIssueToolSet(update_issue_service, self.scopes)
         self.flag_issue_tools: WikiFlagIssueToolSet | None = None
         if flag_issue_service is not None:
             self.flag_issue_tools = WikiFlagIssueToolSet(
@@ -139,6 +144,9 @@ class WikiToolSet:
         if self.issue_tools is not None:
             self.definitions.extend(self.issue_tools.definitions)
             self.handlers.update(self.issue_tools.handlers)
+        if self.update_issue_tools is not None:
+            self.definitions.extend(self.update_issue_tools.definitions)
+            self.handlers.update(self.update_issue_tools.handlers)
         if self.flag_issue_tools is not None:
             self.definitions.extend(self.flag_issue_tools.definitions)
             self.handlers.update(self.flag_issue_tools.handlers)
@@ -175,6 +183,7 @@ def bind_wiki_tools(
     delete_page_service: WikiDeletePageService | None = None,
     replace_text_service: WikiReplaceTextService | None = None,
     rename_page_service: WikiRenamePageService | None = None,
+    update_issue_service: WikiUpdateIssueService | None = None,
     knowledge_source_service: WikiKnowledgeSourceService | None = None,
     search_targets: Sequence[WikiSearchTarget] = (),
     route_resolver: WikiRouteResolver | None = None,
@@ -193,6 +202,7 @@ def bind_wiki_tools(
         delete_page_service=delete_page_service,
         replace_text_service=replace_text_service,
         rename_page_service=rename_page_service,
+        update_issue_service=update_issue_service,
         knowledge_source_service=knowledge_source_service,
         search_targets=search_targets,
         route_resolver=route_resolver,
@@ -214,6 +224,7 @@ def bind_wiki_tools_from_targets(
     delete_page_service: WikiDeletePageService | None = None,
     replace_text_service: WikiReplaceTextService | None = None,
     rename_page_service: WikiRenamePageService | None = None,
+    update_issue_service: WikiUpdateIssueService | None = None,
     knowledge_source_service: WikiKnowledgeSourceService | None = None,
     route_resolver: WikiRouteResolver | None = None,
     get_knowledge_tags: KnowledgeTagLookup | None = None,
@@ -234,6 +245,7 @@ def bind_wiki_tools_from_targets(
         delete_page_service=delete_page_service,
         replace_text_service=replace_text_service,
         rename_page_service=rename_page_service,
+        update_issue_service=update_issue_service,
         knowledge_source_service=knowledge_source_service,
         search_targets=search_targets,
         route_resolver=route_resolver,

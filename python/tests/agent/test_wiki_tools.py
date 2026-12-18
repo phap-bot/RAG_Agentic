@@ -51,6 +51,9 @@ class WikiAgentServiceStub:
     def list_issues(self, knowledge_base_id, slug, status):
         return []
 
+    def update_issue_status(self, knowledge_base_id, issue_id, status):
+        return None
+
     def create_issue(self, issue):
         return issue
 
@@ -274,6 +277,23 @@ def test_page_rename_uses_authorized_runtime_registration():
         "wiki_search", "wiki_rename_page"
     ]
     assert set(tools.handlers) == {"wiki_search", "wiki_rename_page"}
+
+
+def test_issue_status_updates_use_authorized_runtime_registration():
+    service = WikiAgentServiceStub()
+    tools = bind_wiki_tools_from_targets(
+        service,
+        service,
+        [WikiSearchTarget("knowledge_base", "kb-2")],
+        ["kb-2"],
+        update_issue_service=service,
+        allowed_tool_names=["wiki_search", "wiki_update_issue"],
+    )
+
+    assert [tool.function.name for tool in tools.definitions] == [
+        "wiki_search", "wiki_update_issue"
+    ]
+    assert set(tools.handlers) == {"wiki_search", "wiki_update_issue"}
 
 
 def test_aggregated_wiki_tool_set_runs_through_agent_loop_runtime_composition():

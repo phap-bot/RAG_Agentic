@@ -53,7 +53,7 @@ class WikiReadIssueTool:
             return ToolResult(success=False, error="No knowledge bases available")
 
         if issue_id:
-            issue, error = self._resolve_issue(issue_id)
+            issue, error = self.resolve_issue(issue_id)
             if error:
                 return ToolResult(success=False, error=error)
             return ToolResult(success=True, output=_pretty_json(issue))
@@ -79,7 +79,7 @@ class WikiReadIssueTool:
             return ToolResult(success=True, output=f"No pending issues found for slug: {slug}")
         return ToolResult(success=True, output=_pretty_json(issues))
 
-    def _resolve_issue(self, issue_id: str) -> tuple[Any | None, str]:
+    def resolve_issue(self, issue_id: str) -> tuple[Any | None, str]:
         match = None
         for kb_id in self._knowledge_base_ids:
             try:
