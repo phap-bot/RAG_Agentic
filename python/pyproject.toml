@@ -23,6 +23,7 @@ dependencies = [
     "PyYAML>=6.0,<7",
     "regex>=2024.11.6,<2027",
     "jsonschema>=4.24,<5",
+    "mcp>=1.30,<2",
 ]
 
 [project.optional-dependencies]
