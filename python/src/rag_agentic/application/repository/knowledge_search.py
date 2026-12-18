@@ -78,6 +78,7 @@ knowledge_bases = Table(
     Column("type", String(32)),
     Column("embedding_model_id", String(64)),
     Column("indexing_strategy", _json_type),
+    Column("extract_config", _json_type),
     Column("question_generation_config", _json_type),
     Column("vector_store_id", String(36)),
     Column("image_processing_config", _json_type),
