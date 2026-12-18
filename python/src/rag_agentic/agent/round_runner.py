@@ -45,6 +45,7 @@ from rag_agentic.agent.response_policy import (
 )
 from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.agent.tool_output import DEFAULT_MAX_TOOL_OUTPUT, truncate_tool_output
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.token_calibration import MIN_CALIBRATION_TOKENS, TokenCalibration
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
@@ -150,6 +151,7 @@ class ToolCallContext:
     cancellation_event: Event | None = None
     approval_cancellation_event: Event | None = None
     execution_timeout_seconds: float = DEFAULT_TOOL_EXECUTION_TIMEOUT
+    output_budget: int = DEFAULT_MAX_TOOL_OUTPUT
 
     def fresh_execution_scope(self, *, after_approval: bool = False) -> ToolCallContext:
         """Give approved work a fresh window rooted at turn cancellation."""
@@ -335,6 +337,7 @@ class AgentRoundRunner:
         parallel_tool_calls: bool = False,
         max_parallel_tool_calls: int = 8,
         stall_timeout_seconds: float = DEFAULT_LLM_STALL_TIMEOUT_SECONDS,
+        max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT,
     ) -> None:
         if max_parallel_tool_calls < 1:
             raise ValueError("max_parallel_tool_calls must be positive")
@@ -355,6 +358,9 @@ class AgentRoundRunner:
         self.tool_image_describer = tool_image_describer
         self.parallel_tool_calls = parallel_tool_calls
         self.max_parallel_tool_calls = max_parallel_tool_calls
+        self.max_tool_output_chars = (
+            max_tool_output_chars if max_tool_output_chars > 0 else DEFAULT_MAX_TOOL_OUTPUT
+        )
         self.stall_timeout_seconds = (
             stall_timeout_seconds
             if stall_timeout_seconds > 0
@@ -1311,6 +1317,9 @@ class AgentRoundRunner:
             timeout_seconds = DEFAULT_TOOL_EXECUTION_TIMEOUT
             try:
                 handler = (extra_tool_handlers or {}).get(name, self.tool_handlers.get(name))
+                output_budget = _handler_output_budget(
+                    handler, arguments, self.max_tool_output_chars
+                )
                 timeout_seconds = _handler_execution_timeout(name, arguments, handler)
                 execution_context = ToolCallContext(
                     tool_call_id=call_id,
@@ -1323,6 +1332,7 @@ class AgentRoundRunner:
                     ),
                     approval_cancellation_event=cancellation_event,
                     execution_timeout_seconds=timeout_seconds,
+                    output_budget=output_budget,
                 )
                 if hasattr(handler, "execute_with_context"):
                     result = handler.execute_with_context(arguments, execution_context)
@@ -1341,6 +1351,11 @@ class AgentRoundRunner:
                         success=False,
                         error=f"tool execution timed out after {timeout_seconds:g} seconds",
                     )
+                result = replace(
+                    result,
+                    output=truncate_tool_output(result.output, output_budget),
+                    error=truncate_tool_output(result.error, output_budget),
+                )
             except Exception as exc:  # Tool errors are observations for the model to recover from.
                 signal = (
                     execution_context.cancellation_event
@@ -1559,6 +1574,22 @@ def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:
     if not isinstance(decoded, dict):
         return {}, "tool arguments must be a JSON object"
     return decoded, ""
+
+
+def _handler_output_budget(
+    handler: Any, arguments: Mapping[str, Any], default_budget: int
+) -> int:
+    """Allow a handler to request a larger bound for its own structured output."""
+    if handler is None:
+        return default_budget
+    try:
+        provider = getattr(handler, "output_limit_chars", None)
+        declared = provider(arguments) if callable(provider) else None
+    except Exception:
+        return default_budget
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        return default_budget
+    return max(default_budget, declared)
 
 
 def _handler_execution_timeout(

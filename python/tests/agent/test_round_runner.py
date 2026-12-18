@@ -138,6 +138,37 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_tool_results_are_capped_and_handlers_receive_output_budget(self):
+        class BudgetedTool:
+            def output_limit_chars(self, _arguments):
+                return 600
+
+            def execute_with_context(self, _arguments, context):
+                self.context = context
+                return ToolResult(
+                    success=True,
+                    output="H" * 1_000 + "T" * 1_000,
+                    error="E" * 1_000,
+                )
+
+        handler = BudgetedTool()
+        runner = AgentRoundRunner(
+            FakeChat([[answer(calls=[llm_call(name="budgeted")])]]),
+            {},
+            max_tool_output_chars=400,
+        )
+        state = AgentState()
+
+        runner.run_round([], state, extra_tool_handlers={"budgeted": handler})
+
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertEqual(600, handler.context.output_budget)
+        self.assertLessEqual(len(result.output), 600)
+        self.assertLessEqual(len(result.error), 600)
+        self.assertTrue(result.output.startswith("H"))
+        self.assertTrue(result.output.endswith("T"))
+        self.assertIn("output truncated", result.output)
+
     def test_live_rounds_calibrate_context_estimator_from_provider_prompt_deltas(self):
         estimator = Estimator()
         settings = CompactionSettings(
