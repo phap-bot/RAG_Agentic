@@ -1,5 +1,13 @@
+from threading import Event
+
+from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.wiki_scope import WikiScope
-from rag_agentic.agent.wiki_search import WikiRouteResolver, WikiSearchTool
+from rag_agentic.agent.wiki_search import (
+    TOOL_WIKI_SEARCH,
+    WikiRouteResolver,
+    WikiSearchTool,
+    bind_wiki_search_tools,
+)
 
 
 class WikiSearchStub:
@@ -173,3 +181,41 @@ def test_output_budget_keeps_resource_refs_only_when_their_text_survives():
     assert result.data["resource_references"] == [
         {"knowledge_base_id": "kb-1", "url": retained_ref}
     ]
+
+
+def test_runtime_tool_set_binds_definition_and_scoped_handler():
+    tools = bind_wiki_search_tools(
+        WikiSearchStub({"kb-1": [_page()]}), [WikiScope("kb-1")]
+    )
+
+    assert [item.function.name for item in tools.definitions] == [TOOL_WIKI_SEARCH]
+    assert set(tools.handlers) == {TOOL_WIKI_SEARCH}
+    definition = tools.definitions[0].function
+    assert definition.parameters["required"] == ["query"]
+    result = tools.handlers[TOOL_WIKI_SEARCH].execute_with_context(
+        {"query": "target"}, ToolCallContext("call-1", 1)
+    )
+    assert result.success
+    assert "concept/target" in result.output
+
+
+def test_runtime_tool_is_disabled_without_resolved_wiki_scope():
+    tools = bind_wiki_search_tools(WikiSearchStub(), [])
+
+    assert tools.definitions == []
+    assert tools.handlers == {}
+
+
+def test_runtime_wiki_search_observes_turn_cancellation_before_storage_read():
+    service = WikiSearchStub()
+    tools = bind_wiki_search_tools(service, [WikiScope("kb-1")])
+    cancelled = Event()
+    cancelled.set()
+
+    result = tools.handlers[TOOL_WIKI_SEARCH].execute_with_context(
+        {"query": "target"}, ToolCallContext("call-1", 1, cancellation_event=cancelled)
+    )
+
+    assert not result.success
+    assert result.error == "wiki search cancelled"
+    assert service.calls == []

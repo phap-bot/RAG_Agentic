@@ -13,8 +13,10 @@ import regex
 from threading import Lock
 from typing import Any, Protocol
 
+from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.wiki_scope import KnowledgeTagLookup, WikiScope, page_passes_wiki_scope
 from rag_agentic.models.agent import ToolResult
+from rag_agentic.models.api import FunctionDef, Tool
 from rag_agentic.searchutil import extract_snippet
 
 
@@ -23,6 +25,26 @@ _SCOPED_SEARCH_OVERFETCH = 5
 _SCOPED_SEARCH_MAX_FETCH = 100
 _TRUNCATION_MARKER_RESERVE = 200
 _RESOURCE_REFERENCE = regex.compile(r"resource://[A-Za-z0-9_-]{22}")
+TOOL_WIKI_SEARCH = "wiki_search"
+_WIKI_SEARCH_DESCRIPTION = (
+    "Search wiki pages in the knowledge bases available to this turn. Query accepts a regular expression "
+    "by default; set regex=false to search literally. Use queries as a legacy alias for query. Results "
+    "include scoped page links, summaries, and matching snippets. knowledge_base_ids can narrow the "
+    "search to IDs already in scope, never expand access."
+)
+_WIKI_SEARCH_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "query": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+        "queries": {"type": "array", "items": {"type": "string"}},
+        "regex": {"type": "boolean"},
+        "knowledge_base_ids": {"type": "array", "items": {"type": "string"}},
+        "knowledge_base_id": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 0, "maximum": 50},
+    },
+    "required": ["query"],
+    "additionalProperties": False,
+}
 logger = logging.getLogger(__name__)
 
 
@@ -261,6 +283,75 @@ class WikiSearchTool:
         return ToolResult(success=True, output=output_text, data=data)
 
 
+def wiki_search_tool_definitions() -> list[Tool]:
+    """Return the model-facing wiki search definition."""
+    return [Tool(
+        type="function",
+        function=FunctionDef(TOOL_WIKI_SEARCH, _WIKI_SEARCH_DESCRIPTION, _WIKI_SEARCH_PARAMETERS),
+    )]
+
+
+class WikiSearchToolSet:
+    """Bind wiki search to server-resolved scopes for one agent turn.
+
+    The caller must resolve eligible wiki knowledge bases and their document/tag
+    scope before constructing this set. An empty scope disables the tool.
+    """
+
+    def __init__(
+        self,
+        wiki_service: WikiPageSearchService,
+        scopes: Sequence[WikiScope],
+        *,
+        route_resolver: WikiRouteResolver | None = None,
+        get_knowledge_tags: KnowledgeTagLookup | None = None,
+        output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+    ) -> None:
+        self.tool = WikiSearchTool(
+            wiki_service,
+            scopes,
+            route_resolver=route_resolver,
+            get_knowledge_tags=get_knowledge_tags,
+            output_budget=output_budget,
+        )
+        if scopes:
+            self.definitions = wiki_search_tool_definitions()
+            self.handlers = {TOOL_WIKI_SEARCH: _WikiSearchHandler(self.tool)}
+        else:
+            self.definitions = []
+            self.handlers = {}
+
+
+def bind_wiki_search_tools(
+    wiki_service: WikiPageSearchService,
+    scopes: Sequence[WikiScope],
+    *,
+    route_resolver: WikiRouteResolver | None = None,
+    get_knowledge_tags: KnowledgeTagLookup | None = None,
+    output_budget: int = DEFAULT_MAX_TOOL_OUTPUT,
+) -> WikiSearchToolSet:
+    """Create definitions and handlers for a single scoped agent turn."""
+    return WikiSearchToolSet(
+        wiki_service,
+        scopes,
+        route_resolver=route_resolver,
+        get_knowledge_tags=get_knowledge_tags,
+        output_budget=output_budget,
+    )
+
+
+class _WikiSearchHandler:
+    def __init__(self, tool: WikiSearchTool) -> None:
+        self.tool = tool
+
+    def execute_with_context(
+        self, arguments: Mapping[str, Any] | str | bytes, context: ToolCallContext
+    ) -> ToolResult:
+        if context.cancellation_event is not None and context.cancellation_event.is_set():
+            return ToolResult(success=False, error="wiki search cancelled")
+        return self.tool.execute(arguments)
+
+
 def _decode_arguments(arguments: Mapping[str, Any] | str | bytes) -> Mapping[str, Any]:
     if isinstance(arguments, (str, bytes)):
         arguments = json.loads(arguments)
@@ -419,4 +510,12 @@ def _collect_resource_refs(
     return refs
 
 
-__all__ = ["WikiPageSearchService", "WikiRouteResolver", "WikiSearchTool"]
+__all__ = [
+    "TOOL_WIKI_SEARCH",
+    "WikiPageSearchService",
+    "WikiRouteResolver",
+    "WikiSearchTool",
+    "WikiSearchToolSet",
+    "bind_wiki_search_tools",
+    "wiki_search_tool_definitions",
+]
