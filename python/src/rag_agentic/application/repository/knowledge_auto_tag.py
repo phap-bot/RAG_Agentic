@@ -233,6 +233,38 @@ class SQLKnowledgeAutoTagRepository:
             for row in rows
         )
 
+    def list_knowledge_ids_by_tag_ids(
+        self,
+        tenant_id: int,
+        knowledge_base_id: str,
+        tag_ids: Sequence[str],
+    ) -> tuple[str, ...]:
+        """List active document IDs carrying any requested KB tag."""
+        unique_ids = tuple(dict.fromkeys(tag_id for tag_id in tag_ids if tag_id))
+        if not unique_ids:
+            return ()
+        statement = (
+            select(_knowledges.c.id)
+            .select_from(
+                _knowledges.join(
+                    _knowledge_tag_relations,
+                    _knowledge_tag_relations.c.knowledge_id == _knowledges.c.id,
+                )
+            )
+            .where(
+                _knowledges.c.tenant_id == tenant_id,
+                _knowledges.c.knowledge_base_id == knowledge_base_id,
+                _knowledges.c.deleted_at.is_(None),
+                _knowledge_tag_relations.c.tag_id.in_(unique_ids),
+            )
+            .distinct()
+        )
+        try:
+            with self._sessions() as session:
+                return tuple(str(value) for value in session.scalars(statement))
+        except Exception as exc:
+            raise RuntimeError("list knowledge IDs by tags") from exc
+
     def add_knowledge_tag_relations(
         self,
         tenant_id: int,
