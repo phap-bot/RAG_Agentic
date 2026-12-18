@@ -35,7 +35,7 @@ def image_to_result(file_name: str, data: bytes) -> DocumentReadResult:
         .replace("\r", " ")
         .replace("\n", " ")
     )
-    mime_type = sniff_inline_image_mime(data) or "application/octet-stream"
+    mime_type = _detect_content_type(data)
     return DocumentReadResult(
         markdown_content=f"![{alt}]({ref_path})",
         image_refs=[DocumentImageRef(filename, ref_path, mime_type, data)],
@@ -50,6 +50,12 @@ def audio_to_result(file_name: str, data: bytes) -> DocumentReadResult:
         is_audio=True,
         audio_data=data,
     )
+
+
+def _detect_content_type(data: bytes) -> str:
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff"
+    return sniff_inline_image_mime(data) or "application/octet-stream"
 
 
 __all__ = [

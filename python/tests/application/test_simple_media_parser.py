@@ -32,6 +32,12 @@ def test_image_to_result_uses_go_default_filename():
     assert result.image_refs[0].filename == "image.png"
 
 
+def test_image_to_result_detects_tiff_magic():
+    result = image_to_result("scan.tiff", b"II*\x00" + b"\x00" * 16)
+
+    assert result.image_refs[0].mime_type == "image/tiff"
+
+
 def test_audio_to_result_preserves_raw_data_for_asr():
     data = b"audio bytes"
     result = audio_to_result("recording.wav", data)
