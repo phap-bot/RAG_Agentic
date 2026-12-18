@@ -66,6 +66,7 @@ class KnowledgeProcessActivation:
     action: ActivationAction
     knowledge: MutableMapping[str, Any]
     write_scope: KnowledgeTaskWriteScope | None = None
+    knowledge_base: MutableMapping[str, Any] | None = None
 
 
 def activate_document_processing(
@@ -142,7 +143,7 @@ def activate_document_processing(
         return KnowledgeProcessActivation(ActivationAction.SOURCE_REPLACED, knowledge, scope)
     if _source_replaced(knowledge, knowledge_repository):
         return KnowledgeProcessActivation(ActivationAction.SOURCE_REPLACED, knowledge, scope)
-    return KnowledgeProcessActivation(ActivationAction.READY, knowledge, scope)
+    return KnowledgeProcessActivation(ActivationAction.READY, knowledge, scope, kb)
 
 
 def _settle_missing_knowledge_base(
