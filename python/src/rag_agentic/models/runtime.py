@@ -570,6 +570,37 @@ class ModelRuntime:
         self._baseline_options: dict[str, dict[str, Any]] = {}
         self._provider_options: dict[str, dict[str, Any]] = {}
 
+    def models(self, provider: str) -> list[dict[str, Any]]:
+        """Return owned catalog entries for one provider, including hidden rules."""
+        provider_id = provider.strip().lower()
+        return copy.deepcopy(self._providers.get(provider_id, []))
+
+    def models_by_type(
+        self, provider: str, model_type: str
+    ) -> list[dict[str, Any]]:
+        """Return visible catalog entries for a capability, matching Go Catalog."""
+        requested = model_type.strip().casefold()
+        if requested in ("knowledgeqa", "vllm"):
+            entry_type = "knowledgeqa"
+        elif requested in ("embedding", "rerank", "asr"):
+            entry_type = requested
+        else:
+            return []
+
+        visible: list[dict[str, Any]] = []
+        for entry in self._providers.get(provider.strip().lower(), []):
+            if entry.get("deprecated") is True or not entry.get("id"):
+                continue
+            raw_type = entry.get("type") or "KnowledgeQA"
+            if not isinstance(raw_type, str) or raw_type.casefold() != entry_type:
+                continue
+            if requested == "vllm":
+                modalities = entry.get("input") or []
+                if not isinstance(modalities, list) or "image" not in modalities:
+                    continue
+            visible.append(copy.deepcopy(entry))
+        return visible
+
     def snapshot_current(self) -> ModelRuntimeSnapshot:
         """Capture independent current and built-in catalog generations."""
         return ModelRuntimeSnapshot(
@@ -2250,99 +2281,30 @@ class ModelRuntime:
         return self._detect_provider(base_url)
 
     def _find_model(self, provider: str, model: str) -> dict[str, Any] | None:
-        needle = model.strip().casefold()
-        if not needle:
-            return None
-        entries = [
-            entry
-            for entry in self._providers.get(provider, [])
-            if str(entry.get("type", "KnowledgeQA")).casefold()
-            in ("knowledgeqa", "vllm")
-        ]
-        for entry in entries:
-            if str(entry.get("id", "")).casefold() == needle:
-                return entry
-        for entry in entries:
-            if any(
-                str(alias).casefold() == needle for alias in entry.get("aliases", [])
-            ):
-                return entry
-        matches = [
-            entry
-            for entry in entries
-            if entry.get("match")
-            and _glob_match(str(entry["match"]).casefold(), needle)
-        ]
-        if not matches:
-            return None
-        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+        return self._find_catalog_model(provider, model, {"knowledgeqa", "vllm"})
 
     def _find_embedding_model(self, provider: str, model: str) -> dict[str, Any] | None:
-        needle = model.strip().casefold()
-        if not needle:
-            return None
-        entries = [
-            entry
-            for entry in self._providers.get(provider, [])
-            if str(entry.get("type", "")).casefold() == "embedding"
-        ]
-        for entry in entries:
-            if str(entry.get("id", "")).casefold() == needle:
-                return entry
-        for entry in entries:
-            if any(
-                str(alias).casefold() == needle
-                for alias in (entry.get("aliases") or [])
-            ):
-                return entry
-        matches = [
-            entry
-            for entry in entries
-            if entry.get("match")
-            and _glob_match(str(entry["match"]).casefold(), needle)
-        ]
-        if not matches:
-            return None
-        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+        return self._find_catalog_model(provider, model, {"embedding"})
 
     def _find_rerank_model(self, provider: str, model: str) -> dict[str, Any] | None:
-        needle = model.strip().casefold()
-        if not needle:
-            return None
-        entries = [
-            entry
-            for entry in self._providers.get(provider, [])
-            if str(entry.get("type", "")).casefold() == "rerank"
-        ]
-        for entry in entries:
-            if str(entry.get("id", "")).casefold() == needle:
-                return entry
-        for entry in entries:
-            if any(
-                str(alias).casefold() == needle
-                for alias in (entry.get("aliases") or [])
-            ):
-                return entry
-        matches = [
-            entry
-            for entry in entries
-            if entry.get("match")
-            and _glob_match(str(entry["match"]).casefold(), needle)
-        ]
-        if not matches:
-            return None
-        return max(matches, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+        return self._find_catalog_model(provider, model, {"rerank"})
 
     def _find_transcription_model(
         self, provider: str, model: str
     ) -> dict[str, Any] | None:
+        return self._find_catalog_model(provider, model, {"asr"})
+
+    def _find_catalog_model(
+        self, provider: str, model: str, model_types: set[str]
+    ) -> dict[str, Any] | None:
+        """Match catalog IDs, aliases, then the most specific family pattern."""
         needle = model.strip().casefold()
         if not needle:
             return None
         entries = [
             entry
             for entry in self._providers.get(provider, [])
-            if str(entry.get("type", "")).casefold() == "asr"
+            if str(entry.get("type") or "KnowledgeQA").casefold() in model_types
         ]
         for entry in entries:
             if str(entry.get("id", "")).casefold() == needle:

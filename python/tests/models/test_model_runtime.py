@@ -1856,6 +1856,61 @@ def test_runtime_resolves_generic_embedding_defaults_and_vllm_truncation(tmp_pat
     assert resolved.accepts_images
 
 
+def test_model_catalog_listing_and_lookup_preserve_go_catalog_semantics(tmp_path):
+    import json
+
+    catalog = tmp_path / "models.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "fixture": [
+                        {
+                            "id": "gpt-5",
+                            "aliases": ["gpt5"],
+                            "match": "gpt-5*",
+                        },
+                        {"id": "gpt-5-embed", "type": "Embedding", "match": "gpt-5*"},
+                        {"id": "qwen-family", "match": "qwen3*"},
+                        {"id": "qwen-specific", "match": "qwen3-235b*"},
+                        {"id": "deepseek-r1", "match": "*deepseek-r1*"},
+                        {"id": "vision", "input": ["text", "image"]},
+                        {"id": "text-only", "input": ["text"]},
+                        {"id": "old", "deprecated": True},
+                        {"id": "", "name": "pattern-only"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime = ModelRuntime(catalog)
+
+    all_entries = runtime.models(" FIXTURE ")
+    all_entries[0]["aliases"].append("caller-mutation")
+    assert "caller-mutation" not in runtime.models("fixture")[0]["aliases"]
+    assert {entry["id"] for entry in runtime.models_by_type("fixture", "KnowledgeQA")} == {
+        "gpt-5", "qwen-family", "qwen-specific", "deepseek-r1", "vision", "text-only"
+    }
+    assert [entry["id"] for entry in runtime.models_by_type("fixture", "VLLM")] == [
+        "vision"
+    ]
+    assert runtime.models_by_type("fixture", "") == []
+    assert [entry["id"] for entry in runtime.models_by_type("fixture", "Embedding")] == [
+        "gpt-5-embed"
+    ]
+    assert runtime.models_by_type("fixture", "unknown") == []
+
+    assert runtime._find_model("fixture", "GPT-5")["id"] == "gpt-5"
+    assert runtime._find_model("fixture", "gpt5")["id"] == "gpt-5"
+    assert runtime._find_model("fixture", "gpt-5-embed")["id"] == "gpt-5"
+    assert runtime._find_embedding_model("fixture", "gpt-5-embed")["id"] == "gpt-5-embed"
+    assert runtime._find_model("fixture", "qwen3-235b-a22b")["id"] == "qwen-specific"
+    assert runtime._find_model("fixture", "xxdeepseek-r1yy")["id"] == "deepseek-r1"
+    assert runtime._find_model("fixture", "   ") is None
+
+
 def test_embedding_model_and_row_compat_layers_merge_maps_but_replace_scalars(tmp_path):
     catalog = tmp_path / "models.json"
     catalog.write_text(
