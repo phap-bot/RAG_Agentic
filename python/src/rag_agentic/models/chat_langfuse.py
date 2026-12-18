@@ -40,6 +40,11 @@ def llm_call_metadata(purpose: str = "", prefix_fingerprint: str = ""):
         _llm_call_metadata.reset(token)
 
 
+def current_llm_call_metadata() -> tuple[str, str]:
+    """Return the labels for the current provider call, if orchestration set them."""
+    return _llm_call_metadata.get()
+
+
 def _describe_image(image: str) -> str:
     if not image.startswith("data:"):
         return image

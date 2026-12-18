@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from rag_agentic.models.api import TokenUsage
+from rag_agentic.models.chat_langfuse import current_llm_call_metadata
 
 
 logger = logging.getLogger("rag_agentic.models.api")
@@ -13,12 +14,15 @@ logger = logging.getLogger("rag_agentic.models.api")
 def log_usage(model: str, usage: TokenUsage | None) -> None:
     if usage is None:
         return
+    purpose, prefix_fingerprint = current_llm_call_metadata()
     hit_rate = usage.cache_read_tokens / usage.prompt_tokens * 100 if usage.prompt_tokens > 0 else 0.0
     logger.info(
-        "[LLM Usage] model=%s, purpose=, prompt_prefix=, prompt_tokens=%d, completion_tokens=%d, "
+        "[LLM Usage] model=%s, purpose=%s, prompt_prefix=%s, prompt_tokens=%d, completion_tokens=%d, "
         "total_tokens=%d, cached_tokens=%d, cache_read_tokens=%d, cache_write_tokens=%d, "
         "cache_miss_tokens=%d, cache_hit_rate=%.1f%%, cache_reported=%s, cache_status=%s",
         model,
+        purpose,
+        prefix_fingerprint,
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.total_tokens,
