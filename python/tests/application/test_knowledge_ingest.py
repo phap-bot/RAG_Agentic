@@ -1,5 +1,6 @@
 from threading import Event
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,11 +10,16 @@ from rag_agentic.application.knowledge_chunking import (
     KnowledgeParentChunk,
 )
 from rag_agentic.application.knowledge_ingest import (
+    KnowledgeImageFanoutOptions,
     KnowledgeIngestRollbackError,
     QuotaExceededError,
     ingest_knowledge_chunk_plan,
 )
 from rag_agentic.application.knowledge_processing_state import KnowledgeProcessingState
+from rag_agentic.application.multimodal_pending import (
+    MultimodalPendingCounter,
+    multimodal_pending_key,
+)
 
 
 NOW = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
@@ -69,6 +75,17 @@ class RecordingStorageAccountant:
         self.adjustments.append((tenant_id, delta))
         if self.error is not None:
             raise self.error
+
+
+class RecordingTaskEnqueuer:
+    def __init__(self, *, before_enqueue=None):
+        self.tasks = []
+        self.before_enqueue = before_enqueue
+
+    def enqueue(self, task):
+        if self.before_enqueue is not None:
+            self.before_enqueue(task)
+        self.tasks.append(task)
 
 
 def plan(count=3, *, parent_child=False):
@@ -232,6 +249,68 @@ def test_storage_accounting_failure_is_reported_without_reverting_indexed_chunks
     assert indexer.deleted == []
     assert result.storage_accounting_error == "tenant update failed"
     assert result.tenant_storage.storage_used == 1690
+
+
+def test_image_fanout_runs_after_indexing_and_excludes_over_budget_images():
+    indexer = RecordingIndexer()
+    counter = MultimodalPendingCounter()
+    queue = RecordingTaskEnqueuer(
+        before_enqueue=lambda _task: (_ for _ in ()).throw(
+            AssertionError("fan-out ran before text indexing")
+        )
+        if not indexer.windows
+        else None
+    )
+    image_options = KnowledgeImageFanoutOptions(
+        images=(
+            SimpleNamespace(
+                original_ref="source-a",
+                serving_url="https://cdn/image-a.png",
+                source_locators=({"page": 3},),
+                skip_multimodal=False,
+            ),
+            SimpleNamespace(
+                original_ref="source-b",
+                serving_url="https://cdn/image-b.png",
+                source_locators=(),
+                skip_multimodal=True,
+            ),
+        ),
+        enabled=True,
+        metadata={"image_source_type": "pdf"},
+        process_config={"image_pipeline_id": "smartocr"},
+        language="vi-VN",
+        attempt=3,
+        counter=counter,
+        enqueuer=queue,
+        image_task_factory=lambda payload: {"kind": "image", "payload": payload},
+        post_process_task_factory=lambda payload: {
+            "kind": "post-process", "payload": payload
+        },
+    )
+
+    chunk_plan = KnowledgeChunkPlan(
+        "figure ![](https://cdn/image-a.png)",
+        (KnowledgeChunk("figure ![](https://cdn/image-a.png)", "", 0, 0, 36),),
+    )
+    state = KnowledgeProcessingState(parse_status="processing")
+    result, writer, _ = execute(
+        chunk_plan=chunk_plan,
+        indexer=indexer,
+        image_fanout=image_options,
+        knowledge_state=state,
+    )
+
+    assert len(writer.created) == 1
+    assert result.image_fanout.planned == result.image_fanout.enqueued == 1
+    assert not result.image_fanout.post_process_enqueued
+    assert len(queue.tasks) == 1
+    assert queue.tasks[0]["payload"]["chunk_id"] == writer.created[0].id
+    assert queue.tasks[0]["payload"]["source_locators"] == [{"page": 3}]
+    assert result.processing_state.parse_status == "processing"
+    assert counter.decrement(
+        multimodal_pending_key("doc-1"), result.image_fanout.counter_batch
+    ) == (0, True)
 
 
 def test_vector_ingest_requires_embedder_before_writing():

@@ -8,6 +8,7 @@ import pytest
 
 from rag_agentic.application import knowledge_document_parse as parse_module
 from rag_agentic.application.knowledge_document_parse import (
+    bind_knowledge_image_resources,
     parse_knowledge_document,
     prepare_knowledge_process_source,
 )
@@ -262,13 +263,29 @@ def test_prepare_source_resolves_inline_and_remote_images_before_ingestion():
         http_client=remote_client,
     )
 
+    class ResourceCatalog:
+        def __init__(self):
+            self.binds = []
+
+        def resolve(self, reference):
+            assert reference.startswith("tenant/42/")
+            return SimpleNamespace(tenant_id=42)
+
+        def bind(self, *args):
+            self.binds.append(args)
+
+    catalog = ResourceCatalog()
+
     prepared = prepare_knowledge_process_source(
         files,
         Reader(result),
-        DocumentProcessPayload(tenant_id=42, file_path="source/file.pdf"),
+        DocumentProcessPayload(
+            tenant_id=42, knowledge_id="knowledge-42", file_path="source/file.pdf"
+        ),
         chunking_config=ChunkingConfig(),
         image_resolver=image_resolver,
         image_file_service=files,
+        resource_catalog=catalog,
     )
 
     assert len(prepared.stored_images) == 2
@@ -283,6 +300,10 @@ def test_prepare_source_resolves_inline_and_remote_images_before_ingestion():
     )
     assert len(remote_client.urls) == 1
     assert [entry[2] for entry in files.saved] == ["image-1.png", "image-2.png"]
+    assert catalog.binds == [
+        ("tenant/42/image-1.png", "knowledge", "knowledge-42", "extracted_image"),
+        ("tenant/42/image-2.png", "knowledge", "knowledge-42", "extracted_image"),
+    ]
 
 
 def test_prepare_source_requires_image_dependencies_as_a_pair():
@@ -294,6 +315,51 @@ def test_prepare_source_requires_image_dependencies_as_a_pair():
             chunking_config=ChunkingConfig(),
             image_resolver=KnowledgeImageResolver(),
         )
+
+
+def test_extracted_image_binding_is_best_effort_and_tenant_scoped():
+    class Catalog:
+        resources = {
+            "tenant/image.png": SimpleNamespace(tenant_id=7),
+            "foreign/image.png": SimpleNamespace(tenant_id=8),
+            "bind-error/image.png": SimpleNamespace(tenant_id=7),
+        }
+
+        def __init__(self):
+            self.binds = []
+
+        def resolve(self, reference):
+            if reference == "broken/image.png":
+                raise OSError("catalog unavailable")
+            return self.resources.get(reference)
+
+        def bind(self, *args):
+            self.binds.append(args)
+            if args[0] == "bind-error/image.png":
+                raise OSError("write unavailable")
+
+    catalog = Catalog()
+    images = [
+        StoredImage("a", "tenant/image.png", "image/png"),
+        StoredImage("b", "foreign/image.png", "image/png"),
+        StoredImage("c", "missing/image.png", "image/png"),
+        StoredImage("d", "broken/image.png", "image/png"),
+        StoredImage("e", "bind-error/image.png", "image/png"),
+        StoredImage("f", "  ", "image/png"),
+    ]
+
+    bound = bind_knowledge_image_resources(
+        images,
+        tenant_id=7,
+        knowledge_id="knowledge-1",
+        resource_catalog=catalog,
+    )
+
+    assert bound == 1
+    assert catalog.binds == [
+        ("tenant/image.png", "knowledge", "knowledge-1", "extracted_image"),
+        ("bind-error/image.png", "knowledge", "knowledge-1", "extracted_image"),
+    ]
 
 
 def test_unresolved_inline_payload_rolls_back_images_before_remote_resolution():

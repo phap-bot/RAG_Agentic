@@ -37,6 +37,7 @@ class StoredImage(Protocol):
     original_ref: str
     serving_url: str
     source_locators: Sequence[Mapping[str, Any]]
+    skip_multimodal: bool
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,9 @@ def enqueue_knowledge_image_tasks(
     can otherwise drain those slots. If every task fails to enqueue, enqueue
     post-process directly so indexed text can still complete.
     """
+    images = tuple(
+        image for image in images if not getattr(image, "skip_multimodal", False)
+    )
     if enqueuer is None:
         return ImageFanoutResult(len(images), 0, "", False)
     if not images:

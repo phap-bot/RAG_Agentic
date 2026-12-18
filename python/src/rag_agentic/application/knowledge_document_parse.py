@@ -60,6 +60,12 @@ class KnowledgeImageResolver(Protocol):
         self, result: object, file_service: KnowledgeImageFileService, tenant_id: int
     ) -> tuple[str, list[StoredImage]]: ...
 
+
+class KnowledgeResourceCatalog(Protocol):
+    def resolve(self, reference: str) -> Any: ...
+
+    def bind(self, reference: str, owner_type: str, owner_id: str, relation: str) -> None: ...
+
     def resolve_remote_images(
         self, markdown: str, file_service: KnowledgeImageFileService, tenant_id: int
     ) -> tuple[str, list[StoredImage]]: ...
@@ -146,6 +152,7 @@ def prepare_knowledge_process_source(
     http_client: SSRFHTTPClient | None = None,
     image_resolver: KnowledgeImageResolver | None = None,
     image_file_service: KnowledgeImageFileService | None = None,
+    resource_catalog: KnowledgeResourceCatalog | None = None,
 ) -> PreparedKnowledgeSource:
     """Select, materialize, and parse one source from a Go process payload.
 
@@ -214,6 +221,8 @@ def prepare_knowledge_process_source(
                 image_file_service,
                 payload.tenant_id,
                 image_resolver,
+                resource_catalog=resource_catalog,
+                knowledge_id=payload.knowledge_id,
             )
         )
     return PreparedKnowledgeSource(
@@ -229,6 +238,9 @@ def resolve_knowledge_document_images(
     file_service: KnowledgeImageFileService,
     tenant_id: int,
     image_resolver: KnowledgeImageResolver,
+    *,
+    resource_catalog: KnowledgeResourceCatalog | None = None,
+    knowledge_id: str = "",
 ) -> list[StoredImage]:
     """Resolve parser-provided, inline, then remote images before ingestion.
 
@@ -268,14 +280,69 @@ def resolve_knowledge_document_images(
             setattr(result, "markdown_content", markdown)
             images.extend(remote_images)
 
-    return sort_images_by_position(markdown, images)
+    ordered_images = sort_images_by_position(markdown, images)
+    bind_knowledge_image_resources(
+        ordered_images,
+        tenant_id=tenant_id,
+        knowledge_id=knowledge_id,
+        resource_catalog=resource_catalog,
+    )
+    return ordered_images
+
+
+def bind_knowledge_image_resources(
+    images: list[StoredImage],
+    *,
+    tenant_id: int,
+    knowledge_id: str,
+    resource_catalog: KnowledgeResourceCatalog | None,
+) -> int:
+    """Best-effort claim of same-tenant extracted images for file access."""
+    if resource_catalog is None or not knowledge_id:
+        return 0
+    bound = 0
+    for image in images:
+        reference = image.serving_url.strip()
+        if not reference:
+            continue
+        try:
+            resource = resource_catalog.resolve(reference)
+        except Exception:
+            logger.warning("failed to resolve extracted image %s", reference, exc_info=True)
+            continue
+        if resource is None:
+            logger.warning("skip binding unknown extracted image %s", reference)
+            continue
+        resource_tenant_id = _resource_tenant_id(resource)
+        if resource_tenant_id != tenant_id:
+            logger.warning("skip binding cross-tenant extracted image %s", reference)
+            continue
+        try:
+            resource_catalog.bind(reference, "knowledge", knowledge_id, "extracted_image")
+        except Exception:
+            logger.warning("failed to bind extracted image %s", reference, exc_info=True)
+            continue
+        bound += 1
+    return bound
+
+
+def _resource_tenant_id(resource: Any) -> int | None:
+    value = resource.get("tenant_id") if isinstance(resource, Mapping) else getattr(
+        resource, "tenant_id", None
+    )
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 __all__ = [
     "KnowledgeImageFileService",
     "KnowledgeImageResolver",
+    "KnowledgeResourceCatalog",
     "KnowledgeFileStore",
     "resolve_knowledge_document_images",
+    "bind_knowledge_image_resources",
     "PreparedKnowledgeSource",
     "parse_knowledge_document",
     "prepare_knowledge_process_source",

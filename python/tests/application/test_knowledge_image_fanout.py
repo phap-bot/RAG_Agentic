@@ -10,9 +10,12 @@ from rag_agentic.application.multimodal_pending import (
 )
 
 
-def _image(ref, url, locators=()):
+def _image(ref, url, locators=(), *, skip_multimodal=False):
     return SimpleNamespace(
-        original_ref=ref, serving_url=url, source_locators=locators
+        original_ref=ref,
+        serving_url=url,
+        source_locators=locators,
+        skip_multimodal=skip_multimodal,
     )
 
 
@@ -156,6 +159,41 @@ def test_empty_image_list_enqueues_post_process_without_seeding_counter():
             "attempt": 4,
         },
     }]
+
+
+def test_images_over_multimodal_budget_are_not_counted_or_enqueued():
+    counter = MultimodalPendingCounter()
+    queue = Enqueuer()
+
+    result = _run(
+        images=[
+            _image("first", "https://cdn/first.png"),
+            _image("over-budget", "https://cdn/extra.png", skip_multimodal=True),
+        ],
+        counter=counter,
+        enqueuer=queue,
+    )
+
+    assert result.planned == result.enqueued == 1
+    assert [task["payload"]["image_url"] for task in queue.tasks] == [
+        "https://cdn/first.png"
+    ]
+    assert counter.decrement(
+        multimodal_pending_key("k-fanout-test"), result.counter_batch
+    ) == (0, True)
+
+
+def test_all_images_over_multimodal_budget_directly_continue_post_processing():
+    queue = Enqueuer()
+    result = _run(
+        images=[_image("over-budget", "https://cdn/extra.png", skip_multimodal=True)],
+        enqueuer=queue,
+    )
+
+    assert result.planned == result.enqueued == 0
+    assert result.counter_batch == ""
+    assert result.post_process_enqueued
+    assert [task["kind"] for task in queue.tasks] == ["post-process"]
 
 
 def test_seed_failure_prevents_any_task_from_being_enqueued():

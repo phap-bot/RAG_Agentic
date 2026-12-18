@@ -1,9 +1,8 @@
-"""Coordinate chunk persistence and vector/keyword indexing.
+"""Coordinate chunk persistence, indexing, and optional image fan-out.
 
 This ports the deterministic persist → quota preflight → bounded indexing
 segment of Go ``knowledgeService.processChunks``, including successful state
-and tenant-storage reducers. Graph cleanup and async multimodal fan-out remain
-the responsibility of the worker-level use case.
+tenant-storage reducers, and post-index image task fan-out.
 """
 
 from __future__ import annotations
@@ -14,11 +13,21 @@ from datetime import datetime, timezone
 from threading import Event
 from typing import Any, Callable, Protocol
 
+from opentelemetry.context import Context
+
 from rag_agentic.application.knowledge_chunking import (
     KnowledgeChunkPlan,
     PersistedKnowledgeChunk,
     build_knowledge_index_rows,
     materialize_knowledge_chunks,
+)
+from rag_agentic.application.knowledge_image_fanout import (
+    ImageFanoutResult,
+    enqueue_knowledge_image_tasks,
+)
+from rag_agentic.application.multimodal_pending import (
+    MultimodalPendingCounter,
+    TaskEnqueuer,
 )
 from rag_agentic.application.knowledge_processing_state import (
     KnowledgeProcessingState,
@@ -57,6 +66,30 @@ class TenantStorageAccountant(Protocol):
     def adjust_storage_used(self, tenant_id: int, delta: int) -> None: ...
 
 
+class IngestStoredImage(Protocol):
+    original_ref: str
+    serving_url: str
+    source_locators: Sequence[Mapping[str, Any]]
+    skip_multimodal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeImageFanoutOptions:
+    """Dependencies and policy for post-index image tasks."""
+
+    images: Sequence[IngestStoredImage]
+    enabled: bool
+    metadata: Mapping[str, str]
+    process_config: Mapping[str, Any]
+    language: str
+    attempt: int
+    counter: MultimodalPendingCounter
+    enqueuer: TaskEnqueuer | None
+    image_task_factory: Callable[[dict[str, Any]], Any]
+    post_process_task_factory: Callable[[dict[str, Any]], Any]
+    trace_context: Context | None = None
+
+
 class QuotaExceededError(RuntimeError):
     def __init__(self, estimated_bytes: int, available_bytes: int):
         self.estimated_bytes = estimated_bytes
@@ -85,6 +118,7 @@ class KnowledgeIngestResult:
     processing_state: KnowledgeProcessingState | None = None
     tenant_storage: TenantStorageUpdate | None = None
     storage_accounting_error: str = ""
+    image_fanout: ImageFanoutResult | None = None
 
 
 def ingest_knowledge_chunk_plan(
@@ -108,6 +142,7 @@ def ingest_knowledge_chunk_plan(
     tenant_storage_accountant: TenantStorageAccountant | None = None,
     knowledge_state: KnowledgeProcessingState | None = None,
     has_pending_multimodal: bool = False,
+    image_fanout: KnowledgeImageFanoutOptions | None = None,
     now: datetime | None = None,
 ) -> KnowledgeIngestResult:
     """Persist one chunk plan and index its text children as bounded windows.
@@ -129,6 +164,12 @@ def ingest_knowledge_chunk_plan(
         raise ValueError("current tenant storage is required for accounting")
 
     processed_at = now or datetime.now(timezone.utc)
+    multimodal_images = tuple(
+        image
+        for image in (image_fanout.images if image_fanout is not None else ())
+        if image_fanout is not None and image_fanout.enabled
+        and not getattr(image, "skip_multimodal", False)
+    )
     chunks = materialize_knowledge_chunks(
         plan,
         tenant_id=tenant_id,
@@ -205,8 +246,33 @@ def ingest_knowledge_chunk_plan(
             knowledge_state,
             total_storage_size=estimated_bytes,
             text_chunk_count=sum(chunk.chunk_type == "text" for chunk in chunks),
-            has_pending_multimodal=has_pending_multimodal,
+            has_pending_multimodal=(
+                has_pending_multimodal
+                or bool(multimodal_images)
+                and image_fanout is not None
+                and image_fanout.enqueuer is not None
+            ),
             now=processed_at,
+        )
+
+    fanout_result = None
+    if image_fanout is not None:
+        selected_images = multimodal_images if image_fanout.enabled else ()
+        fanout_result = enqueue_knowledge_image_tasks(
+            tenant_id=tenant_id,
+            knowledge_id=knowledge_id,
+            knowledge_base_id=knowledge_base_id,
+            images=selected_images,
+            chunks=chunks,
+            metadata=image_fanout.metadata,
+            process_config=image_fanout.process_config,
+            language=image_fanout.language,
+            attempt=image_fanout.attempt,
+            counter=image_fanout.counter,
+            enqueuer=image_fanout.enqueuer,
+            image_task_factory=image_fanout.image_task_factory,
+            post_process_task_factory=image_fanout.post_process_task_factory,
+            trace_context=image_fanout.trace_context,
         )
 
     return KnowledgeIngestResult(
@@ -216,6 +282,7 @@ def ingest_knowledge_chunk_plan(
         processing_state=processing_state,
         tenant_storage=tenant_storage,
         storage_accounting_error=accounting_error,
+        image_fanout=fanout_result,
     )
 
 
@@ -227,6 +294,7 @@ def _raise_if_cancelled(cancellation_event: Event | None) -> None:
 __all__ = [
     "KnowledgeIndex",
     "KnowledgeChunkStore",
+    "KnowledgeImageFanoutOptions",
     "KnowledgeIngestResult",
     "KnowledgeIngestRollbackError",
     "QuotaExceededError",
