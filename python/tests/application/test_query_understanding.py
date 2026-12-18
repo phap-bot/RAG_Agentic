@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from threading import Event
 
-from rag_agentic.application.chat_pipeline import EventManager
+from rag_agentic.application.chat_pipeline import EventManager, QUERY_UNDERSTAND
 from rag_agentic.application.query_understanding import (
     ConversationAttachment,
     ConversationImage,
@@ -463,7 +463,7 @@ def test_query_understanding_plugin_runs_pipeline_and_persists_image_caption():
         locale="zh-CN",
     )
 
-    assert manager.trigger(None, "query_understand", state) is None
+    assert manager.trigger_pipeline(None, [QUERY_UNDERSTAND], state) is None
     assert state.rewrite_query == "resolved question"
     assert state.intent == "chitchat"
     assert state.image_description == "a measurement chart"

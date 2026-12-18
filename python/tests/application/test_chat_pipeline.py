@@ -1,7 +1,14 @@
+from concurrent.futures import CancelledError
+from threading import Event
+
 from rag_agentic.application.chat_pipeline import (
     ERR_MODEL_CALL,
+    ERR_SEARCH_NOTHING,
     ERR_SEARCH,
+    PIPELINES,
     EventManager,
+    PipelineBuilder,
+    QUERY_UNDERSTAND,
     PluginError,
 )
 
@@ -98,3 +105,89 @@ def test_plugin_error_templates_return_fresh_error_values():
     )
     assert ERR_SEARCH.err is None
     assert ERR_MODEL_CALL.error_type == "model_call_failed"
+
+
+def test_pipeline_builder_preserves_order_conditions_and_build_copy():
+    builder = PipelineBuilder()
+    pipeline = builder.add("first").add_if(False, "omitted").add_if(
+        True, "second", "third"
+    ).build()
+    builder.add("later")
+
+    assert pipeline == ["first", "second", "third"]
+    assert PIPELINES["rag_stream"] == (
+        "load_history",
+        QUERY_UNDERSTAND,
+        "chunk_search_parallel",
+        "chunk_rerank",
+        "chunk_merge",
+        "filter_top_k",
+        "data_analysis",
+        "into_chat_message",
+        "chat_completion_stream",
+    )
+
+
+def test_pipeline_dispatch_runs_events_in_order_and_stops_at_first_error():
+    manager = EventManager()
+    trace = []
+    state = object()
+    manager.register(Plugin("rewrite", [QUERY_UNDERSTAND], trace))
+    failure = PluginError("search failed", "search_failed")
+    manager.register(Plugin("search", ["search"], trace, result=failure))
+    manager.register(Plugin("rerank", ["rerank"], trace))
+
+    assert manager.trigger_pipeline(None, [QUERY_UNDERSTAND, "search", "rerank"], state) is failure
+    assert [item[0] for item in trace if item[1] == "before"] == [
+        "rewrite",
+        "search",
+    ]
+
+
+def test_pipeline_dispatch_falls_back_on_shared_search_nothing_sentinel():
+    manager = EventManager()
+    trace = []
+    state = object()
+    manager.register(
+        Plugin("search", ["search"], trace, result=ERR_SEARCH_NOTHING, continue_chain=False)
+    )
+    manager.register(Plugin("answer", ["answer"], trace))
+    fallbacks = []
+
+    assert manager.trigger_pipeline(
+        "request",
+        ["search", "answer"],
+        state,
+        on_search_nothing=lambda context, manage: fallbacks.append((context, manage)),
+    ) is None
+    assert fallbacks == [("request", state)]
+    assert [item[0] for item in trace if item[1] == "before"] == ["search"]
+
+
+def test_pipeline_cancellation_takes_precedence_over_search_fallback():
+    manager = EventManager()
+    cancelled = Event()
+    fallbacks = []
+
+    class CancellingSearch:
+        def activation_events(self):
+            return ["search"]
+
+        def on_event(self, context, event_type, chat_manage, next_plugin):
+            cancelled.set()
+            return ERR_SEARCH_NOTHING
+
+    manager.register(CancellingSearch())
+    try:
+        manager.trigger_pipeline(
+            None,
+            ["search"],
+            None,
+            cancellation_event=cancelled,
+            on_search_nothing=lambda *_: fallbacks.append(True),
+        )
+    except CancelledError:
+        pass
+    else:
+        raise AssertionError("cancellation should stop the pipeline")
+    assert fallbacks == []
