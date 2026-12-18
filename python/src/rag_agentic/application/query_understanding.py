@@ -11,7 +11,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import logging
 import re
+from typing import Protocol
+
+from rag_agentic.application.chat_prompt import render_chat_prompt_placeholders
+from rag_agentic.models.api import Message, Options
 
 
 QUERY_INTENTS = frozenset(
@@ -38,6 +43,7 @@ _IMAGE_DESCRIPTION_KEYS = (
 )
 _OCR_KEYS = ("ocr_text", "ocr", "full_ocr", "image_ocr", "ocr_content")
 _REWRITE_KEYS = ("rewrite_query", "rewritten_query", "query", "question")
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +68,60 @@ class QueryUnderstandingState:
 class ConversationTurn:
     query: str = ""
     answer: str = ""
+
+
+class QueryUnderstandChatModelService(Protocol):
+    """Tenant-scoped model lookup used by Go's query-understanding stage."""
+
+    def get_chat_model(self, tenant_id: int, model_id: str): ...
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandModelRequest:
+    """The request fields that determine query-understanding model selection."""
+
+    tenant_id: int
+    chat_model_id: str
+    query_understand_model_id: str = ""
+    chat_model_tenant_id: int = 0
+    has_images: bool = False
+    chat_model_supports_vision: bool = False
+    vlm_model_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandModelSelection:
+    model: object | None
+    use_images: bool
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandPromptConfig:
+    system_prompt: str = ""
+    user_prompt: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandPromptRequest:
+    query: str
+    language: str = ""
+    history: Sequence[ConversationTurn] = ()
+    images: Sequence[str] = ()
+    use_images: bool = False
+    attachments_prompt: str = ""
+    rewrite_system_prompt: str = ""
+    rewrite_user_prompt: str = ""
+    memory_background: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QueryUnderstandMemoryContext:
+    """Advisory profile fields supplied by Go's retrieval memory service."""
+
+    background: str = ""
+    interests: Sequence[str] = ()
+    documents: Sequence[str] = ()
+    items: Sequence[object] = ()
 
 
 def normalize_query_intent(raw: str) -> str:
@@ -120,6 +180,138 @@ def format_conversation_history(history: Sequence[ConversationTurn] | None) -> s
         "------END------\n"
         for turn in history
     )
+
+
+def select_query_understanding_model(
+    model_service: QueryUnderstandChatModelService,
+    request: QueryUnderstandModelRequest,
+) -> QueryUnderstandModelSelection:
+    """Select vision, dedicated rewrite, or chat model with Go fallback order."""
+    if request.has_images:
+        if request.chat_model_supports_vision:
+            try:
+                model = model_service.get_chat_model(
+                    request.chat_model_tenant_id or request.tenant_id,
+                    request.chat_model_id,
+                )
+                return QueryUnderstandModelSelection(model, True)
+            except Exception as exc:
+                _logger.warning(
+                    "query-understanding vision model unavailable model_id=%s: %s",
+                    request.chat_model_id,
+                    exc,
+                )
+        if request.vlm_model_id:
+            try:
+                model = model_service.get_chat_model(request.tenant_id, request.vlm_model_id)
+                return QueryUnderstandModelSelection(model, True)
+            except Exception as exc:
+                _logger.warning(
+                    "query-understanding VLM unavailable model_id=%s: %s",
+                    request.vlm_model_id,
+                    exc,
+                )
+
+    if request.query_understand_model_id:
+        try:
+            model = model_service.get_chat_model(
+                request.tenant_id, request.query_understand_model_id
+            )
+            return QueryUnderstandModelSelection(model, False)
+        except Exception as exc:
+            _logger.warning(
+                "dedicated query-understanding model unavailable model_id=%s: %s",
+                request.query_understand_model_id,
+                exc,
+            )
+            try:
+                model = model_service.get_chat_model(
+                    request.chat_model_tenant_id or request.tenant_id,
+                    request.chat_model_id,
+                )
+                return QueryUnderstandModelSelection(model, False)
+            except Exception as fallback_exc:
+                _logger.error(
+                    "chat model fallback unavailable model_id=%s: %s",
+                    request.chat_model_id,
+                    fallback_exc,
+                )
+                return QueryUnderstandModelSelection(None, False)
+
+    try:
+        model = model_service.get_chat_model(
+            request.chat_model_tenant_id or request.tenant_id,
+            request.chat_model_id,
+        )
+    except Exception as exc:
+        _logger.error(
+            "query-understanding chat model unavailable model_id=%s: %s",
+            request.chat_model_id,
+            exc,
+        )
+        return QueryUnderstandModelSelection(None, False)
+    return QueryUnderstandModelSelection(model, False)
+
+
+def build_query_understanding_messages(
+    config: QueryUnderstandPromptConfig,
+    request: QueryUnderstandPromptRequest,
+) -> list[Message]:
+    """Render rewrite prompts and exact image/document context markers."""
+    system_prompt = request.rewrite_system_prompt or config.system_prompt
+    user_prompt = request.rewrite_user_prompt or config.user_prompt
+    query_content = request.query
+    if request.images:
+        query_content += f'\n\n<images_uploaded count="{len(request.images)}" />'
+    else:
+        query_content += "\n\n<no_image_attached />"
+    query_content += request.attachments_prompt or "\n<no_document_attached />"
+    query_content += request.memory_background
+    values = {
+        "conversation": format_conversation_history(request.history),
+        "query": query_content,
+        "language": request.language,
+    }
+    messages = [
+        Message(
+            role="system",
+            content=render_chat_prompt_placeholders(system_prompt, values),
+        ),
+        Message(
+            role="user",
+            content=render_chat_prompt_placeholders(user_prompt, values),
+            images=list(request.images) if request.use_images else [],
+        ),
+    ]
+    return messages
+
+
+def build_query_understanding_options(*, use_images: bool = False) -> Options:
+    """Build Go's fixed low-temperature rewrite request and image token cap."""
+    return Options(
+        temperature=0.3,
+        max_completion_tokens=2048 if use_images else 150,
+        thinking=False,
+    )
+
+
+def format_memory_background(context: QueryUnderstandMemoryContext | None) -> str:
+    """Render standing memory as advisory query context, never as a filter."""
+    if context is None or not (
+        context.background or context.interests or context.documents
+    ):
+        return ""
+    parts = [
+        '\n\n<asker_background note="背景仅用于消解指代和补全检索词，不要当作问题的一部分">'
+    ]
+    if context.background:
+        parts.append("\n" + context.background)
+    if context.interests:
+        parts.append("\n长期关注：" + "、".join(context.interests))
+    if context.documents:
+        parts.append("\n常查资料：" + "、".join(context.documents))
+    parts.append("\n</asker_background>")
+    return "".join(parts)
 
 
 def _parse_structured_output(content: str) -> QueryUnderstandingOutput | None:
@@ -187,11 +379,21 @@ def _merge_image_description_and_ocr(description: str, ocr: str) -> str:
 __all__ = [
     "QUERY_INTENTS",
     "ConversationTurn",
+    "QueryUnderstandChatModelService",
+    "QueryUnderstandModelRequest",
+    "QueryUnderstandModelSelection",
+    "QueryUnderstandMemoryContext",
     "QueryUnderstandingOutput",
     "QueryUnderstandingState",
+    "QueryUnderstandPromptConfig",
+    "QueryUnderstandPromptRequest",
     "apply_intent_prompt_override",
     "apply_query_understanding_output",
+    "build_query_understanding_messages",
+    "build_query_understanding_options",
+    "format_memory_background",
     "format_conversation_history",
     "normalize_query_intent",
     "parse_query_understanding_output",
+    "select_query_understanding_model",
 ]
