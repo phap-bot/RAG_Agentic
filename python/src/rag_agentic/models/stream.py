@@ -40,6 +40,10 @@ class StreamResponse:
     data: dict[str, Any] | None = None
     usage: TokenUsage | None = None
     finish_reason: str = ""
+    # Runtime-only failure cause, matching Go's json-ignored StreamCause.
+    stream_cause: BaseException | None = field(default=None, repr=False, compare=False)
+    # Routing guards for higher-level turn replay, matching Go's NoReplay.
+    no_replay: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass

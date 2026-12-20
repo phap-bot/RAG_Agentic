@@ -9,6 +9,7 @@ citation expansion remains with the retrieval pipeline.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -245,6 +246,8 @@ def _request_output_budget(options: Options, target: _ChatTarget) -> int:
 
 
 def _chat_failure_reason(error: BaseException) -> str:
+    if isinstance(error, CancelledError):
+        return "cancelled"
     if isinstance(error, HTTPError):
         if error.status == 429:
             return "rate_limit"

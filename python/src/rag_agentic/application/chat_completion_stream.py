@@ -9,21 +9,42 @@ usage trailers, and cancellation.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from concurrent.futures import CancelledError
 from contextvars import copy_context
 from dataclasses import dataclass, field
-from threading import Event
-from typing import Any, Mapping, Protocol
+from datetime import datetime, timezone
+import logging
+from time import monotonic
+from threading import Event, Timer
+from typing import Any, Callable, Mapping, Protocol
 from uuid import uuid4
 
 from rag_agentic.application.chat_completion import (
     ChatCompletionConfig,
+    ModelGovernanceAttemptRepository,
+    _chat_failure_reason,
+    _estimated_text_tokens,
+    _request_output_budget,
+    _resolve_chat_target,
+    _usage_event,
     build_chat_options,
     encode_model_messages,
     prompt_prefix_fingerprint,
+    profile_chat_route_request,
+)
+from rag_agentic.application.model_governance import (
+    ModelBudgetExceededError,
+    ModelPolicyRevisionConflictError,
+    ModelRouteConflictError,
+    ModelUnpricedBudgetError,
+    ModelUsageEstimate,
+    can_retry_chat_route,
+    select_chat_route,
 )
 from rag_agentic.models.api import Message, Options, TokenUsage
 from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attribution
 from rag_agentic.models.model_context_registry import ModelContextRegistry
+from rag_agentic.models.runtime import ModelRuntime
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
 
 
@@ -34,6 +55,7 @@ EMPTY_TRUNCATED_ANSWER_FALLBACK = (
 STREAM_ENDED_EARLY_ERROR = (
     "the model's response ended before it finished (connection interrupted)"
 )
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +101,10 @@ def start_knowledge_chat_stream(
     *,
     model_context: ModelContextRegistry | None = None,
     cancellation_event: Event | None = None,
+    governance_repository: ModelGovernanceAttemptRepository | None = None,
+    shared_model: bool = False,
+    fixed_model: bool = False,
+    now: Callable[[], datetime] | None = None,
 ) -> Iterator[ChatCompletionStreamEvent]:
     """Resolve/start the model call immediately, then yield decoded events.
 
@@ -86,6 +112,21 @@ def start_knowledge_chat_stream(
     caller. Provider errors emitted as stream chunks become ``error`` events.
     Closing the returned iterator closes the provider iterator when supported.
     """
+    if governance_repository is not None:
+        return _start_governed_knowledge_chat_stream(
+            model_service,
+            governance_repository,
+            tenant_id,
+            model_id,
+            session_id,
+            config,
+            messages,
+            model_context=model_context,
+            cancellation_event=cancellation_event,
+            shared_model=shared_model,
+            fixed_model=fixed_model,
+            now=now,
+        )
     registry = model_context or ModelContextRegistry()
     model = model_service.get_chat_model(tenant_id, model_id)
     options = build_chat_options(config, session_id)
@@ -101,6 +142,521 @@ def start_knowledge_chat_stream(
         raise RuntimeError("chat stream returned nil channel")
     return _consume_stream(
         _with_call_metadata(stream, "knowledge_qa", fingerprint, session_id),
+        session_id=session_id,
+        registry=registry,
+        cancellation_event=cancellation_event,
+    )
+
+
+@dataclass(slots=True)
+class _GovernedStreamAttempt:
+    model_id: str
+    stream: Iterator[StreamResponse]
+    target: Any
+    event: dict[str, object]
+    dimensions: dict[str, str]
+    reserved_tokens: int
+    reserved_micros: int
+    started: datetime
+    cancellation: Event
+    timeout: Event
+    timer: Timer | None
+
+
+class _StreamCancellation:
+    """Expose request cancellation and route timeout as one provider signal."""
+
+    def __init__(self, request: Event | None, timeout: Event) -> None:
+        self._request = request
+        self._timeout = timeout
+
+    def is_set(self) -> bool:
+        return self._timeout.is_set() or (
+            self._request is not None and self._request.is_set()
+        )
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        while not self.is_set():
+            remaining = None if deadline is None else deadline - monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            interval = 0.05 if remaining is None else min(0.05, remaining)
+            if self._request is not None:
+                self._request.wait(interval)
+            else:
+                self._timeout.wait(interval)
+        return True
+
+
+def _stream_tool_tokens(frame: StreamResponse) -> int:
+    total = 0
+    for call in frame.tool_calls or ():
+        function = getattr(call, "function", None)
+        if function is not None:
+            total += _estimated_text_tokens(
+                str(getattr(function, "name", "")),
+                str(getattr(function, "arguments", "")),
+            )
+    return total
+
+
+def _stream_failure_message(error: BaseException) -> str:
+    if isinstance(
+        error,
+        (ModelBudgetExceededError, ModelUnpricedBudgetError, ModelRouteConflictError),
+    ):
+        return str(error)
+    return STREAM_ENDED_EARLY_ERROR
+
+
+def _start_governed_knowledge_chat_stream(
+    model_service: StreamingChatModelService,
+    governance_repository: ModelGovernanceAttemptRepository,
+    tenant_id: int,
+    primary_model_id: str,
+    session_id: str,
+    config: ChatCompletionConfig,
+    messages: Sequence[Message],
+    *,
+    model_context: ModelContextRegistry | None,
+    cancellation_event: Event | None,
+    shared_model: bool,
+    fixed_model: bool,
+    now: Callable[[], datetime] | None,
+) -> Iterator[ChatCompletionStreamEvent]:
+    """Reserve and route a stream; retry only until its first visible frame."""
+    clock = now or (lambda: datetime.now(timezone.utc))
+    policy = governance_repository.get_policy(tenant_id)
+    runtime = ModelRuntime()
+    primary_loader = getattr(model_service, "get_model_by_id", None)
+    primary_record = (
+        primary_loader(tenant_id, primary_model_id)
+        if callable(primary_loader)
+        else {"id": primary_model_id, "name": primary_model_id}
+    )
+    options = build_chat_options(config, session_id)
+    registry = model_context or ModelContextRegistry()
+    encoded = encode_model_messages(messages, registry)
+    fingerprint = prompt_prefix_fingerprint(encoded, options)
+    profile = profile_chat_route_request(messages, options)
+    route = select_chat_route(
+        policy,
+        primary_model_id,
+        source="shared" if shared_model else "chat",
+        fixed_model=fixed_model,
+    )
+    backup_ids = route.backups if route is not None else ()
+    call_id = str(uuid4())
+    attribution_session = "" if shared_model else session_id
+    attempt_number = 1
+
+    def settle(
+        attempt: _GovernedStreamAttempt,
+        failure: BaseException | None,
+        latest_usage: TokenUsage | None,
+        text_size: int,
+        tool_tokens: int,
+        done: bool,
+    ) -> None:
+        if attempt.timer is not None:
+            attempt.timer.cancel()
+        reason = _chat_failure_reason(failure) if failure is not None else ""
+        input_count = output_count = total = cache_read = cache_write = cost_micros = 0
+        quality = "unknown"
+        if latest_usage is not None and max(
+            0, latest_usage.prompt_tokens
+        ) + max(0, latest_usage.completion_tokens, latest_usage.total_tokens) > 0:
+            limit = (1 << 31) - 1
+            input_count = min(limit, max(0, latest_usage.prompt_tokens))
+            output_count = min(limit, max(0, latest_usage.completion_tokens))
+            cache_read = min(
+                input_count,
+                max(0, latest_usage.cache_read_tokens, latest_usage.cached_tokens),
+            )
+            cache_write = min(
+                input_count - cache_read, max(0, latest_usage.cache_write_tokens)
+            )
+            total = max(
+                input_count + output_count,
+                min(limit, max(0, latest_usage.total_tokens)),
+            )
+            quality = "reported"
+        elif done and failure is None:
+            input_count = profile.estimated_input_tokens
+            output_count = (text_size + 6) // 7 + tool_tokens
+            total = input_count + output_count
+            quality = "estimated"
+
+        if quality != "unknown" or attempt.target.price.per_call > 0:
+            cost_micros = attempt.target.price.cost_micros(
+                ModelUsageEstimate(
+                    input_tokens=input_count,
+                    output_tokens=output_count,
+                    total_tokens=total,
+                    cache_read_tokens=cache_read,
+                    cache_write_tokens=cache_write,
+                )
+            )
+        settled_tokens, settled_micros = total, cost_micros
+        if quality == "unknown" and reason not in {"rate_limit", "http", "server"}:
+            settled_tokens = attempt.reserved_tokens
+            settled_micros = attempt.reserved_micros
+        finished = clock().astimezone(timezone.utc)
+        try:
+            governance_repository.settle_attempt_atomic(
+                tenant_id=tenant_id,
+                event_id=str(attempt.event["id"]),
+                updates={
+                    "status": "success" if failure is None else "failed",
+                    "reason": reason,
+                    "duration_ms": max(
+                        0, int((finished - attempt.started).total_seconds() * 1000)
+                    ),
+                    "quality": quality,
+                    "input_tokens": input_count,
+                    "output_tokens": output_count,
+                    "total_tokens": total,
+                    "cache_read": cache_read,
+                    "cache_write": cache_write,
+                    "cost_micros": cost_micros,
+                    "audio_ms": 0,
+                },
+                day=str(attempt.event["day"]),
+                currency=attempt.target.price.currency,
+                dimensions=attempt.dimensions,
+                token_delta=settled_tokens - attempt.reserved_tokens,
+                micros_delta=settled_micros - attempt.reserved_micros,
+                started_ms=int(attempt.event["started_ms"]),
+                circuit_threshold=route.threshold if route is not None else 0,
+                circuit_cooldown=route.cooldown if route is not None else 0,
+                now_ms=int(finished.timestamp() * 1000),
+            )
+        except Exception:
+            _logger.exception(
+                "model usage settlement failed event_id=%s", attempt.event["id"]
+            )
+
+    def open_next(index: int, trigger_reason: str) -> tuple[_GovernedStreamAttempt, int]:
+        nonlocal attempt_number
+        last_error: BaseException | None = None
+        while index <= len(backup_ids):
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise RuntimeError("chat stream cancelled")
+            current_id = primary_model_id if index == 0 else backup_ids[index - 1]
+            if index == 0:
+                record = primary_record
+            else:
+                if not callable(primary_loader):
+                    raise RuntimeError("model service cannot resolve backup models")
+                try:
+                    record = primary_loader(tenant_id, current_id)
+                except Exception as exc:
+                    raise exc
+                if record.get("type") != "KnowledgeQA" or record.get("status") != "active":
+                    index += 1
+                    continue
+
+            target = _resolve_chat_target(record, policy, runtime)
+            output_budget = _request_output_budget(options, target)
+            if index > 0 and (
+                (profile.has_images and not target.accepts_images)
+                or not (target.context_window <= 0 or profile.estimated_input_tokens <= target.context_window - output_budget)
+                or not (target.max_output_tokens <= 0 or output_budget <= target.max_output_tokens)
+            ):
+                last_error = RuntimeError("no compatible backup chat model")
+                index += 1
+                continue
+            try:
+                model = model_service.get_chat_model(tenant_id, current_id)
+            except Exception as exc:
+                if index == 0:
+                    raise
+                last_error = exc
+                index += 1
+                continue
+
+            reserved_tokens = profile.estimated_input_tokens + output_budget
+            reserved_micros = target.price.cost_micros(
+                ModelUsageEstimate(
+                    input_tokens=profile.estimated_input_tokens,
+                    output_tokens=output_budget,
+                    total_tokens=reserved_tokens,
+                ),
+                reserve=True,
+            )
+            started = clock().astimezone(timezone.utc)
+            event = _usage_event(
+                event_id=str(uuid4()),
+                call_id=call_id,
+                tenant_id=tenant_id,
+                primary_id=primary_model_id,
+                target=target,
+                purpose="knowledge_qa",
+                session_id=attribution_session,
+                source="shared" if shared_model else "chat",
+                attempt=attempt_number,
+                trigger_reason=trigger_reason,
+                now=started,
+            )
+            dimensions = {
+                "source": "shared" if shared_model else "chat",
+                "model": current_id,
+                "purpose": "knowledge_qa",
+                "kind": "chat",
+            }
+            try:
+                _reserved, rejection = governance_repository.reserve_attempt_atomic(
+                    event=event,
+                    dimensions=dimensions,
+                    reserved_tokens=reserved_tokens,
+                    reserved_micros=reserved_micros,
+                    circuit_threshold=route.threshold if route is not None else 0,
+                    expected_revision=policy.revision,
+                )
+            except ModelPolicyRevisionConflictError as exc:
+                raise ModelRouteConflictError("model route changed") from exc
+            attempt_number += 1
+            if rejection is not None:
+                if rejection == "budget":
+                    raise ModelBudgetExceededError("model budget exceeded")
+                if rejection == "unpriced":
+                    raise ModelUnpricedBudgetError(
+                        "model price unavailable for enforced budget"
+                    )
+                if rejection == "circuit" and can_retry_chat_route(
+                    "circuit",
+                    opaque_provider_state=profile.opaque_provider_state,
+                    remaining_backups=len(backup_ids) - index,
+                ):
+                    last_error = RuntimeError("model circuit is open")
+                    trigger_reason = "circuit"
+                    index += 1
+                    continue
+                raise RuntimeError(f"model attempt blocked: {rejection}")
+
+            timeout_event = Event()
+            call_cancel = _StreamCancellation(cancellation_event, timeout_event)
+            timer = (
+                Timer(route.timeout, timeout_event.set)
+                if route is not None and route.timeout > 0
+                else None
+            )
+            if timer is not None:
+                timer.start()
+            try:
+                with llm_call_metadata("knowledge_qa", fingerprint):
+                    stream = model.chat_stream(
+                        encoded, options, cancellation_event=call_cancel
+                    )
+                if stream is None:
+                    raise EOFError("chat stream returned nil channel")
+            except Exception as error:
+                failure = (
+                    TimeoutError("model route timed out")
+                    if timeout_event.is_set()
+                    else error
+                )
+                if timer is not None:
+                    timer.cancel()
+                attempt = _GovernedStreamAttempt(
+                    current_id,
+                    iter(()),
+                    target,
+                    event,
+                    dimensions,
+                    reserved_tokens,
+                    reserved_micros,
+                    started,
+                    call_cancel,
+                    timeout_event,
+                    timer,
+                )
+                settle(attempt, failure, None, 0, 0, False)
+                reason = _chat_failure_reason(failure)
+                if can_retry_chat_route(
+                    reason,
+                    opaque_provider_state=profile.opaque_provider_state,
+                    remaining_backups=len(backup_ids) - index,
+                ):
+                    last_error = failure
+                    trigger_reason = reason
+                    index += 1
+                    continue
+                raise failure
+            return (
+                _GovernedStreamAttempt(
+                    current_id,
+                    iter(stream),
+                    target,
+                    event,
+                    dimensions,
+                    reserved_tokens,
+                    reserved_micros,
+                    started,
+                    call_cancel,
+                    timeout_event,
+                    timer,
+                ),
+                index,
+            )
+        raise last_error or RuntimeError("no active backup chat model")
+
+    initial, initial_index = open_next(0, "")
+
+    def governed_frames() -> Iterator[StreamResponse]:
+        attempt, index = initial, initial_index
+        trigger = ""
+        while True:
+            source = iter(
+                _with_call_metadata(
+                    attempt.stream, "knowledge_qa", fingerprint, session_id
+                )
+            )
+            sent = False
+            done = False
+            latest_usage: TokenUsage | None = None
+            text_size = 0
+            tool_size = 0
+            failure: BaseException | None = None
+            retry = False
+            settled = False
+            try:
+                while cancellation_event is None or not cancellation_event.is_set():
+                    try:
+                        frame = next(source)
+                    except StopIteration:
+                        break
+                    except Exception as exc:
+                        failure = (
+                            TimeoutError("model route timed out")
+                            if attempt.timeout.is_set()
+                            else exc
+                        )
+                        retry = not sent and can_retry_chat_route(
+                            _chat_failure_reason(failure),
+                            opaque_provider_state=profile.opaque_provider_state,
+                            remaining_backups=len(backup_ids) - index,
+                        )
+                        break
+                    if not sent and attempt.timer is not None:
+                        attempt.timer.cancel()
+                    if attempt.cancellation.is_set():
+                        failure = (
+                            TimeoutError("model route timed out")
+                            if attempt.timeout.is_set()
+                            else CancelledError("chat stream cancelled")
+                        )
+                        break
+                    text_size += len(frame.content.encode("utf-8")) + len(frame.content)
+                    tool_size = max(tool_size, _stream_tool_tokens(frame))
+                    if frame.usage is not None and (
+                        frame.usage.total_tokens > 0
+                        or frame.usage.prompt_tokens > 0
+                        or frame.usage.completion_tokens > 0
+                    ):
+                        latest_usage = frame.usage
+                    frame_type = (
+                        frame.response_type.value
+                        if isinstance(frame.response_type, ResponseType)
+                        else frame.response_type
+                    )
+                    if route is not None and route.threshold > 0:
+                        frame.no_replay = True
+                    frame_failure: BaseException | None = None
+                    retryable_frame = False
+                    if frame_type == ResponseType.ERROR.value:
+                        frame_failure = frame.stream_cause or RuntimeError(
+                            frame.content or STREAM_ENDED_EARLY_ERROR
+                        )
+                        retryable_frame = not frame.tool_calls and not frame.data
+                    elif frame.finish_reason == FinishReasonIncomplete:
+                        frame_failure = EOFError(STREAM_ENDED_EARLY_ERROR)
+                        retryable_frame = (
+                            not frame.content and not frame.tool_calls and not frame.data
+                        )
+                    if frame_failure is not None:
+                        can_retry = (
+                            not sent
+                            and retryable_frame
+                            and can_retry_chat_route(
+                                _chat_failure_reason(frame_failure),
+                                opaque_provider_state=profile.opaque_provider_state,
+                                remaining_backups=len(backup_ids) - index,
+                            )
+                        )
+                        if can_retry:
+                            failure = frame_failure
+                            retry = True
+                            break
+                        failure = frame_failure
+                        sent = True
+                        yield frame
+                        break
+                    done = done or (
+                        frame.done and frame_type != ResponseType.THINKING.value
+                    )
+                    sent = True
+                    yield frame
+                if cancellation_event is not None and cancellation_event.is_set():
+                    failure = CancelledError("chat stream cancelled")
+                elif attempt.timeout.is_set() and not sent:
+                    failure = TimeoutError("model route timed out")
+                    retry = can_retry_chat_route(
+                        "timeout",
+                        opaque_provider_state=profile.opaque_provider_state,
+                        remaining_backups=len(backup_ids) - index,
+                    )
+                elif failure is None and not done:
+                    failure = EOFError(STREAM_ENDED_EARLY_ERROR)
+                    retry = not sent and can_retry_chat_route(
+                        "early_eof",
+                        opaque_provider_state=profile.opaque_provider_state,
+                        remaining_backups=len(backup_ids) - index,
+                    )
+                    if sent:
+                        yield StreamResponse(
+                            response_type=ResponseType.ERROR,
+                            content=STREAM_ENDED_EARLY_ERROR,
+                        )
+                settle(attempt, failure, latest_usage, text_size, tool_size, done)
+                settled = True
+            finally:
+                if attempt.timer is not None:
+                    attempt.timer.cancel()
+                close = getattr(source, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        _logger.debug("provider stream close failed", exc_info=True)
+                if not settled:
+                    interrupted = CancelledError("chat stream consumer interrupted")
+                    settle(attempt, interrupted, latest_usage, text_size, tool_size, done)
+
+            if failure is None:
+                return
+            if cancellation_event is not None and cancellation_event.is_set():
+                return
+            if not retry:
+                return
+            trigger = _chat_failure_reason(failure) or "error"
+            try:
+                attempt, index = open_next(index + 1, trigger)
+            except Exception as exc:
+                yield StreamResponse(
+                    response_type=ResponseType.ERROR,
+                    content=_stream_failure_message(exc),
+                    done=True,
+                    finish_reason=FinishReasonIncomplete,
+                    no_replay=bool(backup_ids),
+                )
+                return
+
+    return _consume_stream(
+        _with_call_metadata(
+            governed_frames(), "knowledge_qa", fingerprint, session_id
+        ),
         session_id=session_id,
         registry=registry,
         cancellation_event=cancellation_event,
@@ -145,6 +701,7 @@ def _consume_stream(
     answer_completed = False
     answer_produced = False
     terminal_error = False
+    no_replay = False
     turn_usage: TokenUsage | None = None
     pending_close: ChatCompletionStreamEvent | None = None
 
@@ -158,6 +715,7 @@ def _consume_stream(
             type="thought",
             session_id=session_id,
             done=True,
+            data={"no_replay": True} if no_replay else {},
         )
 
     def flush_decoders() -> list[ChatCompletionStreamEvent]:
@@ -170,6 +728,7 @@ def _consume_stream(
                     type="thought",
                     session_id=session_id,
                     content=thinking_tail,
+                    data={"no_replay": True} if no_replay else {},
                 )
             )
         answer_tail = answer_decoder.flush()
@@ -180,20 +739,24 @@ def _consume_stream(
                     type="final_answer",
                     session_id=session_id,
                     content=answer_tail,
+                    data={"no_replay": True} if no_replay else {},
                 )
             )
         return events
 
     def error_event(message: str) -> ChatCompletionStreamEvent:
+        data: dict[str, Any] = {
+            "error": message,
+            "stage": "chat_completion_stream",
+            "session_id": session_id,
+        }
+        if no_replay:
+            data["no_replay"] = True
         return ChatCompletionStreamEvent(
             id=f"{uuid4().hex[:8]}-error",
             type="error",
             session_id=session_id,
-            data={
-                "error": message,
-                "stage": "chat_completion_stream",
-                "session_id": session_id,
-            },
+            data=data,
         )
 
     try:
@@ -214,6 +777,7 @@ def _consume_stream(
                 if isinstance(response.response_type, ResponseType)
                 else response.response_type
             )
+            no_replay = no_replay or response.no_replay
             if response_type == ResponseType.ANSWER.value and response.done and (
                 response.finish_reason == FinishReasonIncomplete
             ):
@@ -238,6 +802,7 @@ def _consume_stream(
                         type="thought",
                         session_id=session_id,
                         content=content,
+                        data={"no_replay": True} if no_replay else {},
                     )
                 if response.done:
                     closed = close_thinking()
@@ -268,6 +833,7 @@ def _consume_stream(
                     type="final_answer",
                     session_id=session_id,
                     content=content,
+                    data={"no_replay": True} if no_replay else {},
                 )
                 continue
 
@@ -312,6 +878,7 @@ def _consume_stream(
                 done=True,
                 truncated=pending_close.truncated,
                 usage=turn_usage,
+                data={"no_replay": True} if no_replay else {},
             )
     finally:
         close = getattr(stream, "close", None)

@@ -222,4 +222,5 @@ class OllamaChatClient:
                 response_type=ResponseType.ERROR,
                 content=str(exc),
                 done=True,
+                stream_cause=exc,
             )

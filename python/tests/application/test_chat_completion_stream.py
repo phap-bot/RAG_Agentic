@@ -4,6 +4,7 @@ from threading import Event
 import pytest
 
 from rag_agentic.application.chat_completion import ChatCompletionConfig
+from rag_agentic.application.model_governance import ModelGovernancePolicy, Route
 from rag_agentic.application.chat_completion_stream import (
     EMPTY_TRUNCATED_ANSWER_FALLBACK,
     STREAM_ENDED_EARLY_ERROR,
@@ -313,3 +314,320 @@ def test_stream_error_chunk_is_forwarded_and_nil_stream_fails_at_start():
             ChatCompletionConfig(),
             [Message(role="system", content="policy")],
         )
+
+
+@pytest.mark.parametrize("startup_error", [False, True])
+def test_governed_stream_retries_transient_failure_before_first_frame_and_settles(
+    startup_error,
+):
+    class AttemptsRepository:
+        def __init__(self):
+            self.reservations = []
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            assert tenant_id == 17
+            return ModelGovernancePolicy(
+                tenant_id=tenant_id,
+                revision=4,
+                routes=(Route("primary", ("backup",), 2, 30, 0),),
+            )
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations.append(kwargs)
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class RaisingChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            if startup_error:
+                raise TimeoutError("upstream timed out during startup")
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content="upstream timed out",
+                        done=True,
+                        stream_cause=TimeoutError("upstream timed out"),
+                    )
+                ]
+            )
+
+    class SuccessfulChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="backup answer",
+                    ),
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        done=True,
+                        finish_reason="stop",
+                        usage=TokenUsage(
+                            prompt_tokens=11,
+                            completion_tokens=3,
+                            total_tokens=14,
+                        ),
+                    ),
+                ]
+            )
+
+    class RoutedModelService:
+        records = {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+            for model_id in ("primary", "backup")
+        }
+
+        def __init__(self):
+            self.models = {"primary": RaisingChat(), "backup": SuccessfulChat()}
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return self.records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            return self.models[model_id]
+
+    repository = AttemptsRepository()
+    events = list(
+        start_knowledge_chat_stream(
+            RoutedModelService(),
+            17,
+            "primary",
+            "session-governed",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert "".join(
+        event.content for event in events if event.type == "final_answer"
+    ) == "backup answer"
+    assert len(repository.reservations) == 2
+    assert [item["updates"]["reason"] for item in repository.settlements] == [
+        "timeout",
+        "",
+    ]
+    assert repository.reservations[1]["event"]["trigger_reason"] == "timeout"
+    assert repository.settlements[1]["updates"]["quality"] == "reported"
+    assert repository.settlements[1]["updates"]["total_tokens"] == 14
+    assert all(event.data.get("no_replay") is True for event in events)
+
+
+def test_governed_stream_never_retries_after_first_provider_frame():
+    class AttemptsRepository:
+        def __init__(self):
+            self.reservations = []
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(
+                tenant_id=tenant_id,
+                routes=(Route("primary", ("backup",), 2, 30, 0),),
+            )
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations.append(kwargs)
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class PartialChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                yield StreamResponse(response_type=ResponseType.ANSWER, content="partial")
+                raise TimeoutError("timed out after commit")
+
+            return source()
+
+    class RoutedModelService:
+        records = {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+            for model_id in ("primary", "backup")
+        }
+
+        def __init__(self):
+            self.models = {"primary": PartialChat(), "backup": RecordingStreamChat([])}
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return self.records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            return self.models[model_id]
+
+    repository = AttemptsRepository()
+    events = list(
+        start_knowledge_chat_stream(
+            RoutedModelService(),
+            17,
+            "primary",
+            "session-committed",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert [event.content for event in events if event.type == "final_answer"] == [
+        "partial",
+    ]
+    assert [event.type for event in events] == ["final_answer", "error"]
+    assert len(repository.reservations) == 1
+    assert len(repository.settlements) == 1
+    assert repository.settlements[0]["updates"]["status"] == "failed"
+    assert events[-1].data["no_replay"] is True
+
+
+def test_closing_governed_stream_settles_interrupted_attempt():
+    class AttemptsRepository:
+        def __init__(self):
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(tenant_id=tenant_id)
+
+        def reserve_attempt_atomic(self, **kwargs):
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class LongStreamChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                yield StreamResponse(response_type=ResponseType.ANSWER, content="partial")
+                while cancellation_event is None or not cancellation_event.is_set():
+                    yield StreamResponse(response_type=ResponseType.ANSWER, content="more")
+
+            return source()
+
+    class RoutedModelService:
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return LongStreamChat()
+
+    repository = AttemptsRepository()
+    stream = start_knowledge_chat_stream(
+        RoutedModelService(),
+        17,
+        "primary",
+        "session-close",
+        ChatCompletionConfig(max_completion_tokens=128),
+        [Message(role="user", content="question")],
+        governance_repository=repository,
+    )
+    assert next(stream).content
+    stream.close()
+
+    assert len(repository.settlements) == 1
+    assert repository.settlements[0]["updates"]["status"] == "failed"
+    assert repository.settlements[0]["updates"]["reason"] == "cancelled"
+
+
+def test_governed_stream_timeout_before_first_frame_advances_route():
+    class AttemptsRepository:
+        def __init__(self):
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(
+                tenant_id=tenant_id,
+                routes=(Route("primary", ("backup",), 2, 30, 1),),
+            )
+
+        def reserve_attempt_atomic(self, **kwargs):
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class WaitingChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                cancellation_event.wait(2)
+                if not cancellation_event.is_set():
+                    yield StreamResponse(response_type=ResponseType.ANSWER, done=True)
+
+            return source()
+
+    class SuccessfulChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="backup",
+                        done=True,
+                    )
+                ]
+            )
+
+    class RoutedModelService:
+        records = {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+            for model_id in ("primary", "backup")
+        }
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return self.records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            return WaitingChat() if model_id == "primary" else SuccessfulChat()
+
+    repository = AttemptsRepository()
+    events = list(
+        start_knowledge_chat_stream(
+            RoutedModelService(),
+            17,
+            "primary",
+            "session-timeout",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert "".join(event.content for event in events if event.type == "final_answer") == "backup"
+    assert [attempt["updates"]["reason"] for attempt in repository.settlements] == [
+        "timeout",
+        "",
+    ]
