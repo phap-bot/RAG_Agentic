@@ -1,0 +1,175 @@
+"""Tenant invitation creation rules and best-effort audit emission."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+import re
+from typing import Callable, Protocol
+
+from rag_agentic.application.tenant_invitation import (
+    INVITATION_PENDING,
+    AlreadyActiveTenantMemberError,
+    TenantInvitation,
+    TenantInvitationMemberLookup,
+    TenantInvitationRepository,
+)
+from rag_agentic.application.tenant_membership import TENANT_ROLES
+from rag_agentic.application.tenant_membership_service import (
+    APIKeyCannotAssignOwnerError,
+    InvalidTenantRoleError,
+    TenantMembershipActor,
+    TenantMembershipAuditEvent,
+)
+
+logger = logging.getLogger(__name__)
+DEFAULT_INVITATION_TTL = timedelta(days=7)
+_GO_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
+_DURATION_NS = {
+    "ns": 1,
+    "us": 1_000,
+    "µs": 1_000,
+    "μs": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60_000_000_000,
+    "h": 3_600_000_000_000,
+}
+_MAX_DURATION_NS = (1 << 63) - 1
+
+
+class TenantInvitationAuditSink(Protocol):
+    def log(self, event: TenantMembershipAuditEvent) -> None: ...
+
+
+def _parse_go_duration(raw: str) -> timedelta | None:
+    if not raw:
+        return None
+    if raw[0] in "+-":
+        sign, raw = raw[0], raw[1:]
+    else:
+        sign = "+"
+    if not raw:
+        return None
+    offset = 0
+    total_ns = 0.0
+    for match in _GO_DURATION_PART.finditer(raw):
+        if match.start() != offset:
+            return None
+        total_ns += float(match.group(1)) * _DURATION_NS[match.group(2)]
+        offset = match.end()
+    if (
+        offset != len(raw)
+        or sign == "-"
+        or total_ns <= 0
+        or total_ns > _MAX_DURATION_NS
+    ):
+        return None
+    return timedelta(microseconds=total_ns / 1000)
+
+
+def invitation_ttl(raw: str | None = None) -> timedelta:
+    """Resolve the Go-compatible environment TTL, falling back to seven days."""
+    if raw is None:
+        raw = os.environ.get("WEKNORA_INVITATION_TTL", "")
+    if not raw:
+        return DEFAULT_INVITATION_TTL
+    parsed = _parse_go_duration(raw)
+    if parsed is not None:
+        return parsed
+    if re.fullmatch(r"[+-]?[0-9]+", raw):
+        seconds = int(raw)
+        if 0 < seconds <= _MAX_DURATION_NS // 1_000_000_000:
+            return timedelta(seconds=seconds)
+    return DEFAULT_INVITATION_TTL
+
+
+class TenantInvitationService:
+    """Create direct invitations while preserving Go lifecycle rules."""
+
+    def __init__(
+        self,
+        repository: TenantInvitationRepository,
+        member_lookup: TenantInvitationMemberLookup,
+        audit_sink: TenantInvitationAuditSink | None = None,
+        *,
+        now: Callable[[], datetime] | None = None,
+        ttl_provider: Callable[[], timedelta] = invitation_ttl,
+    ) -> None:
+        self._repository = repository
+        self._member_lookup = member_lookup
+        self._audit_sink = audit_sink
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._ttl_provider = ttl_provider
+
+    def create(
+        self,
+        tenant_id: int,
+        invitee_user_id: str,
+        role: str,
+        invited_by: str | None = None,
+        message: str = "",
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> TenantInvitation:
+        if role not in TENANT_ROLES:
+            raise InvalidTenantRoleError("invalid tenant role")
+        if role == "owner" and actor is not None and actor.api_key_scoped:
+            raise APIKeyCannotAssignOwnerError("API keys cannot assign the owner role")
+
+        current_membership = self._member_lookup.get_membership(
+            invitee_user_id, tenant_id
+        )
+        if current_membership is not None and current_membership.status == "active":
+            raise AlreadyActiveTenantMemberError(
+                "user is already an active member of the tenant"
+            )
+
+        now = self._now()
+        invitation = TenantInvitation(
+            tenant_id=tenant_id,
+            invitee_user_id=invitee_user_id,
+            role=role,
+            status=INVITATION_PENDING,
+            invited_by=invited_by,
+            message=message,
+            expires_at=now + self._ttl_provider(),
+        )
+        self._repository.create(invitation)
+
+        self._emit_created(invitation, actor)
+        return invitation
+
+    def _emit_created(
+        self, invitation: TenantInvitation, actor: TenantMembershipActor | None
+    ) -> None:
+        if self._audit_sink is None:
+            return
+        event = TenantMembershipAuditEvent(
+            tenant_id=invitation.tenant_id,
+            actor_user_id=actor.user_id if actor else "",
+            actor_role=actor.role if actor else "",
+            action="rbac.invitation_sent",
+            target_user_id=invitation.invitee_user_id,
+            details={
+                "invitation_id": str(invitation.id),
+                "role": invitation.role,
+            },
+        )
+        try:
+            self._audit_sink.log(event)
+        except Exception:
+            logger.exception(
+                "tenant invitation audit write failed tenant=%s invitation=%s",
+                invitation.tenant_id,
+                invitation.id,
+            )
+
+
+__all__ = [
+    "DEFAULT_INVITATION_TTL",
+    "TenantInvitationAuditSink",
+    "TenantInvitationService",
+    "invitation_ttl",
+]
