@@ -1,8 +1,11 @@
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import logging
 import re
 
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.chat_completion import (
     ChatCompletionConfig,
@@ -12,7 +15,16 @@ from rag_agentic.application.chat_completion import (
     prompt_prefix_fingerprint,
     profile_chat_route_request,
 )
+from rag_agentic.application.model_governance import ModelGovernancePolicy, Price, Route
+from rag_agentic.application.repository.model_governance import (
+    SQLModelGovernancePolicyRepository,
+    metadata as governance_metadata,
+    model_circuits,
+    model_usage_days,
+    model_usage_events,
+)
 from rag_agentic.models import chat_langfuse
+from rag_agentic.models.http_transport import HTTPError
 from rag_agentic.models.api import (
     ChatResponse,
     FunctionCall,
@@ -23,6 +35,7 @@ from rag_agentic.models.api import (
     Options,
     Tool,
     ToolCall,
+    TokenUsage,
 )
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.usage_log import log_usage
@@ -32,9 +45,10 @@ from rag_agentic.models.usage_log import log_usage
 class RecordingChat:
     response: ChatResponse
 
-    def chat(self, messages, options):
+    def chat(self, messages, options, *, cancellation_event=None):
         self.messages = messages
         self.options = options
+        self.cancellation_event = cancellation_event
         self.metadata = chat_langfuse._llm_call_metadata.get()
         log_usage("chat-model", self.response.usage)
         return self.response
@@ -156,6 +170,255 @@ def test_route_request_profile_uses_utf8_runes_and_allows_empty_options():
     assert profile.estimated_input_tokens == 6
     assert profile.has_images is False
     assert profile.opaque_provider_state is False
+
+
+def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(
+        ModelGovernancePolicy(
+            tenant_id=42,
+            prices={
+                "primary": Price("USD", input=1, output=2),
+                "backup": Price("USD", input=0.5, output=1),
+            },
+            routes=(Route("primary", ("backup",), 1, 30, 10),),
+        )
+    )
+
+    records = {
+        model_id: {
+            "id": model_id,
+            "name": model_id,
+            "type": "KnowledgeQA",
+            "status": "active",
+            "source": "local",
+            "parameters": {"provider": "local", "context_window": 1000, "max_output_tokens": 32},
+        }
+        for model_id in ("primary", "backup")
+    }
+
+    class RoutedModelService:
+        def __init__(self):
+            self.calls = []
+
+        def get_model_by_id(self, tenant_id, model_id):
+            assert tenant_id == 42
+            return records[model_id]
+
+        def get_chat_model(self, tenant_id, model_id):
+            assert tenant_id == 42
+            self.calls.append(model_id)
+            if model_id == "primary":
+                class RateLimited:
+                    def chat(self, _messages, _options, *, cancellation_event=None):
+                        assert cancellation_event is not None
+                        raise HTTPError(429, "busy", {})
+
+                return RateLimited()
+            return RecordingChat(
+                ChatResponse(
+                    content="backup answer",
+                    usage=TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+                )
+            )
+
+    now = datetime(2026, 12, 8, 10, tzinfo=timezone.utc)
+    clock_values = iter(
+        [now, now + timedelta(milliseconds=500), now + timedelta(seconds=1), now + timedelta(seconds=2)]
+    )
+    service = RoutedModelService()
+    response = complete_knowledge_chat(
+        service,
+        tenant_id=42,
+        model_id="primary",
+        session_id="session-42",
+        config=ChatCompletionConfig(max_completion_tokens=16),
+        messages=[Message(role="user", content="question")],
+        governance_repository=repository,
+        now=lambda: next(clock_values),
+    )
+
+    assert response.content == "backup answer"
+    assert service.calls == ["primary", "backup"]
+    with repository._sessions() as session:
+        events = session.execute(
+            select(model_usage_events).order_by(model_usage_events.c.attempt)
+        ).all()
+        counters = session.execute(select(model_usage_days)).all()
+        circuits = session.execute(select(model_circuits)).all()
+    assert [(event.model_id, event.status, event.reason) for event in events] == [
+        ("primary", "failed", "rate_limit"),
+        ("backup", "success", ""),
+    ]
+    assert all(event.call_id == events[0].call_id for event in events)
+    assert {
+        (row.scope, row.target, row.calls, row.tokens)
+        for row in counters
+    } == {
+        ("source", "chat", 2, 7),
+        ("purpose", "knowledge_qa", 2, 7),
+        ("kind", "chat", 2, 7),
+        ("tenant", "", 2, 7),
+        ("model", "primary", 1, 0),
+        ("model", "backup", 1, 7),
+    }
+    assert len(circuits) == 1
+    assert circuits[0].model_id == "primary"
+    engine.dispose()
+
+
+def test_governed_knowledge_chat_does_not_replay_opaque_provider_state():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(
+        ModelGovernancePolicy(
+            tenant_id=42,
+            routes=(Route("primary", ("backup",), 1, 30, 10),),
+        )
+    )
+
+    class OpaqueModelService:
+        def __init__(self):
+            self.calls = []
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "type": "KnowledgeQA",
+                "status": "active",
+                "source": "local",
+                "parameters": {"provider": "local", "max_output_tokens": 16},
+            }
+
+        def get_chat_model(self, _tenant_id, model_id):
+            self.calls.append(model_id)
+
+            class Failed:
+                def chat(self, _messages, _options, *, cancellation_event=None):
+                    raise HTTPError(429, "busy", {})
+
+            return Failed()
+
+    service = OpaqueModelService()
+    with pytest.raises(HTTPError):
+        complete_knowledge_chat(
+            service,
+            tenant_id=42,
+            model_id="primary",
+            session_id="session-42",
+            config=ChatCompletionConfig(max_completion_tokens=16),
+            messages=[Message(role="assistant", reasoning_signature="signed-state")],
+            governance_repository=repository,
+            shared_model=True,
+        )
+    assert service.calls == ["primary"]
+    with repository._sessions() as session:
+        events = session.execute(select(model_usage_events)).all()
+    assert len(events) == 1
+    assert events[0].source == "shared"
+    assert events[0].session_id == ""
+    engine.dispose()
+
+
+def test_governed_chat_uses_resolved_catalog_price_when_policy_has_no_override():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(ModelGovernancePolicy(tenant_id=42))
+    record = {
+        "id": "catalog-model",
+        "name": "deepseek-v4-pro",
+        "type": "KnowledgeQA",
+        "status": "active",
+        "source": "remote",
+        "parameters": {
+            "provider": "deepseek",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "test-key",
+        },
+    }
+
+    class CatalogModelService:
+        def get_model_by_id(self, _tenant_id, _model_id):
+            return record
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return RecordingChat(
+                ChatResponse(
+                    content="priced answer",
+                    usage=TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+                )
+            )
+
+    result = complete_knowledge_chat(
+        CatalogModelService(),
+        tenant_id=42,
+        model_id="catalog-model",
+        session_id="session-42",
+        config=ChatCompletionConfig(max_completion_tokens=16),
+        messages=[Message(role="user", content="question")],
+        governance_repository=repository,
+    )
+    assert result.content == "priced answer"
+    with repository._sessions() as session:
+        event = session.execute(select(model_usage_events)).one()
+    assert event.provider == "deepseek"
+    assert event.currency == "USD"
+    assert event.cost_micros == 8
+    assert '"input":0.66' in event.price
+    engine.dispose()
+
+
+def test_governed_chat_settles_provider_usage_before_context_decode():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(ModelGovernancePolicy(tenant_id=42))
+    record = {
+        "id": "chat-model",
+        "name": "chat-model",
+        "type": "KnowledgeQA",
+        "status": "active",
+        "source": "local",
+        "parameters": {"provider": "local"},
+    }
+
+    class ModelService:
+        def get_model_by_id(self, _tenant_id, _model_id):
+            return record
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return RecordingChat(
+                ChatResponse(
+                    content="answer",
+                    usage=TokenUsage(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+                )
+            )
+
+    class BrokenDecodeRegistry(ModelContextRegistry):
+        def decode_response(self, _response):
+            raise ValueError("context decode failed")
+
+    with pytest.raises(ValueError, match="context decode failed"):
+        complete_knowledge_chat(
+            ModelService(),
+            tenant_id=42,
+            model_id="chat-model",
+            session_id="session-42",
+            config=ChatCompletionConfig(max_completion_tokens=16),
+            messages=[Message(role="user", content="question")],
+            model_context=BrokenDecodeRegistry(),
+            governance_repository=repository,
+        )
+    with repository._sessions() as session:
+        event = session.execute(select(model_usage_events)).one()
+    assert event.status == "success"
+    assert event.total_tokens == 6
+    engine.dispose()
 
 
 def test_provider_failure_propagates_and_call_metadata_is_reset():

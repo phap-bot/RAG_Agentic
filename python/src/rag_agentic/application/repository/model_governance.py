@@ -295,6 +295,7 @@ class SQLModelGovernancePolicyRepository:
         reserved_tokens: int,
         reserved_micros: int,
         circuit_threshold: int = 0,
+        expected_revision: int | None = None,
     ) -> tuple[dict[str, object], str | None]:
         """Authorize, reserve counters, and persist one attempt atomically.
 
@@ -322,6 +323,10 @@ class SQLModelGovernancePolicyRepository:
             prices=stored.prices,
             routes=stored.routes,
         )
+        if expected_revision is not None and policy.revision != expected_revision:
+            raise ModelPolicyRevisionConflictError(
+                "model policy changed during chat attempt admission"
+            )
 
         attempt = BudgetAdmission(
             tenant_id=tenant_id,
@@ -385,6 +390,7 @@ class SQLModelGovernancePolicyRepository:
         reserved_tokens: int,
         reserved_micros: int,
         circuit_threshold: int = 0,
+        expected_revision: int | None = None,
     ) -> tuple[dict[str, object], str | None]:
         """Run admission, reservation and receipt insertion as one transaction."""
         with self._sessions.begin() as session:
@@ -395,6 +401,7 @@ class SQLModelGovernancePolicyRepository:
                 reserved_tokens=reserved_tokens,
                 reserved_micros=reserved_micros,
                 circuit_threshold=circuit_threshold,
+                expected_revision=expected_revision,
             )
 
     def settle_attempt(
