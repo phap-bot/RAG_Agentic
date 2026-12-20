@@ -218,6 +218,14 @@ class LangfuseChatClient:
     def get_model_id(self) -> str:
         return self._inner.get_model_id()
 
+    def output_limit(self, options: Options | None = None) -> int:
+        resolve = getattr(self._inner, "output_limit", None)
+        return (
+            resolve(options)
+            if callable(resolve)
+            else (options.completion_budget() if options else 0)
+        )
+
     def chat(self, messages, options=None, *, cancellation_event=None) -> ChatResponse:
         manager = self.manager
         if manager is None or not manager.enabled:

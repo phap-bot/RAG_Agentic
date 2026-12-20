@@ -201,6 +201,12 @@ class ChatDebugClient:
     def get_model_id(self) -> str:
         return self._inner.get_model_id()
 
+    def output_limit(self, options: Options | None = None) -> int:
+        resolve = getattr(self._inner, "output_limit", None)
+        if callable(resolve):
+            return resolve(options)
+        return options.completion_budget() if options is not None else 0
+
     def chat(
         self, messages: list[Message], options: Options | None = None,
         *, cancellation_event: Event | None = None,

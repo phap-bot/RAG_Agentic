@@ -24,6 +24,7 @@ from rag_agentic.models.protocols.openai_completions_client import (
 from rag_agentic.models.protocols.openai_responses import (
     OpenAIResponsesSettings,
     build_request_body,
+    output_limit,
     parse_response,
     process_stream,
 )
@@ -76,6 +77,9 @@ class OpenAIResponsesClient:
 
     def get_model_id(self) -> str:
         return self.endpoint.model_id
+
+    def output_limit(self, options: Options | None = None) -> int:
+        return output_limit(options, self.settings)
 
     def build_request_body(
         self,

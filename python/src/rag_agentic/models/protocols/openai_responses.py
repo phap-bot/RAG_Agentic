@@ -58,6 +58,17 @@ class OpenAIResponsesSettings:
     extra_body: Mapping[str, Any] = field(default_factory=dict)
 
 
+def output_limit(
+    options: Options | None, settings: OpenAIResponsesSettings | None = None
+) -> int:
+    """Return the effective max_output_tokens value, or zero when omitted."""
+    settings = settings or OpenAIResponsesSettings()
+    if options is None or not settings.supports_max_output_tokens:
+        return 0
+    budget = options.completion_budget()
+    return max(budget, MIN_MAX_OUTPUT_TOKENS) if budget > 0 else 0
+
+
 def build_request_body(
     messages: list[Message],
     options: Options | None,
@@ -93,9 +104,9 @@ def build_request_body(
 
     if options is not None:
         _apply_sampling(body, options, settings, reasoning)
-        budget = options.completion_budget()
-        if budget > 0 and settings.supports_max_output_tokens:
-            body["max_output_tokens"] = max(budget, MIN_MAX_OUTPUT_TOKENS)
+        budget = output_limit(options, settings)
+        if budget > 0:
+            body["max_output_tokens"] = budget
         _apply_tools(body, options, settings)
         if options.format not in (None, "", b""):
             body["text"] = {"format": {"type": "json_object"}}

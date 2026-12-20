@@ -18,6 +18,7 @@ from rag_agentic.models.protocols.anthropic_messages import (
     beta_header,
     build_request_body,
     collect_stream,
+    output_limit,
     parse_response,
     process_stream,
 )
@@ -63,6 +64,9 @@ class AnthropicMessagesClient:
 
     def get_model_id(self) -> str:
         return self.endpoint.model_id
+
+    def output_limit(self, options: Options | None = None) -> int:
+        return output_limit(options, self.settings)
 
     def resolve_url(self) -> str:
         if self.endpoint.url:

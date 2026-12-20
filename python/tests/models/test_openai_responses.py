@@ -19,6 +19,7 @@ from rag_agentic.models.endpoint import Endpoint, bearer_auth
 from rag_agentic.models.protocols.openai_responses import (
     OpenAIResponsesSettings,
     build_request_body,
+    output_limit,
     parse_response,
     process_stream,
 )
@@ -39,6 +40,17 @@ class LocalAPI:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+
+def test_output_limit_matches_request_and_supported_field():
+    options = Options(max_tokens=3)
+    assert output_limit(options) == 16
+    assert (
+        output_limit(options, OpenAIResponsesSettings(supports_max_output_tokens=False))
+        == 0
+    )
+    assert output_limit(Options(max_completion_tokens=128)) == 128
+    assert output_limit(None) == 0
 
 
 def test_build_request_body_maps_messages_tools_reasoning_and_cache():

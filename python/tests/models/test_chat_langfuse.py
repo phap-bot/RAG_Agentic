@@ -353,3 +353,17 @@ def test_runtime_decorator_order_is_debug_then_langfuse_then_concurrency(monkeyp
     assert isinstance(client.inner.inner, ChatDebugClient)
     assert client.inner.inner.inner.get_model_id() == "chat-42"
     manager.shutdown()
+
+
+def test_output_limit_passes_through_chat_decorators():
+    from rag_agentic.models.chat_concurrency import ConcurrencyChatClient
+    from rag_agentic.models.chat_debug import ChatDebugClient
+
+    class OutputLimitedChat(FakeChat):
+        def output_limit(self, options=None):
+            return 777
+
+    wrapped = ConcurrencyChatClient(
+        LangfuseChatClient(ChatDebugClient(OutputLimitedChat()), manager=None)
+    )
+    assert wrapped.output_limit(Options(max_tokens=12)) == 777

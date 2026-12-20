@@ -19,7 +19,20 @@ from rag_agentic.models.protocols.anthropic_messages import (
     AnthropicMessagesSettings,
     beta_header,
     build_request_body,
+    output_limit,
 )
+
+
+def test_output_limit_matches_request_including_thinking_budget():
+    options = Options(max_tokens=2000, reasoning_effort=REASONING_HIGH)
+    settings = AnthropicMessagesSettings()
+    assert output_limit(options, settings) == 18384
+    assert (
+        build_request_body([], options, model="claude", settings=settings)["max_tokens"]
+        == 18384
+    )
+    assert output_limit(Options(max_tokens=2000), settings) == 2000
+    assert output_limit(None, settings) == settings.default_max_tokens
 
 
 def test_budget_thinking_tool_messages_and_cache_breakpoints():

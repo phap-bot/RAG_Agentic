@@ -86,6 +86,20 @@ class _ThinkingPlan:
     budget: int = 0
 
 
+def output_limit(
+    options: Options | None, settings: AnthropicMessagesSettings | None = None
+) -> int:
+    """Return the max_tokens value sent, including thinking budget overhead."""
+    settings = settings or AnthropicMessagesSettings()
+    max_tokens = options.completion_budget() if options is not None else 0
+    if max_tokens <= 0:
+        max_tokens = settings.default_max_tokens if settings.default_max_tokens > 0 else 4096
+    plan = _thinking_plan(options, settings)
+    if plan.budget > 0 and max_tokens <= plan.budget:
+        max_tokens = plan.budget + max(max_tokens, 1024)
+    return max_tokens
+
+
 def _thinking_plan(
     options: Options | None, settings: AnthropicMessagesSettings
 ) -> _ThinkingPlan:
@@ -135,13 +149,7 @@ def build_request_body(
         body["stream"] = True
 
     plan = _thinking_plan(options, settings)
-    max_tokens = options.completion_budget() if options is not None else 0
-    if max_tokens <= 0:
-        max_tokens = (
-            settings.default_max_tokens if settings.default_max_tokens > 0 else 4096
-        )
-    if plan.budget > 0 and max_tokens <= plan.budget:
-        max_tokens = plan.budget + max(max_tokens, 1024)
+    max_tokens = output_limit(options, settings)
     body["max_tokens"] = max_tokens
 
     if options is not None:
