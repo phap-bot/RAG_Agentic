@@ -108,7 +108,7 @@ class HTTPConnectionPool:
     def __init__(
         self,
         *,
-        max_idle_per_origin: int = 8,
+        max_idle_per_origin: int = 2,
         max_idle_connections: int = 100,
         idle_timeout_seconds: float = 90.0,
     ):
