@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+from queue import Empty, Queue
+from threading import Event
+import time
 
 import pytest
 from sqlalchemy import create_engine
@@ -39,6 +42,48 @@ class MemorySettingsRepository:
 
     def delete(self, key):
         return self.rows.pop(key, None) is not None
+
+
+class FakePubSub:
+    def __init__(self, redis):
+        self.redis = redis
+        self.messages = Queue()
+        self.closed = False
+
+    def subscribe(self, channel):
+        self.redis.add_subscriber(channel, self)
+        self.messages.put({"type": "subscribe", "channel": channel})
+
+    def get_message(self, *, ignore_subscribe_messages=True, timeout=0.0):
+        try:
+            message = self.messages.get(timeout=timeout)
+        except Empty:
+            return None
+        if ignore_subscribe_messages and message.get("type") == "subscribe":
+            return None
+        return message
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRedis:
+    def __init__(self):
+        self.subscribers = {}
+        self.ready = Event()
+
+    def pubsub(self):
+        return FakePubSub(self)
+
+    def add_subscriber(self, channel, subscriber):
+        self.subscribers.setdefault(channel, []).append(subscriber)
+        self.ready.set()
+
+    def publish(self, channel, payload):
+        for subscriber in self.subscribers.get(channel, []):
+            subscriber.messages.put(
+                {"type": "message", "channel": channel, "data": payload}
+            )
 
 
 def test_list_includes_virtual_settings_and_preserves_unknown_rows():
@@ -248,4 +293,74 @@ def test_system_settings_service_roundtrips_through_sql_repository():
         service.reset("tenant.max_owned_per_user")
         assert service.resolve("tenant.max_owned_per_user") == 10
     finally:
+        service.close()
         engine.dispose()
+
+
+def test_preload_makes_cache_authoritative_until_reload():
+    repository = MemorySettingsRepository(
+        [{"key": "tenant.max_owned_per_user", "value": 3, "last_modified_by": "admin"}]
+    )
+    service = SystemSettingsService(repository)
+    try:
+        assert service.preload() is True
+        repository.rows["tenant.max_owned_per_user"]["value"] = 5
+        assert service.resolve("tenant.max_owned_per_user") == 3
+
+        service._reload("tenant.max_owned_per_user")
+        assert service.resolve("tenant.max_owned_per_user") == 5
+    finally:
+        service.close()
+
+
+def test_failed_preload_keeps_database_fallback_active():
+    class BrokenListRepository(MemorySettingsRepository):
+        def list(self):
+            raise ConnectionError("database unavailable")
+
+    repository = BrokenListRepository(
+        [{"key": "tenant.max_owned_per_user", "value": 6, "last_modified_by": "admin"}]
+    )
+    service = SystemSettingsService(repository)
+    assert service.preload() is False
+    assert service.resolve("tenant.max_owned_per_user") == 6
+
+
+def test_redis_pubsub_refreshes_peer_cache_and_stops_cleanly():
+    repository = MemorySettingsRepository(
+        [{"key": "tenant.max_owned_per_user", "value": 4, "last_modified_by": "admin"}]
+    )
+    redis_client = FakeRedis()
+    peer = SystemSettingsService(
+        repository,
+        redis_client=redis_client,
+        instance_id="peer-instance",
+        environ={"WEKNORA_REDIS_NAMESPACE": "test"},
+    )
+    writer = SystemSettingsService(
+        repository,
+        redis_client=redis_client,
+        instance_id="writer-instance",
+        environ={"WEKNORA_REDIS_NAMESPACE": "test"},
+        apply_model_limit=lambda _limit: None,
+        apply_ssrf_whitelist=lambda _raw: None,
+    )
+    try:
+        assert peer.preload() is True
+        assert peer.resolve("tenant.max_owned_per_user") == 4
+        assert peer.subscribe_redis() is True
+        assert redis_client.ready.wait(1)
+
+        writer.update("tenant.max_owned_per_user", 9)
+
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if peer.resolve("tenant.max_owned_per_user") == 9:
+                break
+            time.sleep(0.01)
+        assert peer.resolve("tenant.max_owned_per_user") == 9
+    finally:
+        peer.close()
+        writer.close()
+    assert peer._subscriber_thread is not None
+    assert not peer._subscriber_thread.is_alive()

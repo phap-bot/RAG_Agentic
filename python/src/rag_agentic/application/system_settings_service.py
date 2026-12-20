@@ -10,9 +10,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
 import os
-from typing import Protocol
+from threading import Event, RLock, Thread, current_thread
+from typing import Any, Callable, Protocol, cast
+from uuid import uuid4
 
 from rag_agentic.application.system_setting_resolver import (
     SystemSettingResolver,
@@ -30,6 +33,7 @@ from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 
 logger = logging.getLogger(__name__)
 LEGACY_REMOVED_SETTING_KEY = "asynq.concurrency"
+SYSTEM_SETTING_CHANGED_CHANNEL = "weknora:system_settings:changed"
 _UNSET = object()
 
 
@@ -67,18 +71,153 @@ class SystemSettingsService:
         environ: Mapping[str, str] | None = None,
         audit_sink: SystemSettingAuditSink | None = None,
         registration_mode: str | None = None,
-        apply_model_limit=set_global_limit,
-        apply_ssrf_whitelist=set_ssrf_whitelist_from_raw,
-        on_setting_change=None,
+        apply_model_limit: Callable[[int], None] = set_global_limit,
+        apply_ssrf_whitelist: Callable[[str], None] = set_ssrf_whitelist_from_raw,
+        on_setting_change: Callable[[str, object], None] | None = None,
+        redis_client: Any = None,
+        instance_id: str | None = None,
     ) -> None:
         self._repository = repository
         self._environ = os.environ if environ is None else environ
-        self._resolver = SystemSettingResolver(repository, environ=self._environ)
+        self._cache_lock = RLock()
+        self._cache: dict[str, dict[str, object]] = {}
+        self._cache_loaded = False
+        self._resolver = SystemSettingResolver(
+            repository, environ=self._environ, row_getter=self._get_for_resolver
+        )
         self._audit_sink = audit_sink
         self._registration_mode = registration_mode
         self._apply_model_limit = apply_model_limit
         self._apply_ssrf_whitelist = apply_ssrf_whitelist
         self._on_setting_change = on_setting_change
+        self._redis = redis_client
+        self._instance_id = instance_id or str(uuid4())
+        self._shutdown = Event()
+        self._subscriber_lock = RLock()
+        self._subscriber_thread: Thread | None = None
+
+    def preload(self) -> bool:
+        """Load persisted rows and apply settings with process-wide effects."""
+        try:
+            rows = self._repository.list()
+        except Exception:
+            logger.warning("system settings preload failed", exc_info=True)
+            return False
+        cache = {str(row["key"]): dict(row) for row in rows}
+        with self._cache_lock:
+            self._cache = cache
+            self._cache_loaded = True
+        logger.info("system settings cache loaded %d keys", len(cache))
+        for key in (
+            "ssrf.whitelist",
+            "model.max_concurrency",
+            "sandbox.docker_enabled",
+        ):
+            self._dispatch_change(key)
+        return True
+
+    def subscribe_redis(self) -> bool:
+        """Start one cancellable Redis subscriber; return false in lite mode."""
+        if self._redis is None:
+            return False
+        with self._subscriber_lock:
+            if self._subscriber_thread is not None and self._subscriber_thread.is_alive():
+                return True
+            if self._shutdown.is_set():
+                return False
+            self._subscriber_thread = Thread(
+                target=self._run_subscriber,
+                name="system-setting-subscriber",
+                daemon=True,
+            )
+            self._subscriber_thread.start()
+        return True
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop the subscriber during application shutdown."""
+        self._shutdown.set()
+        with self._subscriber_lock:
+            thread = self._subscriber_thread
+        if thread is not None and thread is not current_thread():
+            thread.join(timeout=max(0.0, timeout))
+
+    def _get_for_resolver(self, key: str) -> dict[str, object] | None:
+        with self._cache_lock:
+            if self._cache_loaded:
+                row = self._cache.get(key)
+                return dict(row) if row is not None else None
+        return self._repository.get(key)
+
+    def _reload(self, key: str) -> None:
+        try:
+            row = self._repository.get(key)
+        except Exception:
+            logger.warning("system setting reload failed for %s", key, exc_info=True)
+            return
+        with self._cache_lock:
+            if row is None:
+                self._cache.pop(key, None)
+            else:
+                self._cache[key] = dict(row)
+        self._dispatch_change(key)
+
+    def _publish_change(self, key: str) -> None:
+        if self._redis is None:
+            return
+        payload = json.dumps({"key": key, "origin_id": self._instance_id})
+        try:
+            self._redis.publish(self._pubsub_channel(), payload)
+        except Exception:
+            logger.warning("publish system setting change failed for %s", key, exc_info=True)
+
+    def _run_subscriber(self) -> None:
+        backoff = 1.0
+        while not self._shutdown.is_set():
+            pubsub = None
+            try:
+                pubsub = self._redis.pubsub()
+                pubsub.subscribe(self._pubsub_channel())
+                message = pubsub.get_message(
+                    ignore_subscribe_messages=False, timeout=1.0
+                )
+                if not message or message.get("type") != "subscribe":
+                    raise ConnectionError("Redis system settings subscription was not acknowledged")
+                backoff = 1.0
+                while not self._shutdown.is_set():
+                    message = pubsub.get_message(
+                        ignore_subscribe_messages=True, timeout=1.0
+                    )
+                    if message is None or message.get("type") != "message":
+                        continue
+                    try:
+                        data = message.get("data")
+                        if isinstance(data, bytes):
+                            data = data.decode("utf-8")
+                        payload = json.loads(data)
+                        key = payload.get("key")
+                        if (
+                            payload.get("origin_id") != self._instance_id
+                            and isinstance(key, str)
+                            and key
+                        ):
+                            self._reload(key)
+                    except (TypeError, ValueError, AttributeError, UnicodeDecodeError):
+                        logger.warning("ignore malformed system setting change payload")
+            except Exception:
+                if not self._shutdown.is_set():
+                    logger.warning("system setting Redis subscriber disconnected", exc_info=True)
+                    self._shutdown.wait(backoff)
+                    backoff = min(backoff * 2, 30.0)
+            finally:
+                if pubsub is not None:
+                    try:
+                        pubsub.close()
+                    except Exception:
+                        pass
+
+    def _pubsub_channel(self) -> str:
+        namespace = self._environ.get("WEKNORA_REDIS_NAMESPACE", "").strip()
+        return f"{SYSTEM_SETTING_CHANGED_CHANNEL}:{namespace}" if namespace else SYSTEM_SETTING_CHANGED_CHANNEL
 
     def resolve(self, key: str) -> object:
         spec = self._spec(key)
@@ -169,8 +308,11 @@ class SystemSettingsService:
             persisted = None
         result = dict(persisted) if persisted is not None else row
         self._attach_enum(result, spec)
+        with self._cache_lock:
+            self._cache[key] = dict(result)
 
         self._dispatch_change(key, result["value"])
+        self._publish_change(key)
         self._emit_audit(key, spec.value_type, actor_id, old_value, value)
         return result
 
@@ -181,7 +323,10 @@ class SystemSettingsService:
         except Exception:
             previous = None
         deleted = self._repository.delete(key)
+        with self._cache_lock:
+            self._cache.pop(key, None)
         self._dispatch_change(key)
+        self._publish_change(key)
         if deleted and previous is not None:
             self._emit_audit(
                 key, spec.value_type, actor_id, previous.get("value"), None
@@ -243,7 +388,7 @@ class SystemSettingsService:
             if key == "model.max_concurrency":
                 self._apply_model_limit(int(value))
             elif key == "ssrf.whitelist":
-                merged = ",".join(value)
+                merged = ",".join(cast(list[str], value))
                 extra = self._environ.get("SSRF_WHITELIST_EXTRA", "").strip()
                 if extra:
                     merged = f"{merged},{extra}" if merged else extra

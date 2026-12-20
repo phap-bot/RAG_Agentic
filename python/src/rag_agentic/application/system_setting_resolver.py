@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import logging
 import os
 import re
-from typing import Protocol
+from typing import Callable, Protocol
 
 from rag_agentic.application.system_setting_registry import SYSTEM_SETTING_REGISTRY
 
@@ -35,9 +35,10 @@ class SystemSettingResolver:
         repository: SystemSettingStore,
         *,
         environ: Mapping[str, str] | None = None,
+        row_getter: Callable[[str], dict[str, object] | None] | None = None,
     ) -> None:
-        self._repository = repository
         self._environ = os.environ if environ is None else environ
+        self._row_getter = row_getter or repository.get
 
     def get_int(self, key: str, env_name: str, default: int) -> int:
         row = self._read_row(key)
@@ -86,7 +87,7 @@ class SystemSettingResolver:
 
     def _read_row(self, key: str) -> dict[str, object] | None:
         try:
-            return self._repository.get(key)
+            return self._row_getter(key)
         except Exception:
             logger.warning("system setting read failed for %s", key, exc_info=True)
             return None
