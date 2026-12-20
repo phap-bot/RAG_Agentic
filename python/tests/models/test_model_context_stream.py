@@ -1,4 +1,9 @@
-from rag_agentic.models.model_context import ChunkReference, HandleTable, SourceRegistry
+from rag_agentic.models.model_context import (
+    ChunkReference,
+    HandleTable,
+    SourceRegistry,
+    SourceTextStreamDecoder,
+)
 from rag_agentic.models.model_context_stream import ModelContextStreamDecoder
 from rag_agentic.models.resource_context import ResourceRegistry
 
@@ -47,3 +52,14 @@ def test_composed_stream_decoder_flushes_each_stage_through_later_decoders():
     actual = decoder.feed("start <ref id=\"chunk://1\"") + decoder.flush()
 
     assert actual == "start "
+
+
+def test_source_handle_after_simple_lowercase_unicode_boundary_is_emitted_immediately():
+    sources = SourceRegistry()
+    sources.register_chunk(ChunkReference(chunk_id="chunk-a", document_title="Doc"))
+    decoder = SourceTextStreamDecoder(sources)
+
+    emitted = decoder.feed("\u0130chunk://1")
+
+    assert emitted.startswith("\u0130<kb doc=\"Doc\"")
+    assert decoder.flush() == ""

@@ -1044,7 +1044,13 @@ def _is_source_tag_pending(value: str) -> bool:
 
 
 def _source_handle_hold_length(combined: str) -> int:
-    lower = combined.lower()
+    # Go strings.ToLower uses the Unicode simple mapping per rune. Python's
+    # full lowercase expands U+0130 to two code points, changing token-boundary
+    # decisions for handles that follow it in the same provider chunk.
+    lower = "".join(
+        "i" if character == "\u0130" else character.lower()
+        for character in combined
+    )
     hold = 0
     for prefix in _SOURCE_PREFIXES:
         index = lower.rfind(prefix)
