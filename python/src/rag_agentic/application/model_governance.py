@@ -36,8 +36,18 @@ class InvalidModelPolicyError(ValueError):
     """A policy contains unsupported limits, prices, or failover targets."""
 
 
+class ModelPolicyRevisionConflictError(RuntimeError):
+    """Another writer saved this tenant policy at a newer revision."""
+
+
 class ModelInventory(Protocol):
     def list_for_tenant(self, tenant_id: int) -> list[Mapping[str, Any]]: ...
+
+
+class ModelGovernancePolicyRepository(Protocol):
+    def get_policy(self, tenant_id: int) -> ModelGovernancePolicy: ...
+
+    def save_policy(self, policy: ModelGovernancePolicy) -> ModelGovernancePolicy: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +135,48 @@ class ModelGovernancePolicy:
             "prices": {model_id: price.to_dict() for model_id, price in self.prices.items()},
             "routes": [item.to_dict() for item in self.routes],
         }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ModelGovernancePolicy:
+        """Decode the persisted Go-compatible policy document."""
+        return cls(
+            tenant_id=value.get("tenant_id", 0),
+            revision=value.get("revision", 0),
+            budgets=tuple(Budget(**item) for item in value.get("budgets") or ()),
+            prices={
+                model_id: Price(**item)
+                for model_id, item in (value.get("prices") or {}).items()
+            },
+            routes=tuple(
+                Route(
+                    primary=item["primary"],
+                    backups=tuple(item.get("backups", ())),
+                    threshold=item["threshold"],
+                    cooldown=item["cooldown"],
+                    timeout=item["timeout"],
+                )
+                for item in (value.get("routes") or ())
+            ),
+        )
+
+
+class ModelGovernancePolicyService:
+    """Validate and save workspace policy documents with revision checks."""
+
+    def __init__(
+        self,
+        repository: ModelGovernancePolicyRepository,
+        inventory: ModelInventory,
+    ) -> None:
+        self._repository = repository
+        self._inventory = inventory
+
+    def policy(self, tenant_id: int) -> ModelGovernancePolicy:
+        return self._repository.get_policy(tenant_id)
+
+    def save(self, policy: ModelGovernancePolicy) -> ModelGovernancePolicy:
+        validate_model_governance_policy(policy, self._inventory)
+        return self._repository.save_policy(policy)
 
 
 def validate_model_governance_policy(
