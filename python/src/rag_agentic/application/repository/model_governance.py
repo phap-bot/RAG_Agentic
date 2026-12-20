@@ -36,6 +36,23 @@ model_usage_days = Table(
     Column("tokens", BigInteger, nullable=False, default=0),
     Column("micros", BigInteger, nullable=False, default=0),
 )
+model_usage_events = Table(
+    "model_usage_events",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("reason", String(32), nullable=False),
+    Column("duration_ms", BigInteger, nullable=False),
+    Column("quality", String(16), nullable=False),
+    Column("input_tokens", BigInteger, nullable=False),
+    Column("output_tokens", BigInteger, nullable=False),
+    Column("total_tokens", BigInteger, nullable=False),
+    Column("cache_read", BigInteger, nullable=False),
+    Column("cache_write", BigInteger, nullable=False),
+    Column("cost_micros", BigInteger, nullable=False),
+    Column("audio_ms", BigInteger, nullable=False),
+)
 
 
 class ModelGovernanceRepositoryError(RuntimeError):
@@ -222,10 +239,59 @@ class SQLModelGovernancePolicyRepository:
             )
         session.execute(statement)
 
+    def settle_attempt(
+        self,
+        session: Session,
+        *,
+        tenant_id: int,
+        event_id: str,
+        updates: Mapping[str, object],
+        day: str,
+        currency: str,
+        dimensions: Mapping[str, str],
+        token_delta: int,
+        micros_delta: int,
+    ) -> bool:
+        """Settle one pending receipt and its counter deltas in one transaction.
+
+        The caller owns the transaction so this update and ``adjust_daily``
+        commit or roll back together with the admission policy lock.
+        """
+        allowed = {
+            "status", "reason", "duration_ms", "quality", "input_tokens",
+            "output_tokens", "total_tokens", "cache_read", "cache_write",
+            "cost_micros", "audio_ms",
+        }
+        if not updates or not updates.keys() <= allowed:
+            raise ValueError("invalid model usage settlement fields")
+        result = session.execute(
+            update(model_usage_events)
+            .where(
+                model_usage_events.c.tenant_id == tenant_id,
+                model_usage_events.c.id == event_id,
+                model_usage_events.c.status == "pending",
+            )
+            .values(**updates)
+        )
+        if result.rowcount != 1:
+            return False
+        self.adjust_daily(
+            session,
+            tenant_id=tenant_id,
+            day=day,
+            currency=currency,
+            dimensions=dimensions,
+            calls=0,
+            tokens=token_delta,
+            micros=micros_delta,
+        )
+        return True
+
 
 __all__ = [
     "ModelGovernanceRepositoryError",
     "SQLModelGovernancePolicyRepository",
     "metadata",
+    "model_usage_events",
     "model_usage_days",
 ]

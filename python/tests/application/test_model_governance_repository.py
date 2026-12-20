@@ -1,5 +1,5 @@
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.model_governance import (
@@ -14,6 +14,8 @@ from rag_agentic.application.model_governance import (
 from rag_agentic.application.repository.model_governance import (
     SQLModelGovernancePolicyRepository,
     metadata,
+    model_usage_days,
+    model_usage_events,
 )
 
 
@@ -113,3 +115,48 @@ def test_daily_counters_upsert_and_sum_day_month_and_currency(repository):
         assert repository.spent(session, Budget("tenant", "", "month", "tokens", 9, 80, True), attempt) == 30
         assert repository.spent(session, Budget("tenant", "", "month", "USD", 9, 80, True), attempt) == 300
         assert repository.spent(session, Budget("tenant", "", "month", "CNY", 9, 80, True), attempt) == 0
+
+
+def test_settlement_updates_pending_event_and_counters_once(repository):
+    with repository._sessions.begin() as session:
+        session.execute(
+            model_usage_events.insert().values(
+                id="event-1", tenant_id=17, status="pending", reason="pending",
+                duration_ms=0, quality="", input_tokens=0, output_tokens=0,
+                total_tokens=0, cache_read=0, cache_write=0, cost_micros=0,
+                audio_ms=0,
+            )
+        )
+
+    args = {
+        "tenant_id": 17,
+        "event_id": "event-1",
+        "updates": {
+            "status": "success", "reason": "completed", "duration_ms": 125,
+            "input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+            "cost_micros": 450,
+        },
+        "day": "2026-12-08",
+        "currency": "USD",
+        "dimensions": {"model": "chat-a"},
+        "token_delta": 30,
+        "micros_delta": 450,
+    }
+
+    with repository._sessions.begin() as session:
+        assert repository.settle_attempt(session, **args) is True
+
+    with repository._sessions.begin() as session:
+        assert repository.settle_attempt(session, **args) is False
+
+    with repository._sessions() as session:
+        event = session.execute(
+            select(model_usage_events).where(model_usage_events.c.id == "event-1")
+        ).one()
+        counters = session.execute(select(model_usage_days)).all()
+
+    assert event.status == "success"
+    assert event.total_tokens == 30
+    assert event.cost_micros == 450
+    assert len(counters) == 2  # model and tenant scopes
+    assert {(row.calls, row.tokens, row.micros) for row in counters} == {(0, 30, 450)}
