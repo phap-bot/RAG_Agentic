@@ -6,6 +6,7 @@ from rag_agentic.application.model_concurrency_settings import (
     DEFAULT_MODEL_MAX_CONCURRENCY,
     MODEL_MAX_CONCURRENCY_KEY,
     ModelConcurrencySettings,
+    SystemSettingResolver,
 )
 from rag_agentic.application.repository.system_setting import (
     SQLSystemSettingRepository,
@@ -202,3 +203,76 @@ def test_model_concurrency_update_readback_failure_returns_optimistic_row():
 
     assert row["value"] == 11
     assert applied == [11]
+
+
+@pytest.mark.parametrize(
+    ("stored", "env", "default", "expected"),
+    [
+        ("stored", "environment", "default", "stored"),
+        (None, "environment", "default", "environment"),
+        (None, "", "default", "default"),
+        (12, "environment", "default", "environment"),
+    ],
+)
+def test_system_setting_resolver_string_precedence(stored, env, default, expected):
+    class Repository:
+        def get(self, _key):
+            return None if stored is None else {"value": stored}
+
+    resolver = SystemSettingResolver(Repository(), environ={"SETTING": env})
+    assert resolver.get_string("sample.string", "SETTING", default) == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "env", "default", "expected"),
+    [
+        (True, "false", False, True),
+        (None, "TRUE", False, True),
+        (None, "T", False, True),
+        (None, "0", True, False),
+        (None, "yes", False, False),
+        (None, " true ", False, False),
+        ("true", "false", False, False),
+    ],
+)
+def test_system_setting_resolver_bool_precedence(stored, env, default, expected):
+    class Repository:
+        def get(self, _key):
+            return None if stored is None else {"value": stored}
+
+    resolver = SystemSettingResolver(Repository(), environ={"SETTING": env})
+    assert resolver.get_bool("sample.bool", "SETTING", default) is expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "env", "default", "expected"),
+    [
+        (["db.example", "*.db.example"], "env.example", None, ["db.example", "*.db.example"]),
+        (None, " one, , two ", ["fallback"], ["one", "two"]),
+        (None, "", None, []),
+        (None, "", ["fallback"], ["fallback"]),
+        ([1, "bad"], "x, y", [], ["x", "y"]),
+    ],
+)
+def test_system_setting_resolver_string_list_precedence(
+    stored, env, default, expected
+):
+    class Repository:
+        def get(self, _key):
+            return None if stored is None else {"value": stored}
+
+    resolver = SystemSettingResolver(Repository(), environ={"SETTING": env})
+    assert resolver.get_string_list("sample.list", "SETTING", default) == expected
+
+
+def test_system_setting_resolver_bootstrap_placeholder_only_applies_to_model_key():
+    class Repository:
+        def get(self, key):
+            value = 32 if key == MODEL_MAX_CONCURRENCY_KEY else 7
+            return {"value": value, "last_modified_by": ""}
+
+    resolver = SystemSettingResolver(
+        Repository(), environ={"MODEL_LIMIT": "9", "OTHER_LIMIT": "4"}
+    )
+    assert resolver.get_int(MODEL_MAX_CONCURRENCY_KEY, "MODEL_LIMIT", 32) == 9
+    assert resolver.get_int("another.setting", "OTHER_LIMIT", 32) == 7

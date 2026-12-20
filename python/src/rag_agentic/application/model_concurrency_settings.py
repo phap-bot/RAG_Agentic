@@ -36,8 +36,92 @@ class SystemSettingStore(Protocol):
     def delete(self, key: str) -> bool: ...
 
 
+class SystemSettingResolver:
+    """Resolve platform settings with the Go service's DB → ENV → default order."""
+
+    def __init__(
+        self,
+        repository: SystemSettingStore,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        self._repository = repository
+        self._environ = os.environ if environ is None else environ
+
+    def get_int(
+        self,
+        key: str,
+        env_name: str,
+        default: int,
+    ) -> int:
+        """Resolve the integer setting, degrading DB errors to env/default."""
+        row = self._read_row(key)
+        if row is not None and not self._is_bootstrap_default(key, row):
+            parsed = _parse_stored_int(row.get("value"))
+            if parsed is not None:
+                return parsed
+            logger.warning("system setting %s cannot be parsed as int", key)
+
+        parsed_env = _parse_int_string(self._env_value(env_name))
+        return default if parsed_env is None else parsed_env
+
+    def get_string(self, key: str, env_name: str, default: str) -> str:
+        row = self._read_row(key)
+        if row is not None:
+            value = row.get("value")
+            if isinstance(value, str):
+                return value
+            logger.warning("system setting %s cannot be parsed as string", key)
+        return self._env_value(env_name) or default
+
+    def get_bool(self, key: str, env_name: str, default: bool) -> bool:
+        row = self._read_row(key)
+        if row is not None:
+            value = row.get("value")
+            if type(value) is bool:
+                return value
+            logger.warning("system setting %s cannot be parsed as bool", key)
+        parsed_env = _parse_bool_string(self._env_value(env_name))
+        return default if parsed_env is None else parsed_env
+
+    def get_string_list(
+        self, key: str, env_name: str, default: list[str] | None
+    ) -> list[str]:
+        row = self._read_row(key)
+        if row is not None:
+            value = row.get("value")
+            if value is None:
+                return []
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                return value
+            logger.warning("system setting %s cannot be parsed as string_list", key)
+        env_value = self._env_value(env_name)
+        if env_value:
+            return [item.strip() for item in env_value.split(",") if item.strip()]
+        return [] if default is None else default
+
+    def _read_row(self, key: str) -> dict[str, object] | None:
+        try:
+            return self._repository.get(key)
+        except Exception:
+            logger.warning("system setting read failed for %s", key, exc_info=True)
+            return None
+
+    def _env_value(self, env_name: str) -> str:
+        return self._environ.get(env_name, "") if env_name else ""
+
+    @staticmethod
+    def _is_bootstrap_default(key: str, row: Mapping[str, object]) -> bool:
+        return (
+            key == MODEL_MAX_CONCURRENCY_KEY
+            and not str(row.get("last_modified_by") or "").strip()
+            and type(row.get("value")) is int
+            and row.get("value") == DEFAULT_MODEL_MAX_CONCURRENCY
+        )
+
+
 class ModelConcurrencySettings:
-    """Resolve DB → environment → default and retune the live governor."""
+    """Resolve and apply the live process-wide model concurrency limit."""
 
     def __init__(
         self,
@@ -47,7 +131,7 @@ class ModelConcurrencySettings:
         apply_limit=set_global_limit,
     ) -> None:
         self._repository = repository
-        self._environ = os.environ if environ is None else environ
+        self._resolver = SystemSettingResolver(repository, environ=environ)
         self._apply_limit = apply_limit
 
     def get_int(
@@ -56,24 +140,7 @@ class ModelConcurrencySettings:
         env_name: str = MODEL_MAX_CONCURRENCY_ENV,
         default: int = DEFAULT_MODEL_MAX_CONCURRENCY,
     ) -> int:
-        """Resolve the integer setting, degrading DB errors to env/default."""
-        if key != MODEL_MAX_CONCURRENCY_KEY:
-            raise ValueError(f"unsupported model concurrency setting: {key}")
-        row = None
-        try:
-            row = self._repository.get(key)
-        except Exception:
-            logger.warning("system setting read failed for %s", key, exc_info=True)
-
-        if row is not None and not self._is_bootstrap_default(row):
-            parsed = _parse_stored_int(row.get("value"))
-            if parsed is not None:
-                return parsed
-            logger.warning("system setting %s cannot be parsed as int", key)
-
-        env_value = self._environ.get(env_name, "") if env_name else ""
-        parsed_env = _parse_int_string(env_value)
-        return default if parsed_env is None else parsed_env
+        return self._resolver.get_int(key, env_name, default)
 
     def initialize(self) -> int:
         """Apply the current setting during application startup."""
@@ -114,15 +181,6 @@ class ModelConcurrencySettings:
         self.initialize()
         return deleted
 
-    @staticmethod
-    def _is_bootstrap_default(row: Mapping[str, object]) -> bool:
-        return (
-            not str(row.get("last_modified_by") or "").strip()
-            and type(row.get("value")) is int
-            and row.get("value") == DEFAULT_MODEL_MAX_CONCURRENCY
-        )
-
-
 def _parse_stored_int(value: object) -> int | None:
     if type(value) is int:
         return value if _fits_int64(value) else None
@@ -136,6 +194,15 @@ def _parse_int_string(value: str) -> int | None:
         return None
     parsed = int(value)
     return parsed if _fits_int64(parsed) else None
+
+
+def _parse_bool_string(value: str) -> bool | None:
+    normalized = value.lower()
+    if normalized in {"1", "t", "true"}:
+        return True
+    if normalized in {"0", "f", "false"}:
+        return False
+    return None
 
 
 def _coerce_update_int(value: object) -> int:
@@ -164,5 +231,6 @@ __all__ = [
     "MODEL_MAX_CONCURRENCY_ENV",
     "MODEL_MAX_CONCURRENCY_KEY",
     "ModelConcurrencySettings",
+    "SystemSettingResolver",
     "SystemSettingStore",
 ]
