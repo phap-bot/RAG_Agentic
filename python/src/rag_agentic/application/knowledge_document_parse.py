@@ -164,6 +164,8 @@ def parse_knowledge_document(
             return DocumentReadResult(
                 markdown_content=csv_to_markdown(request.file_content)
             )
+        if parser_engine == "simple":
+            raise ValueError(f"unsupported simple format: {normalized_type}")
     return call_document_reader(document_reader, request, timeout=timeout)
 
 

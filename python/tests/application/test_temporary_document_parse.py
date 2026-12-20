@@ -66,6 +66,41 @@ def test_temporary_document_reads_capped_file_and_passes_through_plain_text():
     assert parsed.chunks[0].end == len(parsed.content)
 
 
+def test_temporary_document_explicit_simple_engine_uses_native_text_parser():
+    files = FileService(b"# Native parser\n")
+
+    parsed = parse_temporary_document(
+        files,
+        object(),
+        None,
+        tenant_id=8,
+        resource_ref="workspace/files/note.md",
+        file_name="note.md",
+        file_type=".md",
+        processing_options={"parser_engine": "simple"},
+    )
+
+    assert parsed.content == "# Native parser\n"
+    assert parsed.metadata == {"parser": "simple"}
+    assert parsed.image_refs == []
+
+
+def test_temporary_document_explicit_simple_engine_rejects_unsupported_format():
+    files = FileService(b"%PDF-data")
+
+    with pytest.raises(RuntimeError, match="unsupported simple format: pdf"):
+        parse_temporary_document(
+            files,
+            object(),
+            None,
+            tenant_id=8,
+            resource_ref="workspace/files/document.pdf",
+            file_name="document.pdf",
+            file_type=".pdf",
+            processing_options={"parser_engine": "simple"},
+        )
+
+
 def test_temporary_preview_uses_auto_chunking_and_embedding_token_counts():
     paragraphs = [f"Section {index}. " + "body content " * 90 for index in range(8)]
     raw = "\r\n\r\n".join(paragraphs)

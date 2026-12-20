@@ -30,6 +30,10 @@ from rag_agentic.models.parser_engine import (
 from rag_agentic.application.audio_transcription import (
     transcribe_temporary_document_audio,
 )
+from rag_agentic.application.csv_document_parser import csv_to_markdown
+from rag_agentic.application.json_document_parser import json_to_markdown
+from rag_agentic.application.simple_media_parser import IMAGE_FORMATS, image_to_result
+from rag_agentic.application.simple_text_parser import decode_text_content
 from rag_agentic.chunking import (
     STRATEGY_AUTO,
     approx_token_count,
@@ -38,6 +42,7 @@ from rag_agentic.chunking import (
     normalize_line_endings,
     split,
 )
+from rag_agentic.models.document_reader import DocumentReadResult
 
 logger = logging.getLogger(__name__)
 _MAX_FILE_SIZE_ENV = re.compile(r"[+-]?\d+\Z")
@@ -330,19 +335,32 @@ def parse_temporary_document(
     validate_parser_engine_override_urls(parser_engine_overrides)
     request_builder = request_factory or _default_request_factory
     try:
-        request = request_builder(
-            file_content=data,
-            file_name=file_name,
-            file_type=file_type.removeprefix("."),
-            parser_engine=engine,
-            parser_engine_overrides=dict(parser_engine_overrides or {}),
-        )
-        result = call_document_reader(
-            document_reader,
-            request,
-            timeout=timeout,
-            configured_timeout=docreader_call_timeout,
-        )
+        if engine == "simple":
+            simple_type = _normalize_file_type(file_type)
+            if simple_type in IMAGE_FORMATS:
+                result = image_to_result(file_name, data)
+            elif simple_type in {"md", "markdown", "txt", "text"}:
+                result = DocumentReadResult(markdown_content=decode_text_content(data))
+            elif simple_type == "json":
+                result = DocumentReadResult(markdown_content=json_to_markdown(data))
+            elif simple_type == "csv":
+                result = DocumentReadResult(markdown_content=csv_to_markdown(data))
+            else:
+                raise ValueError(f"unsupported simple format: {simple_type}")
+        else:
+            request = request_builder(
+                file_content=data,
+                file_name=file_name,
+                file_type=file_type.removeprefix("."),
+                parser_engine=engine,
+                parser_engine_overrides=dict(parser_engine_overrides or {}),
+            )
+            result = call_document_reader(
+                document_reader,
+                request,
+                timeout=timeout,
+                configured_timeout=docreader_call_timeout,
+            )
     except Exception as exc:
         raise RuntimeError(f"parse document: {exc}") from exc
     if result.error:

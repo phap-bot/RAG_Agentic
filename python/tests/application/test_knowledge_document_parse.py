@@ -221,6 +221,27 @@ def test_simple_text_explicit_builtin_engine_keeps_document_reader_route():
     assert reader.requests[0][0].parser_engine == "builtin"
 
 
+def test_explicit_simple_engine_rejects_unsupported_format_without_remote_fallback():
+    files = FileStore(b"pdf bytes")
+    reader = Reader()
+
+    with pytest.raises(ValueError, match="unsupported simple format: pdf"):
+        parse_knowledge_document(
+            files,
+            reader,
+            resource_ref="tenant/document.pdf",
+            file_name="document.pdf",
+            file_type="pdf",
+            chunking_config=ChunkingConfig(
+                parser_engine_rules=[
+                    ParserEngineRule(file_types=("pdf",), engine="simple")
+                ]
+            ),
+        )
+
+    assert reader.requests == []
+
+
 def test_standalone_image_uses_native_image_reference():
     files = FileStore(_png())
     reader = Reader()
