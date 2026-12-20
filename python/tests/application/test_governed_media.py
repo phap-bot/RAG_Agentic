@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker
 
 import pytest
 
-from rag_agentic.application.governed_vlm import GovernedVLM
+from rag_agentic.application.governed_media import GovernedASR, GovernedVLM
 from rag_agentic.application.model_service import ModelService
 from rag_agentic.application.model_governance import (
     ModelBudgetExceededError,
@@ -17,6 +17,7 @@ from rag_agentic.application.repository.model_governance import (
 )
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.endpoint import TransportError
+from rag_agentic.models.transcription_contracts import TranscriptionResult, TranscriptionSegment
 from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.usage_observer import before_model_retry
 
@@ -150,4 +151,53 @@ def test_model_service_installs_governance_decorator_on_vlm():
     )
 
     assert isinstance(service.get_vlm_model(42, "vlm-1"), GovernedVLM)
+    engine.dispose()
+
+
+def test_governed_asr_settles_audio_duration_without_token_estimates():
+    engine, repository = _repository()
+
+    class ASR:
+        def transcribe(self, _audio, _file_name, *, cancellation_event=None):
+            return TranscriptionResult(
+                "spoken words",
+                [TranscriptionSegment(0.0, 3.25, "spoken words")],
+            )
+
+    result = GovernedASR(ASR(), repository, 42, _record()).transcribe(
+        b"audio", "memo.wav"
+    )
+
+    assert result.text == "spoken words"
+    with repository._sessions() as session:
+        event = session.execute(select(model_usage_events)).first()
+    assert event.kind == "asr"
+    assert event.status == "success"
+    assert event.quality == "reported"
+    assert event.audio_ms == 3250
+    assert event.total_tokens == 0
+    engine.dispose()
+
+
+def test_model_service_installs_governance_decorator_on_asr():
+    engine, repository = _repository()
+
+    class Models:
+        def get_by_id(self, tenant_id, model_id):
+            assert (tenant_id, model_id) == (42, "vlm-1")
+            record = _record()
+            record["type"] = "ASR"
+            return record
+
+    class ASR:
+        def transcribe(self, _audio, _file_name, *, cancellation_event=None):
+            return TranscriptionResult("spoken words", duration=2.0)
+
+    service = ModelService(
+        Models(),
+        transcriber_factory=lambda _config: ASR(),
+        model_governance_repository=repository,
+    )
+
+    assert isinstance(service.get_asr_model(42, "vlm-1"), GovernedASR)
     engine.dispose()

@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -27,14 +28,15 @@ from rag_agentic.models.chat_langfuse import (
     current_llm_usage_attribution,
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.transcription_contracts import TranscriptionResult
 from rag_agentic.models.usage_observer import UsageObserver, observe_model_usage
 
 
 _logger = logging.getLogger(__name__)
 
 
-class VLMGovernanceRepository(Protocol):
-    """Atomic operations needed to meter one VLM provider invocation."""
+class MediaGovernanceRepository(Protocol):
+    """Atomic operations needed to meter a non-chat model invocation."""
 
     def get_policy(self, tenant_id: int) -> ModelGovernancePolicy: ...
 
@@ -49,7 +51,7 @@ class GovernedVLM:
     def __init__(
         self,
         inner: Any,
-        repository: VLMGovernanceRepository,
+        repository: MediaGovernanceRepository,
         tenant_id: int,
         model: Mapping[str, Any],
         *,
@@ -105,30 +107,87 @@ class GovernedVLM:
                 cancellation_event=cancellation_event,
             )
 
-        return _measure_vlm(
+        return _measure_media(
             self._repository,
             self._tenant_id,
             self._model,
+            "vlm",
             input_tokens,
             output_budget,
             invoke,
+            _estimated_vlm_usage,
             self._now,
         )
 
 
-def _measure_vlm(
-    repository: VLMGovernanceRepository,
+class GovernedASR:
+    """Transparent speech transcriber decorator with audio-time settlement."""
+
+    def __init__(
+        self,
+        inner: Any,
+        repository: MediaGovernanceRepository,
+        tenant_id: int,
+        model: Mapping[str, Any],
+        *,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._repository = repository
+        self._tenant_id = tenant_id
+        self._model = dict(model)
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def get_model_name(self) -> str:
+        method = getattr(self._inner, "get_model_name", None)
+        return method() if callable(method) else str(self._model.get("name", ""))
+
+    def get_model_id(self) -> str:
+        method = getattr(self._inner, "get_model_id", None)
+        return method() if callable(method) else str(self._model.get("id", ""))
+
+    def transcribe(
+        self,
+        audio: bytes,
+        file_name: str,
+        *,
+        cancellation_event=None,
+    ) -> TranscriptionResult | None:
+        def invoke():
+            return self._inner.transcribe(
+                audio, file_name, cancellation_event=cancellation_event
+            )
+
+        return _measure_media(
+            self._repository,
+            self._tenant_id,
+            self._model,
+            "asr",
+            0,
+            0,
+            invoke,
+            _reported_audio_usage,
+            self._now,
+        )
+
+
+def _measure_media(
+    repository: MediaGovernanceRepository,
     tenant_id: int,
     record: Mapping[str, Any],
+    kind: str,
     input_tokens: int,
     output_budget: int,
-    invoke: Callable[[], str],
+    invoke: Callable[[], Any],
+    fallback_usage: Callable[[Any, int], tuple[ModelUsageEstimate, int, str]],
     clock: Callable[[], datetime],
-) -> str:
+) -> Any:
     policy = repository.get_policy(tenant_id)
     model_id = str(record.get("id", ""))
     provider = _provider(record)
-    price = policy.prices.get(model_id) or _catalog_price(record, provider)
+    price = policy.prices.get(model_id)
+    if price is None:
+        price = _catalog_price(record, provider) if kind == "vlm" else Price(currency="")
     reserve_usage = ModelUsageEstimate(
         input_tokens=input_tokens,
         output_tokens=output_budget,
@@ -137,7 +196,7 @@ def _measure_vlm(
     reserved_tokens = reserve_usage.total_tokens
     reserved_micros = price.cost_micros(reserve_usage, reserve=True)
     call_id = str(uuid4())
-    dimensions = {"kind": "vlm", "model": model_id, "source": str(record.get("source", ""))}
+    dimensions = {"kind": kind, "model": model_id, "source": str(record.get("source", ""))}
     started = clock().astimezone(timezone.utc)
     session_id, principal_type, principal_id = current_llm_usage_attribution()
     purpose, _ = current_llm_call_metadata()
@@ -150,7 +209,7 @@ def _measure_vlm(
         "primary_id": model_id,
         "model_name": str(record.get("name", "")),
         "provider": provider,
-        "kind": "vlm",
+        "kind": kind,
         "trigger_reason": "",
         "source": str(record.get("source", "")),
         "purpose": purpose,
@@ -225,7 +284,7 @@ def _measure_vlm(
             self.current = admitted
             self.started_at = now
 
-        def _settle(self, failure: BaseException | None) -> None:
+        def _settle(self, failure: BaseException | None, result: Any = None) -> None:
             if self.current is None:
                 return
             usage = self.measured
@@ -233,11 +292,12 @@ def _measure_vlm(
             out_tokens = min((1 << 31) - 1, max(0, usage.completion_tokens))
             total = max(in_tokens + out_tokens, min((1 << 31) - 1, max(0, usage.total_tokens)))
             quality = "reported" if total > 0 else "unknown"
+            audio_ms = 0
             if quality == "unknown" and failure is None:
-                out_tokens = _text_tokens(str(result_text[0]))
-                total = input_tokens + out_tokens
-                in_tokens = input_tokens
-                quality = "estimated"
+                estimated, audio_ms, quality = fallback_usage(result, input_tokens)
+                in_tokens = estimated.input_tokens
+                out_tokens = estimated.output_tokens
+                total = estimated.total_tokens
             measured = ModelUsageEstimate(
                 input_tokens=in_tokens,
                 output_tokens=out_tokens,
@@ -267,7 +327,7 @@ def _measure_vlm(
                         "cache_read": measured.cache_read_tokens,
                         "cache_write": measured.cache_write_tokens,
                         "cost_micros": cost_micros,
-                        "audio_ms": 0,
+                        "audio_ms": audio_ms,
                     },
                     day=str(self.current["day"]),
                     currency=price.currency,
@@ -281,16 +341,41 @@ def _measure_vlm(
                 _logger.exception("VLM model usage settlement failed event_id=%s", self.current["id"])
             self.current = None
 
-    result_text = [""]
     observer = AttemptObserver()
     try:
         with observe_model_usage(observer):
-            result_text[0] = invoke()
-        observer._settle(None)
-        return result_text[0]
+            result = invoke()
+        observer._settle(None, result)
+        return result
     except BaseException as exc:
         observer._settle(exc)
         raise
+
+
+def _estimated_vlm_usage(result: Any, input_tokens: int) -> tuple[ModelUsageEstimate, int, str]:
+    output_tokens = _text_tokens(str(result))
+    return (
+        ModelUsageEstimate(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+        ),
+        0,
+        "estimated",
+    )
+
+
+def _reported_audio_usage(
+    result: TranscriptionResult | None, _input_tokens: int
+) -> tuple[ModelUsageEstimate, int, str]:
+    if result is None:
+        return ModelUsageEstimate(), 0, "unknown"
+    seconds = result.duration
+    if seconds <= 0 and result.segments:
+        seconds = result.segments[-1].end
+    if seconds <= 0 or math.isnan(seconds) or math.isinf(seconds):
+        return ModelUsageEstimate(), 0, "unknown"
+    return ModelUsageEstimate(), math.floor(seconds * 1000 + 0.5), "reported"
 
 
 def _catalog_price(record: Mapping[str, Any], provider: str) -> Price:
@@ -362,4 +447,4 @@ def _failure_reason(error: BaseException | None) -> str:
     return "error"
 
 
-__all__ = ["GovernedVLM"]
+__all__ = ["GovernedASR", "GovernedVLM"]
