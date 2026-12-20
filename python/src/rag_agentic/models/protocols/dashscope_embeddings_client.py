@@ -22,6 +22,7 @@ from rag_agentic.models.embedding_contracts import (
 )
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
 from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
+from rag_agentic.models.usage_observer import observe_embedding_usage
 
 
 def _float32(value: Any) -> float:
@@ -149,6 +150,7 @@ class DashScopeEmbeddingsClient:
             label="embedding",
             cancellation_event=cancellation_event,
         )
+        observe_embedding_usage(decoded.get("usage"))
         code = decoded.get("code")
         message = decoded.get("message")
         if code is None:

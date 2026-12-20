@@ -13,7 +13,9 @@ import struct
 from threading import Event
 from typing import Any, Mapping, Sequence
 
+from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.protocols.ollama_service import OllamaService
+from rag_agentic.models.usage_observer import observe_usage, run_metered_batch
 
 
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
@@ -226,21 +228,28 @@ class OllamaEmbedder:
         if cancellation_event is not None and cancellation_event.is_set():
             raise RuntimeError("embedding batch canceled")
         request = self.build_embedding_request(texts)
-        try:
+
+        def send():
             if timeout is None:
                 if cancellation_event is None:
-                    response = self.service.embeddings(request)
+                    answer = self.service.embeddings(request)
                 else:
-                    response = self.service.embeddings(
+                    answer = self.service.embeddings(
                         request, cancellation_event=cancellation_event
                     )
+            elif cancellation_event is None:
+                answer = self.service.embeddings(request, timeout=timeout)
             else:
-                if cancellation_event is None:
-                    response = self.service.embeddings(request, timeout=timeout)
-                else:
-                    response = self.service.embeddings(
-                        request, timeout=timeout, cancellation_event=cancellation_event
-                    )
+                answer = self.service.embeddings(
+                    request, timeout=timeout, cancellation_event=cancellation_event
+                )
+            count = answer.get("prompt_eval_count", 0) if isinstance(answer, Mapping) else 0
+            if type(count) is int and count > 0:
+                observe_usage(TokenUsage(prompt_tokens=count, total_tokens=count))
+            return answer
+
+        try:
+            response = run_metered_batch("", texts, 0, send)
             return _parse_embeddings(response)
         except Exception as exc:
             raise RuntimeError(f"failed to get embedding vectors: {exc}") from exc

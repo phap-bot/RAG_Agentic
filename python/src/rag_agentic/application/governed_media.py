@@ -29,7 +29,11 @@ from rag_agentic.models.chat_langfuse import (
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
 from rag_agentic.models.transcription_contracts import TranscriptionResult
-from rag_agentic.models.usage_observer import UsageObserver, observe_model_usage
+from rag_agentic.models.usage_observer import (
+    UsageObserver,
+    observe_model_batches,
+    observe_model_usage,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -171,6 +175,135 @@ class GovernedASR:
         )
 
 
+class GovernedEmbedder:
+    """Meter embedding provider requests after provider batch limits apply."""
+
+    def __init__(self, inner, repository, tenant_id, model, *, now=None):
+        self._inner = inner
+        self._repository = repository
+        self._tenant_id = tenant_id
+        self._model = dict(model)
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def _meter(self, query, texts, images, send):
+        return _measure_media(
+            self._repository,
+            self._tenant_id,
+            self._model,
+            "embedding",
+            _text_tokens(query, *texts) + 1024 * images,
+            0,
+            send,
+            _estimated_input_usage,
+            self._now,
+        )
+
+    def embed(self, text, *, cancellation_event=None):
+        with observe_model_batches(self._meter):
+            return self._inner.embed(text, cancellation_event=cancellation_event)
+
+    def batch_embed(self, texts, *, cancellation_event=None):
+        with observe_model_batches(self._meter):
+            return self._inner.batch_embed(texts, cancellation_event=cancellation_event)
+
+    def batch_embed_with_pool(self, texts, *, cancellation_event=None, model=None):
+        method = getattr(self._inner, "batch_embed_with_pool", None)
+        if not callable(method):
+            return self.batch_embed(texts, cancellation_event=cancellation_event)
+        with observe_model_batches(self._meter):
+            return method(texts, cancellation_event=cancellation_event)
+
+    def batch_embed_images(self, images, *, cancellation_event=None):
+        method = getattr(self._inner, "batch_embed_images", None)
+        if not callable(method):
+            raise NotImplementedError("embedding model does not support image inputs")
+        with observe_model_batches(self._meter):
+            return method(images, cancellation_event=cancellation_event)
+
+    def accepts_images(self):
+        method = getattr(self._inner, "accepts_images", None)
+        return bool(method()) if callable(method) else False
+
+    def image_limits(self):
+        method = getattr(self._inner, "image_limits", None)
+        return method() if callable(method) else None
+
+    def get_model_name(self):
+        method = getattr(self._inner, "get_model_name", None)
+        return method() if callable(method) else str(self._model.get("name", ""))
+
+    def get_model_id(self):
+        method = getattr(self._inner, "get_model_id", None)
+        return method() if callable(method) else str(self._model.get("id", ""))
+
+    def get_dimensions(self):
+        method = getattr(self._inner, "get_dimensions", None)
+        return method() if callable(method) else 0
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class GovernedReranker:
+    """Meter each text or image request issued by a reranker batch worker."""
+
+    def __init__(self, inner, repository, tenant_id, model, *, now=None):
+        self._inner = inner
+        self._repository = repository
+        self._tenant_id = tenant_id
+        self._model = dict(model)
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def _meter(self, query, texts, images, send):
+        return _measure_media(
+            self._repository,
+            self._tenant_id,
+            self._model,
+            "rerank",
+            _text_tokens(query, *texts) + 1024 * images,
+            0,
+            send,
+            _estimated_input_usage,
+            self._now,
+        )
+
+    def rerank(self, query, documents, *, cancellation_event=None):
+        with observe_model_batches(self._meter):
+            return self._inner.rerank(
+                query, documents, cancellation_event=cancellation_event
+            )
+
+    def rerank_images(self, query, images, *, cancellation_event=None):
+        method = getattr(self._inner, "rerank_images", None)
+        if not callable(method):
+            raise NotImplementedError("rerank model does not support image inputs")
+        with observe_model_batches(self._meter):
+            return method(query, images, cancellation_event=cancellation_event)
+
+    def accepts_images(self):
+        method = getattr(self._inner, "accepts_images", None)
+        return bool(method()) if callable(method) else False
+
+    def image_limits(self):
+        method = getattr(self._inner, "image_limits", None)
+        return method() if callable(method) else None
+
+    def max_passage_runes(self, query):
+        method = getattr(self._inner, "max_passage_runes", None)
+        return method(query) if callable(method) else 0
+
+    def get_model_name(self):
+        method = getattr(self._inner, "get_model_name", None)
+        return method() if callable(method) else str(self._model.get("name", ""))
+
+    def get_model_id(self):
+        method = getattr(self._inner, "get_model_id", None)
+        return method() if callable(method) else str(self._model.get("id", ""))
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def _measure_media(
     repository: MediaGovernanceRepository,
     tenant_id: int,
@@ -187,7 +320,7 @@ def _measure_media(
     provider = _provider(record)
     price = policy.prices.get(model_id)
     if price is None:
-        price = _catalog_price(record, provider) if kind == "vlm" else Price(currency="")
+        price = _catalog_price(record, provider, kind)
     reserve_usage = ModelUsageEstimate(
         input_tokens=input_tokens,
         output_tokens=output_budget,
@@ -365,6 +498,12 @@ def _estimated_vlm_usage(result: Any, input_tokens: int) -> tuple[ModelUsageEsti
     )
 
 
+def _estimated_input_usage(
+    _result: Any, input_tokens: int
+) -> tuple[ModelUsageEstimate, int, str]:
+    return ModelUsageEstimate(input_tokens=input_tokens, total_tokens=input_tokens), 0, "estimated"
+
+
 def _reported_audio_usage(
     result: TranscriptionResult | None, _input_tokens: int
 ) -> tuple[ModelUsageEstimate, int, str]:
@@ -378,26 +517,33 @@ def _reported_audio_usage(
     return ModelUsageEstimate(), math.floor(seconds * 1000 + 0.5), "reported"
 
 
-def _catalog_price(record: Mapping[str, Any], provider: str) -> Price:
+def _catalog_price(record: Mapping[str, Any], provider: str, kind: str) -> Price:
     if str(record.get("source", "")).casefold() == "local":
         return Price(currency="")
     parameters = record.get("parameters")
     if not isinstance(parameters, Mapping):
         return Price(currency="")
     try:
-        resolved = ModelRuntime().resolve(
-            ModelRef(
-                provider=provider,
-                model=str(record.get("name", "")),
-                base_url=str(parameters.get("base_url", "")),
-                model_type=str(record.get("type", "VLLM")),
-                extra=parameters.get("extra_config") or {},
-                override=parameters.get("spec"),
+        runtime = ModelRuntime()
+        if kind in {"embedding", "rerank"}:
+            cost = runtime.find_model_cost(
+                provider,
+                str(record.get("name", "")),
+                str(record.get("type", "")),
             )
-        )
+        else:
+            cost = runtime.resolve(
+                ModelRef(
+                    provider=provider,
+                    model=str(record.get("name", "")),
+                    base_url=str(parameters.get("base_url", "")),
+                    model_type=str(record.get("type", "VLLM")),
+                    extra=parameters.get("extra_config") or {},
+                    override=parameters.get("spec"),
+                )
+            ).cost
     except Exception:
         return Price(currency="")
-    cost = resolved.cost
     if cost is None or not (cost.input > 0 or cost.output > 0):
         return Price(currency="")
     return Price(
@@ -447,4 +593,10 @@ def _failure_reason(error: BaseException | None) -> str:
     return "error"
 
 
-__all__ = ["GovernedASR", "GovernedVLM"]
+__all__ = [
+    "GovernedASR",
+    "GovernedEmbedder",
+    "GovernedReranker",
+    "GovernedVLM",
+    "MediaGovernanceRepository",
+]

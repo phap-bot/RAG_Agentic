@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 import json
 import logging
@@ -42,6 +43,7 @@ from rag_agentic.models.rerank_contracts import (
 )
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
 from rag_agentic.models.security import validate_url_for_ssrf
+from rag_agentic.models.usage_observer import run_metered_batch
 
 
 _request_logger = logging.getLogger(__name__)
@@ -96,7 +98,7 @@ def _run_cancellable_batches(
     with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
         try:
             futures = {
-                executor.submit(execute, batch): index
+                executor.submit(copy_context().run, execute, batch): index
                 for index, batch in enumerate(batches)
             }
             for future in as_completed(futures):
@@ -247,8 +249,13 @@ class ProtocolReranker:
             batches,
             concurrency,
             cancellation_event,
-            lambda batch, canceled: self.inner.rerank(
-                query, batch.items, cancellation_event=canceled
+            lambda batch, canceled: run_metered_batch(
+                query,
+                batch.items,
+                0,
+                lambda: self.inner.rerank(
+                    query, batch.items, cancellation_event=canceled
+                ),
             ),
         )
 
@@ -321,8 +328,13 @@ class ProtocolReranker:
             batches,
             concurrency,
             cancellation_event,
-            lambda batch, canceled: self.inner.rerank_images(
-                query, batch[1], cancellation_event=canceled
+            lambda batch, canceled: run_metered_batch(
+                query,
+                (),
+                len(batch[1]),
+                lambda: self.inner.rerank_images(
+                    query, batch[1], cancellation_event=canceled
+                ),
             ),
         )
 

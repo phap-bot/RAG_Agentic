@@ -23,6 +23,7 @@ from rag_agentic.models.embedding_contracts import (
 from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
 from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
+from rag_agentic.models.usage_observer import observe_embedding_usage
 
 
 def _float32(value: Any) -> float:
@@ -277,6 +278,7 @@ class OpenAIEmbeddingsClient:
         )
         if not isinstance(decoded, dict):
             raise ValueError("decode response: embedding response must be an object")
+        observe_embedding_usage(decoded.get("usage"))
         error = decoded.get("error")
         if error is not None:
             if not isinstance(error, dict):

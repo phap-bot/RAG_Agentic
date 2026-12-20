@@ -36,6 +36,7 @@ from rag_agentic.models.protocols.ollama_embedding import OllamaEmbedder
 from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
 from rag_agentic.models.security import validate_url_for_ssrf
+from rag_agentic.models.usage_observer import run_metered_batch
 
 
 @dataclass
@@ -125,10 +126,15 @@ class _RemoteEmbeddingAdapter:
         kind = current_embed_input_type()
         for batch in batches:
             self._raise_if_cancelled(cancellation_event)
-            vectors = self.client.embed_batch(
+            vectors = run_metered_batch(
+                "",
                 batch.items,
-                kind,
-                cancellation_event=cancellation_event,
+                0,
+                lambda: self.client.embed_batch(
+                    batch.items,
+                    kind,
+                    cancellation_event=cancellation_event,
+                ),
             )
             if len(vectors) != len(batch.items):
                 raise ValueError(
@@ -172,10 +178,15 @@ class _RemoteEmbeddingAdapter:
         for start in range(0, len(images), batch_size):
             self._raise_if_cancelled(cancellation_event)
             batch = images[start : start + batch_size]
-            vectors = self.client.embed_images(
-                batch,
-                kind,
-                cancellation_event=cancellation_event,
+            vectors = run_metered_batch(
+                "",
+                (),
+                len(batch),
+                lambda: self.client.embed_images(
+                    batch,
+                    kind,
+                    cancellation_event=cancellation_event,
+                ),
             )
             if len(vectors) != len(batch):
                 raise ValueError(

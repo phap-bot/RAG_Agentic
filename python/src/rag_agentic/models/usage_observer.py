@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterator, Protocol
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Iterator, Protocol, TypeVar
 
 from rag_agentic.models.api import TokenUsage
 
@@ -24,6 +25,11 @@ class UsageObserver(Protocol):
 
 _observer: ContextVar[UsageObserver | None] = ContextVar(
     "rag_agentic_model_usage_observer", default=None
+)
+_T = TypeVar("_T")
+BatchMeter = Callable[[str, Sequence[str], int, Callable[[], _T]], _T]
+_batch_meter: ContextVar[BatchMeter | None] = ContextVar(
+    "rag_agentic_model_batch_meter", default=None
 )
 
 
@@ -49,3 +55,41 @@ def before_model_retry(error: BaseException) -> None:
     observer = _observer.get()
     if observer is not None:
         observer.retry(error)
+
+
+@contextmanager
+def observe_model_batches(meter: BatchMeter) -> Iterator[None]:
+    """Bind metering to each provider batch after modality limits are applied."""
+    token = _batch_meter.set(meter)
+    try:
+        yield
+    finally:
+        _batch_meter.reset(token)
+
+
+def run_metered_batch(
+    query: str,
+    texts: Sequence[str],
+    images: int,
+    send: Callable[[], _T],
+) -> _T:
+    """Meter one actual provider request while preserving its return value."""
+    meter = _batch_meter.get()
+    return send() if meter is None else meter(query, texts, images, send)
+
+
+def observe_embedding_usage(value: Any) -> None:
+    """Record the input-only usage fields shared by Go embedding adapters."""
+    if value is None:
+        return
+    if not isinstance(value, Mapping):
+        raise ValueError("embedding usage must be an object")
+    counters = []
+    for name in ("prompt_tokens", "input_tokens", "total_tokens"):
+        count = value.get(name, 0)
+        if type(count) is not int or not -(1 << 63) <= count <= (1 << 63) - 1:
+            raise ValueError(f"embedding usage {name} must be an integer")
+        counters.append(count)
+    tokens = max(0, *counters)
+    if tokens > 0:
+        observe_usage(TokenUsage(prompt_tokens=tokens, total_tokens=tokens))

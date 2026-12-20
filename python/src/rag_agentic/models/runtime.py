@@ -2337,6 +2337,27 @@ class ModelRuntime:
     ) -> dict[str, Any] | None:
         return self._find_catalog_model(provider, model, {"asr"})
 
+    def find_model_cost(
+        self, provider: str, model: str, model_type: str
+    ) -> ModelCost | None:
+        """Return the resolved catalog price for one typed model name."""
+        canonical_type = _canonical_model_type(model_type)
+        if canonical_type is None:
+            return None
+        allowed_types = {
+            "KnowledgeQA": {"knowledgeqa", "vllm"},
+            "VLLM": {"knowledgeqa", "vllm"},
+            "Embedding": {"embedding"},
+            "Rerank": {"rerank"},
+            "ASR": {"asr"},
+        }.get(canonical_type)
+        if allowed_types is None:
+            return None
+        entry = self._find_catalog_model(
+            provider.strip().casefold(), model, allowed_types
+        )
+        return _resolved_model_cost(entry.get("cost")) if entry is not None else None
+
     def _find_catalog_model(
         self, provider: str, model: str, model_types: set[str]
     ) -> dict[str, Any] | None:

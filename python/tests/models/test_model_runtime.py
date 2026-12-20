@@ -12,6 +12,15 @@ from rag_agentic.models.protocols.openai_responses_client import OpenAIResponses
 from rag_agentic.models.runtime import ModelCost, ModelRef, ModelRuntime
 
 
+def test_runtime_finds_catalog_cost_by_model_type():
+    runtime = ModelRuntime()
+
+    assert runtime.find_model_cost(
+        "openai", "text-embedding-3-small", "Embedding"
+    ) == ModelCost(input=0.02)
+    assert runtime.find_model_cost("openai", "text-embedding-3-small", "Rerank") is None
+
+
 def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
     resolved = ModelRuntime().resolve_embedding(
         ModelRef(

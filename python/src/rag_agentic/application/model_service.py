@@ -11,6 +11,8 @@ from typing import Any, Callable, Mapping, MutableMapping, Protocol
 from rag_agentic.application.audio_transcription import Transcriber
 from rag_agentic.application.governed_media import (
     GovernedASR,
+    GovernedEmbedder,
+    GovernedReranker,
     GovernedVLM,
     MediaGovernanceRepository,
 )
@@ -868,7 +870,15 @@ class ModelService:
         )
         factory = self._embedding_factory or self._create_embedding_model
         try:
-            return factory(config)
+            embedder = factory(config)
+            if self._model_governance_repository is not None:
+                embedder = GovernedEmbedder(
+                    embedder,
+                    self._model_governance_repository,
+                    tenant_id,
+                    model,
+                )
+            return embedder
         except Exception:
             logger.exception(
                 "failed to initialize embedding model model_id=%s tenant_id=%s",
@@ -1077,7 +1087,15 @@ class ModelService:
             config.source,
         )
         try:
-            return self._reranker_factory(config)
+            reranker = self._reranker_factory(config)
+            if self._model_governance_repository is not None:
+                reranker = GovernedReranker(
+                    reranker,
+                    self._model_governance_repository,
+                    tenant_id,
+                    model,
+                )
+            return reranker
         except Exception:
             logger.exception(
                 "failed to initialize rerank model model_id=%s name=%s",
