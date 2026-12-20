@@ -95,6 +95,37 @@ class Price:
             "per_call": self.per_call,
         }
 
+    def cost_micros(self, usage: ModelUsageEstimate, *, reserve: bool = False) -> int:
+        """Price token usage in integer millionths, matching Go's ledger math."""
+        if self.per_call > 0:
+            return math.ceil(self.per_call * 1_000_000)
+        input_rate = self.input
+        read_rate = self.cache_read or input_rate
+        write_rate = self.cache_write or input_rate
+        if reserve:
+            input_rate = max(input_rate, read_rate, write_rate)
+        bill = (
+            (usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens)
+            * input_rate
+            + usage.cache_read_tokens * read_rate
+            + usage.cache_write_tokens * write_rate
+            + usage.output_tokens * self.output
+            + (usage.total_tokens - usage.input_tokens - usage.output_tokens)
+            * max(input_rate, self.output)
+        )
+        return math.ceil(bill)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsageEstimate:
+    """Token counts used to reserve or settle one provider attempt."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
 
 @dataclass(frozen=True, slots=True)
 class Route:
