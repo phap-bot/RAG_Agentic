@@ -686,6 +686,18 @@ def test_selection_diagnostics_mark_model_error_and_encode_nonfinite_thresholds(
     json.dumps(summary, allow_nan=False)
 
 
+def test_selection_diagnostics_cap_samples_but_count_every_image_decision():
+    source = [image_hit(f"image-{index}", "private caption", 0.2) for index in range(12)]
+    options = RerankOptions(threshold=0.5)
+    result = rerank(StubReranker([0.1] * len(source)), "q", source, options)
+
+    summary = summarize_selection(source, result, options)
+
+    assert summary["image_decision_counts"] == {"kept": 1, "rerank_rejected": 11}
+    assert len(summary["image_samples"]) == 10
+    assert summary["image_samples_truncated"] == 2
+
+
 def test_selection_diagnostics_distinguish_top_k_from_model_rejection():
     source = [
         image_hit("first", "first", 0.4),
