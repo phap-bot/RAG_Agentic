@@ -726,10 +726,9 @@ class ModelRuntime:
         base_url: str,
         api_key: str,
         row_headers: Mapping[str, str],
-        *,
-        protocol_headers: Mapping[str, str] | None = None,
     ) -> _EndpointConnection:
         options = self._provider_options.get(provider, {})
+        definition = get_provider(provider)
         default_url = self._default_provider_url(provider, model_type)
         same_origin = bool(default_url) and same_url_origin(base_url, default_url)
         configured_key = options.get("api_key", "")
@@ -737,7 +736,7 @@ class ModelRuntime:
         effective_key = api_key or (configured_key if use_deployment_key else "")
 
         overlay_headers = options.get("headers", {})
-        headers = dict(protocol_headers or {}) if not overlay_headers else {}
+        headers = dict(definition.headers) if definition and not overlay_headers else {}
         included_overlay_headers = overlay_headers if same_origin else {}
         headers.update(included_overlay_headers)
         deployment_header_keys = set(included_overlay_headers)
@@ -1725,11 +1724,6 @@ class ModelRuntime:
             base_url,
             ref.api_key,
             ref.custom_headers,
-            protocol_headers=(
-                {"X-Pinecone-Api-Version": "2026-07"}
-                if provider == "pinecone"
-                else None
-            ),
         )
         self._validate_overlay_auth(provider, "Rerank", ref, connection)
         if provider == "weknoracloud":

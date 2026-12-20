@@ -1292,6 +1292,53 @@ def test_pinecone_catalog_and_factory_use_native_api_key_rerank(monkeypatch):
     assert headers["Api-Key"] == "pinecone-key"
 
 
+def test_pinecone_static_headers_follow_provider_and_overlay_rules(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    row_runtime = ModelRuntime()
+    row_override = row_runtime.resolve_rerank(
+        ModelRef(
+            provider="pinecone",
+            model="bge-reranker-v2-m3",
+            api_key="pinecone-key",
+            custom_headers={"X-Pinecone-Api-Version": "row-version"},
+        )
+    )
+    assert row_override.endpoint.headers["X-Pinecone-Api-Version"] == "row-version"
+
+    overlay_runtime = ModelRuntime()
+    overlay_runtime.apply_overlay(
+        {
+            "providers": {
+                "pinecone": {"headers": {"X-Deployment": "deployment-secret"}}
+            }
+        }
+    )
+    same_origin = overlay_runtime.resolve_rerank(
+        ModelRef(
+            provider="pinecone",
+            model="bge-reranker-v2-m3",
+            api_key="pinecone-key",
+        )
+    ).endpoint
+    assert same_origin.headers == {"X-Deployment": "deployment-secret"}
+    same_origin_request = same_origin.new_request(
+        same_origin.base_url + "/rerank", {}
+    )
+    assert same_origin_request.headers["X-Deployment"] == "deployment-secret"
+
+    redirected = overlay_runtime.resolve_rerank(
+        ModelRef(
+            provider="pinecone",
+            model="bge-reranker-v2-m3",
+            base_url="https://proxy.example/v1",
+            api_key="pinecone-key",
+        )
+    ).endpoint
+    assert redirected.headers == {}
+
+
 def test_pinecone_url_detection_selects_native_protocol(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 

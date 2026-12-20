@@ -169,6 +169,14 @@ def test_provider_registry_ports_go_vendor_thinking_level_defaults():
         BUILTIN_PROVIDERS["deepseek"].thinking_levels["medium"] = "medium"
 
 
+def test_provider_registry_ports_static_vendor_headers():
+    pinecone = BUILTIN_PROVIDERS["pinecone"]
+
+    assert pinecone.headers == {"X-Pinecone-Api-Version": "2026-07"}
+    with pytest.raises(TypeError):
+        pinecone.headers["X-Pinecone-Api-Version"] = "other"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"

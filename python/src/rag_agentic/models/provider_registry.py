@@ -28,6 +28,7 @@ class ProviderDefinition:
     thinking_levels: Mapping[str, str | None] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     default_base_urls: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -489,6 +490,7 @@ _THINKING_LEVELS = {
         "max": "max",
     },
 }
+_STATIC_HEADERS = {"pinecone": {"X-Pinecone-Api-Version": "2026-07"}}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
     "azure_openai": _azure_openai_endpoint,
@@ -503,6 +505,7 @@ BUILTIN_PROVIDERS = MappingProxyType(
             thinking_levels=MappingProxyType(
                 _THINKING_LEVELS.get(provider_id, {})
             ),
+            headers=MappingProxyType(_STATIC_HEADERS.get(provider_id, {})),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),
             rerank_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(
                 "rerank_api",
