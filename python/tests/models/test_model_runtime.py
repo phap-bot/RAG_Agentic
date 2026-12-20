@@ -380,10 +380,10 @@ def test_gpustack_embedding_requires_deployment_url_and_api_key():
     )
     assert detected.provider == "gpustack"
 
-    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
-        runtime.resolve_embedding(
-            ModelRef(provider="gpustack", model="bge-m3", api_key="secret")
-        )
+    defaulted = runtime.resolve_embedding(
+        ModelRef(provider="gpustack", model="bge-m3", api_key="secret")
+    )
+    assert defaulted.base_url == "http://your_gpustack_server_url/v1"
     with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
         runtime.resolve_embedding(
             ModelRef(
@@ -1290,8 +1290,10 @@ def test_runtime_resolves_litellm_proxy_reasoning_and_requires_deployment():
     )
     assert detected.provider == "litellm"
 
-    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
-        runtime.resolve(ModelRef(provider="litellm", model="custom-route", api_key="key"))
+    defaulted = runtime.resolve(
+        ModelRef(provider="litellm", model="custom-route", api_key="key")
+    )
+    assert defaulted.base_url == "http://your_litellm_proxy/v1"
     with pytest.raises(ValueError, match="API key is required for LiteLLM"):
         runtime.resolve(
             ModelRef(
@@ -1390,10 +1392,10 @@ def test_runtime_resolves_gpustack_chat_completion_compat():
     )
     assert detected.provider == "gpustack"
 
-    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
-        runtime.resolve(
-            ModelRef(provider="gpustack", model="Qwen3-32B", api_key="secret")
-        )
+    defaulted = runtime.resolve(
+        ModelRef(provider="gpustack", model="Qwen3-32B", api_key="secret")
+    )
+    assert defaulted.base_url == "http://your_gpustack_server_url/v1"
     with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
         runtime.resolve(
             ModelRef(
@@ -1402,6 +1404,19 @@ def test_runtime_resolves_gpustack_chat_completion_compat():
                 base_url="https://gpustack.example/v1",
             )
         )
+
+
+def test_provider_default_urls_match_go_type_and_chat_fallbacks():
+    runtime = ModelRuntime()
+
+    assert runtime.default_base_url("aliyun", "Rerank") == (
+        "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+    )
+    assert runtime.default_base_url("gpustack", "Embedding") == (
+        "http://your_gpustack_server_url/v1"
+    )
+    assert runtime.default_base_url("mimo", "ASR") == "https://api.xiaomimimo.com/v1"
+    assert runtime.default_base_url("generic", "KnowledgeQA") == ""
 
 
 def test_runtime_resolves_qianfan_default_and_model_thinking_overrides():
@@ -3032,10 +3047,10 @@ def test_litellm_embedding_requires_proxy_and_uses_openai_dimensions_contract():
     )
     assert detected.provider == "litellm"
 
-    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
-        runtime.resolve_embedding(
-            ModelRef(provider="litellm", model="embed", api_key="key")
-        )
+    defaulted = runtime.resolve_embedding(
+        ModelRef(provider="litellm", model="embed", api_key="key")
+    )
+    assert defaulted.base_url == "http://your_litellm_proxy/v1"
     with pytest.raises(ValueError, match="API key is required for LiteLLM"):
         runtime.resolve_embedding(
             ModelRef(

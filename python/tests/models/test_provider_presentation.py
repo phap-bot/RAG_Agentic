@@ -95,3 +95,23 @@ def test_provider_registry_detection_uses_longest_pattern_then_order():
     assert detect_provider("https://my-resource.openai.azure.com/v1") == "azure_openai"
     assert detect_provider("https://api.openai.com/v1") == "openai"
     assert detect_provider("http://localhost:8000/v1") == "generic"
+
+
+def test_provider_registry_normalizes_default_protocols_and_urls():
+    for provider in BUILTIN_PROVIDERS.values():
+        assert provider.model_types
+        if "Embedding" in provider.model_types:
+            assert provider.embedding_api
+        if "Rerank" in provider.model_types:
+            assert provider.rerank_api
+        if "ASR" in provider.model_types:
+            assert provider.transcription_api
+        if provider.id not in {"generic", "huggingface_tei"}:
+            for model_type in provider.model_types:
+                assert provider.get_default_url(model_type).startswith(
+                    ("http://", "https://")
+                ), f"{provider.id}/{model_type} has no default URL"
+
+    assert BUILTIN_PROVIDERS["gemini"].embedding_api == "google-embeddings"
+    assert BUILTIN_PROVIDERS["volcengine"].embedding_api == "ark-embeddings"
+    assert BUILTIN_PROVIDERS["mimo"].transcription_api == "openai-chat-audio"

@@ -866,12 +866,12 @@ def test_gpustack_rerank_sends_truncation_budget_and_normalizes_logits(monkeypat
     assert headers["Authorization"] == "Bearer gpustack-secret"
 
 
-def test_gpustack_rerank_requires_deployment_url_and_api_key():
+def test_gpustack_rerank_uses_go_default_url_and_requires_api_key():
     runtime = ModelRuntime()
-    with pytest.raises(ValueError, match="base URL is required for GPUStack provider"):
-        runtime.resolve_rerank(
-            ModelRef(provider="gpustack", model="bge-reranker-v2-m3", api_key="k")
-        )
+    defaulted = runtime.resolve_rerank(
+        ModelRef(provider="gpustack", model="bge-reranker-v2-m3", api_key="k")
+    )
+    assert defaulted.base_url == "http://your_gpustack_server_url/v1"
     with pytest.raises(ValueError, match="API key is required for GPUStack provider"):
         runtime.resolve_rerank(
             ModelRef(
@@ -1017,8 +1017,10 @@ def test_litellm_rerank_uses_proxy_root_cohere_wire_and_score_scale(monkeypatch)
     )
     assert detected.provider == "litellm"
 
-    with pytest.raises(ValueError, match="base URL is required for LiteLLM provider"):
-        runtime.resolve_rerank(ModelRef(provider="litellm", model="rerank", api_key="k"))
+    defaulted = runtime.resolve_rerank(
+        ModelRef(provider="litellm", model="rerank", api_key="k")
+    )
+    assert defaulted.base_url == "http://your_litellm_proxy"
     with pytest.raises(ValueError, match="API key is required for LiteLLM"):
         runtime.resolve_rerank(
             ModelRef(

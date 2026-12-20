@@ -7,7 +7,7 @@ overrides remain owned by their respective runtime units.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Mapping
 
@@ -22,6 +22,26 @@ class ProviderDefinition:
     order: int
     url_patterns: tuple[str, ...] = ()
     auth_by_api: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    default_base_urls: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    rerank_api: str = ""
+    embedding_api: str = ""
+    transcription_api: str = ""
+
+    def get_default_url(self, model_type: str) -> str:
+        """Return a type-specific URL, falling back to Go's chat URL."""
+        return self.default_base_urls.get(
+            model_type, self.default_base_urls.get("KnowledgeQA", "")
+        )
+
+    @property
+    def rerank_runtime_protocol(self) -> str:
+        """Adapt Go API IDs to the existing Python rerank client selectors."""
+        return {
+            "volcengine-knowledge": "volcengine-knowledge-rerank",
+            "tencent-lkeap": "tencent-lkeap-rerank",
+        }.get(self.rerank_api, self.rerank_api)
 
 
 def _provider(
@@ -158,6 +178,149 @@ _BUILTINS = (
 
 BUILTIN_PROVIDERS: Mapping[str, ProviderDefinition] = MappingProxyType(
     {provider.id: provider for provider in _BUILTINS}
+)
+
+# These protocol and URL defaults mirror each Go Definition after runtime
+# normalization. URL lookup deliberately falls back to KnowledgeQA through
+# ProviderDefinition.get_default_url, matching Definition.GetDefaultURL.
+_BASE_URLS = {
+    "aliyun": {
+        "KnowledgeQA": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "Embedding": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "Rerank": "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+        "VLLM": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    },
+    "anthropic": {"KnowledgeQA": "https://api.anthropic.com/v1"},
+    "azure_openai": {
+        "KnowledgeQA": "https://{resource}.openai.azure.com",
+        "Embedding": "https://{resource}.openai.azure.com",
+        "VLLM": "https://{resource}.openai.azure.com",
+    },
+    "cohere": {"Rerank": "https://api.cohere.com/v2"},
+    "deepseek": {"KnowledgeQA": "https://api.deepseek.com/v1"},
+    "gemini": {
+        "KnowledgeQA": "https://generativelanguage.googleapis.com/v1beta",
+        "Embedding": "https://generativelanguage.googleapis.com/v1beta",
+    },
+    "gpustack": {
+        model_type: "http://your_gpustack_server_url/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "Rerank", "VLLM", "ASR")
+    },
+    "hunyuan": {
+        "KnowledgeQA": "https://api.hunyuan.cloud.tencent.com/v1",
+        "Embedding": "https://api.hunyuan.cloud.tencent.com/v1",
+    },
+    "jina": {
+        "Embedding": "https://api.jina.ai/v1",
+        "Rerank": "https://api.jina.ai/v1",
+    },
+    "litellm": {
+        "KnowledgeQA": "http://your_litellm_proxy/v1",
+        "Embedding": "http://your_litellm_proxy/v1",
+        "Rerank": "http://your_litellm_proxy",
+        "VLLM": "http://your_litellm_proxy/v1",
+        "ASR": "http://your_litellm_proxy/v1",
+    },
+    "lkeap": {
+        "KnowledgeQA": "https://api.lkeap.cloud.tencent.com/v1",
+        "Rerank": "https://lkeap.tencentcloudapi.com",
+    },
+    "longcat": {"KnowledgeQA": "https://api.longcat.chat/openai/v1"},
+    "mimo": {"KnowledgeQA": "https://api.xiaomimimo.com/v1"},
+    "minimax": {"KnowledgeQA": "https://api.minimax.cn/v1"},
+    "modelscope": {
+        "KnowledgeQA": "https://api-inference.modelscope.cn/v1",
+        "Embedding": "https://api-inference.modelscope.cn/v1",
+        "VLLM": "https://api-inference.modelscope.cn/v1",
+    },
+    "moonshot": {"KnowledgeQA": "https://api.moonshot.ai/v1"},
+    "novita": {
+        model_type: "https://api.novita.ai/openai/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "Rerank", "VLLM")
+    },
+    "nvidia": {
+        "KnowledgeQA": "https://integrate.api.nvidia.com/v1",
+        "Embedding": "https://integrate.api.nvidia.com/v1",
+        "Rerank": "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking",
+        "VLLM": "https://integrate.api.nvidia.com/v1",
+    },
+    "openai": {
+        model_type: "https://api.openai.com/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "VLLM", "ASR")
+    },
+    "openrouter": {
+        model_type: "https://openrouter.ai/api/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "Rerank", "VLLM")
+    },
+    "pinecone": {"Rerank": "https://api.pinecone.io"},
+    "qianfan": {
+        "KnowledgeQA": "https://qianfan.baidubce.com/v2",
+        "Embedding": "https://qianfan.baidubce.com/v2",
+        "Rerank": "https://qianfan.baidubce.com/v2",
+    },
+    "qiniu": {"KnowledgeQA": "https://api.qnaigc.com/v1"},
+    "requesty": {
+        model_type: "https://router.requesty.ai/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "VLLM", "ASR")
+    },
+    "runcrate": {
+        model_type: "https://api.runcrate.ai/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "VLLM")
+    },
+    "siliconflow": {
+        model_type: "https://api.siliconflow.cn/v1"
+        for model_type in ("KnowledgeQA", "Embedding", "Rerank", "VLLM", "ASR")
+    },
+    "volcengine": {
+        "KnowledgeQA": "https://ark.cn-beijing.volces.com/api/v3",
+        "Embedding": "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal",
+        "Rerank": "https://api-knowledgebase.mlp.cn-beijing.volces.com",
+        "VLLM": "https://ark.cn-beijing.volces.com/api/v3",
+    },
+    "weknoracloud": {"KnowledgeQA": "https://weknora.weixin.qq.com"},
+    "zhipu": {
+        "KnowledgeQA": "https://open.bigmodel.cn/api/paas/v4",
+        "Embedding": "https://open.bigmodel.cn/api/paas/v4",
+        "Rerank": "https://open.bigmodel.cn/api/paas/v4/rerank",
+        "VLLM": "https://open.bigmodel.cn/api/paas/v4",
+        "ASR": "https://open.bigmodel.cn/api/paas/v4",
+    },
+}
+_PROTOCOL_DEFAULTS = {
+    "aliyun": {"rerank_api": "dashscope-rerank"},
+    "cohere": {"rerank_api": "cohere-rerank"},
+    "gemini": {"embedding_api": "google-embeddings"},
+    "huggingface_tei": {"rerank_api": "tei-rerank"},
+    "lkeap": {"rerank_api": "tencent-lkeap"},
+    "mimo": {"transcription_api": "openai-chat-audio"},
+    "nvidia": {"rerank_api": "nim-rerank"},
+    "pinecone": {"rerank_api": "pinecone-rerank"},
+    "volcengine": {
+        "embedding_api": "ark-embeddings",
+        "rerank_api": "volcengine-knowledge",
+    },
+}
+
+BUILTIN_PROVIDERS = MappingProxyType(
+    {
+        provider_id: replace(
+            provider,
+            default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),
+            rerank_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(
+                "rerank_api",
+                "cohere-rerank" if "Rerank" in provider.model_types else "",
+            ),
+            embedding_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(
+                "embedding_api",
+                "openai-embeddings" if "Embedding" in provider.model_types else "",
+            ),
+            transcription_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(
+                "transcription_api",
+                "openai-transcriptions" if "ASR" in provider.model_types else "",
+            ),
+        )
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+    }
 )
 
 

@@ -56,7 +56,7 @@ from rag_agentic.models.protocols.openai_completions import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.weknora_cloud_signing import WeKnoraCloudSigner
-from rag_agentic.models.provider_registry import detect_provider
+from rag_agentic.models.provider_registry import detect_provider, get_provider
 
 
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
@@ -125,73 +125,6 @@ _TRANSCRIPTION_PROVIDERS = frozenset(
         "zhipu",
     }
 )
-_TRANSCRIPTION_DEFAULT_BASE_URLS = {
-    "aliyun": ALIYUN_BASE_URL,
-    "gpustack": GPUSTACK_BASE_URL,
-    "litellm": LITELLM_BASE_URL,
-    "mimo": MIMO_BASE_URL,
-    "minimax": MINIMAX_BASE_URL,
-    "openai": OPENAI_BASE_URL,
-    "openrouter": OPENROUTER_BASE_URL,
-    "requesty": REQUESTY_BASE_URL,
-    "siliconflow": SILICONFLOW_BASE_URL,
-    "zhipu": ZHIPU_BASE_URL,
-}
-_CHAT_DEFAULT_BASE_URLS = {
-    "anthropic": ANTHROPIC_BASE_URL,
-    "openai": OPENAI_BASE_URL,
-    "azure_openai": AZURE_OPENAI_BASE_URL,
-    "gemini": GEMINI_BASE_URL,
-    "deepseek": DEEPSEEK_BASE_URL,
-    "aliyun": ALIYUN_BASE_URL,
-    "hunyuan": HUNYUAN_BASE_URL,
-    "moonshot": MOONSHOT_BASE_URL,
-    "lkeap": LKEAP_BASE_URL,
-    "longcat": LONGCAT_BASE_URL,
-    "minimax": MINIMAX_BASE_URL,
-    "mimo": MIMO_BASE_URL,
-    "nvidia": NVIDIA_BASE_URL,
-    "volcengine": VOLCENGINE_BASE_URL,
-    "qianfan": QIANFAN_BASE_URL,
-    "qiniu": QINIU_BASE_URL,
-    "zhipu": ZHIPU_BASE_URL,
-    "modelscope": MODELSCOPE_BASE_URL,
-    "siliconflow": SILICONFLOW_BASE_URL,
-    "weknoracloud": WEKNORA_CLOUD_BASE_URL,
-    "novita": NOVITA_BASE_URL,
-    "requesty": REQUESTY_BASE_URL,
-}
-_EMBEDDING_DEFAULT_BASE_URLS = {
-    "openai": OPENAI_BASE_URL,
-    "azure_openai": AZURE_OPENAI_BASE_URL,
-    "openrouter": OPENROUTER_BASE_URL,
-    "requesty": REQUESTY_BASE_URL,
-    "runcrate": RUNCRATE_BASE_URL,
-    "hunyuan": HUNYUAN_BASE_URL,
-    "qianfan": QIANFAN_BASE_URL,
-    "jina": JINA_BASE_URL,
-    "nvidia": NVIDIA_BASE_URL,
-    "aliyun": ALIYUN_BASE_URL,
-    "volcengine": VOLCENGINE_EMBEDDING_BASE_URL,
-    "gemini": GEMINI_BASE_URL,
-    "modelscope": MODELSCOPE_BASE_URL,
-    "zhipu": ZHIPU_BASE_URL,
-    "siliconflow": SILICONFLOW_BASE_URL,
-}
-_RERANK_DEFAULT_BASE_URLS = {
-    "cohere": COHERE_BASE_URL,
-    "jina": JINA_BASE_URL,
-    "openrouter": OPENROUTER_BASE_URL,
-    "novita": NOVITA_BASE_URL,
-    "qianfan": QIANFAN_BASE_URL,
-    "aliyun": ALIYUN_RERANK_BASE_URL,
-    "nvidia": NVIDIA_RERANK_BASE_URL,
-    "volcengine": VOLCENGINE_RERANK_BASE_URL,
-    "lkeap": LKEAP_RERANK_BASE_URL,
-    "pinecone": PINECONE_RERANK_BASE_URL,
-    "zhipu": ZHIPU_RERANK_BASE_URL,
-    "siliconflow": SILICONFLOW_BASE_URL,
-}
 LEGACY_EMBEDDING_TRUNCATE_PROMPT_TOKENS = 511
 _EMBEDDING_COMPAT_FIELDS = {
     "api": "api",
@@ -777,13 +710,8 @@ class ModelRuntime:
         configured = self._configured_base_url(provider, model_type)
         if configured is not None:
             return configured
-        if model_type == "Embedding":
-            return _EMBEDDING_DEFAULT_BASE_URLS.get(provider, "")
-        if model_type == "Rerank":
-            return _RERANK_DEFAULT_BASE_URLS.get(provider, "")
-        if model_type == "ASR":
-            return _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
-        return _CHAT_DEFAULT_BASE_URLS.get(provider, "")
+        definition = get_provider(provider)
+        return definition.get_default_url(model_type) if definition else ""
 
     def default_base_url(self, provider: str, model_type: str) -> str:
         """Resolve the overlay-aware provider URL for a model capability."""
@@ -974,74 +902,18 @@ class ModelRuntime:
         if not base_url and configured_base_url is not None:
             base_url = configured_base_url
         if not base_url and configured_base_url is None:
-            if provider == "anthropic":
-                base_url = ANTHROPIC_BASE_URL
-            elif provider == "openai":
-                base_url = OPENAI_BASE_URL
-            elif provider == "azure_openai":
-                base_url = AZURE_OPENAI_BASE_URL
-            elif provider == "gemini":
-                base_url = GEMINI_BASE_URL
-            elif provider == "deepseek":
-                base_url = DEEPSEEK_BASE_URL
-            elif provider == "aliyun":
-                base_url = ALIYUN_BASE_URL
-            elif provider == "hunyuan":
-                base_url = HUNYUAN_BASE_URL
-            elif provider == "moonshot":
-                base_url = MOONSHOT_BASE_URL
-            elif provider == "lkeap":
-                base_url = LKEAP_BASE_URL
-            elif provider == "longcat":
-                base_url = LONGCAT_BASE_URL
-            elif provider == "minimax":
-                base_url = MINIMAX_BASE_URL
-            elif provider == "nvidia":
-                base_url = NVIDIA_BASE_URL
-            elif provider == "qianfan":
-                base_url = QIANFAN_BASE_URL
-            elif provider == "qiniu":
-                base_url = QINIU_BASE_URL
-            elif provider == "zhipu":
-                base_url = ZHIPU_BASE_URL
-            elif provider == "modelscope":
-                base_url = MODELSCOPE_BASE_URL
-            elif provider == "siliconflow":
-                base_url = SILICONFLOW_BASE_URL
-            elif provider == "openrouter":
-                base_url = OPENROUTER_BASE_URL
-            elif provider == "novita":
-                base_url = NOVITA_BASE_URL
-            elif provider == "requesty":
-                base_url = REQUESTY_BASE_URL
-            elif provider == "runcrate":
-                base_url = RUNCRATE_BASE_URL
-            elif provider == "mimo":
-                base_url = MIMO_BASE_URL
-            elif provider == "volcengine":
-                base_url = VOLCENGINE_BASE_URL
-            elif provider == "litellm":
-                raise ValueError("base URL is required for LiteLLM provider")
-            elif provider == "weknoracloud":
-                base_url = WEKNORA_CLOUD_BASE_URL
-            elif provider == "gpustack":
-                raise ValueError("base URL is required for GPUStack provider")
-            else:
+            base_url = self._default_provider_url(provider, model_type)
+            if not base_url:
                 raise ValueError("base URL is required for generic provider")
 
         spec = self._find_model(provider, ref.model)
         cataloged = spec is not None
         if spec is None:
             spec = {"id": ref.model}
+        definition = get_provider(provider)
         catalog_api = API(
             spec.get("api")
-            or (
-                API.ANTHROPIC_MESSAGES
-                if provider == "anthropic"
-                else API.GOOGLE_GENERATIVE_AI
-                if provider == "gemini"
-                else API.OPENAI_COMPLETIONS
-            )
+            or (definition.api if definition else API.OPENAI_COMPLETIONS)
         )
         override = ref.override or {}
         if "api" in override and override["api"]:
@@ -1463,45 +1335,8 @@ class ModelRuntime:
         if not base_url and configured_base_url is not None:
             base_url = configured_base_url
         if not base_url and configured_base_url is None:
-            if provider == "openai":
-                base_url = OPENAI_BASE_URL
-            elif provider == "azure_openai":
-                base_url = AZURE_OPENAI_BASE_URL
-            elif provider == "openrouter":
-                base_url = OPENROUTER_BASE_URL
-            elif provider == "novita":
-                base_url = NOVITA_BASE_URL
-            elif provider == "requesty":
-                base_url = REQUESTY_BASE_URL
-            elif provider == "runcrate":
-                base_url = RUNCRATE_BASE_URL
-            elif provider == "hunyuan":
-                base_url = HUNYUAN_BASE_URL
-            elif provider == "qianfan":
-                base_url = QIANFAN_BASE_URL
-            elif provider == "jina":
-                base_url = JINA_BASE_URL
-            elif provider == "nvidia":
-                base_url = NVIDIA_BASE_URL
-            elif provider == "gpustack":
-                raise ValueError("base URL is required for GPUStack provider")
-            elif provider == "litellm":
-                raise ValueError("base URL is required for LiteLLM provider")
-            elif provider == "weknoracloud":
-                base_url = WEKNORA_CLOUD_BASE_URL
-            elif provider == "aliyun":
-                base_url = ALIYUN_BASE_URL
-            elif provider == "volcengine":
-                base_url = VOLCENGINE_EMBEDDING_BASE_URL
-            elif provider == "gemini":
-                base_url = GEMINI_BASE_URL
-            elif provider == "modelscope":
-                base_url = MODELSCOPE_BASE_URL
-            elif provider == "zhipu":
-                base_url = ZHIPU_BASE_URL
-            elif provider == "siliconflow":
-                base_url = SILICONFLOW_BASE_URL
-            else:
+            base_url = self._default_provider_url(provider, "Embedding")
+            if not base_url:
                 raise ValueError("base URL is required for generic provider")
 
         spec = self._find_embedding_model(provider, ref.model)
@@ -1607,11 +1442,10 @@ class ModelRuntime:
                     f"{provider}/{spec.get('id', ref.model)}"
                 )
         else:
-            protocol = (
-                EmbeddingAPI.ARK
-                if provider == "volcengine"
-                else EmbeddingAPI.GOOGLE
-                if provider == "gemini"
+            definition = get_provider(provider)
+            protocol = EmbeddingAPI(
+                definition.embedding_api
+                if definition and definition.embedding_api
                 else EmbeddingAPI.OPENAI
             )
         settings.api = protocol
@@ -1823,39 +1657,8 @@ class ModelRuntime:
         if not base_url and configured_base_url is not None:
             base_url = configured_base_url
         if not base_url and configured_base_url is None:
-            if provider == "cohere":
-                base_url = COHERE_BASE_URL
-            elif provider == "jina":
-                base_url = JINA_BASE_URL
-            elif provider == "openrouter":
-                base_url = OPENROUTER_BASE_URL
-            elif provider == "novita":
-                base_url = NOVITA_BASE_URL
-            elif provider == "qianfan":
-                base_url = QIANFAN_BASE_URL
-            elif provider == "aliyun":
-                base_url = ALIYUN_RERANK_BASE_URL
-            elif provider == "nvidia":
-                base_url = NVIDIA_RERANK_BASE_URL
-            elif provider == "huggingface_tei":
-                raise ValueError("base URL is required for huggingface_tei provider")
-            elif provider == "volcengine":
-                base_url = VOLCENGINE_RERANK_BASE_URL
-            elif provider == "lkeap":
-                base_url = LKEAP_RERANK_BASE_URL
-            elif provider == "pinecone":
-                base_url = PINECONE_RERANK_BASE_URL
-            elif provider == "zhipu":
-                base_url = ZHIPU_RERANK_BASE_URL
-            elif provider == "siliconflow":
-                base_url = SILICONFLOW_BASE_URL
-            elif provider == "gpustack":
-                raise ValueError("base URL is required for GPUStack provider")
-            elif provider == "weknoracloud":
-                base_url = WEKNORA_CLOUD_BASE_URL
-            elif provider == "litellm":
-                raise ValueError("base URL is required for LiteLLM provider")
-            else:
+            base_url = self._default_provider_url(provider, "Rerank")
+            if not base_url:
                 raise ValueError("base URL is required for generic provider")
 
         if provider == "volcengine" and "://" not in base_url:
@@ -2048,21 +1851,12 @@ class ModelRuntime:
         )
         if provider == "weknoracloud":
             endpoint.auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
+        definition = get_provider(provider)
         return ResolvedRerankModel(
             provider=provider,
             protocol=(
-                "dashscope-rerank"
-                if provider == "aliyun"
-                else "nim-rerank"
-                if provider == "nvidia"
-                else "tei-rerank"
-                if provider == "huggingface_tei"
-                else "volcengine-knowledge-rerank"
-                if provider == "volcengine"
-                else "tencent-lkeap-rerank"
-                if provider == "lkeap"
-                else "pinecone-rerank"
-                if provider == "pinecone"
+                definition.rerank_runtime_protocol
+                if definition
                 else "cohere-rerank"
             ),
             base_url=base_url,
@@ -2098,7 +1892,7 @@ class ModelRuntime:
         if not base_url and configured_base_url is not None:
             base_url = configured_base_url
         if not base_url and configured_base_url is None:
-            base_url = _TRANSCRIPTION_DEFAULT_BASE_URLS.get(provider, "")
+            base_url = self._default_provider_url(provider, "ASR")
             if not base_url:
                 raise ValueError("base URL is required for generic provider")
 
@@ -2107,10 +1901,11 @@ class ModelRuntime:
         if spec is None:
             spec = {"id": ref.model}
 
+        definition = get_provider(provider)
         settings = TranscriptionsSettings(
-            api=(
-                TranscriptionAPI.CHAT_AUDIO
-                if provider == "mimo"
+            api=TranscriptionAPI(
+                definition.transcription_api
+                if definition and definition.transcription_api
                 else TranscriptionAPI.OPENAI
             )
         )
