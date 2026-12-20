@@ -24,7 +24,7 @@ from rag_agentic.application.model_governance import (
     Price,
     Route,
 )
-from rag_agentic.application.tenant_membership import TenantMembershipRepository
+from rag_agentic.application.tenant_membership import TenantMembershipLookup
 
 logger = logging.getLogger(__name__)
 MAX_POLICY_BODY_BYTES = 512 * 1024
@@ -77,7 +77,7 @@ class ModelGovernancePrincipal:
 
 def _workspace_tenant(
     principal: ModelGovernancePrincipal,
-    membership_lookup: TenantMembershipRepository,
+    membership_lookup: TenantMembershipLookup,
 ) -> int:
     if (
         principal.api_key_scoped
@@ -246,7 +246,7 @@ def create_model_governance_router(
     policy_service: ModelGovernancePolicyService,
     report_service: ModelUsageReportService,
     *,
-    membership_lookup: TenantMembershipRepository,
+    membership_lookup: TenantMembershipLookup,
     principal_dependency: Callable[..., ModelGovernancePrincipal],
 ) -> APIRouter:
     """Create workspace policy and usage routes under a host-selected prefix."""

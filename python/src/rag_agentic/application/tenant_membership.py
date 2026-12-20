@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+TENANT_ROLES = frozenset({"owner", "admin", "contributor", "viewer"})
+
 
 @dataclass(frozen=True, slots=True)
 class TenantMembership:
@@ -22,12 +24,26 @@ class TenantMembership:
     updated_at: datetime
 
 
-class TenantMembershipRepository(Protocol):
-    """Read live tenant memberships without changing their lifecycle state."""
+class TenantMembershipLookup(Protocol):
+    """Read one live membership for an authorization decision."""
 
     def get_membership(
         self, user_id: str, tenant_id: int
     ) -> TenantMembership | None: ...
+
+
+class TenantMembershipRepository(TenantMembershipLookup, Protocol):
+    """Read and create live tenant memberships."""
+
+    def create_membership(
+        self,
+        user_id: str,
+        tenant_id: int,
+        role: str,
+        status: str,
+        invited_by: str | None,
+        joined_at: datetime,
+    ) -> TenantMembership: ...
 
     def list_by_user(self, user_id: str) -> list[TenantMembership]: ...
 
@@ -36,4 +52,9 @@ class TenantMembershipRepository(Protocol):
     def has_any_active_members(self, tenant_id: int) -> bool: ...
 
 
-__all__ = ["TenantMembership", "TenantMembershipRepository"]
+__all__ = [
+    "TENANT_ROLES",
+    "TenantMembership",
+    "TenantMembershipLookup",
+    "TenantMembershipRepository",
+]

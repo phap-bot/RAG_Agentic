@@ -76,7 +76,7 @@ def test_membership_lists_are_ordered_and_exclude_soft_deleted_rows():
                 {
                     "id": 8,
                     "user_id": "shared-user",
-                    "tenant_id": 7,
+                    "tenant_id": 8,
                     "role": "viewer",
                     "status": "active",
                     "joined_at": datetime(2025, 1, 2, tzinfo=timezone.utc),
@@ -93,7 +93,7 @@ def test_membership_lists_are_ordered_and_exclude_soft_deleted_rows():
                 },
                 {
                     "id": 2,
-                    "user_id": "shared-user",
+                    "user_id": "other-user",
                     "tenant_id": 7,
                     "role": "contributor",
                     "status": "active",
@@ -125,12 +125,8 @@ def test_membership_lists_are_ordered_and_exclude_soft_deleted_rows():
     try:
         assert [
             membership.id for membership in repository.list_by_user("shared-user")
-        ] == [2, 3, 8]
-        assert [membership.id for membership in repository.list_by_tenant(7)] == [
-            2,
-            3,
-            8,
-        ]
+        ] == [3, 8]
+        assert [membership.id for membership in repository.list_by_tenant(7)] == [2, 3]
         assert not repository.has_any_active_members(9)
     finally:
         engine.dispose()
