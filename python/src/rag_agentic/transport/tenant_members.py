@@ -162,6 +162,14 @@ class TenantMemberService(Protocol):
         actor: TenantMembershipActor | None = None,
     ) -> None: ...
 
+    def remove_member(
+        self,
+        user_id: str,
+        tenant_id: int,
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> None: ...
+
 
 class TenantMemberUserLookup(Protocol):
     def get_users_by_ids(
@@ -548,6 +556,59 @@ def create_tenant_member_router(
         except Exception as exc:
             raise _TenantMemberOperationFailure(
                 500, 1007, "failed to update member role", str(exc)
+            ) from exc
+
+        return {"success": True}
+
+    @router.delete("/tenants/{tenant_id}/members/{user_id}")
+    async def remove_member(
+        tenant_id: str,
+        user_id: str,
+        principal: TenantMemberPrincipal = Depends(principal_dependency),
+    ) -> dict[str, bool]:
+        if not isinstance(principal, TenantMemberPrincipal):
+            raise RuntimeError("principal dependency must return TenantMemberPrincipal")
+        if principal.tenant_id <= 0:
+            raise _TenantMemberOperationFailure(401, 1001, "workspace context missing")
+        requested_tenant_id = _tenant_id_for_add(tenant_id)
+        if (
+            requested_tenant_id != principal.tenant_id
+            and not principal.cross_tenant_superuser
+        ):
+            raise _TenantMemberOperationFailure(
+                403,
+                1002,
+                "Access denied: URL workspace does not match the active workspace",
+            )
+        if not principal.can_manage_members:
+            raise _TenantMemberOperationFailure(
+                403, 1002, "workspace owner access required"
+            )
+        target_user_id = user_id.strip()
+        if not target_user_id:
+            raise _TenantMemberOperationFailure(400, 1010, "user_id is required")
+
+        actor_id = _human_actor_id(principal.user_id)
+        actor = TenantMembershipActor(
+            user_id=actor_id or "",
+            role=principal.actor_role,
+            api_key_scoped=principal.api_key_scoped,
+        )
+        try:
+            member_service.remove_member(
+                target_user_id,
+                requested_tenant_id,
+                actor=actor,
+            )
+        except TenantMembershipNotFoundError as exc:
+            raise _TenantMemberOperationFailure(
+                404, 1003, "membership not found"
+            ) from exc
+        except LastActiveOwnerError as exc:
+            raise _TenantMemberOperationFailure(409, 1005, str(exc)) from exc
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                500, 1007, "failed to remove member", str(exc)
             ) from exc
 
         return {"success": True}

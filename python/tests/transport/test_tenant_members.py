@@ -32,6 +32,8 @@ class _MemberService:
         self.add_calls = []
         self.update_calls = []
         self.update_error = None
+        self.remove_calls = []
+        self.remove_error = None
 
     def list_members_page(self, tenant_id, query, page, page_size):
         self.calls.append((tenant_id, query, page, page_size))
@@ -49,6 +51,11 @@ class _MemberService:
         self.update_calls.append((user_id, tenant_id, new_role, actor))
         if self.update_error:
             raise self.update_error
+
+    def remove_member(self, user_id, tenant_id, *, actor=None):
+        self.remove_calls.append((user_id, tenant_id, actor))
+        if self.remove_error:
+            raise self.remove_error
 
 
 class _Users:
@@ -454,3 +461,51 @@ def test_update_member_role_maps_missing_last_owner_and_api_key_errors():
     assert denied.status_code == 403
     assert denied.json()["error"]["code"] == 1002
     assert api_service.update_calls[0][3].api_key_scoped is True
+
+
+def test_remove_member_calls_service_and_returns_success():
+    principal = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=True,
+        user_id="owner-1",
+        actor_role="owner",
+    )
+    client, service, _ = _client(principal=principal)
+
+    response = client.delete("/tenants/7/members/user-2")
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True}
+    assert service.remove_calls[0][:2] == ("user-2", 7)
+    assert service.remove_calls[0][2].user_id == "owner-1"
+
+
+def test_remove_member_maps_missing_and_last_owner_errors():
+    principal = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    client, service, _ = _client(principal=principal)
+
+    service.remove_error = TenantMembershipNotFoundError("missing")
+    missing = client.delete("/tenants/7/members/ghost")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["message"] == "membership not found"
+
+    service.remove_error = LastActiveOwnerError("cannot remove the last owner")
+    last_owner = client.delete("/tenants/7/members/owner-1")
+    assert last_owner.status_code == 409
+    assert last_owner.json()["error"]["message"] == "cannot remove the last owner"
+
+
+def test_remove_member_requires_owner_and_matching_tenant():
+    for principal in (
+        TenantMemberPrincipal(tenant_id=7, can_view_members=True),
+        TenantMemberPrincipal(
+            tenant_id=8, can_view_members=True, can_manage_members=True
+        ),
+    ):
+        client, service, _ = _client(principal=principal)
+        response = client.delete("/tenants/7/members/user-2")
+        assert response.status_code == 403
+        assert service.remove_calls == []
