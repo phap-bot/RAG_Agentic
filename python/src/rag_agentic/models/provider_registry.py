@@ -37,6 +37,9 @@ class ProviderDefinition:
     rerank_compat: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    transcriptions_compat: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     default_base_urls: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
@@ -758,6 +761,54 @@ _RERANK_COMPAT = {
         "max_document_chars": 4096,
     },
 }
+_TRANSCRIPTIONS_COMPAT = {
+    "generic": {"language_param": "form"},
+    "gpustack": {"language_param": "form"},
+    "mimo": {
+        "max_encoded_bytes": 10 << 20,
+        "formats": ("wav", "mp3"),
+        "language_param": "asr_options",
+    },
+    "minimax": {
+        "path": "/speech_to_text",
+        "max_file_bytes": 50 << 20,
+        "formats": ("wav", "aiff", "flac", "m4a", "mp3", "aac", "opus", "ogg"),
+        "language_param": "header",
+    },
+    "openai": {
+        "max_file_bytes": 25 << 20,
+        "formats": (
+            "flac",
+            "mp3",
+            "mp4",
+            "mpeg",
+            "mpga",
+            "m4a",
+            "ogg",
+            "wav",
+            "webm",
+        ),
+        "language_param": "form",
+    },
+    "openrouter": {"max_file_bytes": 25 << 20, "language_param": "form"},
+    "requesty": {
+        "max_file_bytes": 32 << 20,
+        "formats": (
+            "flac",
+            "mp3",
+            "mp4",
+            "mpeg",
+            "mpga",
+            "m4a",
+            "ogg",
+            "wav",
+            "webm",
+        ),
+        "language_param": "form",
+    },
+    "siliconflow": {"max_file_bytes": 50 << 20},
+    "zhipu": {"max_file_bytes": 25 << 20, "formats": ("wav", "mp3")},
+}
 _STATIC_HEADERS = {"pinecone": {"X-Pinecone-Api-Version": "2026-07"}}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
@@ -780,6 +831,9 @@ BUILTIN_PROVIDERS = MappingProxyType(
                 _EMBEDDINGS_COMPAT.get(provider_id, {})
             ),
             rerank_compat=MappingProxyType(_RERANK_COMPAT.get(provider_id, {})),
+            transcriptions_compat=MappingProxyType(
+                _TRANSCRIPTIONS_COMPAT.get(provider_id, {})
+            ),
             headers=MappingProxyType(_STATIC_HEADERS.get(provider_id, {})),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),
             rerank_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(

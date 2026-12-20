@@ -292,6 +292,34 @@ def test_provider_registry_covers_go_rerank_compat_defaults():
         BUILTIN_PROVIDERS["nvidia"].rerank_compat["score_scale"] = "probability"
 
 
+def test_provider_registry_covers_go_transcription_compat_defaults():
+    expected_provider_ids = {
+        "generic",
+        "gpustack",
+        "mimo",
+        "minimax",
+        "openai",
+        "openrouter",
+        "requesty",
+        "siliconflow",
+        "zhipu",
+    }
+
+    assert {
+        provider_id
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+        if provider.transcriptions_compat
+    } == expected_provider_ids
+    assert BUILTIN_PROVIDERS["mimo"].transcriptions_compat["max_encoded_bytes"] == (
+        10 << 20
+    )
+    assert BUILTIN_PROVIDERS["minimax"].transcriptions_compat["language_param"] == (
+        "header"
+    )
+    with pytest.raises(TypeError):
+        BUILTIN_PROVIDERS["minimax"].transcriptions_compat["path"] = "/other"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"

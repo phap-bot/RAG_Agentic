@@ -1738,37 +1738,10 @@ class ModelRuntime:
                 else TranscriptionAPI.OPENAI
             )
         )
-        if provider in ("generic", "gpustack"):
-            settings.language_param = LANGUAGE_FORM
-        elif provider in ("openai", "openrouter"):
-            settings.max_file_bytes = 25 << 20
-            settings.language_param = LANGUAGE_FORM
-            if provider == "openai":
-                settings.formats = [
-                    "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm",
-                ]
-        elif provider == "requesty":
-            settings.max_file_bytes = 32 << 20
-            settings.formats = [
-                "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm",
-            ]
-            settings.language_param = LANGUAGE_FORM
-        elif provider == "siliconflow":
-            settings.max_file_bytes = 50 << 20
-        elif provider == "zhipu":
-            settings.max_file_bytes = 25 << 20
-            settings.formats = ["wav", "mp3"]
-        elif provider == "minimax":
-            settings.path = "/speech_to_text"
-            settings.max_file_bytes = 50 << 20
-            settings.formats = [
-                "wav", "aiff", "flac", "m4a", "mp3", "aac", "opus", "ogg",
-            ]
-            settings.language_param = LANGUAGE_HEADER
-        elif provider == "mimo":
-            settings.max_encoded_bytes = 10 << 20
-            settings.formats = ["wav", "mp3"]
-            settings.language_param = LANGUAGE_ASR_OPTIONS
+        if definition is not None:
+            self._apply_transcription_compat(
+                settings, definition.transcriptions_compat
+            )
 
         override = ref.override or {}
         if not isinstance(override, Mapping):
@@ -1860,7 +1833,7 @@ class ModelRuntime:
             if expected is int:
                 valid = type(value) is int and 0 <= value <= (1 << 31) - 1
             elif expected is list:
-                valid = isinstance(value, list) and all(
+                valid = isinstance(value, (list, tuple)) and all(
                     isinstance(item, str) for item in value
                 )
             else:
