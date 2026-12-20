@@ -1604,6 +1604,9 @@ class ModelRuntime:
             settings.dimensions_field = "dimensions"
         elif provider == "zhipu":
             settings.dimensions_field = "dimensions"
+        elif provider == "modelscope":
+            # ModelScope documents no optional embedding request parameters.
+            pass
         else:
             settings.send_encoding_format = True
             settings.dimensions_field = "dimensions"

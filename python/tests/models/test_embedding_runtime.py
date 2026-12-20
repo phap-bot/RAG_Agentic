@@ -626,6 +626,160 @@ def test_real_volcengine_catalog_fuses_single_text_and_image_requests(monkeypatc
     ]
 
 
+def test_unknown_aliyun_text_model_keeps_openai_compatible_wire_contract(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    model_name = "qwen3.8-text-embedding"
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="aliyun",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model_name=model_name,
+            api_key="secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [float(index + 1)]}
+                for index, _ in reversed(list(enumerate(body["input"])))
+            ]
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["a", "bb", "ccc"]) == [[1.0], [2.0], [3.0]]
+    assert requests == [
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings",
+            {
+                "model": model_name,
+                "input": ["a", "bb", "ccc"],
+                "encoding_format": "float",
+            },
+        )
+    ]
+
+
+def test_retired_volcengine_text_model_uses_openai_embedding_endpoint(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    model_name = "doubao-embedding-text-240715"
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="volcengine",
+            base_url="https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal",
+            model_name=model_name,
+            api_key="secret",
+            dimensions=256,
+            supports_dimension_override=True,
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [float(index + 1)]}
+                for index, _ in reversed(list(enumerate(body["input"])))
+            ]
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["a", "bb", "ccc"]) == [[1.0], [2.0], [3.0]]
+    assert requests == [
+        (
+            "https://ark.cn-beijing.volces.com/api/v3/embeddings",
+            {
+                "model": model_name,
+                "input": ["a", "bb", "ccc"],
+                "encoding_format": "float",
+            },
+        )
+    ]
+
+
+def test_aliyun_qwen25_vl_embedding_sends_one_text_per_request(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    model_name = "qwen2.5-vl-embedding"
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="aliyun",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model_name=model_name,
+            api_key="secret",
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "output": {
+                "embeddings": [
+                    {
+                        "index": 0,
+                        "embedding": [float(len(body["input"]["contents"]))],
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["a", "bb", "ccc"]) == [[1.0], [1.0], [1.0]]
+    assert [url for url, _ in requests] == [
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding"
+    ] * 3
+    assert [body["input"]["contents"] for _, body in requests] == [
+        [{"text": "a"}],
+        [{"text": "bb"}],
+        [{"text": "ccc"}],
+    ]
+
+
+def test_modelscope_embedding_keeps_its_minimal_openai_wire_body(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    model_name = "Qwen/Qwen3-Embedding-8B"
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="modelscope",
+            model_name=model_name,
+            api_key="secret",
+            dimensions=256,
+            supports_dimension_override=True,
+            truncate_prompt_tokens=300,
+        ),
+        runtime=ModelRuntime(),
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {
+            "data": [
+                {"index": index, "embedding": [float(index + 1)]}
+                for index, _ in reversed(list(enumerate(body["input"])))
+            ]
+        }
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    assert embedder.batch_embed(["a", "bb", "ccc"]) == [[1.0], [2.0], [3.0]]
+    assert requests == [
+        (
+            "https://api-inference.modelscope.cn/v1/embeddings",
+            {"model": model_name, "input": ["a", "bb", "ccc"]},
+        )
+    ]
+
+
 def test_real_zhipu_embedding_models_preserve_documented_batch_and_dimension_rules(
     monkeypatch,
 ):
