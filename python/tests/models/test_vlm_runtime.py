@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+from threading import Event
 from urllib.parse import quote
 
 import pytest
@@ -165,6 +166,32 @@ def test_remote_vlm_rejects_truncated_results(monkeypatch):
     chat.response.finish_reason = "incomplete"
     with pytest.raises(RuntimeError, match="VLM completion truncated"):
         vlm.predict_with_options([], "prompt", PredictOptions(reject_truncated=True))
+
+
+def test_remote_vlm_enforces_per_call_deadline_and_forwards_caller_cancellation():
+    class WaitingChat(FakeChat):
+        def chat(self, messages, options=None, *, cancellation_event=None):
+            self.call = (messages, options, cancellation_event)
+            assert cancellation_event is not None
+            assert cancellation_event.wait(timeout=1)
+            raise TimeoutError("request cancelled")
+
+    chat = WaitingChat()
+    vlm = RemoteAPIVLM(
+        chat, model_name="vision", model_id="v", timeout_seconds=0.02
+    )
+    with pytest.raises(RuntimeError, match="VLM request: request cancelled"):
+        vlm.predict([], "prompt")
+    deadline = chat.call[2]
+    assert deadline.is_set()
+    assert deadline._parent is None
+
+    caller_cancellation = Event()
+    caller_cancellation.set()
+    with pytest.raises(RuntimeError, match="VLM request: request cancelled"):
+        vlm.predict([], "prompt", cancellation_event=caller_cancellation)
+    assert chat.call[2].is_set()
+    assert chat.call[2]._parent is caller_cancellation
 
 
 def test_vlm_output_limit_uses_chat_protocol_budget_through_wrappers(monkeypatch):

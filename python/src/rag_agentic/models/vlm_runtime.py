@@ -24,6 +24,7 @@ from PIL import Image
 from opentelemetry import context as otel_context
 
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
+from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.embedding_concurrency import gate_named
 from rag_agentic.models.endpoint import Endpoint, ResponseTooLargeError
 from rag_agentic.models.http_transport import HTTPError
@@ -181,10 +182,14 @@ class RemoteAPIVLM:
         max_tokens = chat_options.max_tokens
         logger.info("[VLM] Calling chat protocol, model=%s, numImages=%d, totalImageSize=%d",
                     self.model_name, len(image_bytes), total_size)
+        request_cancellation = DeadlineEvent(
+            cancellation_event,
+            self.timeout_seconds if self.timeout_seconds > 0 else DEFAULT_TIMEOUT_SECONDS,
+        )
         try:
             response = self.chat.chat(
                 [Message(role="user", multi_content=parts)], chat_options,
-                cancellation_event=cancellation_event,
+                cancellation_event=request_cancellation,
             )
         except Exception as exc:
             raise RuntimeError(f"VLM request: {exc}") from exc
