@@ -5,6 +5,16 @@ def test_tokenize_simple_filters_short_and_punctuation_only_tokens():
     assert tokenize_simple("Alpha, beta! x ?!") == {"alpha,", "beta!"}
 
 
+def test_tokenize_simple_matches_go_per_rune_lowercase():
+    # Go's strings.ToLower uses the simple, one-rune mapping. Python's full
+    # lowercase expands U+0130 and applies final-sigma context across a word.
+    assert tokenize_simple("İ") == set()
+    assert tokenize_simple("ΟΣ") == {"οσ"}
+    assert tokenize_simple("Οσ") == {"οσ"}
+    assert tokenize_simple("alpha\x1cbeta") == {"alpha\x1cbeta"}
+    assert tokenize_simple("\x1cAlpha\x1c") == {"\x1calpha\x1c"}
+
+
 def test_tokenize_simple_uses_search_segmentation_for_han_text():
     tokens = tokenize_simple("退款政策")
 
