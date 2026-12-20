@@ -48,6 +48,10 @@ class ModelUnpricedBudgetError(RuntimeError):
     """A monetary budget applies but this attempt has no currency price."""
 
 
+class ModelRouteConflictError(RuntimeError):
+    """A replay or backup attempt no longer matches its issuing route."""
+
+
 class ModelInventory(Protocol):
     def list_for_tenant(self, tenant_id: int) -> list[Mapping[str, Any]]: ...
 
@@ -203,6 +207,117 @@ class Route:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatRouteSequence:
+    """Ordered backup state for one chat call, matching Go's sequence value."""
+
+    primary: str
+    backups: tuple[str, ...]
+    revision: int
+    step: int = 0
+    attempt: int = 0
+    call_id: str = ""
+    reason: str = ""
+
+
+def select_chat_route(
+    policy: ModelGovernancePolicy,
+    primary_model_id: str,
+    *,
+    source: str,
+    fixed_model: bool = False,
+) -> Route | None:
+    """Return the configured route only for eligible non-shared chat calls."""
+    if source == "shared" or fixed_model:
+        return None
+    return next(
+        (route for route in policy.routes if route.primary == primary_model_id),
+        None,
+    )
+
+
+def pin_chat_backup(
+    policy: ModelGovernancePolicy,
+    *,
+    primary_model_id: str,
+    replay_model_key: str,
+    fixed_model: bool = False,
+    shared_model: bool = False,
+) -> ChatRouteSequence:
+    """Pin a tool continuation to its route backup and truncate later hops."""
+    _, separator, model_id = replay_model_key.partition(":")
+    if not separator or not model_id or fixed_model or shared_model:
+        raise ModelRouteConflictError("model route changed")
+    route = next(
+        (item for item in policy.routes if item.primary == primary_model_id),
+        None,
+    )
+    if route is None:
+        raise ModelRouteConflictError("model route changed")
+    try:
+        index = route.backups.index(model_id)
+    except ValueError as exc:
+        raise ModelRouteConflictError("model route changed") from exc
+    return ChatRouteSequence(
+        primary=route.primary,
+        backups=route.backups[: index + 1],
+        revision=policy.revision,
+        step=index + 1,
+        reason="continuation",
+    )
+
+
+def validate_chat_backup_attempt(
+    policy: ModelGovernancePolicy,
+    sequence: ChatRouteSequence,
+    model_id: str,
+) -> None:
+    """Recheck route revision and exact backup position before each admission."""
+    if sequence.step == 0 or sequence.primary == model_id:
+        return
+    route = next(
+        (item for item in policy.routes if item.primary == sequence.primary),
+        None,
+    )
+    if (
+        policy.revision != sequence.revision
+        or route is None
+        or len(route.backups) < sequence.step
+        or route.backups[sequence.step - 1] != model_id
+    ):
+        raise ModelRouteConflictError("model route changed")
+
+
+def can_retry_chat_route(
+    reason: str,
+    *,
+    opaque_provider_state: bool,
+    remaining_backups: int,
+    cancelled: bool = False,
+) -> bool:
+    """Match Go's safe failover gate for one uncommitted chat attempt."""
+    return (
+        not cancelled
+        and not opaque_provider_state
+        and remaining_backups > 0
+        and reason
+        in {"timeout", "rate_limit", "server", "transport", "early_eof", "circuit"}
+    )
+
+
+def chat_model_fits_context(
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    context_window: int,
+    max_output_tokens: int,
+) -> bool:
+    """Match Go's independent context-window and output-limit checks."""
+    return (context_window <= 0 or input_tokens <= context_window - output_tokens) and (
+        max_output_tokens <= 0 or output_tokens <= max_output_tokens
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ModelGovernancePolicy:
     """Complete workspace policy document at one optimistic revision."""
 
@@ -346,12 +461,19 @@ def validate_model_governance_policy(
 
 __all__ = [
     "Budget",
+    "ChatRouteSequence",
     "InvalidModelPolicyError",
     "MAX_POLICY_LIMIT",
     "MODEL_GOVERNANCE_SCOPES",
     "ModelGovernancePolicy",
     "ModelInventory",
+    "ModelRouteConflictError",
     "Price",
     "Route",
+    "can_retry_chat_route",
+    "chat_model_fits_context",
+    "pin_chat_backup",
+    "select_chat_route",
+    "validate_chat_backup_attempt",
     "validate_model_governance_policy",
 ]

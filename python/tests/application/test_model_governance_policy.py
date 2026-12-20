@@ -3,16 +3,23 @@ import math
 import pytest
 
 from rag_agentic.application.model_governance import (
-    BudgetAdmission,
     Budget,
+    BudgetAdmission,
+    ChatRouteSequence,
     InvalidModelPolicyError,
     ModelBudgetExceededError,
     ModelGovernancePolicy,
+    ModelRouteConflictError,
     ModelUnpricedBudgetError,
     Price,
     Route,
-    validate_model_governance_policy,
     authorize_model_usage,
+    can_retry_chat_route,
+    chat_model_fits_context,
+    pin_chat_backup,
+    select_chat_route,
+    validate_chat_backup_attempt,
+    validate_model_governance_policy,
 )
 
 
@@ -204,3 +211,81 @@ def test_budget_admission_rejects_unpriced_currency_and_skips_asr_tokens():
         asr,
         lambda _budget, _attempt: 100,
     )
+
+
+def test_route_selection_excludes_shared_and_fixed_calls():
+    route = Route("chat-a", ("chat-b", "chat-c"), 2, 30, 10)
+    policy = ModelGovernancePolicy(tenant_id=7, revision=4, routes=(route,))
+
+    assert select_chat_route(policy, "chat-a", source="chat") == route
+    assert select_chat_route(policy, "chat-a", source="shared") is None
+    assert select_chat_route(policy, "chat-a", source="chat", fixed_model=True) is None
+
+
+def test_replay_pins_backup_and_rechecks_revision_and_position():
+    route = Route("chat-a", ("chat-b", "chat-c"), 2, 30, 10)
+    policy = ModelGovernancePolicy(tenant_id=7, revision=4, routes=(route,))
+    sequence = pin_chat_backup(
+        policy,
+        primary_model_id="chat-a",
+        replay_model_key="signed-destination:chat-c",
+    )
+
+    assert sequence == ChatRouteSequence(
+        "chat-a", ("chat-b", "chat-c"), 4, step=2, reason="continuation"
+    )
+    validate_chat_backup_attempt(policy, sequence, "chat-c")
+    with pytest.raises(ModelRouteConflictError):
+        validate_chat_backup_attempt(
+            ModelGovernancePolicy(tenant_id=7, revision=5, routes=(route,)),
+            sequence,
+            "chat-c",
+        )
+    with pytest.raises(ModelRouteConflictError):
+        pin_chat_backup(
+            policy,
+            primary_model_id="chat-a",
+            replay_model_key="signed-destination:chat-z",
+        )
+
+
+@pytest.mark.parametrize(
+    ("reason", "opaque", "remaining", "cancelled", "expected"),
+    [
+        ("timeout", False, 1, False, True),
+        ("circuit", False, 1, False, True),
+        ("server", True, 1, False, False),
+        ("server", False, 0, False, False),
+        ("server", False, 1, True, False),
+        ("http", False, 1, False, False),
+    ],
+)
+def test_chat_failover_gate_matches_transient_and_replay_rules(
+    reason, opaque, remaining, cancelled, expected
+):
+    assert can_retry_chat_route(
+        reason,
+        opaque_provider_state=opaque,
+        remaining_backups=remaining,
+        cancelled=cancelled,
+    ) is expected
+
+
+@pytest.mark.parametrize(
+    ("input_tokens", "output_tokens", "window", "max_output", "expected"),
+    [
+        (100, 50, 200, 100, True),
+        (151, 50, 200, 100, False),
+        (100, 101, 0, 100, False),
+        (100, 50, 0, 0, True),
+    ],
+)
+def test_chat_backup_capacity_matches_context_and_completion_limits(
+    input_tokens, output_tokens, window, max_output, expected
+):
+    assert chat_model_fits_context(
+        input_tokens,
+        output_tokens,
+        context_window=window,
+        max_output_tokens=max_output,
+    ) is expected
