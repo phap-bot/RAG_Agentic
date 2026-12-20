@@ -12,6 +12,8 @@ from types import MappingProxyType
 from typing import Callable, Mapping
 from urllib.parse import quote, urlsplit
 
+from rag_agentic.models.provider_presentation import get_provider_presentation
+
 
 @dataclass(frozen=True, slots=True)
 class ProviderDefinition:
@@ -66,6 +68,39 @@ class ProviderDefinition:
         """Apply this provider's endpoint hook, if it defines one."""
         return self.endpoint_hook(request) if self.endpoint_hook else None
 
+    def validate_config(self, config: ProviderConfig | None) -> None:
+        """Run the Go provider's built-in or custom configuration checks."""
+        if self.id == "weknoracloud":
+            return
+        if config is None:
+            raise ValueError("config is nil")
+        if self.id == "generic":
+            if not config.base_url.strip():
+                raise ValueError("base URL is required for generic provider")
+            if not config.model_name.strip():
+                raise ValueError("model name is required")
+            return
+        if self.id == "gpustack":
+            if not config.base_url.strip():
+                raise ValueError("base URL is required for GPUStack provider")
+            if not config.api_key.strip():
+                raise ValueError("API key is required for GPUStack provider")
+            if not config.model_name.strip():
+                raise ValueError("model name is required")
+            return
+        if self.id == "huggingface_tei":
+            if not config.base_url.strip():
+                raise ValueError("base URL is required for Hugging Face TEI provider")
+            if not config.model_name.strip():
+                raise ValueError("model name is required")
+            return
+        if self.requires_auth and self.auth != "signed" and not config.api_key.strip():
+            presentation = get_provider_presentation(self.id)
+            provider_name = presentation.name if presentation else self.id
+            raise ValueError(f"API key is required for {provider_name}")
+        if not config.model_name.strip():
+            raise ValueError("model name is required")
+
     @property
     def rerank_runtime_protocol(self) -> str:
         """Adapt Go API IDs to the existing Python rerank client selectors."""
@@ -83,6 +118,13 @@ class EndpointRequest:
     api: str
     embedding_api: str
     extra: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderConfig:
+    base_url: str = ""
+    api_key: str = ""
+    model_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +510,7 @@ __all__ = [
     "BUILTIN_PROVIDERS",
     "EndpointRequest",
     "EndpointRoute",
+    "ProviderConfig",
     "ProviderDefinition",
     "detect_provider",
     "get_provider",

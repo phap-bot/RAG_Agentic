@@ -1,3 +1,5 @@
+import pytest
+
 from rag_agentic.models.provider_presentation import (
     BUILTIN_PROVIDER_PRESENTATION,
     get_provider_presentation,
@@ -5,6 +7,7 @@ from rag_agentic.models.provider_presentation import (
 from rag_agentic.models.provider_registry import (
     BUILTIN_PROVIDERS,
     EndpointRequest,
+    ProviderConfig,
     detect_provider,
     get_provider,
     list_providers,
@@ -204,3 +207,69 @@ def test_provider_registry_prefers_openai_responses_only_for_first_party_chat():
     )
     assert openai.preferred_api("https://api.openai.com/v1", "VLLM") is None
     assert openai.preferred_api("https://gateway.example/v1", "KnowledgeQA") is None
+
+
+def test_provider_registry_validates_default_provider_config():
+    anthropic = BUILTIN_PROVIDERS["anthropic"]
+
+    with pytest.raises(ValueError, match="^API key is required for Anthropic$"):
+        anthropic.validate_config(ProviderConfig(model_name="claude"))
+    with pytest.raises(ValueError, match="^model name is required$"):
+        anthropic.validate_config(ProviderConfig(api_key="secret"))
+
+    anthropic.validate_config(ProviderConfig(api_key=" secret ", model_name="claude"))
+
+
+def test_provider_registry_validates_generic_provider_config():
+    generic = BUILTIN_PROVIDERS["generic"]
+
+    with pytest.raises(ValueError, match="^config is nil$"):
+        generic.validate_config(None)
+    with pytest.raises(ValueError, match="^base URL is required for generic provider$"):
+        generic.validate_config(ProviderConfig(model_name="model"))
+    with pytest.raises(ValueError, match="^model name is required$"):
+        generic.validate_config(ProviderConfig(base_url=" https://api.example/v1 "))
+
+    generic.validate_config(
+        ProviderConfig(base_url=" https://api.example/v1 ", model_name=" model ")
+    )
+
+
+def test_provider_registry_validates_gpustack_provider_config():
+    gpustack = BUILTIN_PROVIDERS["gpustack"]
+
+    with pytest.raises(ValueError, match="^config is nil$"):
+        gpustack.validate_config(None)
+    with pytest.raises(ValueError, match="^base URL is required for GPUStack provider$"):
+        gpustack.validate_config(ProviderConfig(api_key="key", model_name="model"))
+    with pytest.raises(ValueError, match="^API key is required for GPUStack provider$"):
+        gpustack.validate_config(ProviderConfig(base_url="https://gpu.example", model_name="model"))
+    with pytest.raises(ValueError, match="^model name is required$"):
+        gpustack.validate_config(ProviderConfig(base_url="https://gpu.example", api_key="key"))
+
+    gpustack.validate_config(
+        ProviderConfig(base_url="https://gpu.example", api_key="key", model_name="model")
+    )
+
+
+def test_provider_registry_validates_huggingface_tei_provider_config():
+    tei = BUILTIN_PROVIDERS["huggingface_tei"]
+
+    with pytest.raises(ValueError, match="^config is nil$"):
+        tei.validate_config(None)
+    with pytest.raises(
+        ValueError,
+        match="^base URL is required for Hugging Face TEI provider$",
+    ):
+        tei.validate_config(ProviderConfig(model_name="model"))
+    with pytest.raises(ValueError, match="^model name is required$"):
+        tei.validate_config(ProviderConfig(base_url="https://tei.example"))
+
+    tei.validate_config(ProviderConfig(base_url="https://tei.example", model_name="model"))
+
+
+def test_provider_registry_keeps_weknora_cloud_config_validation_as_noop():
+    weknora = BUILTIN_PROVIDERS["weknoracloud"]
+
+    weknora.validate_config(None)
+    weknora.validate_config(ProviderConfig())
