@@ -144,6 +144,7 @@ def _consume_stream(
     thinking_open = False
     answer_completed = False
     answer_produced = False
+    terminal_error = False
     turn_usage: TokenUsage | None = None
     pending_close: ChatCompletionStreamEvent | None = None
 
@@ -203,6 +204,7 @@ def _consume_stream(
             except StopIteration:
                 break
             except Exception as exc:
+                terminal_error = True
                 if cancellation_event is None or not cancellation_event.is_set():
                     yield error_event(str(exc))
                 break
@@ -215,11 +217,15 @@ def _consume_stream(
             if response_type == ResponseType.ANSWER.value and response.done and (
                 response.finish_reason == FinishReasonIncomplete
             ):
+                terminal_error = True
                 yield error_event(STREAM_ENDED_EARLY_ERROR)
-                continue
+                # Go's stream forwarder treats an incomplete terminal frame as
+                # a failed attempt. It never consumes later provider frames.
+                break
             if response_type == ResponseType.ERROR.value:
+                terminal_error = True
                 yield error_event(response.content)
-                continue
+                break
 
             if response_type == ResponseType.THINKING.value:
                 content = thinking_decoder.feed(response.content)
@@ -281,6 +287,16 @@ def _consume_stream(
                 done=True,
                 truncated=truncated,
             )
+
+        # A provider channel closing without an answer terminal frame is an
+        # early EOF, even when it yielded reasoning or partial answer text.
+        # Cancellation is different: the caller intentionally stopped the turn.
+        if (
+            not answer_completed
+            and not terminal_error
+            and (cancellation_event is None or not cancellation_event.is_set())
+        ):
+            yield error_event(STREAM_ENDED_EARLY_ERROR)
 
         for event in flush_decoders():
             yield event

@@ -183,6 +183,88 @@ def test_incomplete_finish_becomes_error_without_closing_partial_answer():
     assert events[-1].data["stage"] == "chat_completion_stream"
 
 
+def test_stream_eof_before_terminal_answer_reports_early_eof():
+    _model, events = _events(
+        [StreamResponse(response_type=ResponseType.ANSWER, content="partial")]
+    )
+
+    assert [(event.type, event.content) for event in events] == [
+        ("final_answer", "partial"),
+        ("error", ""),
+    ]
+    assert events[-1].data["error"] == STREAM_ENDED_EARLY_ERROR
+
+
+def test_provider_exception_is_reported_once_without_early_eof_duplicate():
+    class RaisingStreamChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                raise TimeoutError("provider timed out")
+                yield  # pragma: no cover - makes this a generator
+
+            return source()
+
+    events = list(
+        start_knowledge_chat_stream(
+            ModelService(RaisingStreamChat()),
+            17,
+            "knowledge-chat",
+            "session-timeout",
+            ChatCompletionConfig(),
+            [Message(role="user", content="hi")],
+        )
+    )
+
+    assert len(events) == 1
+    assert events[0].type == "error"
+    assert events[0].data["error"] == "provider timed out"
+
+
+def test_incomplete_terminal_frame_stops_consuming_provider_stream():
+    class RecordingChunks(RecordingStreamChat):
+        consumed = 0
+
+        def chat_stream(self, messages, options, *, cancellation_event=None):
+            self.messages = messages
+            self.options = options
+
+            def source():
+                for chunk in self.chunks:
+                    self.consumed += 1
+                    yield chunk
+
+            return source()
+
+    model = RecordingChunks(
+        [
+            StreamResponse(
+                response_type=ResponseType.ANSWER,
+                done=True,
+                finish_reason="incomplete",
+            ),
+            StreamResponse(
+                response_type=ResponseType.ANSWER,
+                content="must not be consumed",
+                done=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    events = list(
+        start_knowledge_chat_stream(
+            ModelService(model),
+            17,
+            "knowledge-chat",
+            "session-incomplete",
+            ChatCompletionConfig(),
+            [Message(role="user", content="hi")],
+        )
+    )
+
+    assert len(events) == 1 and events[0].type == "error"
+    assert model.consumed == 1
+
+
 def test_cancel_flushes_safe_text_and_drops_partial_private_handle():
     cancel = Event()
     registry = ModelContextRegistry()
