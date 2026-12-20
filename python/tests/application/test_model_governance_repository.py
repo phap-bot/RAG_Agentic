@@ -27,6 +27,23 @@ def repository():
     engine.dispose()
 
 
+def usage_event(event_id="event-1"):
+    return {
+        "id": event_id, "tenant_id": 17, "call_id": event_id,
+        "started_ms": 1_797_724_800_000, "day": "2026-12-08",
+        "duration_ms": 0, "model_id": "chat-a", "primary_id": "chat-a",
+        "model_name": "Chat A", "provider": "openai", "kind": "chat",
+        "attempt": 1, "trigger_reason": "", "status": "pending", "reason": "",
+        "source": "chat", "purpose": "", "principal": "", "api_key_id": "",
+        "channel_id": "", "agent_id": "", "session_id": "", "kb_id": "",
+        "document_id": "", "data_source_id": "", "task_id": "", "automation_id": "",
+        "quality": "unknown", "input_tokens": 0, "output_tokens": 0,
+        "total_tokens": 0, "cache_read": 0, "cache_write": 0, "audio_ms": 0,
+        "cost_micros": 0, "currency": "USD", "price": "{}",
+        "reserved_tokens": 0, "reserved_micros": 0,
+    }
+
+
 class ModelInventory:
     def list_for_tenant(self, tenant_id):
         assert tenant_id == 17
@@ -119,14 +136,7 @@ def test_daily_counters_upsert_and_sum_day_month_and_currency(repository):
 
 def test_settlement_updates_pending_event_and_counters_once(repository):
     with repository._sessions.begin() as session:
-        session.execute(
-            model_usage_events.insert().values(
-                id="event-1", tenant_id=17, status="pending", reason="pending",
-                duration_ms=0, quality="", input_tokens=0, output_tokens=0,
-                total_tokens=0, cache_read=0, cache_write=0, cost_micros=0,
-                audio_ms=0,
-            )
-        )
+        session.execute(model_usage_events.insert().values(**usage_event()))
 
     args = {
         "tenant_id": 17,
@@ -160,3 +170,45 @@ def test_settlement_updates_pending_event_and_counters_once(repository):
     assert event.cost_micros == 450
     assert len(counters) == 2  # model and tenant scopes
     assert {(row.calls, row.tokens, row.micros) for row in counters} == {(0, 30, 450)}
+
+
+def test_reservation_serializes_budget_check_counter_and_event(repository):
+    from rag_agentic.application.model_governance import Budget
+
+    repository.save_policy(
+        ModelGovernancePolicy(
+            tenant_id=17,
+            budgets=(Budget("tenant", "", "day", "calls", 1, 80, True),),
+        )
+    )
+    dimensions = {"model": "chat-a"}
+    with repository._sessions.begin() as session:
+        accepted, rejection = repository.reserve_attempt(
+            session,
+            event=usage_event("event-accepted"),
+            dimensions=dimensions,
+            reserved_tokens=40,
+            reserved_micros=500,
+        )
+    assert rejection is None
+    assert accepted["status"] == "pending"
+    assert accepted["reserved_tokens"] == 40
+
+    with repository._sessions.begin() as session:
+        blocked, rejection = repository.reserve_attempt(
+            session,
+            event=usage_event("event-blocked"),
+            dimensions=dimensions,
+            reserved_tokens=40,
+            reserved_micros=500,
+        )
+    assert rejection == "budget"
+    assert blocked["status"] == "blocked"
+    assert blocked["reason"] == "budget"
+    assert blocked["reserved_tokens"] == blocked["reserved_micros"] == 0
+
+    with repository._sessions() as session:
+        counters = session.execute(select(model_usage_days)).all()
+        events = session.execute(select(model_usage_events)).all()
+    assert {(row.calls, row.tokens, row.micros) for row in counters} == {(1, 40, 500)}
+    assert {event.status for event in events} == {"pending", "blocked"}

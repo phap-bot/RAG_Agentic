@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from sqlalchemy import BigInteger, Column, MetaData, String, Table, Text, func, select, update
+from sqlalchemy import BigInteger, Column, MetaData, String, Table, Text, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.model_governance import (
+    BudgetAdmission,
+    ModelBudgetExceededError,
     ModelGovernancePolicy,
+    ModelUnpricedBudgetError,
     ModelPolicyRevisionConflictError,
+    authorize_model_usage,
 )
 
 
@@ -39,12 +43,34 @@ model_usage_days = Table(
 model_usage_events = Table(
     "model_usage_events",
     metadata,
-    Column("id", String(36), primary_key=True),
+    Column("id", Text, primary_key=True),
     Column("tenant_id", BigInteger, nullable=False),
-    Column("status", String(16), nullable=False),
-    Column("reason", String(32), nullable=False),
+    Column("call_id", Text, nullable=False),
+    Column("started_ms", BigInteger, nullable=False),
+    Column("day", Text, nullable=False),
     Column("duration_ms", BigInteger, nullable=False),
-    Column("quality", String(16), nullable=False),
+    Column("model_id", Text, nullable=False),
+    Column("primary_id", Text, nullable=False),
+    Column("model_name", Text, nullable=False),
+    Column("provider", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("attempt", BigInteger, nullable=False),
+    Column("trigger_reason", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("source", Text, nullable=False),
+    Column("purpose", Text, nullable=False),
+    Column("principal", Text, nullable=False),
+    Column("api_key_id", Text, nullable=False),
+    Column("channel_id", Text, nullable=False),
+    Column("agent_id", Text, nullable=False),
+    Column("session_id", Text, nullable=False),
+    Column("kb_id", Text, nullable=False),
+    Column("document_id", Text, nullable=False),
+    Column("data_source_id", Text, nullable=False),
+    Column("task_id", Text, nullable=False),
+    Column("automation_id", Text, nullable=False),
+    Column("quality", Text, nullable=False),
     Column("input_tokens", BigInteger, nullable=False),
     Column("output_tokens", BigInteger, nullable=False),
     Column("total_tokens", BigInteger, nullable=False),
@@ -52,6 +78,10 @@ model_usage_events = Table(
     Column("cache_write", BigInteger, nullable=False),
     Column("cost_micros", BigInteger, nullable=False),
     Column("audio_ms", BigInteger, nullable=False),
+    Column("currency", Text, nullable=False),
+    Column("price", Text, nullable=False),
+    Column("reserved_tokens", BigInteger, nullable=False),
+    Column("reserved_micros", BigInteger, nullable=False),
 )
 
 
@@ -238,6 +268,89 @@ class SQLModelGovernancePolicyRepository:
                 f"unsupported model governance database: {bind.dialect.name}"
             )
         session.execute(statement)
+
+    def reserve_attempt(
+        self,
+        session: Session,
+        *,
+        event: Mapping[str, object],
+        dimensions: Mapping[str, str],
+        reserved_tokens: int,
+        reserved_micros: int,
+    ) -> tuple[dict[str, object], str | None]:
+        """Authorize, reserve counters, and persist one attempt atomically.
+
+        The caller owns the transaction. Locking the tenant policy row matches
+        the Go admission path and serializes concurrent budget checks with
+        policy writes and other reservations for that tenant.
+        """
+        tenant_id = int(event["tenant_id"])
+        self._seed_row(session, tenant_id)
+        policy_row = session.execute(
+            select(model_governance.c.revision, model_governance.c.document)
+            .where(model_governance.c.tenant_id == tenant_id)
+            .with_for_update()
+        ).first()
+        if policy_row is None:
+            raise ModelGovernanceRepositoryError("lock model governance policy")
+        try:
+            stored = ModelGovernancePolicy.from_dict(json.loads(policy_row.document))
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ModelGovernanceRepositoryError("decode model governance policy") from exc
+        policy = ModelGovernancePolicy(
+            tenant_id=tenant_id,
+            revision=policy_row.revision,
+            budgets=stored.budgets,
+            prices=stored.prices,
+            routes=stored.routes,
+        )
+
+        attempt = BudgetAdmission(
+            tenant_id=tenant_id,
+            day=str(event["day"]),
+            kind=str(event["kind"]),
+            currency=str(event["currency"]),
+            reserved_tokens=reserved_tokens,
+            reserved_micros=reserved_micros,
+            dimensions=dimensions,
+        )
+        persisted = dict(event)
+        persisted["reserved_tokens"] = reserved_tokens
+        persisted["reserved_micros"] = reserved_micros
+        rejection: str | None = None
+        try:
+            authorize_model_usage(
+                policy,
+                attempt,
+                lambda budget, current: self.spent(session, budget, current),
+            )
+        except ModelBudgetExceededError:
+            rejection = "budget"
+        except ModelUnpricedBudgetError:
+            rejection = "unpriced"
+
+        if rejection is not None:
+            persisted["status"] = "blocked"
+            persisted["reason"] = rejection
+            persisted["reserved_tokens"] = 0
+            persisted["reserved_micros"] = 0
+        else:
+            self.adjust_daily(
+                session,
+                tenant_id=tenant_id,
+                day=attempt.day,
+                currency=attempt.currency,
+                dimensions=dimensions,
+                calls=1,
+                tokens=reserved_tokens,
+                micros=reserved_micros,
+            )
+
+        expected = set(model_usage_events.c.keys())
+        if set(persisted) != expected:
+            raise ValueError("model usage event fields do not match the event schema")
+        session.execute(insert(model_usage_events).values(**persisted))
+        return persisted, rejection
 
     def settle_attempt(
         self,
