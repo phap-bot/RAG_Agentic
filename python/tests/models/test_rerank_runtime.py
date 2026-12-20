@@ -248,6 +248,60 @@ def test_protocol_reranker_runs_image_batches_concurrently_and_matches_go_result
     assert all(result.document.text == "" for result in results)
 
 
+def test_protocol_reranker_uses_go_fallbacks_for_nonpositive_batch_settings():
+    from rag_agentic.models.rerank_contracts import (
+        ProtocolRerankResult,
+        RerankSettings,
+    )
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    class RecordingClient:
+        def __init__(self):
+            self.text_batches = []
+            self.image_batches = []
+
+        def rerank(self, _query, documents, *, cancellation_event=None):
+            self.text_batches.append(list(documents))
+            return [
+                ProtocolRerankResult(index=index, score=float(index))
+                for index, _document in enumerate(documents)
+            ]
+
+        def accepts_images(self):
+            return True
+
+        def rerank_images(self, _query, images, *, cancellation_event=None):
+            self.image_batches.append(list(images))
+            return [ProtocolRerankResult(index=0, score=0.5)]
+
+    client = RecordingClient()
+    reranker = ProtocolReranker(
+        client,
+        RerankSettings(
+            max_documents=1,
+            max_concurrency=-1,
+            max_image_batch_size=-1,
+        ),
+        model_name="reranker",
+        model_id="reranker-id",
+        model_accepts_images=True,
+    )
+
+    text_results = reranker.rerank("q", ["first", "second"])
+    image_results = reranker.rerank_images(
+        "q",
+        [
+            EmbeddingImage(b"one", "image/png"),
+            EmbeddingImage(b"two", "image/png"),
+        ],
+    )
+
+    assert client.text_batches == [["first"], ["second"]]
+    assert [result.index for result in text_results] == [0, 1]
+    assert [len(batch) for batch in client.image_batches] == [1, 1]
+    assert [result.index for result in image_results] == [0, 1]
+
+
 def test_protocol_reranker_cancels_inflight_image_batch_after_sibling_failure():
     from threading import Barrier
 

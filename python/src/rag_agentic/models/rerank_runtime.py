@@ -245,7 +245,11 @@ class ProtocolReranker:
         except ValueError as exc:
             raise ValueError(f"{self._model_name} rerank: {exc}") from exc
 
-        concurrency = self.settings.max_concurrency or 4
+        concurrency = (
+            self.settings.max_concurrency
+            if self.settings.max_concurrency > 0
+            else 4
+        )
         scored = _run_cancellable_batches(
             batches,
             concurrency,
@@ -319,12 +323,20 @@ class ProtocolReranker:
                 raise ValueError(
                     f"{self._model_name} rerank: image {index}: {exc}"
                 ) from exc
-        batch_size = self.settings.max_image_batch_size or 1
+        batch_size = (
+            self.settings.max_image_batch_size
+            if self.settings.max_image_batch_size > 0
+            else 1
+        )
         batches = [
             (start, images[start : start + batch_size])
             for start in range(0, len(images), batch_size)
         ]
-        concurrency = self.settings.max_concurrency or 4
+        concurrency = (
+            self.settings.max_concurrency
+            if self.settings.max_concurrency > 0
+            else 4
+        )
         scored = _run_cancellable_batches(
             batches,
             concurrency,
