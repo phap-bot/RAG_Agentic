@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Column, MetaData, String, Table, Text, func, insert, select, update
+from sqlalchemy import BigInteger, Column, MetaData, String, Table, Text, case, cast, desc, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
@@ -13,6 +14,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from rag_agentic.application.model_governance import (
     BudgetAdmission,
     ModelBudgetExceededError,
+    InvalidModelGovernanceFilterError,
+    ModelUsageBalance,
+    ModelUsageReport,
+    ModelUsageTotals,
     ModelGovernancePolicy,
     ModelUnpricedBudgetError,
     ModelPolicyRevisionConflictError,
@@ -127,6 +132,171 @@ class SQLModelGovernancePolicyRepository:
             prices=policy.prices,
             routes=policy.routes,
         )
+
+    def usage_report(
+        self,
+        tenant_id: int,
+        from_day: str,
+        until_day: str,
+        group: str,
+        model: str,
+        *,
+        platform: bool = False,
+        now_ms: int,
+    ) -> ModelUsageReport:
+        """Read Go-compatible grouped totals, recent tenant attempts and balances."""
+        group_columns = {
+            "model": model_usage_events.c.model_id,
+            "source": model_usage_events.c.source,
+            "purpose": model_usage_events.c.purpose,
+            "principal": model_usage_events.c.principal,
+            "agent": model_usage_events.c.agent_id,
+            "kb": model_usage_events.c.kb_id,
+            "provider": model_usage_events.c.provider,
+            "task": model_usage_events.c.task_id,
+            "automation": model_usage_events.c.automation_id,
+            "channel": model_usage_events.c.channel_id,
+            "data_source": model_usage_events.c.data_source_id,
+            "document": model_usage_events.c.document_id,
+            "session": model_usage_events.c.session_id,
+            "api_key": model_usage_events.c.api_key_id,
+            "kind": model_usage_events.c.kind,
+            "reason": model_usage_events.c.reason,
+        }
+        if not platform and (tenant_id <= 0 or group not in group_columns):
+            raise InvalidModelGovernanceFilterError("invalid model usage grouping")
+
+        try:
+            with self._sessions() as session:
+                base = select(model_usage_events).where(
+                    model_usage_events.c.day >= from_day,
+                    model_usage_events.c.day < until_day,
+                )
+                if platform:
+                    group_column = model_usage_events.c.tenant_id
+                else:
+                    group_column = group_columns[group]
+                    base = base.where(model_usage_events.c.tenant_id == tenant_id)
+                    if model:
+                        base = base.where(model_usage_events.c.model_id == model)
+
+                def summarize(column):
+                    filtered = base.subquery()
+                    expressions = {
+                        "calls": func.sum(case((filtered.c.status != "blocked", 1), else_=0)),
+                        "failed": func.sum(case((filtered.c.status.in_(("failed", "cancelled")), 1), else_=0)),
+                        "blocked": func.sum(case((filtered.c.status == "blocked", 1), else_=0)),
+                        "pending": func.sum(case((filtered.c.status == "pending", 1), else_=0)),
+                        "fallbacks": func.sum(case(((filtered.c.primary_id != filtered.c.model_id) & (filtered.c.status != "blocked"), 1), else_=0)),
+                        "estimated": func.sum(case((filtered.c.quality == "estimated", 1), else_=0)),
+                        "unknown": func.sum(case(((filtered.c.quality == "unknown") & (~filtered.c.status.in_(("blocked", "pending"))), 1), else_=0)),
+                        **{
+                            name: func.sum(filtered.c[name])
+                            for name in (
+                                "input_tokens",
+                                "output_tokens",
+                                "total_tokens",
+                                "cache_read",
+                                "cache_write",
+                                "audio_ms",
+                                "cost_micros",
+                            )
+                        },
+                    }
+                    statement = (
+                        select(
+                            cast(filtered.c[column.name], String).label("key"),
+                            filtered.c.currency.label("currency"),
+                            *(expression.label(name) for name, expression in expressions.items()),
+                        )
+                        .group_by(filtered.c[column.name], filtered.c.currency)
+                        .order_by(desc("calls"), "key", "currency")
+                        .limit(500)
+                    )
+                    rows = session.execute(statement).mappings().all()
+                    return tuple(
+                        ModelUsageTotals(
+                            key=str(row["key"] or ""),
+                            currency=str(row["currency"] or ""),
+                            **{name: int(row[name] or 0) for name in expressions},
+                        )
+                        for row in rows
+                    )
+
+                daily = summarize(model_usage_events.c.day)
+                groups = summarize(group_column)
+                recent: tuple[Mapping[str, object], ...] = ()
+                balances: tuple[ModelUsageBalance, ...] = ()
+                circuits: tuple[Mapping[str, object], ...] = ()
+                if not platform:
+                    event_rows = session.execute(
+                        base.order_by(
+                            model_usage_events.c.started_ms.desc(),
+                            model_usage_events.c.attempt.desc(),
+                        ).limit(100)
+                    ).mappings().all()
+                    hidden = {"price", "reserved_tokens", "reserved_micros"}
+                    recent = tuple(
+                        {key: row[key] for key in model_usage_events.c.keys() if key not in hidden}
+                        for row in event_rows
+                    )
+                    policy_row = session.execute(
+                        select(model_governance.c.revision, model_governance.c.document).where(
+                            model_governance.c.tenant_id == tenant_id
+                        )
+                    ).first()
+                    policy = ModelGovernancePolicy(tenant_id=tenant_id)
+                    if policy_row is not None:
+                        try:
+                            stored = ModelGovernancePolicy.from_dict(json.loads(policy_row.document))
+                        except (TypeError, ValueError, KeyError) as exc:
+                            raise ModelGovernanceRepositoryError("decode model governance policy") from exc
+                        policy = ModelGovernancePolicy(
+                            tenant_id=tenant_id,
+                            revision=policy_row.revision,
+                            budgets=stored.budgets,
+                            prices=stored.prices,
+                            routes=stored.routes,
+                        )
+                    today = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).date().isoformat()
+                    balance_values = []
+                    for budget in policy.budgets:
+                        start_day = today[:8] + "01" if budget.period == "month" else today
+                        column_name = budget.metric if budget.metric in {"calls", "tokens"} else "micros"
+                        balance_query = select(func.coalesce(func.sum(model_usage_days.c[column_name]), 0)).where(
+                            model_usage_days.c.tenant_id == tenant_id,
+                            model_usage_days.c.scope == budget.scope,
+                            model_usage_days.c.target == budget.target,
+                            model_usage_days.c.day >= start_day,
+                            model_usage_days.c.day <= today,
+                        )
+                        if column_name == "micros":
+                            balance_query = balance_query.where(model_usage_days.c.currency == budget.metric)
+                        used = int(session.execute(balance_query).scalar_one())
+                        balance_values.append(
+                            ModelUsageBalance(
+                                budget,
+                                used,
+                                float(used) * 100
+                                >= float(budget.limit) * budget.warn_percent,
+                            )
+                        )
+                    balances = tuple(balance_values)
+                    circuit_rows = session.execute(
+                        select(model_circuits.c.model_id, model_circuits.c.failures, model_circuits.c.until_ms)
+                        .where(
+                            model_circuits.c.tenant_id == tenant_id,
+                            model_circuits.c.until_ms > now_ms,
+                        )
+                    ).mappings().all()
+                    circuits = tuple(dict(row) for row in circuit_rows)
+        except InvalidModelGovernanceFilterError:
+            raise
+        except ModelGovernanceRepositoryError:
+            raise
+        except Exception as exc:
+            raise ModelGovernanceRepositoryError("read model governance usage report") from exc
+        return ModelUsageReport(tenant_id, from_day, until_day, groups, daily, recent, balances, circuits)
 
     def save_policy(
         self, policy: ModelGovernancePolicy

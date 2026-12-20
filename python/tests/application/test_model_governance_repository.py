@@ -1,13 +1,17 @@
 import pytest
+from datetime import datetime, timezone
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.model_governance import (
     Budget,
     InvalidModelPolicyError,
+    InvalidModelGovernanceFilterError,
     ModelGovernancePolicy,
     ModelGovernancePolicyService,
     ModelPolicyRevisionConflictError,
+    ModelUsageFilter,
+    ModelUsageReportService,
     Price,
     Route,
 )
@@ -112,6 +116,130 @@ def test_policy_service_validates_then_saves(repository):
 
     assert saved.revision == 1
     assert service.policy(17) == saved
+
+
+def test_usage_report_matches_go_grouping_and_keeps_platform_view_aggregate_only(repository):
+    from rag_agentic.application.model_governance import Budget
+
+    repository.save_policy(
+        ModelGovernancePolicy(
+            tenant_id=17,
+            budgets=(Budget("tenant", "", "day", "calls", 10, 50, True),),
+        )
+    )
+    first = usage_event("first", 1_796_745_600_000)
+    first.update(
+        principal="訪客:tenant:user",
+        status="success",
+        quality="reported",
+        input_tokens=9,
+        output_tokens=3,
+        total_tokens=12,
+        cost_micros=100,
+        currency="CNY",
+    )
+    other = usage_event("other", 1_796_745_600_100)
+    other.update(
+        tenant_id=18,
+        principal="other-private-principal",
+        total_tokens=91,
+        status="success",
+        quality="reported",
+        currency="CNY",
+    )
+    blocked = usage_event("blocked", 1_796_745_600_200)
+    blocked.update(
+        principal="訪客:tenant:user",
+        status="blocked",
+        reason="budget",
+        quality="unknown",
+    )
+    fallback = usage_event("fallback", 1_796_745_600_300)
+    fallback.update(
+        model_id="chat-b",
+        primary_id="chat-a",
+        status="success",
+        quality="estimated",
+        total_tokens=4,
+    )
+    with repository._sessions.begin() as session:
+        session.execute(model_usage_events.insert(), [first, other, blocked, fallback])
+        session.execute(
+            model_usage_days.insert().values(
+                tenant_id=17,
+                scope="tenant",
+                target="",
+                day="2026-12-08",
+                currency="CNY",
+                calls=6,
+                tokens=16,
+                micros=100,
+            )
+        )
+        session.execute(
+            model_circuits.insert().values(
+                tenant_id=17,
+                model_id="chat-a",
+                failures=3,
+                until_ms=1_796_749_200_000,
+            )
+        )
+
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    reports = ModelUsageReportService(repository, now=lambda: now)
+    report = reports.usage(
+        17,
+        ModelUsageFilter("2026-12-08", "2026-12-09", group="principal", model="chat-a"),
+    )
+    assert report.tenant_id == 17
+    assert report.groups[0].key == "訪客:tenant:user"
+    assert report.groups[0].calls == 1
+    assert report.groups[0].blocked == 0
+    assert report.groups[0].total_tokens == 12
+    assert report.groups[1].blocked == 1
+    assert report.daily[0].key == "2026-12-08"
+    assert report.daily[0].cost_micros == 100
+    assert len(report.recent) == 2
+    assert report.recent[0]["id"] == "blocked"
+    assert "price" not in report.recent[0]
+    assert "reserved_tokens" not in report.recent[0]
+    assert report.balances[0].used == 6
+    assert report.balances[0].alert is True
+    assert report.circuits == ({"model_id": "chat-a", "failures": 3, "until_ms": 1_796_749_200_000},)
+
+    platform = reports.platform(ModelUsageFilter("2026-12-08", "2026-12-09", group="principal"))
+    assert [item.key for item in platform.groups] == ["17", "17", "18"]
+    assert sum(item.total_tokens for item in platform.groups) == 107
+    assert platform.recent == ()
+    assert platform.balances == ()
+    assert platform.circuits == ()
+    assert all(item.key != "other-private-principal" for item in platform.groups)
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        ModelUsageFilter("2026-12-09", "2026-12-08"),
+        ModelUsageFilter("2026-01-01", "2026-04-05"),
+        ModelUsageFilter("not-a-day", "2026-12-09"),
+        ModelUsageFilter("20261208", "2026-12-09"),
+    ],
+)
+def test_usage_report_rejects_invalid_date_window(repository, filters):
+    service = ModelUsageReportService(
+        repository,
+        now=lambda: datetime(2026, 12, 8, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(InvalidModelGovernanceFilterError):
+        service.usage(17, filters)
+
+
+def test_usage_report_rejects_unknown_tenant_group(repository):
+    service = ModelUsageReportService(repository)
+
+    with pytest.raises(InvalidModelGovernanceFilterError):
+        service.usage(17, ModelUsageFilter(group="tenant_id"))
 
 
 def test_daily_counters_upsert_and_sum_day_month_and_currency(repository):

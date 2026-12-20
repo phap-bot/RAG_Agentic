@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 import math
 from typing import Any, Protocol
 
@@ -54,6 +55,10 @@ class ModelRouteConflictError(RuntimeError):
 
 class ModelCircuitOpenError(RuntimeError):
     """A route circuit rejected another provider attempt."""
+
+
+class InvalidModelGovernanceFilterError(ValueError):
+    """A model usage report filter is unsupported or outside its date range."""
 
 
 class ModelInventory(Protocol):
@@ -384,6 +389,117 @@ class ModelGovernancePolicyService:
         return self._repository.save_policy(policy)
 
 
+@dataclass(frozen=True, slots=True)
+class ModelUsageFilter:
+    from_day: str = ""
+    until_day: str = ""
+    group: str = ""
+    model: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsageTotals:
+    key: str
+    currency: str
+    calls: int = 0
+    failed: int = 0
+    blocked: int = 0
+    pending: int = 0
+    fallbacks: int = 0
+    estimated: int = 0
+    unknown: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    audio_ms: int = 0
+    cost_micros: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsageBalance:
+    budget: Budget
+    used: int
+    alert: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsageReport:
+    tenant_id: int
+    from_day: str
+    until_day: str
+    groups: tuple[ModelUsageTotals, ...] = ()
+    daily: tuple[ModelUsageTotals, ...] = ()
+    recent: tuple[Mapping[str, Any], ...] = ()
+    balances: tuple[ModelUsageBalance, ...] = ()
+    circuits: tuple[Mapping[str, Any], ...] = ()
+
+
+class ModelUsageReportRepository(Protocol):
+    def usage_report(
+        self,
+        tenant_id: int,
+        from_day: str,
+        until_day: str,
+        group: str,
+        model: str,
+        *,
+        platform: bool = False,
+        now_ms: int,
+    ) -> ModelUsageReport: ...
+
+
+class ModelUsageReportService:
+    """Validate UTC report windows and return tenant or platform usage totals."""
+
+    def __init__(self, repository: ModelUsageReportRepository, *, now=None) -> None:
+        self._repository = repository
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def usage(self, tenant_id: int, filters: ModelUsageFilter = ModelUsageFilter()) -> ModelUsageReport:
+        return self._report(tenant_id, filters, platform=False)
+
+    def platform(self, filters: ModelUsageFilter = ModelUsageFilter()) -> ModelUsageReport:
+        return self._report(0, filters, platform=True)
+
+    def _report(
+        self, tenant_id: int, filters: ModelUsageFilter, *, platform: bool
+    ) -> ModelUsageReport:
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        today = now.astimezone(timezone.utc).date()
+        until = filters.until_day or (today + timedelta(days=1)).isoformat()
+        try:
+            until_date = date.fromisoformat(until)
+            if until_date.isoformat() != until:
+                raise ValueError("until date must use YYYY-MM-DD")
+            from_day = filters.from_day or (until_date - timedelta(days=30)).isoformat()
+            from_date = date.fromisoformat(from_day)
+            if from_date.isoformat() != from_day:
+                raise ValueError("from date must use YYYY-MM-DD")
+        except (ValueError, OverflowError) as exc:
+            raise InvalidModelGovernanceFilterError("invalid model usage date range") from exc
+        if (
+            not from_date < until_date
+            or (until_date - from_date).days > 93
+            or (not platform and tenant_id <= 0)
+        ):
+            raise InvalidModelGovernanceFilterError("invalid model usage date range")
+        group = filters.group or "model"
+        now_ms = int(now.timestamp() * 1000)
+        return self._repository.usage_report(
+            tenant_id,
+            from_day,
+            until,
+            group,
+            filters.model,
+            platform=platform,
+            now_ms=now_ms,
+        )
+
+
 def validate_model_governance_policy(
     policy: ModelGovernancePolicy, inventory: ModelInventory
 ) -> None:
@@ -467,11 +583,17 @@ __all__ = [
     "Budget",
     "ChatRouteSequence",
     "InvalidModelPolicyError",
+    "InvalidModelGovernanceFilterError",
     "MAX_POLICY_LIMIT",
     "MODEL_GOVERNANCE_SCOPES",
     "ModelGovernancePolicy",
     "ModelInventory",
     "ModelRouteConflictError",
+    "ModelUsageBalance",
+    "ModelUsageFilter",
+    "ModelUsageReport",
+    "ModelUsageReportService",
+    "ModelUsageTotals",
     "Price",
     "Route",
     "can_retry_chat_route",
