@@ -45,6 +45,25 @@ def test_build_request_body_omits_unrequested_dimension():
     assert "parameters" not in client.build_request_body(["a"], "document")
 
 
+def test_embed_uses_settings_path_with_a_base_url(monkeypatch):
+    client = DashScopeEmbeddingsClient(
+        Endpoint(base_url="https://dashscope.example/root/", model="model"),
+        EmbeddingsSettings(path="/custom/multimodal-embedding"),
+    )
+    requests = []
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda url, *_args, **_kwargs: (
+            requests.append(url)
+            or {"output": {"embeddings": [{"index": 0, "embedding": [1]}]}}
+        ),
+    )
+
+    assert client.embed_batch(["text"], EmbedInputType.DOCUMENT) == [[1.0]]
+    assert requests == ["https://dashscope.example/root/custom/multimodal-embedding"]
+
+
 def test_build_image_body_uses_data_uri():
     body = _client().build_image_request_body(
         [EmbeddingImage(b"png", "image/png")], EmbedInputType.DOCUMENT

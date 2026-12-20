@@ -144,7 +144,7 @@ class DashScopeEmbeddingsClient:
         cancellation_event: Event | None = None,
     ) -> list[list[float]]:
         decoded = self.endpoint.post_json_with_retry(
-            self.endpoint.resolve(""),
+            self.endpoint.resolve(self.settings.path),
             body,
             retry=self.retry,
             label="embedding",
