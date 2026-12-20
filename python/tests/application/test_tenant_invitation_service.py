@@ -57,6 +57,45 @@ class _Repository:
             None,
         )
 
+    def list_by_tenant(self, tenant_id, include_terminal):
+        return self._by_tenant(tenant_id, include_terminal)
+
+    def count_by_tenant_list(self, tenant_id, include_terminal):
+        return len(self._by_tenant(tenant_id, include_terminal))
+
+    def list_by_tenant_page(self, tenant_id, include_terminal, offset, limit):
+        return self._by_tenant(tenant_id, include_terminal)[offset : offset + limit]
+
+    def list_by_invitee(self, invitee_user_id, include_terminal):
+        return sorted(
+            [
+                row
+                for row in self.rows
+                if row.invitee_user_id == invitee_user_id
+                and (include_terminal or row.status == INVITATION_PENDING)
+            ],
+            key=lambda row: row.id,
+            reverse=True,
+        )
+
+    def count_pending_by_invitee(self, invitee_user_id):
+        return sum(
+            row.invitee_user_id == invitee_user_id and row.status == INVITATION_PENDING
+            for row in self.rows
+        )
+
+    def _by_tenant(self, tenant_id, include_terminal):
+        return sorted(
+            [
+                row
+                for row in self.rows
+                if row.tenant_id == tenant_id
+                and (include_terminal or row.status == INVITATION_PENDING)
+            ],
+            key=lambda row: row.id,
+            reverse=True,
+        )
+
     def mark_status_if_pending(self, invitation_id, status, responded_at):
         if self.mark_error:
             raise self.mark_error
@@ -356,5 +395,45 @@ def test_missing_invitation_and_pending_accept_reconciliation():
     service.mark_pending_accepted_if_exists(9, "user-2")
     assert repository.get_by_id(invitation.id).status == INVITATION_ACCEPTED
     assert repository.get_pending_by_pair(9, "user-2") is None
-
     service.mark_pending_accepted_if_exists(9, "user-2")
+
+
+def test_invitation_reads_filter_order_and_paginate_after_lazy_sweep():
+    service, repository, _ = _service()
+    first = service.create(9, "user-a", "viewer")
+    second = service.create(9, "user-b", "admin")
+    third = service.create(9, "user-c", "contributor")
+    service.create(10, "user-d", "viewer")
+    service.decline(second.id, "user-b")
+
+    pending = service.list_by_tenant(9, include_terminal=False)
+    history = service.list_by_tenant(9, include_terminal=True)
+    assert [item.id for item in pending] == [third.id, first.id]
+    assert [item.id for item in history] == [third.id, second.id, first.id]
+
+    page, total = service.list_tenant_invitations_page(9, True, 2, 2)
+    assert total == 3
+    assert [item.id for item in page] == [first.id]
+
+    page, total = service.list_tenant_invitations_page(9, True, 0, 1000)
+    assert total == 3
+    assert [item.id for item in page] == [third.id, second.id, first.id]
+
+    stale = service.create(9, "user-stale", "viewer")
+    stale.expires_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    assert repository.get_by_id(stale.id).status == INVITATION_PENDING
+    inbox = service.list_by_invitee("user-stale", True)
+    assert inbox[0].status == INVITATION_EXPIRED
+
+
+def test_pending_count_sweeps_and_excludes_terminal_invitations():
+    service, _, _ = _service()
+    active = service.create(9, "user-a", "viewer")
+    declined = service.create(10, "user-a", "admin")
+    expired = service.create(11, "user-a", "contributor")
+    service.decline(declined.id, "user-a")
+    expired.expires_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+
+    assert service.count_pending_by_invitee("user-a") == 1
+    assert service.list_by_invitee("user-a", False)[0].id == active.id
+    assert service.list_by_invitee("user-a", True)[0].id == expired.id

@@ -34,6 +34,8 @@ from rag_agentic.application.tenant_membership_service import (
 
 logger = logging.getLogger(__name__)
 DEFAULT_INVITATION_TTL = timedelta(days=7)
+DEFAULT_INVITATION_PAGE_SIZE = 20
+MAX_INVITATION_PAGE_SIZE = 100
 _GO_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
 _DURATION_NS = {
     "ns": 1,
@@ -166,6 +168,41 @@ class TenantInvitationService:
     def get_by_id(self, invitation_id: int) -> TenantInvitation | None:
         """Read one invitation without running a full expiry sweep."""
         return self._repository.get_by_id(invitation_id)
+
+    def list_by_tenant(
+        self, tenant_id: int, include_terminal: bool
+    ) -> list[TenantInvitation]:
+        self._sweep()
+        return self._repository.list_by_tenant(tenant_id, include_terminal)
+
+    def list_tenant_invitations_page(
+        self,
+        tenant_id: int,
+        include_terminal: bool,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[TenantInvitation], int]:
+        self._sweep()
+        page = max(1, page)
+        if page_size < 1:
+            page_size = DEFAULT_INVITATION_PAGE_SIZE
+        page_size = min(page_size, MAX_INVITATION_PAGE_SIZE)
+        total = self._repository.count_by_tenant_list(tenant_id, include_terminal)
+        offset = (page - 1) * page_size
+        rows = self._repository.list_by_tenant_page(
+            tenant_id, include_terminal, offset, page_size
+        )
+        return rows, total
+
+    def list_by_invitee(
+        self, invitee_user_id: str, include_terminal: bool
+    ) -> list[TenantInvitation]:
+        self._sweep()
+        return self._repository.list_by_invitee(invitee_user_id, include_terminal)
+
+    def count_pending_by_invitee(self, invitee_user_id: str) -> int:
+        self._sweep()
+        return self._repository.count_pending_by_invitee(invitee_user_id)
 
     def accept(
         self,
@@ -357,6 +394,8 @@ class TenantInvitationService:
 
 __all__ = [
     "DEFAULT_INVITATION_TTL",
+    "DEFAULT_INVITATION_PAGE_SIZE",
+    "MAX_INVITATION_PAGE_SIZE",
     "TenantInvitationAuditEvent",
     "TenantInvitationAuditSink",
     "TenantInvitationService",
