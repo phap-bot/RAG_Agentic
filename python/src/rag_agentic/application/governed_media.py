@@ -99,9 +99,9 @@ class GovernedVLM:
         cancellation_event=None,
     ) -> str:
         input_tokens = _text_tokens(prompt) + 1024 * len(image_bytes)
-        from rag_agentic.models.vlm_runtime import vlm_max_tokens
+        from rag_agentic.models.vlm_runtime import vlm_output_limit
 
-        output_budget = vlm_max_tokens()
+        output_budget = vlm_output_limit(self._inner, options)
 
         def invoke():
             return self._inner.predict_with_options(

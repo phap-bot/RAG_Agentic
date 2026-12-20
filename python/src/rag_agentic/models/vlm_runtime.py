@@ -151,6 +151,13 @@ class RemoteAPIVLM:
     def get_model_id(self) -> str:
         return self.model_id
 
+    def output_limit(self, options: PredictOptions | None = None) -> int:
+        """Return the protocol-adjusted budget used for governance admission."""
+        chat_options = self._chat_options(options)
+        resolve = getattr(self.chat, "output_limit", None)
+        output = resolve(chat_options) if callable(resolve) else 0
+        return output if output > 0 else vlm_max_tokens()
+
     def predict(self, image_bytes: list[bytes], prompt: str,
                 options: PredictOptions | None = None, *, cancellation_event: Event | None = None) -> str:
         return self.predict_with_options(image_bytes, prompt, options, cancellation_event=cancellation_event)
@@ -167,11 +174,8 @@ class RemoteAPIVLM:
             total_size += len(prepared)
             uri = f"data:{detect_image_mime(prepared)};base64,{base64.b64encode(prepared).decode('ascii')}"
             parts.append(MessageContentPart(type="image_url", image_url=ImageURL(url=uri)))
-        max_tokens = vlm_max_tokens()
-        chat_options = Options(
-            temperature=self.temperature, max_tokens=max_tokens,
-            thinking=options.thinking if options else None,
-        )
+        chat_options = self._chat_options(options)
+        max_tokens = chat_options.max_tokens
         logger.info("[VLM] Calling chat protocol, model=%s, numImages=%d, totalImageSize=%d",
                     self.model_name, len(image_bytes), total_size)
         try:
@@ -188,6 +192,13 @@ class RemoteAPIVLM:
         if options and options.reject_truncated and response.finish_reason == "incomplete":
             raise VLMTruncatedCompletion("VLM completion truncated (finish_reason=incomplete)")
         return response.content
+
+    def _chat_options(self, options: PredictOptions | None) -> Options:
+        return Options(
+            temperature=self.temperature,
+            max_tokens=vlm_max_tokens(),
+            thinking=options.thinking if options else None,
+        )
 
 
 class OllamaVLM:
@@ -357,6 +368,9 @@ class LangfuseVLM:
     def get_model_id(self) -> str:
         return self._inner.get_model_id()
 
+    def output_limit(self, options: PredictOptions | None = None) -> int:
+        return vlm_output_limit(self._inner, options)
+
     def predict(self, image_bytes: list[bytes], prompt: str,
                 options: PredictOptions | None = None, *, cancellation_event: Event | None = None) -> str:
         return self.predict_with_options(image_bytes, prompt, options, cancellation_event=cancellation_event)
@@ -416,6 +430,9 @@ class ConcurrencyVLM:
 
     def get_model_id(self):
         return self._inner.get_model_id()
+
+    def output_limit(self, options: PredictOptions | None = None) -> int:
+        return vlm_output_limit(self._inner, options)
 
     def predict(self, image_bytes, prompt, options=None, *, cancellation_event=None):
         return self.predict_with_options(
@@ -485,3 +502,10 @@ def create_vlm(config: VLMConfig, *, runtime: ModelRuntime | None = None,
     if manager is not None and manager.enabled:
         vlm = LangfuseVLM(vlm, manager)
     return ConcurrencyVLM(vlm, config.max_concurrency)
+
+
+def vlm_output_limit(vlm, options: PredictOptions | None = None) -> int:
+    """Resolve a VLM's protocol-aware output budget through its decorators."""
+    resolve = getattr(vlm, "output_limit", None)
+    output = resolve(options) if callable(resolve) else 0
+    return output if output > 0 else vlm_max_tokens()

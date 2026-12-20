@@ -154,6 +154,35 @@ def test_remote_vlm_rejects_truncated_results(monkeypatch):
         vlm.predict_with_options([], "prompt", PredictOptions(reject_truncated=True))
 
 
+def test_vlm_output_limit_uses_chat_protocol_budget_through_wrappers(monkeypatch):
+    monkeypatch.setenv("VLM_MAX_TOKENS", "2000")
+
+    class BudgetChat(FakeChat):
+        def output_limit(self, options):
+            self.output_options = options
+            return 18_384 if options.thinking else 0
+
+    chat = BudgetChat(ChatResponse(content="recognized", finish_reason="stop"))
+    vlm = RemoteAPIVLM(chat, model_name="vision", model_id="vision-1")
+    wrapped = ConcurrencyVLM(LangfuseVLM(vlm), limit=2)
+
+    assert wrapped.output_limit(PredictOptions(thinking=True)) == 18_384
+    assert chat.output_options.max_tokens == 2000
+    assert chat.output_options.thinking is True
+    assert wrapped.output_limit(PredictOptions(thinking=False)) == 2000
+
+
+def test_vlm_output_limit_falls_back_to_configured_max_tokens(monkeypatch):
+    monkeypatch.setenv("VLM_MAX_TOKENS", "7000")
+    vlm = RemoteAPIVLM(
+        FakeChat(ChatResponse(content="ok", finish_reason="stop")),
+        model_name="vision",
+        model_id="vision-1",
+    )
+
+    assert vlm.output_limit(PredictOptions(thinking=True)) == 7000
+
+
 def test_prepare_vlm_image_converts_grayscale_to_rgb_channels():
     image = png_bytes("L")
     prepared = prepare_vlm_image(image)

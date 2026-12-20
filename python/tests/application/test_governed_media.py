@@ -28,6 +28,7 @@ from rag_agentic.models.endpoint import TransportError
 from rag_agentic.models.rerank_contracts import ProtocolRerankResult, RerankSettings
 from rag_agentic.models.rerank_runtime import ProtocolReranker
 from rag_agentic.models.transcription_contracts import TranscriptionResult, TranscriptionSegment
+from rag_agentic.models.vlm_runtime import PredictOptions
 from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.usage_observer import before_model_retry, observe_embedding_usage
 
@@ -96,6 +97,35 @@ def test_governed_vlm_estimates_usage_when_provider_reports_none():
     assert event.quality == "estimated"
     assert event.input_tokens > 0
     assert event.output_tokens > 0
+    engine.dispose()
+
+
+def test_governed_vlm_reserves_protocol_adjusted_output_budget(monkeypatch):
+    engine, repository = _repository()
+    reserved = {}
+    original_reserve = repository.reserve_attempt_atomic
+
+    def capture_reservation(**kwargs):
+        reserved.update(kwargs)
+        return original_reserve(**kwargs)
+
+    repository.reserve_attempt_atomic = capture_reservation
+
+    class ProtocolBudgetVLM:
+        def output_limit(self, options):
+            assert options.thinking is True
+            return 18_384
+
+        def predict_with_options(self, _images, _prompt, _options, *, cancellation_event=None):
+            return "recognized text"
+
+    monkeypatch.setenv("VLM_MAX_TOKENS", "2000")
+    result = GovernedVLM(ProtocolBudgetVLM(), repository, 42, _record()).predict(
+        [], "read this", options=PredictOptions(thinking=True)
+    )
+
+    assert result == "recognized text"
+    assert reserved["reserved_tokens"] == len("read this") // 4 + 1 + 18_384
     engine.dispose()
 
 
