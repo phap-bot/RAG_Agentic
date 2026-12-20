@@ -22,6 +22,7 @@ from rag_agentic.application.reranking import (
     select_mmr,
     summarize_selection,
 )
+from rag_agentic.application.search_text import tokenize_simple
 from rag_agentic.models.embedding_contracts import ImageInputLimits
 from rag_agentic.models.rerank_contracts import DocumentInfo, RankResult
 from rag_agentic.models.rerank_passage import PassageSource
@@ -391,6 +392,68 @@ def test_select_mmr_uses_enriched_chinese_passages():
     )
     source[0].score, source[1].score, source[2].score = 0.9, 0.85, 0.8
     assert select_mmr(source, 3, DEFAULT_MMR_LAMBDA) == [0, 2, 1]
+
+
+def test_select_mmr_matches_naive_reference_on_overlapping_corpus():
+    vocabulary = [
+        "insurance",
+        "policy",
+        "claim",
+        "premium",
+        "deductible",
+        "liability",
+        "coverage",
+        "endorsement",
+        "underwriting",
+        "reinsurance",
+        "subrogation",
+        "indemnity",
+        "exclusion",
+        "rider",
+        "annuity",
+    ]
+    state = 42
+
+    def next_index(modulus):
+        nonlocal state
+        state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        return (state >> 33) % modulus
+
+    source = []
+    for index in range(40):
+        words = [vocabulary[next_index(len(vocabulary))] for _ in range(12)]
+        source.append(
+            RerankDocument(
+                id=f"chunk-{index:03d}",
+                passage=PassageSource(content=f"chunk {index} {' '.join(words)}"),
+                score=next_index(20) / 20.0,
+            )
+        )
+
+    def naive_select(k, lambda_):
+        tokens = [tokenize_simple(result.passage.content) for result in source]
+        selected = []
+        while len(selected) < min(k, len(source)):
+            best_index = None
+            best_score = -math.inf
+            for index, result in enumerate(source):
+                if index in selected:
+                    continue
+                redundancy = 0.0
+                for selected_index in selected:
+                    left, right = tokens[index], tokens[selected_index]
+                    union = left | right
+                    jaccard = len(left & right) / len(union) if union else 0.0
+                    redundancy = max(redundancy, jaccard)
+                score = lambda_ * result.score - (1.0 - lambda_) * redundancy
+                if score > best_score:
+                    best_index, best_score = index, score
+            assert best_index is not None
+            selected.append(best_index)
+        return selected
+
+    for k, lambda_ in ((1, 0.7), (5, 0.7), (12, 0.3), (40, 0.9), (60, 0.5)):
+        assert select_mmr(source, k, lambda_) == naive_select(k, lambda_)
 
 
 @pytest.mark.parametrize(
