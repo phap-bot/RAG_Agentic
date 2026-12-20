@@ -19,8 +19,8 @@ from rag_agentic.models.embedding_contracts import (
     ImageInputLimits,
     place_embeddings,
 )
+from rag_agentic.models.embedding_transport import new_embedding_http_client
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
-from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
 
 
 def _float32(value: Any) -> float:
@@ -61,7 +61,7 @@ class GoogleEmbeddingsClient:
                 if settings.request_timeout_seconds > 0
                 else None
             )
-            self.endpoint.client = SSRFHTTPClient(HTTPClientConfig(timeout=timeout))
+            self.endpoint.client = new_embedding_http_client(timeout)
 
     def qualified_model(self) -> str:
         return "models/" + self.endpoint.model.removeprefix("models/")

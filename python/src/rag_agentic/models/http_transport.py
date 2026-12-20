@@ -15,7 +15,8 @@ import http.client
 import re
 import socket
 import ssl
-from threading import Event, Thread, current_thread
+from threading import Event, Lock, Thread, current_thread
+import time
 from urllib.parse import urljoin, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -101,13 +102,85 @@ def parse_retry_after(value: str, *, now: datetime | None = None) -> timedelta:
     return delay if delay > timedelta(0) else timedelta(0)
 
 
+class HTTPConnectionPool:
+    """Bounded idle HTTP connections shared by compatible model clients."""
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_origin: int = 8,
+        max_idle_connections: int = 100,
+        idle_timeout_seconds: float = 90.0,
+    ):
+        self.max_idle_per_origin = max(0, max_idle_per_origin)
+        self.max_idle_connections = max(0, max_idle_connections)
+        self.idle_timeout_seconds = max(0.0, idle_timeout_seconds)
+        self._connections: dict[tuple, list[tuple[float, http.client.HTTPConnection]]] = {}
+        self._lock = Lock()
+
+    def acquire(self, key: tuple, timeout: float | None) -> http.client.HTTPConnection | None:
+        now = time.monotonic()
+        with self._lock:
+            idle = self._connections.get(key, [])
+            while idle:
+                released_at, connection = idle.pop()
+                if now - released_at <= self.idle_timeout_seconds and connection.sock:
+                    connection.timeout = timeout
+                    connection.sock.settimeout(timeout)
+                    if not idle:
+                        self._connections.pop(key, None)
+                    return connection
+                connection.close()
+            self._connections.pop(key, None)
+        return None
+
+    def release(self, key: tuple, connection: http.client.HTTPConnection) -> None:
+        if (
+            self.max_idle_per_origin == 0
+            or self.max_idle_connections == 0
+            or connection.sock is None
+        ):
+            connection.close()
+            return
+        with self._lock:
+            idle = self._connections.setdefault(key, [])
+            if len(idle) >= self.max_idle_per_origin:
+                connection.close()
+                return
+            idle_count = sum(len(connections) for connections in self._connections.values())
+            while idle_count >= self.max_idle_connections:
+                oldest_key = min(
+                    self._connections,
+                    key=lambda candidate: self._connections[candidate][0][0],
+                )
+                _, oldest = self._connections[oldest_key].pop(0)
+                oldest.close()
+                idle_count -= 1
+                if not self._connections[oldest_key]:
+                    del self._connections[oldest_key]
+                if oldest_key == key:
+                    idle = self._connections.setdefault(key, [])
+            idle.append((time.monotonic(), connection))
+
+
 class HTTPResponse:
-    def __init__(self, status: int, headers, body, connection, cancellation_monitor=None):
+    def __init__(
+        self,
+        status: int,
+        headers,
+        body,
+        connection,
+        cancellation_monitor=None,
+        connection_pool: HTTPConnectionPool | None = None,
+        pool_key: tuple | None = None,
+    ):
         self.status = status
         self.headers = headers
         self._body = body
         self._connection = connection
         self._cancellation_monitor = cancellation_monitor
+        self._connection_pool = connection_pool
+        self._pool_key = pool_key
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
@@ -126,10 +199,20 @@ class HTTPResponse:
         self._closed = True
         if self._cancellation_monitor is not None:
             self._cancellation_monitor.stop()
+        reusable = (
+            self._connection_pool is not None
+            and self._pool_key is not None
+            and self._body.isclosed()
+            and not self._body.will_close
+            and self._cancellation_monitor is None
+        )
         try:
             self._body.close()
         finally:
-            self._connection.close()
+            if reusable:
+                self._connection_pool.release(self._pool_key, self._connection)
+            else:
+                self._connection.close()
 
 
 class _CancellationMonitor:
@@ -221,9 +304,16 @@ class _CancellableSocket:
 
 
 class SSRFHTTPClient:
-    def __init__(self, config: HTTPClientConfig | None = None, *, ssl_context: ssl.SSLContext | None = None):
+    def __init__(
+        self,
+        config: HTTPClientConfig | None = None,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        connection_pool: HTTPConnectionPool | None = None,
+    ):
         self.config = config or HTTPClientConfig()
         self.ssl_context = ssl_context or ssl.create_default_context()
+        self.connection_pool = connection_pool
 
     def request(
         self,
@@ -276,6 +366,8 @@ class SSRFHTTPClient:
                     response,
                     response._safe_connection,
                     response._cancellation_monitor,
+                    response._connection_pool,
+                    response._pool_key,
                 )
 
             if redirect_count >= self.config.max_redirects:
@@ -332,29 +424,56 @@ class SSRFHTTPClient:
             if parsed.query and not secure:
                 path += "?" + parsed.query
 
-        connection = http.client.HTTPConnection(connection_host, connection_port, timeout=timeout)
+        pool_key = (
+            secure,
+            connection_host.casefold(),
+            connection_port,
+            host.casefold() if secure else "",
+            proxy.geturl() if proxy is not None else "",
+            id(self.ssl_context) if secure else 0,
+        )
+        connection_pool = (
+            self.connection_pool if cancellation_event is None else None
+        )
+        connection = (
+            connection_pool.acquire(pool_key, timeout)
+            if connection_pool is not None
+            else None
+        )
+        reused = connection is not None
+        if connection is None:
+            connection = http.client.HTTPConnection(
+                connection_host, connection_port, timeout=timeout
+            )
         cancellation_monitor = None
         try:
-            connection.sock = security.dial_safe_socket(connection_host, connection_port, timeout=timeout)
-            if cancellation_event is not None:
-                cancellation_monitor = _CancellationMonitor(
-                    connection, cancellation_event
+            if not reused:
+                connection.sock = security.dial_safe_socket(
+                    connection_host, connection_port, timeout=timeout
                 )
-                if cancellation_event.is_set():
-                    raise RuntimeError("request canceled")
-            if proxy is not None and secure:
-                connection.set_tunnel(host, port)
-                connection._tunnel()
-            if secure:
-                connection.sock = self.ssl_context.wrap_socket(connection.sock, server_hostname=host)
-            if cancellation_event is not None:
-                connection.sock = _CancellableSocket(
-                    connection.sock, cancellation_event
-                )
+                if cancellation_event is not None:
+                    cancellation_monitor = _CancellationMonitor(
+                        connection, cancellation_event
+                    )
+                    if cancellation_event.is_set():
+                        raise RuntimeError("request canceled")
+                if proxy is not None and secure:
+                    connection.set_tunnel(host, port)
+                    connection._tunnel()
+                if secure:
+                    connection.sock = self.ssl_context.wrap_socket(
+                        connection.sock, server_hostname=host
+                    )
+                if cancellation_event is not None:
+                    connection.sock = _CancellableSocket(
+                        connection.sock, cancellation_event
+                    )
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             response._safe_connection = connection
             response._cancellation_monitor = cancellation_monitor
+            response._connection_pool = connection_pool
+            response._pool_key = pool_key
             return response
         except Exception as exc:
             if cancellation_monitor is not None:

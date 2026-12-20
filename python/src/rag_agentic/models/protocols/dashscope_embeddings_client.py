@@ -20,8 +20,8 @@ from rag_agentic.models.embedding_contracts import (
     ImageInputLimits,
     place_embeddings,
 )
+from rag_agentic.models.embedding_transport import new_embedding_http_client
 from rag_agentic.models.endpoint import Endpoint, RetryPolicy
-from rag_agentic.models.http_transport import HTTPClientConfig, SSRFHTTPClient
 from rag_agentic.models.usage_observer import observe_embedding_usage
 
 
@@ -60,7 +60,7 @@ class DashScopeEmbeddingsClient:
                 if settings.request_timeout_seconds > 0
                 else None
             )
-            self.endpoint.client = SSRFHTTPClient(HTTPClientConfig(timeout=timeout))
+            self.endpoint.client = new_embedding_http_client(timeout)
 
     def build_request_body(
         self, texts: Sequence[str], _kind: EmbedInputType | str
