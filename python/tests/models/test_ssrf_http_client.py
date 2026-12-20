@@ -1,4 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 from threading import Event, Thread
 
 import pytest
@@ -132,6 +133,110 @@ def test_non_success_response_raises_http_error_with_body():
         with pytest.raises(HTTPError, match="status 429") as caught:
             SSRFHTTPClient().request("GET", srv.url)
         assert caught.value.body == "rate limited"
+    finally:
+        srv.close()
+
+
+def test_transport_negotiates_and_decompresses_gzip_responses():
+    observed = {}
+    compressed = gzip.compress(b'{"choices":[]}')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            observed["accept_encoding"] = self.headers.get("Accept-Encoding")
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+            self.wfile.write(compressed)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        response = SSRFHTTPClient().request("GET", srv.url)
+        assert response.read() == b'{"choices":[]}'
+        assert "Content-Encoding" not in response.headers
+        assert "Content-Length" not in response.headers
+        assert observed["accept_encoding"] == "gzip"
+        response.close()
+    finally:
+        srv.close()
+
+
+def test_transport_decompresses_gzip_error_body_before_raising_http_error():
+    compressed = gzip.compress(b"provider unavailable")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(503)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+            self.wfile.write(compressed)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        with pytest.raises(HTTPError, match="provider unavailable") as caught:
+            SSRFHTTPClient().request("GET", srv.url)
+        assert "Content-Encoding" not in caught.value.headers
+        assert "Content-Length" not in caught.value.headers
+    finally:
+        srv.close()
+
+
+def test_transport_respects_explicit_accept_encoding_without_decompressing():
+    compressed = gzip.compress(b"wire bytes")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+            self.wfile.write(compressed)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        response = SSRFHTTPClient().request(
+            "GET", srv.url, headers={"Accept-Encoding": "gzip"}
+        )
+        assert response.read() == compressed
+        assert response.headers["Content-Encoding"] == "gzip"
+        response.close()
+    finally:
+        srv.close()
+
+
+def test_transport_can_disable_automatic_compression():
+    observed = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            observed["accept_encoding"] = self.headers.get("Accept-Encoding")
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        response = SSRFHTTPClient(
+            HTTPClientConfig(disable_compression=True)
+        ).request("GET", srv.url)
+        assert response.read() == b"ok"
+        assert observed["accept_encoding"] != "gzip"
+        response.close()
     finally:
         srv.close()
 

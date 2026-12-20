@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import gzip
 import io
 import http.client
 import re
@@ -28,6 +29,7 @@ class HTTPClientConfig:
     same_origin_redirects_only: bool = False
     timeout: float | None = 30.0
     max_redirects: int = 10
+    disable_compression: bool = False
 
 
 class HTTPError(Exception):
@@ -215,6 +217,26 @@ class HTTPResponse:
                 self._connection.close()
 
 
+class _GzipResponseBody:
+    def __init__(self, response):
+        self._response = response
+        self._gzip = gzip.GzipFile(fileobj=response, mode="rb")
+
+    def read(self, size: int = -1) -> bytes:
+        return self._gzip.read(size)
+
+    def isclosed(self) -> bool:
+        return self._response.isclosed()
+
+    @property
+    def will_close(self) -> bool:
+        return self._response.will_close
+
+    def close(self) -> None:
+        self._gzip.close()
+        self._response.close()
+
+
 class _CancellationMonitor:
     def __init__(self, connection, cancellation_event: Event):
         self.connection = connection
@@ -337,19 +359,27 @@ class SSRFHTTPClient:
             if cancellation_event is not None and cancellation_event.is_set():
                 raise RuntimeError("request canceled")
             security.validate_url_for_ssrf(current_url)
+            auto_decompress = (
+                not self.config.disable_compression
+                and not any(name.casefold() == "accept-encoding" for name in current_headers)
+            )
+            request_headers = dict(current_headers)
+            if auto_decompress:
+                request_headers["Accept-Encoding"] = "gzip"
             response = self._request_once(
                 method,
                 current_url,
-                current_headers,
+                request_headers,
                 body,
                 timeout,
                 cancellation_event=cancellation_event,
             )
             location = response.getheader("Location")
             if response.status not in (301, 302, 303, 307, 308) or not location:
+                response_body, response_headers = _response_content(response, auto_decompress)
                 if response.status < 200 or response.status >= 300:
                     try:
-                        error_body = response.read(1 << 20).decode(
+                        error_body = response_body.read(1 << 20).decode(
                             "utf-8", errors="replace"
                         )
                     except BaseException as exc:
@@ -357,13 +387,14 @@ class SSRFHTTPClient:
                         if cancellation_event is not None and cancellation_event.is_set():
                             raise RuntimeError("request canceled") from exc
                         raise
-                    headers_out = dict(response.getheaders())
+                    if response_body is not response:
+                        response_body.close()
                     _close_response(response)
-                    raise HTTPError(response.status, error_body, headers_out)
+                    raise HTTPError(response.status, error_body, response_headers)
                 return HTTPResponse(
                     response.status,
-                    dict(response.getheaders()),
-                    response,
+                    response_headers,
+                    response_body,
                     response._safe_connection,
                     response._cancellation_monitor,
                     response._connection_pool,
@@ -487,6 +518,22 @@ class SSRFHTTPClient:
 def _same_origin(first: str, second: str) -> bool:
     a, b = urlsplit(first), urlsplit(second)
     return a.scheme.lower() == b.scheme.lower() and a.netloc.lower() == b.netloc.lower()
+
+
+def _response_content(response, auto_decompress: bool):
+    headers = dict(response.getheaders())
+    content_encoding = next(
+        (value for name, value in headers.items() if name.casefold() == "content-encoding"),
+        "",
+    )
+    if auto_decompress and content_encoding.casefold() == "gzip":
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.casefold() not in ("content-encoding", "content-length")
+        }
+        return _GzipResponseBody(response), headers
+    return response, headers
 
 
 def _close_response(response) -> None:
