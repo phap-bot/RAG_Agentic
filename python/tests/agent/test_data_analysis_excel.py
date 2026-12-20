@@ -7,7 +7,10 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from rag_agentic.agent.data_analysis_session import DataAnalysisSession
+from rag_agentic.agent.data_analysis_session import (
+    DataAnalysisSession,
+    _detect_excel_header_row,
+)
 from rag_agentic.agent.data_analysis_tools import (
     TOOL_DATA_ANALYSIS,
     DataAnalysisToolSet,
@@ -43,6 +46,7 @@ def _write_xlsx(
     path: Path,
     sheets: dict[str, list[list[object | None]]],
     merges: dict[str, list[str]] | None = None,
+    extra_cells: dict[str, dict[str, object]] | None = None,
 ) -> None:
     main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -127,6 +131,20 @@ def _write_xlsx(
                     f"{{{main_ns}}}mergeCell",
                     {"ref": merge_ref},
                 )
+        for cell_ref, value in (extra_cells or {}).get(name, {}).items():
+            row_number = int("".join(char for char in cell_ref if char.isdigit()))
+            row_node = data.find(f"{{{main_ns}}}row[@r='{row_number}']")
+            if row_node is None:
+                row_node = ET.SubElement(
+                    data, f"{{{main_ns}}}row", {"r": str(row_number)}
+                )
+            cell = ET.SubElement(row_node, f"{{{main_ns}}}c", {"r": cell_ref})
+            if isinstance(value, str):
+                cell.set("t", "inlineStr")
+                inline = ET.SubElement(cell, f"{{{main_ns}}}is")
+                ET.SubElement(inline, f"{{{main_ns}}}t").text = value
+            else:
+                ET.SubElement(cell, f"{{{main_ns}}}v").text = str(value)
         sheet_xml[f"xl/worksheets/sheet{index}.xml"] = ET.tostring(
             root, encoding="utf-8", xml_declaration=True
         )
@@ -298,6 +316,64 @@ def test_xlsx_skips_sparse_metadata_above_wide_header(tmp_path: Path) -> None:
         ]
     finally:
         session.cleanup()
+
+
+def test_xlsx_ignores_stray_column_beyond_safe_range(tmp_path: Path) -> None:
+    workbook_path = tmp_path / "stray-column.xlsx"
+    _write_xlsx(
+        workbook_path,
+        {
+            "Sheet1": [
+                ["Annual report"],
+                ["Region", "Product", "Revenue"],
+                ["West", "Gadget", 45],
+            ]
+        },
+        {"Sheet1": ["A1:C1"]},
+        {"Sheet1": {"XFD3": "stray"}},
+    )
+    session = _session(workbook_path.read_bytes())
+    try:
+        schema = session.load_document("doc-1")
+        assert schema.row_count == 1
+        assert [column.name for column in schema.columns] == [
+            "Region",
+            "Product",
+            "Revenue",
+            "__sheet_name",
+        ]
+    finally:
+        session.cleanup()
+
+
+def test_header_range_keeps_late_columns_past_the_detection_sample() -> None:
+    rows: list[list[object | None]] = [
+        ["Annual report", None, None],
+        ["Region", "Product", "Revenue"],
+    ]
+    rows.extend([["West", "Gadget", 45] for _ in range(34)])
+    rows[34].append("late-note")
+
+    header_index, trim_at_blank, selected_columns = _detect_excel_header_row(
+        rows, ((1, 1, 3, 1),)
+    )
+
+    assert (header_index, trim_at_blank, selected_columns) == (1, True, (1, 4))
+
+
+def test_header_range_falls_back_to_header_width_for_stray_xfd_cell() -> None:
+    rows: list[list[object | None]] = [
+        ["Annual report", None, None],
+        ["Region", "Product", "Revenue"],
+        ["West", "Gadget", 45] + [None] * (16_384 - 3),
+    ]
+    rows[2][-1] = "stray"
+
+    header_index, trim_at_blank, selected_columns = _detect_excel_header_row(
+        rows, ((1, 1, 3, 1),)
+    )
+
+    assert (header_index, trim_at_blank, selected_columns) == (1, True, (1, 3))
 
 
 def test_legacy_binary_xls_fixture_is_readable() -> None:

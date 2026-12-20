@@ -11,14 +11,12 @@ from __future__ import annotations
 import json
 import math
 import tempfile
-import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
-from xml.etree import ElementTree as ET
 
 import duckdb
 from python_calamine import CalamineWorkbook
@@ -310,30 +308,34 @@ class DataAnalysisSession:
 
             loaded_sheets: list[tuple[str, list[str], list[list[str | None]]]] = []
             try:
-                merged_ranges = (
-                    _excel_merged_ranges(local_path) if file_type == "xlsx" else {}
-                )
                 for sheet_name in workbook.sheet_names:
                     if cancellation_event is not None and cancellation_event.is_set():
                         raise InterruptedError("data analysis cancelled")
                     sheet = workbook.get_sheet_by_name(sheet_name)
-                    rows = sheet.to_python(skip_empty_area=False)
+                    rows = _excel_rows(sheet)
                     if not any(_row_has_value(row) for row in rows):
                         continue
-                    header_index, trim_at_blank = _detect_excel_header_row(
-                        rows, merged_ranges.get(sheet_name, ())
+                    header_index, trim_at_blank, selected_columns = (
+                        _detect_excel_header_row(rows, _calamine_merged_ranges(sheet))
                     )
                     if header_index is None:
                         continue
                     data_rows: list[list[str | None]] = []
+                    header_row = rows[header_index]
+                    if selected_columns is not None:
+                        start_column, end_column = selected_columns
+                        header_row = header_row[start_column - 1 : end_column]
                     for row in rows[header_index + 1 :]:
                         if not _row_has_value(row):
                             if trim_at_blank:
                                 break
                             continue
+                        if selected_columns is not None:
+                            start_column, end_column = selected_columns
+                            row = row[start_column - 1 : end_column]
                         values = [_excel_cell_text(value) for value in row]
                         data_rows.append(values)
-                    header = _excel_column_names(rows[header_index], data_rows)
+                    header = _excel_column_names(header_row, data_rows)
                     if not header:
                         continue
                     data_rows = [row[: len(header)] for row in data_rows]
@@ -424,6 +426,7 @@ def _string_value(value: Any) -> str:
 
 
 _CURRENCY_PREFIXES = "$¥€£"
+_MAX_EXCEL_RANGE_COLUMNS = 1024
 
 
 def _row_has_value(row: Sequence[Any]) -> bool:
@@ -433,14 +436,14 @@ def _row_has_value(row: Sequence[Any]) -> bool:
 def _detect_excel_header_row(
     rows: Sequence[Sequence[Any]],
     merges: Sequence[tuple[int, int, int, int]] = (),
-) -> tuple[int | None, bool]:
+) -> tuple[int | None, bool, tuple[int, int] | None]:
     """Mirror Go's merge-aware Excel preamble/header decision."""
     nonempty = [index for index, row in enumerate(rows) if _row_has_value(row)][:30]
     if not nonempty:
-        return None, False
+        return None, False, None
     probes = [(index + 1, _excel_probe_cells(rows[index])) for index in nonempty]
     if len(probes) < 2 or max((len(cells) for _, cells in probes[1:]), default=0) < 2:
-        return nonempty[0], False
+        return nonempty[0], False, None
     h = 0
     merged_banner = False
     limit = min(len(probes) - 1, 10)
@@ -474,8 +477,25 @@ def _detect_excel_header_row(
             merged_banner or _is_text_header_row([value for _, value in header_cells])
         )
     ):
-        return nonempty[0], False
-    return nonempty[h], True
+        return nonempty[0], False, None
+    header_index = nonempty[h]
+    header_cells = _excel_probe_cells(rows[header_index])
+    header_min = min(col for col, _ in header_cells)
+    header_max = max(col for col, _ in header_cells)
+    min_column, max_column = header_min, header_max
+    for row_index in range(header_index + 1, len(rows)):
+        row = rows[row_index]
+        if not _row_has_value(row):
+            break
+        cells = _excel_probe_cells(row)
+        if cells:
+            min_column = min(min_column, min(col for col, _ in cells))
+            max_column = max(max_column, max(col for col, _ in cells))
+    if max_column - min_column + 1 > _MAX_EXCEL_RANGE_COLUMNS:
+        min_column, max_column = header_min, header_max
+    if max_column - min_column + 1 > _MAX_EXCEL_RANGE_COLUMNS:
+        return nonempty[0], False, None
+    return header_index, True, (min_column, max_column)
 
 
 def _is_text_header_row(row: Sequence[Any]) -> bool:
@@ -491,6 +511,26 @@ def _excel_probe_cells(row: Sequence[Any]) -> list[tuple[int, Any]]:
         for i, value in enumerate(row)
         if value is not None and str(value) != ""
     ]
+
+
+def _excel_rows(sheet) -> list[list[Any]]:
+    """Read rows one at a time and cap retained worksheet width."""
+    start = sheet.start
+    if start is None:
+        return []
+    start_column = start[1]
+    prefix = [None] * start_column
+    return [prefix + list(row[:_MAX_EXCEL_RANGE_COLUMNS]) for row in sheet.iter_rows()]
+
+
+def _calamine_merged_ranges(sheet) -> tuple[tuple[int, int, int, int], ...]:
+    """Convert Calamine's zero-based merge coordinates to one-based cells."""
+    return tuple(
+        (start_col + 1, start_row + 1, end_col + 1, end_row + 1)
+        for (start_row, start_col), (end_row, end_col) in (
+            sheet.merged_cell_ranges or ()
+        )
+    )
 
 
 def _has_header_target_after_single(probes, idx, limit, merges, merged_banner) -> bool:
@@ -553,65 +593,6 @@ def _row_covered_columns(row_num, cells, merges) -> int:
             if r1 <= row_num <= r2 and c1 <= col <= c2:
                 covered.update(range(c1, c2 + 1))
     return len(covered)
-
-
-def _excel_merged_ranges(path: Path):
-    """Read merged-cell refs through workbook relationships (XLSX only)."""
-    ns = {
-        "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
-        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-        "p": "http://schemas.openxmlformats.org/package/2006/relationships",
-    }
-    result = {}
-    with zipfile.ZipFile(path) as archive:
-        workbook = ET.fromstring(archive.read("xl/workbook.xml"))
-        rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-        targets = {
-            rel.attrib["Id"]: rel.attrib["Target"]
-            for rel in rels.findall("p:Relationship", ns)
-        }
-        for sheet in workbook.findall("m:sheets/m:sheet", ns):
-            name = sheet.attrib.get("name", "")
-            target = targets.get(sheet.attrib.get(f"{{{ns['r']}}}id", ""))
-            if not name or not target:
-                continue
-            part = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
-            parts = []
-            for segment in part.split("/"):
-                if segment == "..":
-                    if parts:
-                        parts.pop()
-                elif segment not in {"", "."}:
-                    parts.append(segment)
-            part = "/".join(parts)
-            try:
-                root = ET.fromstring(archive.read(part))
-            except KeyError:
-                continue
-            result[name] = [
-                bounds
-                for item in root.findall("m:mergeCells/m:mergeCell", ns)
-                if (bounds := _parse_excel_range(item.attrib.get("ref", "")))
-                is not None
-            ]
-    return result
-
-
-def _parse_excel_range(ref: str):
-    try:
-        first, last = ref.split(":", 1)
-        return (*_parse_excel_cell(first), *_parse_excel_cell(last))
-    except (ValueError, IndexError):
-        return None
-
-
-def _parse_excel_cell(cell: str):
-    letters = "".join(char for char in cell if char.isalpha()).upper()
-    digits = "".join(char for char in cell if char.isdigit())
-    col = 0
-    for char in letters:
-        col = col * 26 + ord(char) - 64
-    return col, int(digits)
 
 
 def _is_numeric_header(value: Any) -> bool:
