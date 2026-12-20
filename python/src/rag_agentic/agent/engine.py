@@ -63,6 +63,10 @@ FINAL_SYNTHESIS_NOTICE = (
 )
 MAX_ITERATIONS_FALLBACK = "Sorry, I was unable to generate a complete answer."
 DEFAULT_COMPLETION_BUDGET = 4096
+DEFAULT_AGENT_COMPLETION_BUDGET = 24576
+MIN_SANDBOX_WRITE_COMPLETION_BUDGET = 8192
+CONTEXT_SAFETY_TOKENS = 4096
+DEFAULT_CONTEXT_RESERVE_TOKENS = 16384
 MAX_STEER_OVERRUNS = 1
 COLLABORATION_DELIVERY_BOUNDARY = (
     "[Runtime state: the preceding answer is an intermediate draft; this turn continues with new input.]"
@@ -200,6 +204,21 @@ def _compose_runtime_tool_sets(
     return definitions, handlers
 
 
+def completion_budget_for(
+    configured: int = 0,
+    *,
+    model_max_output_tokens: int = 0,
+    sandbox_config_id: str = "",
+) -> int:
+    """Resolve the per-round budget and cap it to the selected model."""
+    budget = configured if configured > 0 else DEFAULT_AGENT_COMPLETION_BUDGET
+    if sandbox_config_id.strip() and budget < MIN_SANDBOX_WRITE_COMPLETION_BUDGET:
+        budget = MIN_SANDBOX_WRITE_COMPLETION_BUDGET
+    if model_max_output_tokens > 0:
+        budget = min(budget, model_max_output_tokens)
+    return budget
+
+
 class AgentLoop:
     """Drive ReAct rounds until a final answer, cancellation, or round budget.
 
@@ -209,9 +228,51 @@ class AgentLoop:
     Each retry of an empty response stays within its current round budget.
     """
 
-    def __init__(self, runner: AgentRoundRunner, *, max_iterations: int = 10) -> None:
+    def __init__(
+        self,
+        runner: AgentRoundRunner,
+        *,
+        max_iterations: int = 10,
+        max_completion_tokens: int = 0,
+        model_max_output_tokens: int = 0,
+        sandbox_config_id: str = "",
+    ) -> None:
         self.runner = runner
         self.max_iterations = max_iterations
+        self.max_completion_tokens = max_completion_tokens
+        self.model_max_output_tokens = model_max_output_tokens
+        self.sandbox_config_id = sandbox_config_id
+
+    def _resolve_completion_budget(self, options: Options | None) -> int:
+        controller = self.runner.context_controller
+        configured = (
+            self.max_completion_tokens
+            or (options.completion_budget() if options is not None else 0)
+            or (controller.completion_budget if controller is not None else 0)
+        )
+        return completion_budget_for(
+            configured,
+            model_max_output_tokens=self.model_max_output_tokens,
+            sandbox_config_id=self.sandbox_config_id,
+        )
+
+    def _configure_context_budget(self, completion_budget: int) -> None:
+        controller = self.runner.context_controller
+        if controller is None:
+            return
+        reserve_tokens = max(
+            completion_budget + CONTEXT_SAFETY_TOKENS,
+            DEFAULT_CONTEXT_RESERVE_TOKENS,
+        )
+        settings = replace(
+            controller.settings,
+            reserve_tokens=reserve_tokens,
+            max_summary_tokens=completion_budget,
+        ).normalize()
+        controller.settings = settings
+        controller.completion_budget = completion_budget
+        if controller.compactor is not None:
+            controller.compactor.settings = settings
 
     def run_turn(
         self,
@@ -237,6 +298,9 @@ class AgentLoop:
         message_id: str = "",
     ) -> AgentTurnResult:
         """Execute the turn and synthesize a text-only answer at the cap."""
+        completion_budget = self._resolve_completion_budget(options)
+        options = replace(options or Options(), max_completion_tokens=completion_budget)
+        self._configure_context_budget(completion_budget)
         turn_state = state if state is not None else AgentState()
         conversation = history_as_sent(messages, retain_retrieval_history)
         is_child = isinstance(collaboration, CollaborationChildBinding)

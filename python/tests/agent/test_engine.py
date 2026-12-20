@@ -18,6 +18,7 @@ from rag_agentic.agent.engine import (
     FINAL_SYNTHESIS_NOTICE,
     MAX_ITERATIONS_FALLBACK,
     AgentLoop,
+    completion_budget_for,
 )
 from rag_agentic.agent.suspend import CollaborationDelivery, PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.agent_collaboration import CollaborationEvent
@@ -126,6 +127,43 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_completion_budget_matches_go_defaults_sandbox_floor_and_model_cap(self):
+        self.assertEqual(24_576, completion_budget_for())
+        self.assertEqual(4_096, completion_budget_for(4_096))
+        self.assertEqual(
+            8_192, completion_budget_for(4_096, sandbox_config_id="sandbox-1")
+        )
+        self.assertEqual(
+            8_192,
+            completion_budget_for(
+                32_000,
+                model_max_output_tokens=8_192,
+                sandbox_config_id="sandbox-1",
+            ),
+        )
+
+    def test_turn_caps_model_budget_and_updates_context_reserve(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=100_000,
+            reserve_tokens=16_384,
+            keep_recent_tokens=20_000,
+        ).normalize()
+        controller = ContextWindowController(None, Estimator(), settings=settings)
+        chat = FakeChat([[answer("done")]])
+        AgentLoop(
+            AgentRoundRunner(chat, {}, context_controller=controller),
+            max_iterations=1,
+            max_completion_tokens=32_000,
+            model_max_output_tokens=8_192,
+            sandbox_config_id="sandbox-1",
+        ).run_turn([Message(role="user", content="question")])
+
+        self.assertEqual(8_192, chat.calls[0][1].max_completion_tokens)
+        self.assertEqual(8_192, controller.completion_budget)
+        self.assertEqual(16_384, controller.settings.reserve_tokens)
+        self.assertEqual(8_192, controller.settings.max_summary_tokens)
+
     def test_turn_injects_runtime_context_into_model_user_message_only(self):
         chat = FakeChat([[answer("Document checked")]])
         messages = [Message(role="user", content="What is in this file?", images=["https://example.test/image.png"])]
