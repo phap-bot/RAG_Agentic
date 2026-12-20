@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
+import sys
 import time
 
 import pytest
@@ -64,6 +65,18 @@ def test_batch_embedder_uses_five_as_default_chunk_size(monkeypatch):
     assert sorted(map(len, model.calls)) == [2, 5, 5]
 
 
+def test_batch_embedder_accepts_maximum_platform_integer_batch_size(monkeypatch):
+    monkeypatch.setenv("BATCH_EMBED_SIZE", str(sys.maxsize))
+    model = RecordingEmbedder()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        results = BatchEmbedder(pool).batch_embed_with_pool(
+            model, ["1", "2", "3"]
+        )
+
+    assert results == [[1.0], [2.0], [3.0]]
+    assert model.calls == [["1", "2", "3"]]
+
+
 def test_batch_embedder_returns_no_partial_results_on_model_error(monkeypatch):
     monkeypatch.setenv("BATCH_EMBED_SIZE", "1")
 
@@ -111,6 +124,29 @@ def test_batch_embedder_propagates_cancellation_to_running_sibling(monkeypatch):
         with pytest.raises(ConnectionError, match="provider down"):
             BatchEmbedder(pool).batch_embed_with_pool(
                 OverlappingModel(), ["fail", "sibling"]
+            )
+
+
+def test_batch_embedder_cancels_running_sibling_on_result_count_mismatch(monkeypatch):
+    monkeypatch.setenv("BATCH_EMBED_SIZE", "1")
+    peer_started = Event()
+
+    class OverlappingModel(RecordingEmbedder):
+        def batch_embed(self, texts, *, cancellation_event=None):
+            if texts == ["mismatch"]:
+                assert peer_started.wait(timeout=2)
+                return []
+            peer_started.set()
+            assert cancellation_event is not None
+            assert cancellation_event.wait(timeout=2)
+            raise RuntimeError("sibling canceled")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with pytest.raises(
+            ValueError, match="embedding model returned 0 embeddings for 1 inputs"
+        ):
+            BatchEmbedder(pool).batch_embed_with_pool(
+                OverlappingModel(), ["mismatch", "sibling"]
             )
 
 
