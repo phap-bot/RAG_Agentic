@@ -361,7 +361,15 @@ class SSRFHTTPClient:
             security.validate_url_for_ssrf(current_url)
             auto_decompress = (
                 not self.config.disable_compression
-                and not any(name.casefold() == "accept-encoding" for name in current_headers)
+                and method != "HEAD"
+                and not any(
+                    name.casefold() == "range" and value
+                    for name, value in current_headers.items()
+                )
+                and not any(
+                    name.casefold() == "accept-encoding" and value
+                    for name, value in current_headers.items()
+                )
             )
             request_headers = dict(current_headers)
             if auto_decompress:

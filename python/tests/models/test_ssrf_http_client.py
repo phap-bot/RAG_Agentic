@@ -215,6 +215,45 @@ def test_transport_respects_explicit_accept_encoding_without_decompressing():
         srv.close()
 
 
+@pytest.mark.parametrize(
+    ("method", "headers"),
+    [("HEAD", {}), ("GET", {"Range": "bytes=0-9"})],
+)
+def test_transport_does_not_auto_negotiate_gzip_for_head_or_range(method, headers):
+    observed = []
+    compressed = gzip.compress(b"range response")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            observed.append(self.headers.get("Accept-Encoding"))
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+
+        def do_GET(self):
+            observed.append(self.headers.get("Accept-Encoding"))
+            self.send_response(206)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+            self.wfile.write(compressed)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        response = SSRFHTTPClient().request(method, srv.url, headers=headers)
+        expected = b"" if method == "HEAD" else compressed
+        assert response.read() == expected
+        assert response.headers["Content-Encoding"] == "gzip"
+        assert observed != ["gzip"]
+        response.close()
+    finally:
+        srv.close()
+
+
 def test_transport_can_disable_automatic_compression():
     observed = {}
 
