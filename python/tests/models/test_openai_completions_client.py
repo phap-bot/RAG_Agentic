@@ -8,7 +8,7 @@ from time import sleep
 
 import pytest
 
-from rag_agentic.models.api import ImageURL, Message, MessageContentPart
+from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
 from rag_agentic.models.endpoint import Endpoint, bearer_auth
 from rag_agentic.models.protocols.openai_completions import RequestSettings
 from rag_agentic.models.protocols.openai_completions_client import OpenAICompletionsClient
@@ -237,6 +237,43 @@ def test_chat_retries_once_without_images_when_provider_rejects_multimodal():
         assert bodies[0]["messages"][0]["content"][0]["type"] == "image_url"
         assert bodies[1]["messages"][0]["content"] == ""
         assert len(observer.retries) == 1
+    finally:
+        api.close()
+
+
+def test_image_required_chat_does_not_retry_as_text():
+    bodies = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            bodies.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"image input not supported")
+
+        def log_message(self, *_args):
+            pass
+
+    api = LocalAPI(Handler)
+    try:
+        client = OpenAICompletionsClient(Endpoint(base_url=api.url, model="m"))
+        message = Message(
+            role="user",
+            multi_content=[
+                MessageContentPart(
+                    type="image_url",
+                    image_url=ImageURL(url="data:image/png;base64,aGVsbG8="),
+                )
+            ],
+        )
+
+        with pytest.raises(RuntimeError, match="image input not supported"):
+            client.chat([message], Options(require_image_input=True))
+
+        assert len(bodies) == 1
+        assert bodies[0]["messages"][0]["content"][0]["type"] == "image_url"
     finally:
         api.close()
 

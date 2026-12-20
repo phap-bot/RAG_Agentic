@@ -174,7 +174,10 @@ class RemoteAPIVLM:
             total_size += len(prepared)
             uri = f"data:{detect_image_mime(prepared)};base64,{base64.b64encode(prepared).decode('ascii')}"
             parts.append(MessageContentPart(type="image_url", image_url=ImageURL(url=uri)))
+        if image_bytes and total_size == 0:
+            raise ValueError("VLM request requires a non-empty image")
         chat_options = self._chat_options(options)
+        chat_options.require_image_input = total_size > 0
         max_tokens = chat_options.max_tokens
         logger.info("[VLM] Calling chat protocol, model=%s, numImages=%d, totalImageSize=%d",
                     self.model_name, len(image_bytes), total_size)

@@ -92,6 +92,13 @@ def test_completion_budget_prefers_positive_new_field_and_preserves_legacy_fallb
     assert Options(max_tokens=-2, max_completion_tokens=0).completion_budget() == -2
 
 
+def test_required_image_input_is_internal_and_never_serialized():
+    options = Options(require_image_input=True)
+
+    assert options.require_image_input
+    assert "require_image_input" not in options.to_wire()
+
+
 def test_thinking_level_map_preserves_support_value_clamp_and_order():
     levels = ThinkingLevelMap(
         {

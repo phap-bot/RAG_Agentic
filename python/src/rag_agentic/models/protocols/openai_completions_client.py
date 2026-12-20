@@ -110,7 +110,7 @@ class OpenAICompletionsClient:
             response = self._send(messages, options, stream=False, timeout=self.chat_timeout,
                                   cancellation_event=request_cancellation)
         except Exception as exc:
-            if not _multimodal_not_supported(exc):
+            if not _should_retry_without_images(options, exc):
                 raise RuntimeError(f"create chat completion: {exc}") from exc
             before_model_retry(exc)
             try:
@@ -170,7 +170,7 @@ class OpenAICompletionsClient:
             return self._send(messages, options, stream=True, timeout=self.stream_timeout,
                               cancellation_event=cancellation_event), messages
         except Exception as exc:
-            if not _multimodal_not_supported(exc):
+            if not _should_retry_without_images(options, exc):
                 raise RuntimeError(f"create chat completion stream: {exc}") from exc
             before_model_retry(exc)
             try:
@@ -244,3 +244,10 @@ def _multimodal_not_supported(error: BaseException) -> bool:
     if "not support" in message or "unsupported" in message:
         return True
     return isinstance(error, HTTPError) and error.status == 400
+
+
+def _should_retry_without_images(
+    options: Options | None, error: BaseException
+) -> bool:
+    """Keep image-required requests from degrading to text-only retries."""
+    return (options is None or not options.require_image_input) and _multimodal_not_supported(error)

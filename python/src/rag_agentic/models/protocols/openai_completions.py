@@ -169,6 +169,15 @@ def build_request_body(
     message_settings = message_settings or MessageSettings()
     thinking_settings = thinking_settings or ThinkingSettings()
     thinking_levels = thinking_levels or ThinkingLevelMap()
+    if (
+        options is not None
+        and options.require_image_input
+        and not message_settings.supports_multi_content
+    ):
+        raise ValueError(
+            f'model "{model}" cannot receive required images with '
+            "supports_multi_content=false"
+        )
 
     wire_messages = convert_messages(
         messages,

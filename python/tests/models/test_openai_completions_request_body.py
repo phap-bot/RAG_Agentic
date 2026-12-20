@@ -1,3 +1,5 @@
+import pytest
+
 from rag_agentic.models.api import (
     apply_cache_control_breakpoints,
     clamp_prompt_cache_key,
@@ -6,10 +8,8 @@ from rag_agentic.models.api import (
     Message,
     Options,
     Tool,
-    ThinkingLevelMap,
 )
 from rag_agentic.models.protocols.openai_completions import (
-    THINKING_FORMAT_ENABLE_THINKING,
     THINKING_FORMAT_OPENAI,
     RequestSettings,
     ThinkingSettings,
@@ -42,6 +42,15 @@ def test_stream_and_store_capabilities_control_top_level_fields():
         "stream_options": {"include_usage": True},
         "store": False,
     }
+
+
+def test_required_image_input_rejects_protocol_that_flattens_multimodal_content():
+    with pytest.raises(ValueError, match="cannot receive required images"):
+        build(
+            [Message(role="user", content="question")],
+            Options(require_image_input=True),
+            message_settings=MessageSettings(supports_multi_content=False),
+        )
 
 
 def test_sampling_uses_only_positive_user_values_and_supported_seed():

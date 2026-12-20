@@ -142,6 +142,17 @@ def test_remote_vlm_builds_multimodal_chat_request_and_honors_options(monkeypatc
     assert options.temperature == 0.1
     assert options.max_tokens == 1234
     assert options.thinking is False
+    assert options.require_image_input is True
+
+
+def test_remote_vlm_rejects_nonempty_image_list_without_image_bytes():
+    chat = FakeChat(ChatResponse(content="caption", finish_reason="stop"))
+    vlm = RemoteAPIVLM(chat, model_name="vision", model_id="vision-1")
+
+    with pytest.raises(ValueError, match="VLM request requires a non-empty image"):
+        vlm.predict([b"", b""], "describe")
+
+    assert chat.call is None
 
 
 def test_remote_vlm_rejects_truncated_results(monkeypatch):

@@ -394,6 +394,8 @@ class Options:
     prompt_cache_key: str = ""
     cache_retention: CacheRetention = CacheRetention("")
     isolated: bool = False
+    # Keep required-image requests from silently degrading into text calls.
+    require_image_input: bool = False
 
     def completion_budget(self) -> int:
         if self.max_completion_tokens > 0:
@@ -436,8 +438,8 @@ class Options:
             wire["parallel_tool_calls"] = self.parallel_tool_calls
         if self.format is not None:
             wire["format"] = self.format
-        # runtime_notice, prompt_cache_key, cache_retention, and isolated have
-        # json:"-" tags in Go and must never leak into this representation.
+        # Runtime notice, prompt cache, isolation, and required-image flags are
+        # internal Go json:"-" fields and must never leak into this representation.
         return wire
 
 

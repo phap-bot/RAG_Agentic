@@ -18,7 +18,7 @@ from rag_agentic.models.protocols.google_generative_ai import (
     process_stream,
 )
 from rag_agentic.models.protocols.openai_completions_client import (
-    _multimodal_not_supported,
+    _should_retry_without_images,
     _strip_images,
 )
 from rag_agentic.models.stream import StreamResponse
@@ -182,7 +182,7 @@ class GoogleGenerativeAIClient:
                                         cancellation_event=cancellation_event)
             return response, body
         except Exception as exc:
-            if not _multimodal_not_supported(exc):
+            if not _should_retry_without_images(options, exc):
                 raise
             before_model_retry(exc)
             logger.warning(

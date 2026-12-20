@@ -18,7 +18,7 @@ from rag_agentic.models.api import (
 from rag_agentic.models.endpoint import Endpoint
 from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.protocols.openai_completions_client import (
-    _multimodal_not_supported,
+    _should_retry_without_images,
     _strip_images,
 )
 from rag_agentic.models.protocols.openai_responses import (
@@ -189,7 +189,7 @@ class OpenAIResponsesClient:
             )
             return response, body, messages
         except Exception as exc:
-            if not _multimodal_not_supported(exc):
+            if not _should_retry_without_images(options, exc):
                 raise
             before_model_retry(exc)
             effective_messages = _strip_images(messages)

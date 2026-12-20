@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import logging
 import os
 from threading import Event
@@ -11,7 +10,11 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from rag_agentic.models.api import ChatResponse, Message, Options
 from rag_agentic.models.deadline import DeadlineEvent
-from rag_agentic.models.endpoint import Endpoint, HTTPError
+from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.protocols.openai_completions_client import (
+    _should_retry_without_images,
+    _strip_images,
+)
 from rag_agentic.models.protocols.anthropic_messages import (
     AnthropicMessagesSettings,
     _thinking_plan,
@@ -190,7 +193,7 @@ class AnthropicMessagesClient:
             )
             return response, body, messages
         except Exception as exc:
-            if not _multimodal_not_supported(exc):
+            if not _should_retry_without_images(options, exc):
                 raise
             before_model_retry(exc)
             logger.warning(
@@ -245,27 +248,3 @@ def _set_header(headers: dict[str, str], name: str, value: str) -> None:
         if key.lower() == name.lower():
             del headers[key]
     headers[name] = value
-
-
-def _strip_images(messages: list[Message]) -> list[Message]:
-    stripped = []
-    for message in messages:
-        multi_content = message.multi_content
-        if multi_content:
-            multi_content = [
-                part
-                for part in multi_content
-                if part.type != "image_url" and part.image_url is None
-            ]
-        stripped.append(replace(message, images=[], multi_content=multi_content))
-    return stripped
-
-
-def _multimodal_not_supported(error: BaseException) -> bool:
-    message = str(error).lower()
-    mentions_image = any(word in message for word in ("multimodal", "image", "vision"))
-    if not mentions_image:
-        return False
-    if "not support" in message or "unsupported" in message:
-        return True
-    return isinstance(error, HTTPError) and error.status == 400
