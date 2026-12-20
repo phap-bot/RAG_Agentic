@@ -3,9 +3,16 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from rag_agentic.application.tenant_invitation import (
+    INVITATION_ACCEPTED,
+    INVITATION_DECLINED,
+    INVITATION_EXPIRED,
     INVITATION_PENDING,
+    INVITATION_REVOKED,
     AlreadyActiveTenantMemberError,
     PendingInvitationExistsError,
+    TenantInvitationForbiddenError,
+    TenantInvitationNotFoundError,
+    TenantInvitationNotPendingError,
 )
 from rag_agentic.application.tenant_invitation_service import (
     TenantInvitationService,
@@ -15,13 +22,16 @@ from rag_agentic.application.tenant_membership import TenantMembership
 from rag_agentic.application.tenant_membership_service import (
     APIKeyCannotAssignOwnerError,
     InvalidTenantRoleError,
+    MembershipAlreadyExistsError,
     TenantMembershipActor,
 )
 
 
 class _Repository:
-    def __init__(self, *, error=None):
+    def __init__(self, *, error=None, mark_error=None, sweep_error=None):
         self.error = error
+        self.mark_error = mark_error
+        self.sweep_error = sweep_error
         self.rows = []
 
     def create(self, invitation):
@@ -32,17 +42,72 @@ class _Repository:
         invitation.updated_at = invitation.created_at
         self.rows.append(invitation)
 
+    def get_by_id(self, invitation_id):
+        return next((row for row in self.rows if row.id == invitation_id), None)
+
+    def get_pending_by_pair(self, tenant_id, invitee_user_id):
+        return next(
+            (
+                row
+                for row in self.rows
+                if row.tenant_id == tenant_id
+                and row.invitee_user_id == invitee_user_id
+                and row.status == INVITATION_PENDING
+            ),
+            None,
+        )
+
+    def mark_status_if_pending(self, invitation_id, status, responded_at):
+        if self.mark_error:
+            raise self.mark_error
+        invitation = self.get_by_id(invitation_id)
+        if invitation is None or invitation.status != INVITATION_PENDING:
+            raise TenantInvitationNotPendingError("not pending")
+        invitation.status = status
+        invitation.responded_at = responded_at
+
+    def sweep_expired(self, now):
+        if self.sweep_error:
+            raise self.sweep_error
+        count = 0
+        for invitation in self.rows:
+            if invitation.status == INVITATION_PENDING and invitation.expires_at < now:
+                invitation.status = INVITATION_EXPIRED
+                invitation.responded_at = now
+                count += 1
+        return count
+
 
 class _Members:
     def __init__(self, membership=None, *, error=None):
         self.membership = membership
         self.error = error
         self.calls = []
+        self.add_error = None
+        self.add_calls = []
 
     def get_membership(self, user_id, tenant_id):
         self.calls.append((user_id, tenant_id))
         if self.error:
             raise self.error
+        return self.membership
+
+    def add_member(self, user_id, tenant_id, role, invited_by=None, *, actor=None):
+        self.add_calls.append((user_id, tenant_id, role, invited_by, actor))
+        if self.add_error:
+            raise self.add_error
+        joined_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.membership = TenantMembership(
+            id=1,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            role=role,
+            status="active",
+            invited_by=invited_by,
+            joined_at=joined_at,
+            created_at=joined_at,
+            updated_at=joined_at,
+        )
         return self.membership
 
 
@@ -57,8 +122,19 @@ class _Audit:
             raise self.error
 
 
-def _service(*, member=None, repo_error=None, audit=None, now=None, ttl=None):
-    repository = _Repository(error=repo_error)
+def _service(
+    *,
+    member=None,
+    repo_error=None,
+    mark_error=None,
+    sweep_error=None,
+    audit=None,
+    now=None,
+    ttl=None,
+):
+    repository = _Repository(
+        error=repo_error, mark_error=mark_error, sweep_error=sweep_error
+    )
     members = _Members(member)
     service = TenantInvitationService(
         repository,
@@ -169,3 +245,116 @@ def test_create_propagates_member_lookup_failure_and_audit_failure_is_best_effor
 )
 def test_invitation_ttl_matches_go_duration_and_seconds_fallback(raw, expected):
     assert invitation_ttl(raw) == expected
+
+
+def test_accept_only_invitee_and_creates_membership_after_marking_accepted():
+    audit = _Audit()
+    service, repository, members = _service(audit=audit)
+    invitation = service.create(9, "user-2", "admin", "owner-1")
+
+    with pytest.raises(TenantInvitationForbiddenError):
+        service.accept(invitation.id, "user-other")
+    assert invitation.status == INVITATION_PENDING
+
+    actor = TenantMembershipActor(user_id="user-2", role="viewer")
+    membership = service.accept(invitation.id, "user-2", actor=actor)
+    stored = repository.get_by_id(invitation.id)
+    assert stored.status == INVITATION_ACCEPTED
+    assert stored.responded_at is not None
+    assert members.add_calls[0][:4] == ("user-2", 9, "admin", "owner-1")
+    assert members.add_calls[0][4] == actor
+    assert membership.user_id == "user-2"
+    assert audit.events[-1].action == "rbac.invitation_accepted"
+    with pytest.raises(TenantInvitationNotPendingError):
+        service.accept(invitation.id, "user-2")
+
+
+def test_accept_is_idempotent_if_membership_was_created_before_accept():
+    service, repository, members = _service()
+    invitation = service.create(9, "user-2", "contributor")
+    existing = TenantMembership(
+        id=44,
+        user_id="user-2",
+        tenant_id=9,
+        role="viewer",
+        status="active",
+        invited_by=None,
+        joined_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        created_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+    )
+    members.membership = existing
+    members.add_error = MembershipAlreadyExistsError("already exists")
+
+    result = service.accept(invitation.id, "user-2")
+
+    assert result == existing
+    assert repository.get_by_id(invitation.id).status == INVITATION_ACCEPTED
+
+
+def test_accept_marks_invitation_before_membership_failure_and_sweep_expires():
+    service, repository, members = _service()
+    invitation = service.create(9, "user-2", "viewer")
+    members.add_error = RuntimeError("membership repository unavailable")
+
+    with pytest.raises(RuntimeError, match="membership repository unavailable"):
+        service.accept(invitation.id, "user-2")
+    assert repository.get_by_id(invitation.id).status == INVITATION_ACCEPTED
+
+    expired = service.create(10, "user-3", "viewer")
+    expired.expires_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    with pytest.raises(TenantInvitationNotPendingError):
+        service.accept(expired.id, "user-3")
+    assert repository.get_by_id(expired.id).status == INVITATION_EXPIRED
+
+
+def test_accept_maps_racing_status_update_and_ignores_lazy_sweep_failure():
+    service, repository, _ = _service(
+        mark_error=RuntimeError("concurrent transition"),
+        sweep_error=RuntimeError("temporary sweep outage"),
+    )
+    invitation = service.create(9, "user-2", "viewer")
+
+    with pytest.raises(TenantInvitationNotPendingError):
+        service.accept(invitation.id, "user-2")
+    assert repository.get_by_id(invitation.id).status == INVITATION_PENDING
+
+    service._repository.mark_error = None
+    assert service.accept(invitation.id, "user-2").user_id == "user-2"
+
+
+def test_decline_and_revoke_transition_only_pending_rows():
+    audit = _Audit()
+    service, repository, _ = _service(audit=audit)
+    decline_invitation = service.create(9, "user-2", "viewer")
+    with pytest.raises(TenantInvitationForbiddenError):
+        service.decline(decline_invitation.id, "user-other")
+    service.decline(decline_invitation.id, "user-2")
+    declined = repository.get_by_id(decline_invitation.id)
+    assert declined.status == INVITATION_DECLINED
+    assert declined.responded_at is not None
+    assert audit.events[-1].action == "rbac.invitation_declined"
+    with pytest.raises(TenantInvitationNotPendingError):
+        service.decline(decline_invitation.id, "user-2")
+
+    revoke_invitation = service.create(9, "user-3", "contributor")
+    service.revoke(revoke_invitation.id)
+    revoked = repository.get_by_id(revoke_invitation.id)
+    assert revoked.status == INVITATION_REVOKED
+    assert revoked.responded_at is not None
+    assert audit.events[-1].action == "rbac.invitation_revoked"
+
+
+def test_missing_invitation_and_pending_accept_reconciliation():
+    service, repository, _ = _service()
+    with pytest.raises(TenantInvitationNotFoundError):
+        service.accept(999, "user-2")
+    with pytest.raises(TenantInvitationNotFoundError):
+        service.revoke(999)
+
+    invitation = service.create(9, "user-2", "viewer")
+    service.mark_pending_accepted_if_exists(9, "user-2")
+    assert repository.get_by_id(invitation.id).status == INVITATION_ACCEPTED
+    assert repository.get_pending_by_pair(9, "user-2") is None
+
+    service.mark_pending_accepted_if_exists(9, "user-2")

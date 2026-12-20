@@ -46,9 +46,21 @@ class TenantInvitation:
 
 
 class TenantInvitationRepository(Protocol):
-    """Persistence methods used by the direct invitation creation unit."""
+    """Persistence methods used by invitation lifecycle operations."""
 
     def create(self, invitation: TenantInvitation) -> None: ...
+
+    def get_by_id(self, invitation_id: int) -> TenantInvitation | None: ...
+
+    def get_pending_by_pair(
+        self, tenant_id: int, invitee_user_id: str
+    ) -> TenantInvitation | None: ...
+
+    def mark_status_if_pending(
+        self, invitation_id: int, status: str, responded_at: datetime
+    ) -> None: ...
+
+    def sweep_expired(self, now: datetime) -> int: ...
 
 
 class TenantInvitationMemberLookup(Protocol):
@@ -58,6 +70,16 @@ class TenantInvitationMemberLookup(Protocol):
         self, user_id: str, tenant_id: int
     ) -> TenantMembership | None: ...
 
+    def add_member(
+        self,
+        user_id: str,
+        tenant_id: int,
+        role: str,
+        invited_by: str | None = None,
+        *,
+        actor: object | None = None,
+    ) -> TenantMembership: ...
+
 
 class PendingInvitationExistsError(ValueError):
     """A pending invitation already exists for this tenant and user."""
@@ -65,6 +87,22 @@ class PendingInvitationExistsError(ValueError):
 
 class AlreadyActiveTenantMemberError(ValueError):
     """The invitee is already an active tenant member."""
+
+
+class TenantInvitationNotFoundError(LookupError):
+    """No invitation row matches the requested ID."""
+
+
+class TenantInvitationNotPendingError(ValueError):
+    """The invitation is already in a terminal state."""
+
+
+class TenantInvitationExpiredError(ValueError):
+    """The invitation passed its expiry time before the action."""
+
+
+class TenantInvitationForbiddenError(PermissionError):
+    """The caller is not the invitee allowed to act on the invitation."""
 
 
 __all__ = [
@@ -77,5 +115,9 @@ __all__ = [
     "PendingInvitationExistsError",
     "TenantInvitation",
     "TenantInvitationMemberLookup",
+    "TenantInvitationExpiredError",
+    "TenantInvitationForbiddenError",
+    "TenantInvitationNotFoundError",
+    "TenantInvitationNotPendingError",
     "TenantInvitationRepository",
 ]
