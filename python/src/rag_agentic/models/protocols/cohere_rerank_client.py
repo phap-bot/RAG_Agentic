@@ -147,7 +147,11 @@ class CohereRerankClient:
             if not math.isfinite(score):
                 raise ValueError("rerank score must be finite")
             document = item.get("document", "")
-            if isinstance(document, dict):
+            if document is None:
+                # encoding/json accepts null into the Go string-backed
+                # DocumentInfo and leaves its text empty.
+                text = ""
+            elif isinstance(document, dict):
                 text = document.get("text", "")
                 if not isinstance(text, str):
                     raise ValueError("decode response: document text must be a string")

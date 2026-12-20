@@ -103,6 +103,21 @@ def test_decodes_cohere_envelope_or_self_hosted_bare_array(monkeypatch, payload)
     )
 
 
+def test_decodes_null_document_as_empty_text_like_go(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "results": [{"index": 0, "relevance_score": 0.5, "document": None}]
+        },
+    )
+
+    output = client.rerank("q", ["a"])
+
+    assert [(item.index, item.score, item.text) for item in output] == [(0, 0.5, "")]
+
+
 @pytest.mark.parametrize(
     ("payload", "message"),
     [
