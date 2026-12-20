@@ -400,6 +400,74 @@ def test_local_limiter_tracks_waiters_and_updates_limit_for_existing_state():
                 waiting_release()
 
 
+def test_local_limiter_lowering_limit_waits_for_existing_holders():
+    limiter = LocalModelLimiter()
+    first = limiter.acquire("model", 2)
+    second = limiter.acquire("model", 2)
+    started = Event()
+
+    def acquire_at_lower_limit():
+        started.set()
+        return limiter.acquire("model", 1)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(acquire_at_lower_limit)
+        assert started.wait(timeout=2)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            stats = limiter.runtime_stats()
+            if stats and stats[0].waiting == 1 and stats[0].limit == 1:
+                break
+            time.sleep(0.005)
+        assert stats[0].waiting == 1
+        assert stats[0].limit == 1
+
+        waiting_release = None
+        try:
+            first()
+            assert not waiter.done()
+            second()
+            waiting_release = waiter.result(timeout=2)
+            assert limiter.runtime_stats()[0].active == 1
+        finally:
+            if waiting_release is not None:
+                waiting_release()
+
+
+def test_local_limiter_limit_change_keeps_an_existing_waiter():
+    limiter = LocalModelLimiter()
+    held = limiter.acquire("model", 1)
+    started = Event()
+
+    def acquire_at_original_limit():
+        started.set()
+        return limiter.acquire("model", 1)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(acquire_at_original_limit)
+        assert started.wait(timeout=2)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            stats = limiter.runtime_stats()
+            if stats and stats[0].waiting == 1:
+                break
+            time.sleep(0.005)
+        assert stats[0].waiting == 1
+
+        waiting_release = None
+        try:
+            raised = limiter.acquire("model", 2)
+            raised()
+            waiting_release = waiter.result(timeout=2)
+            stats = limiter.runtime_stats()[0]
+            assert stats.active == 2
+            assert stats.limit == 2
+        finally:
+            held()
+            if waiting_release is not None:
+                waiting_release()
+
+
 @pytest.mark.parametrize("key,limit", [("", 1), ("model", 0), ("model", -1)])
 def test_local_limiter_invalid_key_or_limit_fails_open(key, limit):
     limiter = LocalModelLimiter()
