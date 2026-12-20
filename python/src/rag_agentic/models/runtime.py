@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Mapping
-from urllib.parse import quote, urlsplit
 
 from rag_agentic.models.api import ALL_REASONING_EFFORTS, API, ThinkingLevelMap
 from rag_agentic.models.embedding_contracts import (
@@ -56,7 +55,11 @@ from rag_agentic.models.protocols.openai_completions import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.weknora_cloud_signing import WeKnoraCloudSigner
-from rag_agentic.models.provider_registry import detect_provider, get_provider
+from rag_agentic.models.provider_registry import (
+    EndpointRequest as ProviderEndpointRequest,
+    detect_provider,
+    get_provider,
+)
 
 
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
@@ -932,8 +935,11 @@ class ModelRuntime:
             resolved_protocol = API(forced_api)
         elif not override.get("api"):
             resolved_protocol = _infer_api_from_url(base_url, resolved_protocol)
-            if provider == "openai" and _is_first_party_openai_url(base_url):
-                resolved_protocol = API.OPENAI_RESPONSES
+            preferred_api = (
+                definition.preferred_api(base_url, model_type) if definition else None
+            )
+            if preferred_api:
+                resolved_protocol = API(preferred_api)
         if not resolved_protocol.known():
             raise ValueError(
                 f"catalog: unknown api {resolved_protocol!s} for provider {provider}"
@@ -1160,33 +1166,25 @@ class ModelRuntime:
         )
         if provider == "weknoracloud":
             auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
-        endpoint_url = ""
-        endpoint_query: dict[str, str] = {}
-        if provider == "weknoracloud":
-            endpoint_url = base_url.rstrip("/") + "/api/v1/chat/completions"
-        elif provider == "azure_openai":
-            path = (
-                "/responses"
-                if resolved_protocol == API.OPENAI_RESPONSES
-                else "/chat/completions"
-            )
-            root = base_url.rstrip("/")
-            api_version = ref.extra.get("api_version", "").strip()
-            if api_version:
-                deployment = quote(model, safe="")
-                endpoint_url = (
-                    f"{root}/openai/deployments/{deployment}{path}"
+        endpoint_route = (
+            definition.route_endpoint(
+                ProviderEndpointRequest(
+                    base_url=base_url,
+                    model=model,
+                    model_type=model_type,
+                    api=resolved_protocol,
+                    embedding_api="",
+                    extra=ref.extra,
                 )
-                endpoint_query["api-version"] = api_version
-            elif root.endswith("/openai/v1"):
-                endpoint_url = root + path
-            else:
-                endpoint_url = root + "/openai/v1" + path
+            )
+            if definition
+            else None
+        )
 
         endpoint = Endpoint(
             base_url=base_url,
-            url=endpoint_url,
-            query=endpoint_query,
+            url=endpoint_route.url if endpoint_route else "",
+            query=dict(endpoint_route.query) if endpoint_route else {},
             model=model,
             model_id=ref.model_id,
             auth=auth,
@@ -1529,44 +1527,25 @@ class ModelRuntime:
         auth = self._apply_auth_style(provider, None, auth, connection.api_key)
         if provider == "weknoracloud":
             auth = WeKnoraCloudSigner(ref.app_id, ref.app_secret)
-        endpoint_url = ""
-        endpoint_query: dict[str, str] = {}
-        if provider == "aliyun":
-            root = base_url
-            for marker in ("/compatible-mode", "/api/v1"):
-                if marker in root:
-                    root = root.split(marker, 1)[0]
-            if protocol == EmbeddingAPI.DASHSCOPE:
-                endpoint_url = (
-                    root + "/api/v1/services/embeddings/multimodal-embedding/"
-                    "multimodal-embedding"
+        definition = get_provider(provider)
+        endpoint_route = (
+            definition.route_endpoint(
+                ProviderEndpointRequest(
+                    base_url=base_url,
+                    model=remote_model,
+                    model_type="Embedding",
+                    api="",
+                    embedding_api=protocol,
+                    extra=ref.extra,
                 )
-            else:
-                endpoint_url = root + "/compatible-mode/v1/embeddings"
-        elif provider == "volcengine":
-            root = base_url.split("/api/", 1)[0]
-            if protocol == EmbeddingAPI.OPENAI:
-                endpoint_url = root + "/api/v3/embeddings"
-            else:
-                endpoint_url = root + "/api/v3/embeddings/multimodal"
-        elif provider == "azure_openai":
-            root = base_url.rstrip("/")
-            api_version = ref.extra.get("api_version", "").strip()
-            if api_version:
-                endpoint_url = (
-                    f"{root}/openai/deployments/{quote(remote_model, safe='')}/embeddings"
-                )
-                endpoint_query["api-version"] = api_version
-            elif root.endswith("/openai/v1"):
-                endpoint_url = root + "/embeddings"
-            else:
-                endpoint_url = root + "/openai/v1/embeddings"
-        elif provider == "weknoracloud":
-            endpoint_url = base_url.rstrip("/") + "/api/v1/embeddings"
+            )
+            if definition
+            else None
+        )
         endpoint = Endpoint(
-            base_url="" if endpoint_url else base_url,
-            url=endpoint_url,
-            query=endpoint_query,
+            base_url="" if endpoint_route else base_url,
+            url=endpoint_route.url if endpoint_route else "",
+            query=dict(endpoint_route.query) if endpoint_route else {},
             model=remote_model,
             model_id=ref.model_id,
             auth=auth,
@@ -2430,13 +2409,6 @@ def _apply_legacy_thinking_control(settings: ThinkingSettings, value: str) -> bo
     }
     settings.format = formats.get(normalized, THINKING_FORMAT_CHAT_TEMPLATE_KWARGS)
     return True
-
-
-def _is_first_party_openai_url(base_url: str) -> bool:
-    try:
-        return (urlsplit(base_url).hostname or "").lower() == "api.openai.com"
-    except ValueError:
-        return False
 
 
 def _apply_anthropic_compat(

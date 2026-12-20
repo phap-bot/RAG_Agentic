@@ -4,6 +4,7 @@ from rag_agentic.models.provider_presentation import (
 )
 from rag_agentic.models.provider_registry import (
     BUILTIN_PROVIDERS,
+    EndpointRequest,
     detect_provider,
     get_provider,
     list_providers,
@@ -136,3 +137,70 @@ def test_provider_registry_auth_by_api_overrides_provider_auth():
     )
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for(None, "bearer") == "bearer"
     assert BUILTIN_PROVIDERS["weknoracloud"].auth_style_for() == "signed"
+
+
+def test_provider_registry_ports_builtin_endpoint_hooks():
+    azure = BUILTIN_PROVIDERS["azure_openai"].route_endpoint(
+        EndpointRequest(
+            base_url="https://x.openai.azure.com/",
+            model="deploy name",
+            model_type="Embedding",
+            api="openai-completions",
+            embedding_api="openai-embeddings",
+            extra={"api_version": "2024-10-21"},
+        )
+    )
+    aliyun = BUILTIN_PROVIDERS["aliyun"].route_endpoint(
+        EndpointRequest(
+            base_url="https://dashscope.example/api/v1",
+            model="embed",
+            model_type="Embedding",
+            api="openai-completions",
+            embedding_api="dashscope-embeddings",
+            extra={},
+        )
+    )
+    volcengine = BUILTIN_PROVIDERS["volcengine"].route_endpoint(
+        EndpointRequest(
+            base_url="https://ark.example/api/v3/embeddings/multimodal",
+            model="embed",
+            model_type="Embedding",
+            api="openai-completions",
+            embedding_api="openai-embeddings",
+            extra={},
+        )
+    )
+    weknora = BUILTIN_PROVIDERS["weknoracloud"].route_endpoint(
+        EndpointRequest(
+            base_url="https://weknora.weixin.qq.com/",
+            model="chat",
+            model_type="KnowledgeQA",
+            api="openai-completions",
+            embedding_api="",
+            extra={},
+        )
+    )
+
+    assert azure is not None
+    assert azure.url == (
+        "https://x.openai.azure.com/openai/deployments/deploy%20name/embeddings"
+    )
+    assert azure.query == {"api-version": "2024-10-21"}
+    assert aliyun is not None
+    assert aliyun.url == (
+        "https://dashscope.example/api/v1/services/embeddings/"
+        "multimodal-embedding/multimodal-embedding"
+    )
+    assert volcengine is not None
+    assert volcengine.url == "https://ark.example/api/v3/embeddings"
+    assert weknora is not None
+    assert weknora.url == "https://weknora.weixin.qq.com/api/v1/chat/completions"
+
+
+def test_provider_registry_prefers_openai_responses_only_for_first_party_chat():
+    openai = BUILTIN_PROVIDERS["openai"]
+    assert openai.preferred_api("https://api.openai.com/v1", "KnowledgeQA") == (
+        "openai-responses"
+    )
+    assert openai.preferred_api("https://api.openai.com/v1", "VLLM") is None
+    assert openai.preferred_api("https://gateway.example/v1", "KnowledgeQA") is None

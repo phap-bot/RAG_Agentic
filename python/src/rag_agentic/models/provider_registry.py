@@ -1,15 +1,16 @@
 """Immutable built-in provider contracts used by the Python model runtime.
 
-The static fields mirror ``internal/models/providers`` and the normalization
-performed by ``internal/models/runtime``. Request hooks and mutable deployment
-overrides remain owned by their respective runtime units.
+The contract mirrors ``internal/models/providers`` and provider normalization
+performed by ``internal/models/runtime``. Deployment overrides remain owned by
+the model runtime.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Mapping
+from typing import Callable, Mapping
+from urllib.parse import quote, urlsplit
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +29,8 @@ class ProviderDefinition:
     rerank_api: str = ""
     embedding_api: str = ""
     transcription_api: str = ""
+    endpoint_hook: Callable[[EndpointRequest], EndpointRoute | None] | None = None
+    prefer_first_party_responses: bool = False
 
     def get_default_url(self, model_type: str) -> str:
         """Return a type-specific URL, falling back to Go's chat URL."""
@@ -45,6 +48,24 @@ class ProviderDefinition:
                 return protocol_style
         return override or self.auth
 
+    def preferred_api(self, base_url: str, model_type: str) -> str | None:
+        """Return the OpenAI Responses preference for its first-party host."""
+        if not self.prefer_first_party_responses:
+            return None
+        if model_type and model_type != "KnowledgeQA":
+            return None
+        try:
+            hostname = urlsplit(base_url.strip()).hostname
+        except ValueError:
+            return None
+        if hostname and hostname.lower() == "api.openai.com":
+            return "openai-responses"
+        return None
+
+    def route_endpoint(self, request: EndpointRequest) -> EndpointRoute | None:
+        """Apply this provider's endpoint hook, if it defines one."""
+        return self.endpoint_hook(request) if self.endpoint_hook else None
+
     @property
     def rerank_runtime_protocol(self) -> str:
         """Adapt Go API IDs to the existing Python rerank client selectors."""
@@ -52,6 +73,82 @@ class ProviderDefinition:
             "volcengine-knowledge": "volcengine-knowledge-rerank",
             "tencent-lkeap": "tencent-lkeap-rerank",
         }.get(self.rerank_api, self.rerank_api)
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointRequest:
+    base_url: str
+    model: str
+    model_type: str
+    api: str
+    embedding_api: str
+    extra: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointRoute:
+    url: str
+    query: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+
+def _aliyun_endpoint(request: EndpointRequest) -> EndpointRoute | None:
+    if request.model_type != "Embedding":
+        return None
+    root = request.base_url.rstrip("/")
+    for marker in ("/compatible-mode", "/api/v1"):
+        if marker in root:
+            root = root.split(marker, 1)[0]
+    if request.embedding_api == "dashscope-embeddings":
+        return EndpointRoute(
+            root
+            + "/api/v1/services/embeddings/multimodal-embedding/"
+            "multimodal-embedding"
+        )
+    return EndpointRoute(root + "/compatible-mode/v1/embeddings")
+
+
+def _azure_openai_endpoint(request: EndpointRequest) -> EndpointRoute:
+    if request.model_type == "Embedding":
+        path = "/embeddings"
+    elif request.model_type == "ASR":
+        path = "/audio/transcriptions"
+    else:
+        path = "/responses" if request.api == "openai-responses" else "/chat/completions"
+    root = request.base_url.rstrip("/")
+    version = request.extra.get("api_version", "").strip()
+    if version:
+        deployment = quote(request.model, safe="")
+        return EndpointRoute(
+            f"{root}/openai/deployments/{deployment}{path}",
+            MappingProxyType({"api-version": version}),
+        )
+    if root.endswith("/openai/v1"):
+        return EndpointRoute(root + path)
+    return EndpointRoute(root + "/openai/v1" + path)
+
+
+def _volcengine_endpoint(request: EndpointRequest) -> EndpointRoute | None:
+    if request.model_type != "Embedding":
+        return None
+    root = request.base_url.rstrip("/")
+    if "/api/" in root:
+        root = root.split("/api/", 1)[0]
+    path = (
+        "/api/v3/embeddings"
+        if request.embedding_api == "openai-embeddings"
+        else "/api/v3/embeddings/multimodal"
+    )
+    return EndpointRoute(root + path)
+
+
+def _weknoracloud_endpoint(request: EndpointRequest) -> EndpointRoute | None:
+    # Go's embedding client appends this path from EmbeddingsCompat; Python's
+    # resolved Endpoint stores the full URL, so preserve the same wire route.
+    if request.model_type == "Embedding":
+        return EndpointRoute(request.base_url.rstrip("/") + "/api/v1/embeddings")
+    if request.model_type not in {"KnowledgeQA", "VLLM"}:
+        return None
+    return EndpointRoute(request.base_url.rstrip("/") + "/api/v1/chat/completions")
 
 
 def _provider(
@@ -310,6 +407,12 @@ _PROTOCOL_DEFAULTS = {
         "rerank_api": "volcengine-knowledge",
     },
 }
+_ENDPOINT_HOOKS = {
+    "aliyun": _aliyun_endpoint,
+    "azure_openai": _azure_openai_endpoint,
+    "volcengine": _volcengine_endpoint,
+    "weknoracloud": _weknoracloud_endpoint,
+}
 
 BUILTIN_PROVIDERS = MappingProxyType(
     {
@@ -328,6 +431,8 @@ BUILTIN_PROVIDERS = MappingProxyType(
                 "transcription_api",
                 "openai-transcriptions" if "ASR" in provider.model_types else "",
             ),
+            endpoint_hook=_ENDPOINT_HOOKS.get(provider_id),
+            prefer_first_party_responses=provider_id == "openai",
         )
         for provider_id, provider in BUILTIN_PROVIDERS.items()
     }
@@ -361,6 +466,8 @@ def detect_provider(base_url: str) -> str:
 
 __all__ = [
     "BUILTIN_PROVIDERS",
+    "EndpointRequest",
+    "EndpointRoute",
     "ProviderDefinition",
     "detect_provider",
     "get_provider",
