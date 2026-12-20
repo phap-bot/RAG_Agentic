@@ -31,6 +31,9 @@ class ProviderDefinition:
     openai_completions_compat: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    embeddings_compat: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     default_base_urls: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
@@ -635,6 +638,80 @@ _OPENAI_COMPLETIONS_COMPAT = {
         "tool_choice_modes": ("auto",),
     },
 }
+_EMBEDDINGS_COMPAT = {
+    "aliyun": {"send_encoding_format": True, "dimensions_field": "dimensions"},
+    "azure_openai": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+    },
+    "gemini": {"dimensions_field": "outputDimensionality"},
+    "generic": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+        "accepts_truncate_prompt_tokens": True,
+        "image_format": "messages",
+    },
+    "gpustack": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+        "accepts_truncate_prompt_tokens": True,
+    },
+    "jina": {
+        "dimensions_field": "dimensions",
+        "truncate_field": "truncate",
+        "truncate_value": "true",
+        "image_field": "image",
+        "max_image_bytes": 5_000_000,
+    },
+    "litellm": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+    },
+    "novita": {"send_encoding_format": True},
+    "nvidia": {
+        "send_encoding_format": True,
+        "input_type_field": "input_type",
+        "input_type_values": MappingProxyType(
+            {"document": "passage", "query": "query"}
+        ),
+        "truncate_field": "truncate",
+        "truncate_value": "END",
+    },
+    "openai": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+        "max_batch_size": 2048,
+    },
+    "openrouter": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+    },
+    "qianfan": {"send_encoding_format": True, "max_batch_size": 16},
+    "requesty": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+    },
+    "runcrate": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+    },
+    "siliconflow": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+        "max_batch_size": 32,
+    },
+    "volcengine": {
+        "send_encoding_format": True,
+        "dimensions_field": "dimensions",
+        "max_batch_size": 1,
+    },
+    "weknoracloud": {
+        "path": "/api/v1/embeddings",
+        "dimensions_field": "dimensions",
+        "request_timeout_seconds": 60,
+    },
+    "zhipu": {"dimensions_field": "dimensions"},
+}
 _STATIC_HEADERS = {"pinecone": {"X-Pinecone-Api-Version": "2026-07"}}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
@@ -652,6 +729,9 @@ BUILTIN_PROVIDERS = MappingProxyType(
             ),
             openai_completions_compat=MappingProxyType(
                 _OPENAI_COMPLETIONS_COMPAT.get(provider_id, {})
+            ),
+            embeddings_compat=MappingProxyType(
+                _EMBEDDINGS_COMPAT.get(provider_id, {})
             ),
             headers=MappingProxyType(_STATIC_HEADERS.get(provider_id, {})),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),

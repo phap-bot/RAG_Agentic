@@ -1317,67 +1317,9 @@ class ModelRuntime:
                 spec = {**spec, "input": override["input"]}
 
         settings = EmbeddingsSettings.default()
-        if provider in (
-            "openai",
-            "azure_openai",
-            "openrouter",
-            "requesty",
-            "runcrate",
-            "aliyun",
-            "volcengine",
-            "siliconflow",
-        ):
-            settings.send_encoding_format = True
-            settings.dimensions_field = "dimensions"
-            if provider == "openai":
-                settings.max_batch_size = 2048
-            elif provider == "volcengine":
-                settings.max_batch_size = 1
-            elif provider == "siliconflow":
-                settings.max_batch_size = 32
-        elif provider == "novita":
-            settings.send_encoding_format = True
-        elif provider == "hunyuan":
-            settings.send_encoding_format = False
-            settings.dimensions_field = ""
-        elif provider == "qianfan":
-            settings.send_encoding_format = True
-            settings.max_batch_size = 16
-        elif provider == "jina":
-            settings.dimensions_field = "dimensions"
-            settings.truncate_field = "truncate"
-            settings.truncate_value = "true"
-            settings.image_field = "image"
-            settings.max_image_bytes = 5_000_000
-        elif provider == "nvidia":
-            settings.send_encoding_format = True
-            settings.input_type_field = "input_type"
-            settings.input_type_values = {"document": "passage", "query": "query"}
-            settings.truncate_field = "truncate"
-            settings.truncate_value = "END"
-        elif provider == "gpustack":
-            settings.send_encoding_format = True
-            settings.dimensions_field = "dimensions"
-            settings.accepts_truncate_prompt_tokens = True
-        elif provider == "weknoracloud":
-            settings.dimensions_field = "dimensions"
-            settings.path = "/api/v1/embeddings"
-        elif provider == "litellm":
-            settings.send_encoding_format = True
-            settings.dimensions_field = "dimensions"
-        elif provider == "zhipu":
-            settings.dimensions_field = "dimensions"
-        elif provider == "modelscope":
-            # ModelScope documents no optional embedding request parameters.
-            pass
-        else:
-            settings.send_encoding_format = True
-            settings.dimensions_field = "dimensions"
-            settings.accepts_truncate_prompt_tokens = True
-            settings.image_format = "messages"
-            if provider == "gemini":
-                settings.send_encoding_format = False
-                settings.dimensions_field = "outputDimensionality"
+        definition = get_provider(provider)
+        if definition is not None:
+            self._apply_embedding_compat(settings, definition.embeddings_compat)
 
         self._apply_embedding_compat(settings, spec.get("compat") or {})
         self._apply_embedding_compat(settings, override.get("compat") or {})

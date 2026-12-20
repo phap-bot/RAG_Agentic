@@ -220,6 +220,45 @@ def test_provider_registry_covers_go_openai_completions_compat_defaults():
         ] = "none"
 
 
+def test_provider_registry_covers_go_embedding_compat_defaults():
+    expected_provider_ids = {
+        "aliyun",
+        "azure_openai",
+        "gemini",
+        "generic",
+        "gpustack",
+        "jina",
+        "litellm",
+        "novita",
+        "nvidia",
+        "openai",
+        "openrouter",
+        "qianfan",
+        "requesty",
+        "runcrate",
+        "siliconflow",
+        "volcengine",
+        "weknoracloud",
+        "zhipu",
+    }
+
+    assert {
+        provider_id
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+        if provider.embeddings_compat
+    } == expected_provider_ids
+    assert BUILTIN_PROVIDERS["hunyuan"].embeddings_compat == {}
+    assert BUILTIN_PROVIDERS["modelscope"].embeddings_compat == {}
+    assert BUILTIN_PROVIDERS["nvidia"].embeddings_compat["input_type_values"] == {
+        "document": "passage",
+        "query": "query",
+    }
+    with pytest.raises(TypeError):
+        BUILTIN_PROVIDERS["nvidia"].embeddings_compat["input_type_values"][
+            "document"
+        ] = "document"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"
