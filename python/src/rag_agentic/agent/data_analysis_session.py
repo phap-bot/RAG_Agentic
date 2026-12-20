@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, RLock, Thread
 from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
@@ -98,6 +98,10 @@ class DataAnalysisSession:
         self._lock = RLock()
         self._closed = False
 
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
     def load_csv(
         self, knowledge_id: str, cancellation_event: Event | None = None
     ) -> AnalysisSchema:
@@ -135,9 +139,7 @@ class DataAnalysisSession:
                 f'CREATE OR REPLACE TEMP VIEW "dataset" AS SELECT * FROM "{schema.physical_table}"'
             )
             try:
-                cursor = self._db.execute(sql)
-                names = [item[0] for item in cursor.description or ()]
-                rows = cursor.fetchall()
+                names, rows = self._execute_query(sql, cancellation_event)
                 return [
                     {
                         name: _string_value(value)
@@ -147,6 +149,38 @@ class DataAnalysisSession:
                 ]
             finally:
                 self._db.execute('DROP VIEW IF EXISTS "dataset"')
+
+    def _execute_query(
+        self, sql: str, cancellation_event: Event | None
+    ) -> tuple[list[str], list[tuple[Any, ...]]]:
+        if cancellation_event is None:
+            cursor = self._db.execute(sql)
+            return [item[0] for item in cursor.description or ()], cursor.fetchall()
+        if cancellation_event.is_set():
+            raise InterruptedError("data analysis cancelled")
+
+        stop_monitor = Event()
+
+        def interrupt_query() -> None:
+            while not stop_monitor.wait(0.05):
+                if cancellation_event.is_set():
+                    self._db.interrupt()
+                    return
+
+        monitor = Thread(
+            target=interrupt_query, name="duckdb-cancellation", daemon=True
+        )
+        monitor.start()
+        try:
+            cursor = self._db.execute(sql)
+            names = [item[0] for item in cursor.description or ()]
+            rows = cursor.fetchall()
+            if cancellation_event.is_set():
+                raise InterruptedError("data analysis cancelled")
+            return names, rows
+        finally:
+            stop_monitor.set()
+            monitor.join(timeout=0.1)
 
     def cleanup(self) -> None:
         """Drop every table this session attempted to create, then close DuckDB."""
