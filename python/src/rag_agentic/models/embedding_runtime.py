@@ -11,7 +11,10 @@ from dataclasses import dataclass, field
 from threading import Event
 from typing import Any, Mapping
 
-from rag_agentic.models.batch_embedding import EmbeddingCancelledError
+from rag_agentic.models.batch_embedding import (
+    EmbeddingCancelledError,
+    default_batch_embedder,
+)
 from rag_agentic.models.embedding_context import current_embed_input_type
 from rag_agentic.models.embedding_contracts import (
     EmbeddingAPI,
@@ -305,6 +308,8 @@ def create_local_ollama_embedder(
         raise UnsupportedPythonEmbeddingSource(config.source)
     if source != "local":
         raise ValueError(f"unsupported embedder source: {config.source}")
+    if pooler is None:
+        pooler = default_batch_embedder()
     embedder = ConcurrencyEmbedder(
         OllamaEmbedder(
             service=service,
@@ -335,6 +340,8 @@ def create_remote_embedder(
         raise ValueError(f"unsupported embedder source: {config.source}")
     if not config.model_name.strip():
         raise ValueError("model name is required")
+    if pooler is None:
+        pooler = default_batch_embedder()
     runtime = runtime or ModelRuntime()
     resolved = runtime.resolve_embedding(
         ModelRef(

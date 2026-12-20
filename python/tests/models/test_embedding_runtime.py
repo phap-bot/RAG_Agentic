@@ -106,6 +106,39 @@ def test_remote_openai_factory_connects_runtime_protocol_and_concurrency(
     assert checked_urls == ["http://127.0.0.1:8000/v1"]
 
 
+def test_remote_embedding_factory_uses_shared_batch_pooler_by_default(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+
+    class RecordingPooler:
+        def __init__(self):
+            self.model = None
+            self.texts = None
+
+        def batch_embed_with_pool(self, model, texts, *, cancellation_event=None):
+            self.model = model
+            self.texts = list(texts)
+            return [[float(index)] for index, _ in enumerate(texts)]
+
+    pooler = RecordingPooler()
+    monkeypatch.setattr(
+        embedding_runtime, "default_batch_embedder", lambda: pooler
+    )
+    runtime = ModelRuntime()
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="openai",
+            base_url="https://embedding.example.test/v1",
+            model_name="text-embedding-3-small",
+        ),
+        runtime=runtime,
+    )
+
+    assert embedder.batch_embed_with_pool(["first", "second"]) == [[0.0], [1.0]]
+    assert pooler.model is embedder
+    assert pooler.texts == ["first", "second"]
+
+
 def test_remote_azure_embedding_builds_legacy_request_with_api_key(monkeypatch):
     _allow_test_base_url(monkeypatch)
     import rag_agentic.models.endpoint as endpoint_module

@@ -8,12 +8,12 @@ Limited. All rights reserved.); see the repository LICENSE.
 
 from __future__ import annotations
 
-from concurrent.futures import Executor, Future, as_completed, wait
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
 import os
 import re
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Protocol, Sequence, cast
 
 
@@ -135,6 +135,36 @@ class BatchEmbedder:
             stop_watcher.set()
             if watcher is not None:
                 watcher.join()
+
+
+_DEFAULT_POOLER: BatchEmbedder | None = None
+_DEFAULT_POOLER_LOCK = Lock()
+
+
+def default_batch_embedder() -> BatchEmbedder:
+    """Return the process-shared embedding pool, matching Go container wiring."""
+    global _DEFAULT_POOLER
+    with _DEFAULT_POOLER_LOCK:
+        if _DEFAULT_POOLER is None:
+            raw = os.getenv("CONCURRENCY_POOL_SIZE", "") or "5"
+            if re.fullmatch(r"[+-]?[0-9]+", raw) is None:
+                raise ValueError(
+                    f"invalid CONCURRENCY_POOL_SIZE {raw!r}: expected an integer"
+                )
+            try:
+                workers = int(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid CONCURRENCY_POOL_SIZE {raw!r}: expected an integer"
+                ) from exc
+            if workers <= 0 or workers > sys.maxsize:
+                raise ValueError("CONCURRENCY_POOL_SIZE must be greater than 0")
+            _DEFAULT_POOLER = BatchEmbedder(
+                ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="embedding-batch"
+                )
+            )
+        return _DEFAULT_POOLER
 
 
 def _forward_cancellation(source: Event, target: Event, stop: Event) -> None:
