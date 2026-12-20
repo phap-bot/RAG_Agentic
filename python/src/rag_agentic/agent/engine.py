@@ -521,6 +521,7 @@ class AgentLoop:
                                 reasoning_content=last_round.response.reasoning_content,
                                 reasoning_signature=last_round.response.reasoning_signature,
                                 reasoning_metadata=last_round.response.reasoning_metadata,
+                                replay_model_key=last_round.response.replay_model_key,
                             )
                         )
                         injected = 0

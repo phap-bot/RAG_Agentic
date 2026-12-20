@@ -19,7 +19,7 @@ from rag_agentic.models.api import Message, TokenUsage
 from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 from rag_agentic.models.model_context_registry import ModelContextRegistry
-from rag_agentic.models.endpoint import TransportError
+from rag_agentic.models.endpoint import HTTPError, TransportError
 from rag_agentic.models.usage_observer import before_model_retry
 
 
@@ -788,3 +788,107 @@ def test_governed_stream_budget_rejects_internal_retry_before_provider_resend():
     assert repository.settlements[0]["updates"]["reason"] == "transport"
     assert len(events) == 1 and events[0].type == "error"
     assert events[0].data["error"] == "model budget exceeded"
+
+
+def test_governed_stream_pins_opaque_continuation_to_issuing_backup():
+    class AttemptsRepository:
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(
+                tenant_id=tenant_id,
+                routes=(Route("primary", ("backup",), 2, 30, 0),),
+            )
+
+        def reserve_attempt_atomic(self, **_kwargs):
+            return {}, None
+
+        def settle_attempt_atomic(self, **_kwargs):
+            return True
+
+    class BackupChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="backup stream",
+                        done=True,
+                        finish_reason="stop",
+                        data={"reasoning_signature": "signed-by-backup"},
+                    )
+                ]
+            )
+
+    class PrimaryChat:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content="rate limited",
+                        done=True,
+                        stream_cause=HTTPError(429, "busy", {}),
+                    )
+                ]
+            )
+
+    class RoutedModelService:
+        records = {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+            for model_id in ("primary", "backup")
+        }
+
+        def __init__(self):
+            self.calls = []
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return self.records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            self.calls.append(model_id)
+            return PrimaryChat() if model_id == "primary" else BackupChat()
+
+    service = RoutedModelService()
+    repository = AttemptsRepository()
+    first = list(
+        start_knowledge_chat_stream(
+            service,
+            17,
+            "primary",
+            "session-replay",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="start")],
+            governance_repository=repository,
+        )
+    )
+    replay_key = next(event.replay_model_key for event in first if event.replay_model_key)
+    assert replay_key.endswith(":backup")
+
+    before = len(service.calls)
+    second = list(
+        start_knowledge_chat_stream(
+            service,
+            17,
+            "primary",
+            "session-replay",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [
+                Message(
+                    role="assistant",
+                    reasoning_signature="signed-by-backup",
+                    replay_model_key=replay_key,
+                ),
+                Message(role="tool", content="tool result"),
+            ],
+            governance_repository=repository,
+        )
+    )
+
+    assert service.calls[before:] == ["backup"]
+    assert any(event.replay_model_key == replay_key for event in second)

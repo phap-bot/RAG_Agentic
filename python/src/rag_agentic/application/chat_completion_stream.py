@@ -28,6 +28,7 @@ from rag_agentic.application.chat_completion import (
     _resolve_chat_target,
     _usage_event,
     build_chat_options,
+    chat_replay_route,
     encode_model_messages,
     prompt_prefix_fingerprint,
     profile_chat_route_request,
@@ -40,7 +41,6 @@ from rag_agentic.application.model_governance import (
     ModelUnpricedBudgetError,
     ModelUsageEstimate,
     can_retry_chat_route,
-    select_chat_route,
 )
 from rag_agentic.models.api import Message, Options, TokenUsage
 from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attribution
@@ -72,6 +72,7 @@ class ChatCompletionStreamEvent:
     truncated: bool = False
     usage: TokenUsage | None = None
     data: Mapping[str, Any] = field(default_factory=dict)
+    replay_model_key: str = field(default="", repr=False, compare=False)
 
 
 class StreamingChatClient(Protocol):
@@ -205,6 +206,13 @@ def _stream_tool_tokens(frame: StreamResponse) -> int:
     return total
 
 
+def _stream_has_provider_state(frame: StreamResponse) -> bool:
+    data = frame.data or {}
+    if data.get("reasoning_signature") or data.get("reasoning_metadata"):
+        return True
+    return any(call.provider_metadata for call in frame.tool_calls or ())
+
+
 def _stream_failure_message(error: BaseException) -> str:
     if isinstance(
         error,
@@ -254,13 +262,18 @@ def _start_governed_knowledge_chat_stream(
     encoded = encode_model_messages(messages, registry)
     fingerprint = prompt_prefix_fingerprint(encoded, options)
     profile = profile_chat_route_request(messages, options)
-    route = select_chat_route(
+    primary_target = _resolve_chat_target(
+        primary_record, policy, runtime, tenant_id
+    )
+    route, backup_ids, start_index, start_reason, pinned_replay_key = chat_replay_route(
         policy,
-        primary_model_id,
-        source="shared" if shared_model else "chat",
+        tenant_id=tenant_id,
+        primary_record=primary_record,
+        primary_model_id=primary_model_id,
+        messages=messages,
+        shared_model=shared_model,
         fixed_model=fixed_model,
     )
-    backup_ids = route.backups if route is not None else ()
     call_id = str(uuid4())
     attribution_session = "" if shared_model else session_id
     attempt_number = 1
@@ -373,7 +386,13 @@ def _start_governed_knowledge_chat_stream(
                     index += 1
                     continue
 
-            target = _resolve_chat_target(record, policy, runtime)
+            target = (
+                primary_target
+                if index == 0
+                else _resolve_chat_target(record, policy, runtime, tenant_id)
+            )
+            if index == start_index and pinned_replay_key and target.replay_key != pinned_replay_key:
+                raise ModelRouteConflictError("model route changed")
             output_budget = _request_output_budget(options, target)
             if index > 0 and (
                 (profile.has_images and not target.accepts_images)
@@ -588,7 +607,7 @@ def _start_governed_knowledge_chat_stream(
             return attempt, index
         raise last_error or RuntimeError("no active backup chat model")
 
-    initial, initial_index = open_next(0, "")
+    initial, initial_index = open_next(start_index, start_reason)
 
     def governed_frames() -> Iterator[StreamResponse]:
         attempt, index = initial, initial_index
@@ -653,6 +672,8 @@ def _start_governed_knowledge_chat_stream(
                     )
                     if route is not None and route.threshold > 0:
                         frame.no_replay = True
+                    if index > 0 and _stream_has_provider_state(frame):
+                        frame.replay_model_key = attempt.target.replay_key
                     frame_failure: BaseException | None = None
                     retryable_frame = False
                     if frame_type == ResponseType.ERROR.value:
@@ -824,6 +845,7 @@ def _consume_stream(
     answer_produced = False
     terminal_error = False
     no_replay = False
+    replay_model_key = ""
     turn_usage: TokenUsage | None = None
     pending_close: ChatCompletionStreamEvent | None = None
 
@@ -838,6 +860,7 @@ def _consume_stream(
             session_id=session_id,
             done=True,
             data={"no_replay": True} if no_replay else {},
+            replay_model_key=replay_model_key,
         )
 
     def flush_decoders() -> list[ChatCompletionStreamEvent]:
@@ -851,6 +874,7 @@ def _consume_stream(
                     session_id=session_id,
                     content=thinking_tail,
                     data={"no_replay": True} if no_replay else {},
+                    replay_model_key=replay_model_key,
                 )
             )
         answer_tail = answer_decoder.flush()
@@ -862,6 +886,7 @@ def _consume_stream(
                     session_id=session_id,
                     content=answer_tail,
                     data={"no_replay": True} if no_replay else {},
+                    replay_model_key=replay_model_key,
                 )
             )
         return events
@@ -900,6 +925,7 @@ def _consume_stream(
                 else response.response_type
             )
             no_replay = no_replay or response.no_replay
+            replay_model_key = response.replay_model_key or replay_model_key
             if response_type == ResponseType.ANSWER.value and response.done and (
                 response.finish_reason == FinishReasonIncomplete
             ):
@@ -925,6 +951,7 @@ def _consume_stream(
                         session_id=session_id,
                         content=content,
                         data={"no_replay": True} if no_replay else {},
+                        replay_model_key=replay_model_key,
                     )
                 if response.done:
                     closed = close_thinking()
@@ -956,6 +983,7 @@ def _consume_stream(
                     session_id=session_id,
                     content=content,
                     data={"no_replay": True} if no_replay else {},
+                    replay_model_key=replay_model_key,
                 )
                 continue
 
@@ -1001,6 +1029,7 @@ def _consume_stream(
                 truncated=pending_close.truncated,
                 usage=turn_usage,
                 data={"no_replay": True} if no_replay else {},
+                replay_model_key=replay_model_key,
             )
     finally:
         close = getattr(stream, "close", None)

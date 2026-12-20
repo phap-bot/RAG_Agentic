@@ -319,6 +319,8 @@ class AgentStep:
     reasoning_metadata: Mapping[str, Any] = field(default_factory=dict)
     approvals: list[ToolApprovalRecord] = field(default_factory=list)
     truncated: bool = False
+    # Runtime-only route issuer; omitted from persisted agent snapshots.
+    replay_model_key: str = field(default="", repr=False, compare=False)
 
     def get_observations(self) -> list[str]:
         """Collect non-empty tool output and reflection notes in call order."""

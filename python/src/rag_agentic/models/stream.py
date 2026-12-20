@@ -44,6 +44,8 @@ class StreamResponse:
     stream_cause: BaseException | None = field(default=None, repr=False, compare=False)
     # Routing guards for higher-level turn replay, matching Go's NoReplay.
     no_replay: bool = field(default=False, repr=False, compare=False)
+    # Runtime-only identity for provider-issued reasoning/tool state.
+    replay_model_key: str = field(default="", repr=False, compare=False)
 
 
 @dataclass

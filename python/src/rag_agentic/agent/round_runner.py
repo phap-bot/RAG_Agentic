@@ -441,6 +441,7 @@ class AgentRoundRunner:
             reasoning_content=response.reasoning_content,
             reasoning_signature=response.reasoning_signature,
             reasoning_metadata=response.reasoning_metadata,
+            replay_model_key=response.replay_model_key,
             timestamp=datetime.now(timezone.utc),
             user_messages_before=list(state.pending_steer_messages),
             background_injections=[
@@ -907,6 +908,7 @@ class AgentRoundRunner:
         finish_reason = ""
         reasoning_signature = ""
         reasoning_metadata: Mapping[str, Any] = {}
+        replay_model_key = ""
         pending_tool_calls: set[str] = set()
         thinking_tool_event_ids: dict[str, str] = {}
         terminal = False
@@ -976,6 +978,7 @@ class AgentRoundRunner:
             if event.usage is not None:
                 usage = event.usage
                 attempt_state["usage"] = replace(event.usage)
+            replay_model_key = event.replay_model_key or replay_model_key
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
                 if cancellation_event is not None and cancellation_event.is_set():
@@ -1111,6 +1114,7 @@ class AgentRoundRunner:
             reasoning_content="".join(reasoning),
             reasoning_signature=reasoning_signature,
             reasoning_metadata=reasoning_metadata,
+            replay_model_key=replay_model_key,
             tool_calls=calls,
             finish_reason=finish_reason,
             usage=usage if usage is not None else ChatResponse().usage,
@@ -1521,6 +1525,7 @@ class AgentRoundRunner:
                 reasoning_content=step.reasoning_content,
                 reasoning_signature=step.reasoning_signature,
                 reasoning_metadata=step.reasoning_metadata,
+                replay_model_key=step.replay_model_key,
             )
         )
         for call in step.tool_calls:

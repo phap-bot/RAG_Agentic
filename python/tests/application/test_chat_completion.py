@@ -18,6 +18,7 @@ from rag_agentic.application.chat_completion import (
 from rag_agentic.application.model_governance import (
     ModelBudgetExceededError,
     ModelGovernancePolicy,
+    ModelRouteConflictError,
     Price,
     Route,
 )
@@ -273,6 +274,101 @@ def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
     }
     assert len(circuits) == 1
     assert circuits[0].model_id == "primary"
+    engine.dispose()
+
+
+def test_governed_chat_pins_opaque_continuation_to_issuing_backup():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(
+        ModelGovernancePolicy(
+            tenant_id=42,
+            routes=(Route("primary", ("backup",), 2, 30, 0),),
+        )
+    )
+    records = {
+        model_id: {
+            "id": model_id,
+            "name": model_id,
+            "type": "KnowledgeQA",
+            "status": "active",
+            "source": "local",
+            "parameters": {"provider": "local", "max_output_tokens": 32},
+        }
+        for model_id in ("primary", "backup")
+    }
+
+    class RoutedModelService:
+        def __init__(self):
+            self.calls = []
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            self.calls.append(model_id)
+            if model_id == "primary":
+                class RateLimited:
+                    def chat(self, *_args, **_kwargs):
+                        raise HTTPError(429, "busy", {})
+
+                return RateLimited()
+            return RecordingChat(
+                ChatResponse(
+                    content="backup response",
+                    reasoning_signature="signed-by-backup",
+                    usage=TokenUsage(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+                )
+            )
+
+    service = RoutedModelService()
+    first = complete_knowledge_chat(
+        service,
+        tenant_id=42,
+        model_id="primary",
+        session_id="replay-session",
+        config=ChatCompletionConfig(max_completion_tokens=16),
+        messages=[Message(role="user", content="start")],
+        governance_repository=repository,
+    )
+    assert first.replay_model_key.endswith(":backup")
+
+    continuation = Message(
+        role="assistant",
+        reasoning_signature=first.reasoning_signature,
+        replay_model_key=first.replay_model_key,
+    )
+    assert "replay_model_key" not in continuation.to_wire()
+    before = len(service.calls)
+    second = complete_knowledge_chat(
+        service,
+        tenant_id=42,
+        model_id="primary",
+        session_id="replay-session",
+        config=ChatCompletionConfig(max_completion_tokens=16),
+        messages=[continuation, Message(role="tool", content="tool result")],
+        governance_repository=repository,
+    )
+
+    assert service.calls[before:] == ["backup"]
+    assert second.replay_model_key == first.replay_model_key
+
+    # Reusing an ID after changing its provider identity must not replay state
+    # signed by the previous version of that backup model.
+    records["backup"]["name"] = "edited backup"
+    before = len(service.calls)
+    with pytest.raises(ModelRouteConflictError, match="model route changed"):
+        complete_knowledge_chat(
+            service,
+            tenant_id=42,
+            model_id="primary",
+            session_id="replay-session",
+            config=ChatCompletionConfig(max_completion_tokens=16),
+            messages=[continuation, Message(role="tool", content="tool result")],
+            governance_repository=repository,
+        )
+    assert service.calls[before:] == []
     engine.dispose()
 
 

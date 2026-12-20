@@ -173,11 +173,81 @@ class _ChatTarget:
     context_window: int
     max_output_tokens: int
     price: Price
+    replay_key: str
 
 
 def _model_parameters(record: Mapping[str, Any]) -> Mapping[str, Any]:
     value = record.get("parameters")
     return value if isinstance(value, Mapping) else {}
+
+
+def _model_replay_key(tenant_id: int, record: Mapping[str, Any]) -> str:
+    """Match Go's stable issuer key without including credentials or URL secrets."""
+    parameters = _model_parameters(record)
+    model_id = str(record.get("id", ""))
+    identity = [
+        tenant_id,
+        model_id,
+        str(record.get("name", "")),
+        str(record.get("source", "")),
+        str(parameters.get("provider", "")),
+        str(parameters.get("base_url", "")),
+    ]
+    payload = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
+    payload = (
+        payload.replace("&", r"\u0026")
+        .replace("<", r"\u003c")
+        .replace(">", r"\u003e")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest() + ":" + model_id
+
+
+def chat_replay_route(
+    policy: ModelGovernancePolicy,
+    *,
+    tenant_id: int,
+    primary_record: Mapping[str, Any],
+    primary_model_id: str,
+    messages: Sequence[Message],
+    shared_model: bool,
+    fixed_model: bool,
+) -> tuple[Route | None, tuple[str, ...], int, str, str]:
+    """Pin opaque continuation state to its issuer's ordered route backup."""
+    source = "shared" if shared_model else "chat"
+    route = select_chat_route(
+        policy, primary_model_id, source=source, fixed_model=fixed_model
+    )
+    primary_key = _model_replay_key(tenant_id, primary_record)
+    issuer = ""
+    for message in messages:
+        opaque = bool(message.reasoning_signature or message.reasoning_metadata)
+        opaque = opaque or any(call.provider_metadata for call in message.tool_calls)
+        if not opaque:
+            continue
+        key = message.replay_model_key or primary_key
+        if issuer and issuer != key:
+            raise ModelRouteConflictError("model route changed")
+        issuer = key
+    if not issuer or issuer == primary_key:
+        return route, route.backups if route is not None else (), 0, "", ""
+    if route is None:
+        raise ModelRouteConflictError("model route changed")
+    _, separator, model_id = issuer.partition(":")
+    if not separator or not model_id:
+        raise ModelRouteConflictError("model route changed")
+    try:
+        backup_index = route.backups.index(model_id)
+    except ValueError as exc:
+        raise ModelRouteConflictError("model route changed") from exc
+    return (
+        route,
+        route.backups[: backup_index + 1],
+        backup_index + 1,
+        "continuation",
+        issuer,
+    )
 
 
 def _positive_int(value: object) -> int:
@@ -188,6 +258,7 @@ def _resolve_chat_target(
     record: Mapping[str, Any],
     policy: ModelGovernancePolicy,
     runtime: ModelRuntime,
+    tenant_id: int,
 ) -> _ChatTarget:
     model_id = str(record.get("id", ""))
     parameters = _model_parameters(record)
@@ -242,6 +313,13 @@ def _resolve_chat_target(
         context_window=context_window,
         max_output_tokens=max_output,
         price=policy.prices.get(model_id, catalog_price),
+        replay_key=_model_replay_key(tenant_id, record),
+    )
+
+
+def _has_provider_state(response: ChatResponse) -> bool:
+    return bool(response.reasoning_signature or response.reasoning_metadata) or any(
+        call.provider_metadata for call in response.tool_calls
     )
 
 
@@ -597,13 +675,18 @@ def complete_governed_chat(
         primary_record = primary_loader(tenant_id, primary_model_id)
     else:
         primary_record = {"id": primary_model_id, "name": primary_model_id}
-    route = select_chat_route(
+    primary_target = _resolve_chat_target(
+        primary_record, policy, runtime, tenant_id
+    )
+    route, backup_ids, start_index, trigger_reason, pinned_replay_key = chat_replay_route(
         policy,
-        primary_model_id,
-        source="shared" if shared_model else "chat",
+        tenant_id=tenant_id,
+        primary_record=primary_record,
+        primary_model_id=primary_model_id,
+        messages=messages,
+        shared_model=shared_model,
         fixed_model=fixed_model,
     )
-    backup_ids = route.backups if route is not None else ()
     profile = profile_chat_route_request(messages, options)
     registry = model_context or ModelContextRegistry()
     call_id = str(uuid4())
@@ -613,7 +696,9 @@ def complete_governed_chat(
 
     attribution_session = "" if shared_model else session_id
     with llm_usage_attribution(session_id=attribution_session):
-        for index, model_id in enumerate((primary_model_id, *backup_ids)):
+        model_ids = (primary_model_id, *backup_ids)
+        for index in range(start_index, len(model_ids)):
+            model_id = model_ids[index]
             if index == 0:
                 record = primary_record
             else:
@@ -632,7 +717,13 @@ def complete_governed_chat(
                     last_error = RuntimeError("no active backup chat model")
                     continue
 
-            target = _resolve_chat_target(record, policy, runtime)
+            target = (
+                primary_target
+                if index == 0
+                else _resolve_chat_target(record, policy, runtime, tenant_id)
+            )
+            if index == start_index and pinned_replay_key and target.replay_key != pinned_replay_key:
+                raise ModelRouteConflictError("model route changed")
             output_budget = _request_output_budget(options, target)
             if index > 0 and (
                 (profile.has_images and not target.accepts_images)
@@ -841,7 +932,10 @@ def complete_governed_chat(
                 attempt_state["event"] = None
 
             if response is not None:
-                return _decode_chat_response(response, registry)
+                decoded = _decode_chat_response(response, registry)
+                if index > 0 and _has_provider_state(decoded):
+                    decoded.replay_model_key = target.replay_key
+                return decoded
             last_error = failure
             reason = reason or "error"
             if not can_retry_chat_route(

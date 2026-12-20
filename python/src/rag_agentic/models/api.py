@@ -331,6 +331,8 @@ class ChatResponse:
     # Runtime-only signal: a provider stream ended because its caller cancelled
     # the turn. This is intentionally excluded from wire/API serialization.
     cancelled: bool = False
+    # Runtime-only route identity for provider-issued state from a backup.
+    replay_model_key: str = field(default="", repr=False, compare=False)
 
 
 @dataclass
@@ -347,6 +349,8 @@ class Message:
     reasoning_metadata: ProviderMetadata = field(default_factory=dict)
     kind: MessageKind = MessageKind("")
     turn_id: str = ""
+    # Runtime-only issuer identity; never included in a provider request body.
+    replay_model_key: str = field(default="", repr=False, compare=False)
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {"role": self.role, "content": self.content}
