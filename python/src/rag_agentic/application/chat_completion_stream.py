@@ -34,6 +34,7 @@ from rag_agentic.application.chat_completion import (
 )
 from rag_agentic.application.model_governance import (
     ModelBudgetExceededError,
+    ModelCircuitOpenError,
     ModelPolicyRevisionConflictError,
     ModelRouteConflictError,
     ModelUnpricedBudgetError,
@@ -46,6 +47,7 @@ from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attrib
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.runtime import ModelRuntime
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
+from rag_agentic.models.usage_observer import UsageObserver, observe_model_usage
 
 
 EMPTY_TRUNCATED_ANSWER_FALLBACK = (
@@ -161,6 +163,8 @@ class _GovernedStreamAttempt:
     cancellation: Event
     timeout: Event
     timer: Timer | None
+    observer: UsageObserver | None = None
+    active: bool = True
 
 
 class _StreamCancellation:
@@ -208,6 +212,16 @@ def _stream_failure_message(error: BaseException) -> str:
     ):
         return str(error)
     return STREAM_ENDED_EARLY_ERROR
+
+
+def _with_usage_observer(
+    stream: Iterator[StreamResponse], observer: UsageObserver | None
+) -> Iterator[StreamResponse]:
+    if observer is None:
+        yield from stream
+        return
+    with observe_model_usage(observer):
+        yield from stream
 
 
 def _start_governed_knowledge_chat_stream(
@@ -258,8 +272,10 @@ def _start_governed_knowledge_chat_stream(
         text_size: int,
         tool_tokens: int,
         done: bool,
+        *,
+        stop_timer: bool = True,
     ) -> None:
-        if attempt.timer is not None:
+        if stop_timer and attempt.timer is not None:
             attempt.timer.cancel()
         reason = _chat_failure_reason(failure) if failure is not None else ""
         input_count = output_count = total = cache_read = cache_write = cost_micros = 0
@@ -429,7 +445,7 @@ def _start_governed_knowledge_chat_stream(
                     opaque_provider_state=profile.opaque_provider_state,
                     remaining_backups=len(backup_ids) - index,
                 ):
-                    last_error = RuntimeError("model circuit is open")
+                    last_error = ModelCircuitOpenError("model circuit is open")
                     trigger_reason = "circuit"
                     index += 1
                     continue
@@ -444,13 +460,109 @@ def _start_governed_knowledge_chat_stream(
             )
             if timer is not None:
                 timer.start()
-            try:
-                with llm_call_metadata("knowledge_qa", fingerprint):
-                    stream = model.chat_stream(
-                        encoded, options, cancellation_event=call_cancel
+
+            attempt = _GovernedStreamAttempt(
+                current_id,
+                iter(()),
+                target,
+                event,
+                dimensions,
+                reserved_tokens,
+                reserved_micros,
+                started,
+                call_cancel,
+                timeout_event,
+                timer,
+            )
+
+            class StreamAttemptObserver:
+                latest_usage: TokenUsage | None = None
+
+                def observe(self, usage: TokenUsage) -> None:
+                    if (
+                        usage.total_tokens > 0
+                        or usage.prompt_tokens > 0
+                        or usage.completion_tokens > 0
+                    ):
+                        self.latest_usage = usage
+
+                def retry(self, previous_error: BaseException) -> None:
+                    nonlocal attempt_number
+                    if not attempt.active:
+                        raise RuntimeError("provider retry has no active model attempt")
+                    if call_cancel.is_set():
+                        if timeout_event.is_set():
+                            raise TimeoutError("model route timed out")
+                        raise CancelledError("chat stream cancelled")
+                    settle(
+                        attempt,
+                        previous_error,
+                        self.latest_usage,
+                        0,
+                        0,
+                        False,
+                        stop_timer=False,
                     )
+                    attempt.active = False
+                    reason = _chat_failure_reason(previous_error) or "error"
+                    retry_started = clock().astimezone(timezone.utc)
+                    retry_event = _usage_event(
+                        event_id=str(uuid4()),
+                        call_id=call_id,
+                        tenant_id=tenant_id,
+                        primary_id=primary_model_id,
+                        target=target,
+                        purpose="knowledge_qa",
+                        session_id=attribution_session,
+                        source="shared" if shared_model else "chat",
+                        attempt=attempt_number,
+                        trigger_reason=reason,
+                        now=retry_started,
+                    )
+                    try:
+                        _reserved_retry, retry_rejection = (
+                            governance_repository.reserve_attempt_atomic(
+                                event=retry_event,
+                                dimensions=dimensions,
+                                reserved_tokens=reserved_tokens,
+                                reserved_micros=reserved_micros,
+                                circuit_threshold=(
+                                    route.threshold if route is not None else 0
+                                ),
+                                expected_revision=policy.revision,
+                            )
+                        )
+                        attempt_number += 1
+                    except ModelPolicyRevisionConflictError as exc:
+                        raise ModelRouteConflictError("model route changed") from exc
+                    if retry_rejection == "budget":
+                        raise ModelBudgetExceededError("model budget exceeded")
+                    if retry_rejection == "unpriced":
+                        raise ModelUnpricedBudgetError(
+                            "model price unavailable for enforced budget"
+                        )
+                    if retry_rejection == "circuit":
+                        raise ModelCircuitOpenError("model circuit is open")
+                    if retry_rejection is not None:
+                        raise RuntimeError(
+                            f"model attempt blocked: {retry_rejection}"
+                        )
+                    attempt.event = retry_event
+                    attempt.started = retry_started
+                    attempt.active = True
+                    self.latest_usage = None
+
+            observer = StreamAttemptObserver()
+            attempt.observer = observer
+            try:
+                with observe_model_usage(observer):
+                    with llm_call_metadata("knowledge_qa", fingerprint):
+                        stream = model.chat_stream(
+                            encoded, options, cancellation_event=call_cancel
+                        )
                 if stream is None:
                     raise EOFError("chat stream returned nil channel")
+                attempt.stream = iter(stream)
             except Exception as error:
                 failure = (
                     TimeoutError("model route timed out")
@@ -459,20 +571,9 @@ def _start_governed_knowledge_chat_stream(
                 )
                 if timer is not None:
                     timer.cancel()
-                attempt = _GovernedStreamAttempt(
-                    current_id,
-                    iter(()),
-                    target,
-                    event,
-                    dimensions,
-                    reserved_tokens,
-                    reserved_micros,
-                    started,
-                    call_cancel,
-                    timeout_event,
-                    timer,
-                )
-                settle(attempt, failure, None, 0, 0, False)
+                if attempt.active:
+                    settle(attempt, failure, observer.latest_usage, 0, 0, False)
+                    attempt.active = False
                 reason = _chat_failure_reason(failure)
                 if can_retry_chat_route(
                     reason,
@@ -484,22 +585,7 @@ def _start_governed_knowledge_chat_stream(
                     index += 1
                     continue
                 raise failure
-            return (
-                _GovernedStreamAttempt(
-                    current_id,
-                    iter(stream),
-                    target,
-                    event,
-                    dimensions,
-                    reserved_tokens,
-                    reserved_micros,
-                    started,
-                    call_cancel,
-                    timeout_event,
-                    timer,
-                ),
-                index,
-            )
+            return attempt, index
         raise last_error or RuntimeError("no active backup chat model")
 
     initial, initial_index = open_next(0, "")
@@ -510,7 +596,10 @@ def _start_governed_knowledge_chat_stream(
         while True:
             source = iter(
                 _with_call_metadata(
-                    attempt.stream, "knowledge_qa", fingerprint, session_id
+                    _with_usage_observer(attempt.stream, attempt.observer),
+                    "knowledge_qa",
+                    fingerprint,
+                    session_id,
                 )
             )
             sent = False
@@ -555,7 +644,8 @@ def _start_governed_knowledge_chat_stream(
                         or frame.usage.prompt_tokens > 0
                         or frame.usage.completion_tokens > 0
                     ):
-                        latest_usage = frame.usage
+                        if attempt.observer is not None:
+                            attempt.observer.observe(frame.usage)
                     frame_type = (
                         frame.response_type.value
                         if isinstance(frame.response_type, ResponseType)
@@ -619,7 +709,16 @@ def _start_governed_knowledge_chat_stream(
                             response_type=ResponseType.ERROR,
                             content=STREAM_ENDED_EARLY_ERROR,
                         )
-                settle(attempt, failure, latest_usage, text_size, tool_size, done)
+                if attempt.active:
+                    settle(
+                        attempt,
+                        failure,
+                        getattr(attempt.observer, "latest_usage", latest_usage),
+                        text_size,
+                        tool_size,
+                        done,
+                    )
+                    attempt.active = False
                 settled = True
             finally:
                 if attempt.timer is not None:
@@ -630,15 +729,38 @@ def _start_governed_knowledge_chat_stream(
                         close()
                     except Exception:
                         _logger.debug("provider stream close failed", exc_info=True)
-                if not settled:
+                if not settled and attempt.active:
                     interrupted = CancelledError("chat stream consumer interrupted")
-                    settle(attempt, interrupted, latest_usage, text_size, tool_size, done)
+                    settle(
+                        attempt,
+                        interrupted,
+                        getattr(attempt.observer, "latest_usage", latest_usage),
+                        text_size,
+                        tool_size,
+                        done,
+                    )
+                    attempt.active = False
 
             if failure is None:
                 return
             if cancellation_event is not None and cancellation_event.is_set():
                 return
             if not retry:
+                if isinstance(
+                    failure,
+                    (
+                        ModelBudgetExceededError,
+                        ModelUnpricedBudgetError,
+                        ModelRouteConflictError,
+                    ),
+                ):
+                    yield StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content=_stream_failure_message(failure),
+                        done=True,
+                        finish_reason=FinishReasonIncomplete,
+                        no_replay=bool(backup_ids),
+                    )
                 return
             trigger = _chat_failure_reason(failure) or "error"
             try:

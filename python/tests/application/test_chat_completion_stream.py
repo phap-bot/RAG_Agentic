@@ -4,7 +4,10 @@ from threading import Event
 import pytest
 
 from rag_agentic.application.chat_completion import ChatCompletionConfig
-from rag_agentic.application.model_governance import ModelGovernancePolicy, Route
+from rag_agentic.application.model_governance import (
+    ModelGovernancePolicy,
+    Route,
+)
 from rag_agentic.application.chat_completion_stream import (
     EMPTY_TRUNCATED_ANSWER_FALLBACK,
     STREAM_ENDED_EARLY_ERROR,
@@ -16,6 +19,8 @@ from rag_agentic.models.api import Message, TokenUsage
 from rag_agentic.models.usage_log import log_usage
 from rag_agentic.models.stream import ResponseType, StreamResponse
 from rag_agentic.models.model_context_registry import ModelContextRegistry
+from rag_agentic.models.endpoint import TransportError
+from rag_agentic.models.usage_observer import before_model_retry
 
 
 @dataclass
@@ -631,3 +636,155 @@ def test_governed_stream_timeout_before_first_frame_advances_route():
         "timeout",
         "",
     ]
+
+
+def test_governed_stream_reserves_internal_retry_and_observes_lazy_usage():
+    class AttemptsRepository:
+        def __init__(self):
+            self.reservations = []
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(tenant_id=tenant_id)
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations.append(kwargs)
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class RetryingStreamChat:
+        sends = 0
+
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            self.sends += 1
+            usage = TokenUsage(prompt_tokens=9, completion_tokens=4, total_tokens=13)
+
+            def source():
+                before_model_retry(
+                    TransportError("send request", OSError("reset"))
+                )
+                self.sends += 1
+                log_usage("retry-stream", usage)
+                yield StreamResponse(
+                    response_type=ResponseType.ANSWER,
+                    content="retried stream",
+                    done=True,
+                    finish_reason="stop",
+                )
+
+            return source()
+
+    class RoutedModelService:
+        def __init__(self):
+            self.model = RetryingStreamChat()
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return self.model
+
+    repository = AttemptsRepository()
+    service = RoutedModelService()
+    events = list(
+        start_knowledge_chat_stream(
+            service,
+            17,
+            "primary",
+            "session-inner-retry",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert service.model.sends == 2
+    assert len(repository.reservations) == 2
+    assert repository.reservations[1]["event"]["trigger_reason"] == "transport"
+    assert [attempt["updates"]["reason"] for attempt in repository.settlements] == [
+        "transport",
+        "",
+    ]
+    assert repository.settlements[1]["updates"]["quality"] == "reported"
+    assert repository.settlements[1]["updates"]["total_tokens"] == 13
+    assert "".join(event.content for event in events if event.type == "final_answer") == "retried stream"
+
+
+def test_governed_stream_budget_rejects_internal_retry_before_provider_resend():
+    class AttemptsRepository:
+        def __init__(self):
+            self.reservations = 0
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(tenant_id=tenant_id)
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations += 1
+            return ({}, "budget") if self.reservations == 2 else ({}, None)
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return True
+
+    class RetryRejectedChat:
+        sends = 0
+
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            self.sends += 1
+
+            def source():
+                before_model_retry(
+                    TransportError("send request", OSError("reset"))
+                )
+                self.sends += 1
+                yield StreamResponse(response_type=ResponseType.ANSWER, done=True)
+
+            return source()
+
+    class ModelService:
+        model = RetryRejectedChat()
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 64},
+            }
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return self.model
+
+    repository = AttemptsRepository()
+    service = ModelService()
+    events = list(
+        start_knowledge_chat_stream(
+            service,
+            17,
+            "primary",
+            "session-inner-budget",
+            ChatCompletionConfig(max_completion_tokens=64),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert service.model.sends == 1
+    assert repository.reservations == 2
+    assert len(repository.settlements) == 1
+    assert repository.settlements[0]["updates"]["reason"] == "transport"
+    assert len(events) == 1 and events[0].type == "error"
+    assert events[0].data["error"] == "model budget exceeded"
