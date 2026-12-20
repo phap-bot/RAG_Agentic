@@ -52,6 +52,10 @@ class ModelRouteConflictError(RuntimeError):
     """A replay or backup attempt no longer matches its issuing route."""
 
 
+class ModelCircuitOpenError(RuntimeError):
+    """A route circuit rejected another provider attempt."""
+
+
 class ModelInventory(Protocol):
     def list_for_tenant(self, tenant_id: int) -> list[Mapping[str, Any]]: ...
 

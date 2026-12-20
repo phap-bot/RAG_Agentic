@@ -24,6 +24,7 @@ from rag_agentic.models.api import (
     ChatResponse,
     Message,
     Options,
+    TokenUsage,
     sanitize_reasoning_effort,
 )
 from rag_agentic.models.chat_langfuse import llm_call_metadata, llm_usage_attribution
@@ -31,14 +32,17 @@ from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.http_transport import HTTPError
 from rag_agentic.models.endpoint import TransportError
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.usage_observer import observe_model_usage
 from rag_agentic.application.model_governance import (
     ModelBudgetExceededError,
+    ModelCircuitOpenError,
     ModelGovernancePolicy,
     ModelPolicyRevisionConflictError,
     ModelRouteConflictError,
     ModelUnpricedBudgetError,
     ModelUsageEstimate,
     Price,
+    Route,
     can_retry_chat_route,
     chat_model_fits_context,
     select_chat_route,
@@ -248,6 +252,8 @@ def _request_output_budget(options: Options, target: _ChatTarget) -> int:
 def _chat_failure_reason(error: BaseException) -> str:
     if isinstance(error, CancelledError):
         return "cancelled"
+    if isinstance(error, ModelCircuitOpenError):
+        return "circuit"
     if isinstance(error, HTTPError):
         if error.status == 429:
             return "rate_limit"
@@ -341,6 +347,90 @@ def _usage_event(
         "reserved_tokens": 0,
         "reserved_micros": 0,
     }
+
+
+def _settle_governed_chat_attempt(
+    repository: ModelGovernanceAttemptRepository,
+    *,
+    tenant_id: int,
+    event: Mapping[str, object],
+    target: _ChatTarget,
+    dimensions: Mapping[str, str],
+    reserved_tokens: int,
+    reserved_micros: int,
+    started: datetime,
+    route: Route | None,
+    input_tokens: int,
+    response: ChatResponse | None,
+    failure: BaseException | None,
+    observed_usage: TokenUsage | None,
+    clock: Callable[[], datetime],
+) -> None:
+    """Settle one provider attempt, including attempts ended by an inner retry."""
+    usage_response = response
+    if (
+        usage_response is None
+        and observed_usage is not None
+        and max(0, observed_usage.prompt_tokens)
+        + max(0, observed_usage.completion_tokens, observed_usage.total_tokens)
+        > 0
+    ):
+        usage_response = ChatResponse(usage=observed_usage)
+
+    if usage_response is None:
+        quality = "unknown"
+        input_count = output_count = total = cache_read = cache_write = cost_micros = 0
+    else:
+        quality, input_count, output_count, total, cache_read, cache_write = (
+            _reported_chat_usage(usage_response, input_tokens)
+        )
+        cost_micros = (
+            target.price.cost_micros(
+                ModelUsageEstimate(
+                    input_tokens=input_count,
+                    output_tokens=output_count,
+                    total_tokens=total,
+                    cache_read_tokens=cache_read,
+                    cache_write_tokens=cache_write,
+                )
+            )
+            if quality != "unknown" or (response is not None and target.price.per_call > 0)
+            else 0
+        )
+    reason = _chat_failure_reason(failure) if failure is not None else ""
+    settled_tokens, settled_micros = total, cost_micros
+    if quality == "unknown" and reason not in {"rate_limit", "http", "server"}:
+        settled_tokens, settled_micros = reserved_tokens, reserved_micros
+    finished = clock().astimezone(timezone.utc)
+    try:
+        repository.settle_attempt_atomic(
+            tenant_id=tenant_id,
+            event_id=str(event["id"]),
+            updates={
+                "status": "success" if failure is None else "failed",
+                "reason": reason,
+                "duration_ms": max(0, int((finished - started).total_seconds() * 1000)),
+                "quality": quality,
+                "input_tokens": input_count,
+                "output_tokens": output_count,
+                "total_tokens": total,
+                "cache_read": cache_read,
+                "cache_write": cache_write,
+                "cost_micros": cost_micros,
+                "audio_ms": 0,
+            },
+            day=str(event["day"]),
+            currency=target.price.currency,
+            dimensions=dimensions,
+            token_delta=settled_tokens - reserved_tokens,
+            micros_delta=settled_micros - reserved_micros,
+            started_ms=int(event["started_ms"]),
+            circuit_threshold=route.threshold if route is not None else 0,
+            circuit_cooldown=route.cooldown if route is not None else 0,
+            now_ms=int(finished.timestamp() * 1000),
+        )
+    except Exception:
+        _logger.exception("model usage settlement failed event_id=%s", event["id"])
 
 
 def build_chat_options(config: ChatCompletionConfig, session_id: str) -> Options:
@@ -613,7 +703,7 @@ def complete_governed_chat(
                         "model price unavailable for enforced budget"
                     )
                 if rejection == "circuit":
-                    last_error = RuntimeError("model circuit is open")
+                    last_error = ModelCircuitOpenError("model circuit is open")
                     trigger_reason = "circuit"
                     if can_retry_chat_route(
                         "circuit",
@@ -622,6 +712,86 @@ def complete_governed_chat(
                     ):
                         continue
                 raise RuntimeError(f"model attempt blocked: {rejection}")
+
+            attempt_state: dict[str, Any] = {
+                "event": event,
+                "started": started,
+                "usage": None,
+            }
+
+            class AttemptObserver:
+                def observe(self, usage: TokenUsage) -> None:
+                    attempt_state["usage"] = usage
+
+                def retry(self, previous_error: BaseException) -> None:
+                    nonlocal attempt_number
+                    previous_event = attempt_state.get("event")
+                    if previous_event is None:
+                        raise RuntimeError("provider retry has no active model attempt")
+                    previous_started = attempt_state["started"]
+                    _settle_governed_chat_attempt(
+                        governance_repository,
+                        tenant_id=tenant_id,
+                        event=previous_event,
+                        target=target,
+                        dimensions=dimensions,
+                        reserved_tokens=reserved_tokens,
+                        reserved_micros=reserved_micros,
+                        started=previous_started,
+                        route=route,
+                        input_tokens=profile.estimated_input_tokens,
+                        response=None,
+                        failure=previous_error,
+                        observed_usage=attempt_state["usage"],
+                        clock=clock,
+                    )
+                    attempt_state["event"] = None
+                    reason = _chat_failure_reason(previous_error) or "error"
+                    retry_started = clock().astimezone(timezone.utc)
+                    retry_event = _usage_event(
+                        event_id=str(uuid4()),
+                        call_id=call_id,
+                        tenant_id=tenant_id,
+                        primary_id=primary_model_id,
+                        target=target,
+                        purpose=purpose,
+                        session_id=attribution_session,
+                        source="shared" if shared_model else "chat",
+                        attempt=attempt_number,
+                        trigger_reason=reason,
+                        now=retry_started,
+                    )
+                    try:
+                        _reserved_retry, retry_rejection = (
+                            governance_repository.reserve_attempt_atomic(
+                                event=retry_event,
+                                dimensions=dimensions,
+                                reserved_tokens=reserved_tokens,
+                                reserved_micros=reserved_micros,
+                                circuit_threshold=route.threshold if route is not None else 0,
+                                expected_revision=policy.revision,
+                            )
+                        )
+                        attempt_number += 1
+                    except ModelPolicyRevisionConflictError as exc:
+                        raise ModelRouteConflictError("model route changed") from exc
+                    if retry_rejection == "budget":
+                        raise ModelBudgetExceededError("model budget exceeded")
+                    if retry_rejection == "unpriced":
+                        raise ModelUnpricedBudgetError(
+                            "model price unavailable for enforced budget"
+                        )
+                    if retry_rejection == "circuit":
+                        raise ModelCircuitOpenError("model circuit is open")
+                    if retry_rejection is not None:
+                        raise RuntimeError(
+                            f"model attempt blocked: {retry_rejection}"
+                        )
+                    attempt_state.update(
+                        event=retry_event,
+                        started=retry_started,
+                        usage=None,
+                    )
 
             response: ChatResponse | None = None
             failure: Exception | None = None
@@ -634,75 +804,41 @@ def complete_governed_chat(
             try:
                 if timeout_timer is not None:
                     timeout_timer.start()
-                response = _invoke_chat(
-                    model,
-                    messages,
-                    options,
-                    registry=registry,
-                    purpose=purpose,
-                    cancellation_event=call_cancellation,
-                )
+                observer = AttemptObserver()
+                with observe_model_usage(observer):
+                    response = _invoke_chat(
+                        model,
+                        messages,
+                        options,
+                        registry=registry,
+                        purpose=purpose,
+                        cancellation_event=call_cancellation,
+                    )
             except Exception as exc:
                 failure = exc
             finally:
                 if timeout_timer is not None:
                     timeout_timer.cancel()
             reason = _chat_failure_reason(failure) if failure is not None else ""
-            if response is None:
-                quality = "unknown"
-                input_count = output_count = total = cache_read = cache_write = 0
-                cost_micros = 0
-            else:
-                quality, input_count, output_count, total, cache_read, cache_write = (
-                    _reported_chat_usage(response, profile.estimated_input_tokens)
-                )
-                cost_micros = target.price.cost_micros(
-                    ModelUsageEstimate(
-                        input_tokens=input_count,
-                        output_tokens=output_count,
-                        total_tokens=total,
-                        cache_read_tokens=cache_read,
-                        cache_write_tokens=cache_write,
-                    )
-                ) if quality != "unknown" or target.price.per_call > 0 else 0
-            settled_tokens, settled_micros = total, cost_micros
-            if (
-                quality == "unknown"
-                and reason not in {"rate_limit", "http", "server"}
-            ):
-                settled_tokens, settled_micros = reserved_tokens, reserved_micros
-            finished = clock().astimezone(timezone.utc)
-            try:
-                governance_repository.settle_attempt_atomic(
+            current_event = attempt_state.get("event")
+            if current_event is not None:
+                _settle_governed_chat_attempt(
+                    governance_repository,
                     tenant_id=tenant_id,
-                    event_id=str(event["id"]),
-                    updates={
-                        "status": "success" if failure is None else "failed",
-                        "reason": reason,
-                        "duration_ms": max(
-                            0, int((finished - started).total_seconds() * 1000)
-                        ),
-                        "quality": quality,
-                        "input_tokens": input_count,
-                        "output_tokens": output_count,
-                        "total_tokens": total,
-                        "cache_read": cache_read,
-                        "cache_write": cache_write,
-                        "cost_micros": cost_micros,
-                        "audio_ms": 0,
-                    },
-                    day=str(event["day"]),
-                    currency=target.price.currency,
+                    event=current_event,
+                    target=target,
                     dimensions=dimensions,
-                    token_delta=settled_tokens - reserved_tokens,
-                    micros_delta=settled_micros - reserved_micros,
-                    started_ms=int(event["started_ms"]),
-                    circuit_threshold=route.threshold if route is not None else 0,
-                    circuit_cooldown=route.cooldown if route is not None else 0,
-                    now_ms=int(finished.timestamp() * 1000),
+                    reserved_tokens=reserved_tokens,
+                    reserved_micros=reserved_micros,
+                    started=attempt_state["started"],
+                    route=route,
+                    input_tokens=profile.estimated_input_tokens,
+                    response=response,
+                    failure=failure,
+                    observed_usage=attempt_state["usage"],
+                    clock=clock,
                 )
-            except Exception:
-                _logger.exception("model usage settlement failed event_id=%s", event["id"])
+                attempt_state["event"] = None
 
             if response is not None:
                 return _decode_chat_response(response, registry)

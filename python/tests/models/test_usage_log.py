@@ -1,5 +1,7 @@
 import logging
 
+import pytest
+
 from rag_agentic.models.chat_langfuse import (
     current_llm_usage_attribution,
     llm_call_metadata,
@@ -7,6 +9,7 @@ from rag_agentic.models.chat_langfuse import (
 )
 from rag_agentic.models.api import TokenUsage
 from rag_agentic.models.usage_log import log_usage
+from rag_agentic.models.usage_observer import before_model_retry, observe_model_usage
 
 
 def test_usage_log_includes_current_call_attribution(caplog):
@@ -69,3 +72,41 @@ def test_usage_log_supports_session_without_resolved_principal(caplog):
         log_usage("session-model", TokenUsage())
 
     assert "cache_status=, session_id=sess-9" in caplog.text
+
+
+def test_usage_observer_receives_usage_and_retry_then_context_is_restored():
+    class RecordingObserver:
+        def __init__(self):
+            self.usages = []
+            self.retries = []
+
+        def observe(self, usage):
+            self.usages.append(usage)
+
+        def retry(self, error):
+            self.retries.append(error)
+
+    observer = RecordingObserver()
+    usage = TokenUsage(prompt_tokens=3, completion_tokens=2, total_tokens=5)
+    error = TimeoutError("provider retry")
+
+    with observe_model_usage(observer):
+        log_usage("observed-model", usage)
+        before_model_retry(error)
+
+    assert observer.usages == [usage]
+    assert observer.retries == [error]
+
+
+def test_usage_observer_retry_error_stops_the_provider_retry():
+    class RejectingObserver:
+        def observe(self, _usage):
+            pass
+
+        def retry(self, error):
+            raise RuntimeError("retry budget rejected") from error
+
+    with observe_model_usage(RejectingObserver()), pytest.raises(
+        RuntimeError, match="retry budget rejected"
+    ):
+        before_model_retry(TimeoutError("upstream timeout"))

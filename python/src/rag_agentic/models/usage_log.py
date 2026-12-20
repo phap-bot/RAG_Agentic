@@ -9,6 +9,7 @@ from rag_agentic.models.chat_langfuse import (
     current_llm_call_metadata,
     current_llm_usage_attribution,
 )
+from rag_agentic.models.usage_observer import observe_usage
 
 
 logger = logging.getLogger("rag_agentic.models.api")
@@ -17,6 +18,7 @@ logger = logging.getLogger("rag_agentic.models.api")
 def log_usage(model: str, usage: TokenUsage | None) -> None:
     if usage is None:
         return
+    observe_usage(usage)
     purpose, prefix_fingerprint = current_llm_call_metadata()
     session_id, principal_type, principal_id = current_llm_usage_attribution()
     attribution = ""

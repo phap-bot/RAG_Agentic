@@ -15,7 +15,12 @@ from rag_agentic.application.chat_completion import (
     prompt_prefix_fingerprint,
     profile_chat_route_request,
 )
-from rag_agentic.application.model_governance import ModelGovernancePolicy, Price, Route
+from rag_agentic.application.model_governance import (
+    ModelBudgetExceededError,
+    ModelGovernancePolicy,
+    Price,
+    Route,
+)
 from rag_agentic.application.repository.model_governance import (
     SQLModelGovernancePolicyRepository,
     metadata as governance_metadata,
@@ -39,6 +44,8 @@ from rag_agentic.models.api import (
 )
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.usage_log import log_usage
+from rag_agentic.models.usage_observer import before_model_retry
+from rag_agentic.models.endpoint import TransportError
 
 
 @dataclass
@@ -266,6 +273,126 @@ def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
     }
     assert len(circuits) == 1
     assert circuits[0].model_id == "primary"
+    engine.dispose()
+
+
+def test_governed_chat_reserves_and_settles_each_provider_internal_retry():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(ModelGovernancePolicy(tenant_id=42))
+
+    class RetryingModel:
+        def chat(self, _messages, _options, *, cancellation_event=None):
+            before_model_retry(TransportError("read response", OSError("cut off")))
+            usage = TokenUsage(prompt_tokens=8, completion_tokens=3, total_tokens=11)
+            log_usage("retry-model", usage)
+            return ChatResponse(content="retried answer", usage=usage)
+
+    class ModelService:
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "type": "KnowledgeQA",
+                "status": "active",
+                "source": "local",
+                "parameters": {"provider": "local", "max_output_tokens": 32},
+            }
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return RetryingModel()
+
+    response = complete_knowledge_chat(
+        ModelService(),
+        tenant_id=42,
+        model_id="retry-model",
+        session_id="retry-session",
+        config=ChatCompletionConfig(max_completion_tokens=16),
+        messages=[Message(role="user", content="question")],
+        governance_repository=repository,
+    )
+
+    assert response.content == "retried answer"
+    with repository._sessions() as session:
+        events = session.execute(
+            select(model_usage_events).order_by(model_usage_events.c.attempt)
+        ).all()
+    assert [(event.attempt, event.status, event.reason) for event in events] == [
+        (1, "failed", "transport"),
+        (2, "success", ""),
+    ]
+    assert events[0].call_id == events[1].call_id
+    assert events[1].total_tokens == 11
+    engine.dispose()
+
+
+def test_governed_chat_rejects_provider_retry_before_second_paid_send():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    governance_metadata.create_all(engine)
+    repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
+    repository.save_policy(ModelGovernancePolicy(tenant_id=42))
+
+    class RetryBudgetRepository:
+        def __init__(self):
+            self.reservations = 0
+            self.settlements = []
+
+        def get_policy(self, tenant_id):
+            return repository.get_policy(tenant_id)
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations += 1
+            if self.reservations == 2:
+                return {}, "budget"
+            return repository.reserve_attempt_atomic(**kwargs)
+
+        def settle_attempt_atomic(self, **kwargs):
+            self.settlements.append(kwargs)
+            return repository.settle_attempt_atomic(**kwargs)
+
+    class RetryModel:
+        sends = 0
+
+        def chat(self, _messages, _options, *, cancellation_event=None):
+            self.sends += 1
+            before_model_retry(TransportError("read response", OSError("cut off")))
+            self.sends += 1
+            return ChatResponse(content="must not send")
+
+    class ModelService:
+        model = RetryModel()
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            return {
+                "id": model_id,
+                "name": model_id,
+                "type": "KnowledgeQA",
+                "status": "active",
+                "source": "local",
+                "parameters": {"provider": "local", "max_output_tokens": 32},
+            }
+
+        def get_chat_model(self, _tenant_id, _model_id):
+            return self.model
+
+    attempts = RetryBudgetRepository()
+    service = ModelService()
+    with pytest.raises(ModelBudgetExceededError, match="model budget exceeded"):
+        complete_knowledge_chat(
+            service,
+            tenant_id=42,
+            model_id="retry-model",
+            session_id="retry-budget",
+            config=ChatCompletionConfig(max_completion_tokens=16),
+            messages=[Message(role="user", content="question")],
+            governance_repository=attempts,
+        )
+
+    assert service.model.sends == 1
+    assert attempts.reservations == 2
+    assert len(attempts.settlements) == 1
+    assert attempts.settlements[0]["updates"]["reason"] == "transport"
     engine.dispose()
 
 

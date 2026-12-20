@@ -34,6 +34,7 @@ from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
 from rag_agentic.models.usage_log import log_usage
+from rag_agentic.models.usage_observer import before_model_retry
 
 
 MAX_RESPONSE_BYTES = 64 << 20
@@ -111,6 +112,7 @@ class OpenAICompletionsClient:
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion: {exc}") from exc
+            before_model_retry(exc)
             try:
                 response = self._send(
                     _strip_images(messages), options, stream=False, timeout=self.chat_timeout,
@@ -170,6 +172,7 @@ class OpenAICompletionsClient:
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise RuntimeError(f"create chat completion stream: {exc}") from exc
+            before_model_retry(exc)
             try:
                 effective_messages = _strip_images(messages)
                 return (

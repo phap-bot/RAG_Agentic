@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, HTTPResponse, SSRFHTTPClient
 from rag_agentic.models.security import validate_url_for_ssrf
+from rag_agentic.models.usage_observer import before_model_retry
 
 
 AuthFunc = Callable[[dict[str, str], bytes], None]
@@ -322,6 +323,7 @@ class Endpoint:
                         raise RuntimeError("request canceled")
                 elif delay:
                     time.sleep(delay)
+                before_model_retry(last_error)
             try:
                 response = send()
                 try:

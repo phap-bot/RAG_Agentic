@@ -30,6 +30,7 @@ from rag_agentic.models.protocols.openai_responses import (
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
 from rag_agentic.models.usage_log import log_usage
+from rag_agentic.models.usage_observer import before_model_retry
 
 
 MAX_RESPONSE_BYTES = 64 << 20
@@ -186,6 +187,7 @@ class OpenAIResponsesClient:
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise
+            before_model_retry(exc)
             effective_messages = _strip_images(messages)
             response, body = self._send(
                 effective_messages,

@@ -24,6 +24,7 @@ from rag_agentic.models.protocols.anthropic_messages import (
 from rag_agentic.models.stream import StreamResponse
 from rag_agentic.models.stream_dump import StreamPacketDumper
 from rag_agentic.models.usage_log import log_usage
+from rag_agentic.models.usage_observer import before_model_retry
 
 
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
@@ -187,6 +188,7 @@ class AnthropicMessagesClient:
         except Exception as exc:
             if not _multimodal_not_supported(exc):
                 raise
+            before_model_retry(exc)
             logger.warning(
                 "[LLM Request] Model %s does not support multimodal, retrying without images",
                 self.endpoint.model,

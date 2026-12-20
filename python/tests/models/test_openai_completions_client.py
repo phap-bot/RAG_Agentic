@@ -15,6 +15,7 @@ from rag_agentic.models.protocols.openai_completions_client import OpenAIComplet
 from rag_agentic.models.stream import ResponseType
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.usage_observer import observe_model_usage
 
 
 class LocalAPI:
@@ -184,7 +185,18 @@ def test_chat_timeout_is_a_total_deadline():
 
 
 def test_chat_retries_once_without_images_when_provider_rejects_multimodal():
+    class Observer:
+        def __init__(self):
+            self.retries = []
+
+        def observe(self, _usage):
+            pass
+
+        def retry(self, error):
+            self.retries.append(error)
+
     bodies = []
+    observer = Observer()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -206,23 +218,25 @@ def test_chat_retries_once_without_images_when_provider_rejects_multimodal():
     api = LocalAPI(Handler)
     try:
         client = OpenAICompletionsClient(Endpoint(base_url=api.url, model="m"))
-        result = client.chat(
-            [
-                Message(
-                    role="user",
-                    multi_content=[
-                        MessageContentPart(
-                            type="image_url",
-                            image_url=ImageURL(url="data:image/png;base64,aGVsbG8=")),
-                    ],
-                )
-            ]
-        )
+        with observe_model_usage(observer):
+            result = client.chat(
+                [
+                    Message(
+                        role="user",
+                        multi_content=[
+                            MessageContentPart(
+                                type="image_url",
+                                image_url=ImageURL(url="data:image/png;base64,aGVsbG8=")),
+                        ],
+                    )
+                ]
+            )
 
         assert result.content == "fallback ok"
         assert len(bodies) == 2
         assert bodies[0]["messages"][0]["content"][0]["type"] == "image_url"
         assert bodies[1]["messages"][0]["content"] == ""
+        assert len(observer.retries) == 1
     finally:
         api.close()
 

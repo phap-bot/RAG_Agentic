@@ -4,6 +4,7 @@ from io import BytesIO
 from threading import Event, Thread
 
 from rag_agentic.models.endpoint import Endpoint, HTTPError, RetryPolicy, TransportError
+from rag_agentic.models.usage_observer import observe_model_usage
 
 
 class _Response:
@@ -19,7 +20,18 @@ class _Response:
 
 
 def test_post_json_with_retry_retries_only_transport_failures(monkeypatch):
+    class Observer:
+        def __init__(self):
+            self.retries = []
+
+        def observe(self, _usage):
+            pass
+
+        def retry(self, error):
+            self.retries.append(error)
+
     endpoint = Endpoint(base_url="https://api.example/v1")
+    observer = Observer()
     responses = []
     attempts = 0
 
@@ -34,16 +46,19 @@ def test_post_json_with_retry_retries_only_transport_failures(monkeypatch):
 
     monkeypatch.setattr(endpoint, "post_json", post_json)
 
-    decoded = endpoint.post_json_with_retry(
-        "/embeddings",
-        {"model": "m"},
-        retry=RetryPolicy(max_retries=1, base_delay_seconds=0, max_delay_seconds=0),
-        label="embedding",
-    )
+    with observe_model_usage(observer):
+        decoded = endpoint.post_json_with_retry(
+            "/embeddings",
+            {"model": "m"},
+            retry=RetryPolicy(max_retries=1, base_delay_seconds=0, max_delay_seconds=0),
+            label="embedding",
+        )
 
     assert decoded == {"data": []}
     assert attempts == 2
     assert responses[0].closed
+    assert len(observer.retries) == 1
+    assert isinstance(observer.retries[0], TransportError)
 
 
 def test_post_json_with_retry_retries_reply_cut_off_while_reading(monkeypatch):
