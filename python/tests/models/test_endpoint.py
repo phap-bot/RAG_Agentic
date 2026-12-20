@@ -6,6 +6,7 @@ from threading import Thread
 import pytest
 
 from rag_agentic.models.endpoint import Endpoint, HTTPError, bearer_auth
+from rag_agentic.models.chat_langfuse import llm_usage_attribution
 from rag_agentic.models.http_transport import parse_retry_after
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 
@@ -56,6 +57,28 @@ def test_new_request_signs_exact_body_and_reserves_protocol_headers():
 
     request_without_session = endpoint.new_request("https://api.example/v1/chat/completions", {})
     assert "X-Conversation-ID" not in request_without_session.headers
+
+
+def test_endpoint_inherits_session_attribution_without_leaking_between_calls():
+    endpoint = Endpoint(
+        headers={"X-Conversation-ID": "static-session", "X-Custom": "kept"}
+    )
+
+    with llm_usage_attribution(session_id="session-a"):
+        first = endpoint.new_request("https://api.example/model", {})
+        explicit = endpoint.new_request(
+            "https://api.example/model", {}, session_id="explicit-session"
+        )
+    with llm_usage_attribution(session_id="session-b"):
+        second = endpoint.new_request("https://api.example/model", {})
+    without_session = endpoint.new_request("https://api.example/model", {})
+
+    assert first.headers["X-Conversation-ID"] == "session-a"
+    assert explicit.headers["X-Conversation-ID"] == "explicit-session"
+    assert second.headers["X-Conversation-ID"] == "session-b"
+    assert "X-Conversation-ID" not in without_session.headers
+    assert endpoint.headers["X-Conversation-ID"] == "static-session"
+    assert first.headers["X-Custom"] == "kept"
 
 
 def test_new_encoded_request_preserves_prepared_multipart_bytes_and_content_type():

@@ -153,7 +153,14 @@ class Endpoint:
             (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
         )
 
-    def new_request(self, url: str, body: Any, *, stream: bool = False, session_id: str = "") -> PreparedRequest:
+    def new_request(
+        self,
+        url: str,
+        body: Any,
+        *,
+        stream: bool = False,
+        session_id: str | None = None,
+    ) -> PreparedRequest:
         try:
             data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
@@ -173,7 +180,7 @@ class Endpoint:
         content_type: str,
         *,
         stream: bool = False,
-        session_id: str = "",
+        session_id: str | None = None,
     ) -> PreparedRequest:
         """Prepare pre-encoded bytes with the endpoint's shared auth and SSRF policy."""
         try:
@@ -199,6 +206,10 @@ class Endpoint:
         for key in tuple(headers):
             if key.lower() == "x-conversation-id":
                 del headers[key]
+        if not session_id:
+            from rag_agentic.models.chat_langfuse import current_llm_usage_attribution
+
+            session_id = current_llm_usage_attribution()[0]
         if session_id:
             headers["X-Conversation-ID"] = session_id
         return PreparedRequest("POST", url, headers, body)
