@@ -238,6 +238,26 @@ def test_candidate_budget_keeps_highest_retrieval_scores_but_not_graph_hits():
     assert output.indices == [1, 2, 3]
 
 
+def test_candidate_budget_skips_empty_passages_before_scoring_retrieval_scores():
+    source = rows("", "relevant document", "another document")
+    source[0].score = 1.0
+    source[1].score = 0.9
+    source[2].score = 0.8
+    model = StubReranker([0.9])
+
+    output = rerank(
+        model,
+        "query",
+        source,
+        RerankOptions(max_candidates=1, threshold=0.3),
+    )
+
+    assert model.documents == ["relevant document"]
+    assert ids(output.results) == ["c2"]
+    assert output.indices == [1]
+    assert output.diagnostics.candidate_count == 1
+
+
 def test_rerank_fits_passages_to_unicode_character_limit():
     model = StubReranker([0.9, 0.8], passage_limit=20)
     output = rerank(model, "q", rows("长" * 50, "short"), RerankOptions(threshold=0.3))
