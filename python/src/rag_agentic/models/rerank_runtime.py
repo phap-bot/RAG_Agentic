@@ -41,6 +41,7 @@ from rag_agentic.models.rerank_contracts import (
     RankResult,
     RerankSettings,
 )
+from rag_agentic.models.rerank_transport import new_rerank_http_client
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
 from rag_agentic.models.security import validate_url_for_ssrf
 from rag_agentic.models.usage_observer import run_metered_batch
@@ -427,6 +428,9 @@ def create_remote_reranker(
         validate_url_for_ssrf(resolved.base_url)
     except ValueError as exc:
         raise ValueError(f"base URL SSRF check failed: {exc}") from exc
+    resolved.endpoint.client = new_rerank_http_client(
+        resolved.settings.request_timeout_seconds
+    )
     if resolved.protocol == "volcengine-knowledge-rerank":
         secret_key = config.app_secret.strip() or config.extra_config.get(
             "secret_key", ""

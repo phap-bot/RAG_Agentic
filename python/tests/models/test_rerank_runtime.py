@@ -47,6 +47,51 @@ def test_cohere_catalog_default_and_factory_build_authenticated_reranker(monkeyp
     assert headers == {"Authorization": "Bearer secret"}
 
 
+def test_rerank_factory_shares_transport_and_honors_resolved_timeouts(monkeypatch):
+    import rag_agentic.models.rerank_runtime as rerank_runtime
+
+    monkeypatch.setattr(rerank_runtime, "validate_url_for_ssrf", lambda _url: None)
+    runtime = ModelRuntime()
+    default = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            api_key="key",
+        ),
+        runtime=runtime,
+    )
+    configured = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            api_key="key",
+            spec={"compat": {"request_timeout_seconds": 13}},
+        ),
+        runtime=runtime,
+    )
+    fallback = create_remote_reranker(
+        RerankConfig(
+            source="remote",
+            provider="cohere",
+            model_name="rerank-v4.0-pro",
+            api_key="key",
+            spec={"compat": {"request_timeout_seconds": 0}},
+        ),
+        runtime=runtime,
+    )
+
+    default_client = default.inner.endpoint.client
+    configured_client = configured.inner.endpoint.client
+    fallback_client = fallback.inner.endpoint.client
+    assert default_client.config.timeout == 60
+    assert configured_client.config.timeout == 13
+    assert fallback_client.config.timeout == 60
+    assert default_client.connection_pool is configured_client.connection_pool
+    assert configured_client.connection_pool is fallback_client.connection_pool
+
+
 def test_jina_rerank_uses_cohere_contract_and_requires_api_key(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
 
