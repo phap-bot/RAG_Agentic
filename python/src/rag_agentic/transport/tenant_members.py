@@ -15,8 +15,10 @@ from rag_agentic.application.tenant_membership import TenantMembership
 from rag_agentic.application.tenant_membership_service import (
     APIKeyCannotAssignOwnerError,
     InvalidTenantRoleError,
+    LastActiveOwnerError,
     MembershipAlreadyExistsError,
     TenantMembershipActor,
+    TenantMembershipNotFoundError,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,6 +152,15 @@ class TenantMemberService(Protocol):
         *,
         actor: TenantMembershipActor | None = None,
     ) -> TenantMembership: ...
+
+    def update_role(
+        self,
+        user_id: str,
+        tenant_id: int,
+        new_role: str,
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> None: ...
 
 
 class TenantMemberUserLookup(Protocol):
@@ -459,6 +470,87 @@ def create_tenant_member_router(
                 TenantMemberUser(user.email, user.username, user.avatar),
             ),
         }
+
+    @router.put("/tenants/{tenant_id}/members/{user_id}")
+    async def update_member_role(
+        tenant_id: str,
+        user_id: str,
+        request: Request,
+        principal: TenantMemberPrincipal = Depends(principal_dependency),
+    ) -> dict[str, bool]:
+        if not isinstance(principal, TenantMemberPrincipal):
+            raise RuntimeError("principal dependency must return TenantMemberPrincipal")
+        if principal.tenant_id <= 0:
+            raise _TenantMemberOperationFailure(401, 1001, "workspace context missing")
+        requested_tenant_id = _tenant_id_for_add(tenant_id)
+        if (
+            requested_tenant_id != principal.tenant_id
+            and not principal.cross_tenant_superuser
+        ):
+            raise _TenantMemberOperationFailure(
+                403,
+                1002,
+                "Access denied: URL workspace does not match the active workspace",
+            )
+        if not principal.can_manage_members:
+            raise _TenantMemberOperationFailure(
+                403, 1002, "workspace owner access required"
+            )
+        target_user_id = user_id.strip()
+        if not target_user_id:
+            raise _TenantMemberOperationFailure(400, 1010, "user_id is required")
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", str(exc)
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("role"), str):
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", "role is required"
+            )
+        new_role = payload["role"]
+        if not new_role:
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", "role is required"
+            )
+        if new_role not in {"owner", "admin", "contributor", "viewer"}:
+            raise _TenantMemberOperationFailure(
+                400,
+                1010,
+                "role must be one of owner/admin/contributor/viewer",
+            )
+
+        actor_id = _human_actor_id(principal.user_id)
+        actor = TenantMembershipActor(
+            user_id=actor_id or "",
+            role=principal.actor_role,
+            api_key_scoped=principal.api_key_scoped,
+        )
+        try:
+            member_service.update_role(
+                target_user_id,
+                requested_tenant_id,
+                new_role,
+                actor=actor,
+            )
+        except TenantMembershipNotFoundError as exc:
+            raise _TenantMemberOperationFailure(
+                404, 1003, "membership not found"
+            ) from exc
+        except LastActiveOwnerError as exc:
+            raise _TenantMemberOperationFailure(409, 1005, str(exc)) from exc
+        except InvalidTenantRoleError as exc:
+            raise _TenantMemberOperationFailure(400, 1010, str(exc)) from exc
+        except APIKeyCannotAssignOwnerError as exc:
+            raise _TenantMemberOperationFailure(403, 1002, str(exc)) from exc
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                500, 1007, "failed to update member role", str(exc)
+            ) from exc
+
+        return {"success": True}
 
     return router
 

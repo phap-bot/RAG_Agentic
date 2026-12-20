@@ -6,7 +6,9 @@ from fastapi.testclient import TestClient
 from rag_agentic.application.tenant_membership import TenantMembership
 from rag_agentic.application.tenant_membership_service import (
     APIKeyCannotAssignOwnerError,
+    LastActiveOwnerError,
     MembershipAlreadyExistsError,
+    TenantMembershipNotFoundError,
 )
 from rag_agentic.transport.tenant_members import (
     TenantMemberAccount,
@@ -28,6 +30,8 @@ class _MemberService:
         self.add_error = add_error
         self.calls = []
         self.add_calls = []
+        self.update_calls = []
+        self.update_error = None
 
     def list_members_page(self, tenant_id, query, page, page_size):
         self.calls.append((tenant_id, query, page, page_size))
@@ -40,6 +44,11 @@ class _MemberService:
         if self.add_error:
             raise self.add_error
         return self.add_result
+
+    def update_role(self, user_id, tenant_id, new_role, *, actor=None):
+        self.update_calls.append((user_id, tenant_id, new_role, actor))
+        if self.update_error:
+            raise self.update_error
 
 
 class _Users:
@@ -379,3 +388,69 @@ def test_add_member_maps_unknown_user_duplicate_and_api_key_owner_errors():
     assert api_response.status_code == 403
     assert api_service.add_calls[0][3] is None
     assert api_service.add_calls[0][4].api_key_scoped is True
+
+
+def test_update_member_role_calls_service_and_returns_success():
+    principal = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=True,
+        user_id="owner-1",
+        actor_role="owner",
+    )
+    client, service, _ = _client(principal=principal)
+
+    response = client.put("/tenants/7/members/user-2", json={"role": "admin"})
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True}
+    assert service.update_calls[0][:3] == ("user-2", 7, "admin")
+    assert service.update_calls[0][3].user_id == "owner-1"
+
+
+def test_update_member_role_validates_before_service_call():
+    principal = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    client, service, _ = _client(principal=principal)
+
+    invalid_role = client.put("/tenants/7/members/user-2", json={"role": "wizard"})
+    blank_user = client.put("/tenants/7/members/%20", json={"role": "viewer"})
+
+    assert invalid_role.status_code == 400
+    assert invalid_role.json()["error"]["code"] == 1010
+    assert blank_user.status_code == 400
+    assert service.update_calls == []
+
+
+def test_update_member_role_maps_missing_last_owner_and_api_key_errors():
+    principal = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    client, service, _ = _client(principal=principal)
+
+    service.update_error = TenantMembershipNotFoundError("missing")
+    missing = client.put("/tenants/7/members/ghost", json={"role": "viewer"})
+    assert missing.status_code == 404
+    assert missing.json()["error"]["message"] == "membership not found"
+
+    service.update_error = LastActiveOwnerError("cannot demote the last owner")
+    last_owner = client.put("/tenants/7/members/owner-1", json={"role": "viewer"})
+    assert last_owner.status_code == 409
+    assert last_owner.json()["error"]["message"] == "cannot demote the last owner"
+
+    api_key = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=True,
+        api_key_scoped=True,
+        user_id="system-7",
+    )
+    api_client, api_service, _ = _client(principal=api_key)
+    api_service.update_error = APIKeyCannotAssignOwnerError(
+        "API keys cannot assign the owner role"
+    )
+    denied = api_client.put("/tenants/7/members/user-2", json={"role": "owner"})
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == 1002
+    assert api_service.update_calls[0][3].api_key_scoped is True
