@@ -24,6 +24,8 @@ from rag_agentic.application.model_governance import (
     Price,
     Route,
 )
+from rag_agentic.application.tenant_membership import TenantMembershipLookup
+
 logger = logging.getLogger(__name__)
 MAX_POLICY_BODY_BYTES = 512 * 1024
 
@@ -66,14 +68,17 @@ class ModelGovernancePrincipal:
 
     tenant_id: int
     caller_tenant_id: int
+    user_id: str
     is_admin: bool
-    active_admin_membership: bool
     system_admin: bool = False
     api_key_scoped: bool = False
     cross_tenant_superuser: bool = False
 
 
-def _workspace_tenant(principal: ModelGovernancePrincipal) -> int:
+def _workspace_tenant(
+    principal: ModelGovernancePrincipal,
+    membership_lookup: TenantMembershipLookup,
+) -> int:
     if (
         principal.api_key_scoped
         or principal.tenant_id <= 0
@@ -81,10 +86,23 @@ def _workspace_tenant(principal: ModelGovernancePrincipal) -> int:
         or not principal.is_admin
     ):
         raise HTTPException(status_code=403, detail="workspace administrator required")
-    if not principal.cross_tenant_superuser and not principal.active_admin_membership:
-        raise HTTPException(
-            status_code=403, detail="active workspace administrator required"
-        )
+    if not principal.cross_tenant_superuser:
+        try:
+            membership = membership_lookup.get_membership(
+                principal.user_id, principal.tenant_id
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=403, detail="active workspace administrator required"
+            ) from None
+        if (
+            membership is None
+            or membership.status != "active"
+            or membership.role not in {"admin", "owner"}
+        ):
+            raise HTTPException(
+                status_code=403, detail="active workspace administrator required"
+            )
     return principal.tenant_id
 
 
@@ -228,6 +246,7 @@ def create_model_governance_router(
     policy_service: ModelGovernancePolicyService,
     report_service: ModelUsageReportService,
     *,
+    membership_lookup: TenantMembershipLookup,
     principal_dependency: Callable[..., ModelGovernancePrincipal],
 ) -> APIRouter:
     """Create workspace policy and usage routes under a host-selected prefix."""
@@ -239,7 +258,7 @@ def create_model_governance_router(
     ) -> dict[str, Any]:
         if not isinstance(principal, ModelGovernancePrincipal):
             raise RuntimeError("principal dependency must return ModelGovernancePrincipal")
-        tenant_id = _workspace_tenant(principal)
+        tenant_id = _workspace_tenant(principal, membership_lookup)
         try:
             policy = policy_service.policy(tenant_id)
         except Exception as exc:
@@ -253,7 +272,7 @@ def create_model_governance_router(
     ) -> dict[str, Any]:
         if not isinstance(principal, ModelGovernancePrincipal):
             raise RuntimeError("principal dependency must return ModelGovernancePrincipal")
-        tenant_id = _workspace_tenant(principal)
+        tenant_id = _workspace_tenant(principal, membership_lookup)
         try:
             policy = _decode_policy(await _read_policy_body(request))
         except ValueError:
@@ -280,7 +299,7 @@ def create_model_governance_router(
     ) -> dict[str, Any]:
         if not isinstance(principal, ModelGovernancePrincipal):
             raise RuntimeError("principal dependency must return ModelGovernancePrincipal")
-        tenant_id = _workspace_tenant(principal)
+        tenant_id = _workspace_tenant(principal, membership_lookup)
         try:
             report = report_service.usage(
                 tenant_id,

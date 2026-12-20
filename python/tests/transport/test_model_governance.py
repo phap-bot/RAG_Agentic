@@ -14,6 +14,11 @@ from rag_agentic.application.repository.model_governance import (
     SQLModelGovernancePolicyRepository,
     metadata,
 )
+from rag_agentic.application.repository.tenant_member import (
+    SQLTenantMembershipLookup,
+    metadata as membership_metadata,
+    tenant_members,
+)
 from rag_agentic.transport.model_governance import (
     MAX_POLICY_BODY_BYTES,
     ModelGovernancePrincipal,
@@ -30,20 +35,33 @@ def _principal(**changes):
     values = {
         "tenant_id": 17,
         "caller_tenant_id": 17,
+        "user_id": "user-17",
         "is_admin": True,
-        "active_admin_membership": True,
     }
     values.update(changes)
     return ModelGovernancePrincipal(**values)
 
 
-def _client(principal=None, *, now=None):
+def _client(principal=None, *, now=None, membership=("admin", "active")):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
     metadata.create_all(engine)
+    membership_metadata.create_all(engine)
+    if membership is not None:
+        with engine.begin() as connection:
+            connection.execute(
+                tenant_members.insert().values(
+                    id=1,
+                    user_id="user-17",
+                    tenant_id=17,
+                    role=membership[0],
+                    status=membership[1],
+                )
+            )
+    sessions = sessionmaker(bind=engine)
     repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
     policy_service = ModelGovernancePolicyService(repository, _Inventory())
     report_service = ModelUsageReportService(
@@ -59,6 +77,7 @@ def _client(principal=None, *, now=None):
         create_model_governance_router(
             policy_service,
             report_service,
+            membership_lookup=SQLTenantMembershipLookup(sessions),
             principal_dependency=current_principal,
         ),
         prefix="/api/v1",
@@ -136,7 +155,6 @@ def test_policy_route_rejects_tenant_spoof_unknown_fields_trailing_json_and_over
 def test_workspace_policy_and_usage_routes_require_active_human_admin():
     principals = (
         _principal(is_admin=False),
-        _principal(active_admin_membership=False),
         _principal(api_key_scoped=True),
         _principal(caller_tenant_id=18),
     )
@@ -151,8 +169,19 @@ def test_workspace_policy_and_usage_routes_require_active_human_admin():
         finally:
             engine.dispose()
 
+    for membership in (None, ("admin", "suspended"), ("contributor", "active")):
+        client, engine = _client(membership=membership)
+        try:
+            assert client.get("/api/v1/model-governance/policy").status_code == 403
+            assert client.get("/api/v1/model-governance/usage").status_code == 403
+            assert client.put(
+                "/api/v1/model-governance/policy", json={"tenant_id": 17, "revision": 0}
+            ).status_code == 403
+        finally:
+            engine.dispose()
+
     superuser, engine = _client(
-        _principal(active_admin_membership=False, cross_tenant_superuser=True)
+        _principal(cross_tenant_superuser=True), membership=None
     )
     try:
         assert superuser.get("/api/v1/model-governance/policy").status_code == 200
@@ -194,7 +223,6 @@ def test_usage_routes_bind_query_filters_and_limit_platform_to_system_admin():
             tenant_id=0,
             caller_tenant_id=0,
             is_admin=False,
-            active_admin_membership=False,
             system_admin=True,
         )
     )
