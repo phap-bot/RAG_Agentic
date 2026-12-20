@@ -483,6 +483,67 @@ def test_reranker_splits_batches_and_returns_globally_ranked_results(monkeypatch
     assert [len(body["documents"]) for _, body in requests] == [2, 2]
 
 
+@pytest.mark.parametrize(
+    ("logit", "expected"),
+    [
+        (0.226318359375, 0.5563),
+        (-1.171875, 0.2366),
+        (-6.3125, 0.0018),
+        (0.0, 0.5),
+        (23.0, 1.0 / (1.0 + math.exp(-23.0))),
+        (-23.0, math.exp(-23.0) / (1.0 + math.exp(-23.0))),
+    ],
+)
+def test_rerank_logit_conversion_matches_go_values(logit, expected):
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    assert ProtocolReranker._normalize_score(logit, "logit") == pytest.approx(
+        expected, abs=1e-4
+    )
+
+
+@pytest.mark.parametrize("scale", ["probability", ""])
+def test_rerank_probability_scores_pass_through(scale):
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    for score in (0.0177, 0.9819, 0.9995, 0.9996):
+        assert ProtocolReranker._normalize_score(score, scale) == score
+
+
+def test_rerank_logit_conversion_handles_extreme_values():
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    for logit in (-1000.0, 1000.0):
+        score = ProtocolReranker._normalize_score(logit, "logit")
+        assert math.isfinite(score)
+        assert 0.0 <= score <= 1.0
+
+
+def test_rerank_equal_scores_keep_original_order_across_batches():
+    from rag_agentic.models.rerank_contracts import ProtocolRerankResult, RerankSettings
+    from rag_agentic.models.rerank_runtime import ProtocolReranker
+
+    class EqualScoreClient:
+        def rerank(self, _query, documents, *, cancellation_event=None):
+            return [
+                ProtocolRerankResult(index=index, score=0.5, text=document)
+                for index, document in enumerate(documents)
+            ]
+
+    reranker = ProtocolReranker(
+        EqualScoreClient(),
+        RerankSettings(max_documents=1, max_concurrency=1),
+        model_name="reranker",
+        model_id="reranker-id",
+    )
+
+    results = reranker.rerank("q", ["first", "second", "third"])
+
+    assert [result.index for result in results] == [0, 1, 2]
+    assert [result.document.text for result in results] == ["first", "second", "third"]
+    assert [result.relevance_score for result in results] == [0.5, 0.5, 0.5]
+
+
 def test_reranker_rejects_empty_model_name():
     with pytest.raises(ValueError, match="model name is required"):
         create_remote_reranker(RerankConfig(source="remote", provider="cohere"))
