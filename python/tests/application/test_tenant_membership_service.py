@@ -1,10 +1,14 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import create_engine
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
+import pytest
 
 from rag_agentic.application.repository.tenant_member import (
     SQLTenantMembershipRepository,
+    TenantMembershipLastOwnerError,
+    TenantMembershipRowNotFoundError,
     TenantMembershipRepositoryError,
     metadata,
     tenant_members,
@@ -12,10 +16,12 @@ from rag_agentic.application.repository.tenant_member import (
 from rag_agentic.application.tenant_membership_service import (
     APIKeyCannotAssignOwnerError,
     InvalidTenantRoleError,
+    LastActiveOwnerError,
     MembershipAlreadyExistsError,
     TenantMembershipActor,
     TenantMembershipAuditEvent,
     TenantMembershipService,
+    TenantMembershipNotFoundError,
 )
 
 
@@ -52,6 +58,17 @@ class _InsertRace:
         return self.repository.create_membership(
             user_id, tenant_id, role, status, invited_by, joined_at
         )
+
+
+class _RemovalCleanup:
+    def __init__(self, *, fail=False):
+        self.removed = []
+        self.fail = fail
+
+    def cleanup_removed_membership(self, user_id, tenant_id):
+        self.removed.append((user_id, tenant_id))
+        if self.fail:
+            raise RuntimeError("cleanup unavailable")
 
 
 def _repository():
@@ -167,5 +184,92 @@ def test_ensure_owner_is_idempotent_and_returns_race_winner():
         winner = race_service.ensure_owner("raced-owner", 7)
         assert winner.role == "admin"
         assert repository.get_membership("raced-owner", 7) == winner
+    finally:
+        engine.dispose()
+
+
+def test_update_role_preserves_last_active_owner_and_audits_changes():
+    engine, repository = _repository()
+    audit = _AuditSink()
+    service = TenantMembershipService(repository, audit)
+    try:
+        service.ensure_owner("owner-1", 7)
+        service.add_member("owner-2", 7, "owner")
+        actor = TenantMembershipActor("admin-user", "admin")
+
+        service.update_role("owner-1", 7, "admin", actor=actor)
+        updated = repository.get_membership("owner-1", 7)
+        assert updated is not None and updated.role == "admin"
+        assert audit.events[-1] == TenantMembershipAuditEvent(
+            tenant_id=7,
+            actor_user_id="admin-user",
+            actor_role="admin",
+            action="rbac.member_role_changed",
+            target_user_id="owner-1",
+            details={"old_role": "owner", "new_role": "admin"},
+        )
+
+        events_before_noop = len(audit.events)
+        service.update_role("owner-1", 7, "admin", actor=actor)
+        assert len(audit.events) == events_before_noop
+        with pytest.raises(LastActiveOwnerError):
+            service.update_role("owner-2", 7, "viewer", actor=actor)
+        with pytest.raises(InvalidTenantRoleError):
+            service.update_role("owner-2", 7, "unknown", actor=actor)
+        with pytest.raises(TenantMembershipNotFoundError):
+            service.update_role("missing", 7, "admin", actor=actor)
+        with pytest.raises(APIKeyCannotAssignOwnerError):
+            service.update_role(
+                "owner-1", 7, "owner", actor=TenantMembershipActor(api_key_scoped=True)
+            )
+    finally:
+        engine.dispose()
+
+
+def test_remove_member_blocks_last_owner_and_runs_best_effort_cleanup():
+    engine, repository = _repository()
+    audit = _AuditSink()
+    cleanup = _RemovalCleanup(fail=True)
+    service = TenantMembershipService(repository, audit, cleanup)
+    try:
+        service.ensure_owner("owner-1", 7)
+        service.add_member("owner-2", 7, "owner")
+        service.add_member("member", 7, "contributor")
+
+        service.remove_member(
+            "member", 7, actor=TenantMembershipActor("member", "contributor")
+        )
+        assert repository.get_membership("member", 7) is None
+        assert cleanup.removed == [("member", 7)]
+        assert audit.events[-1].action == "rbac.member_left"
+
+        service.remove_member("owner-1", 7)
+        assert repository.get_membership("owner-1", 7) is None
+        with pytest.raises(LastActiveOwnerError):
+            service.remove_member("owner-2", 7)
+        with pytest.raises(TenantMembershipNotFoundError):
+            service.remove_member("missing", 7)
+    finally:
+        engine.dispose()
+
+
+def test_sql_repository_atomic_owner_helpers_and_missing_role_update():
+    engine, repository = _repository()
+    try:
+        lock_sql = str(
+            repository._other_active_owners_statement("owner-1", 7).compile(
+                dialect=postgresql.dialect()
+            )
+        )
+        assert "FOR UPDATE" in lock_sql
+        repository.create_membership(
+            "owner-1", 7, "owner", "active", None, datetime.now(timezone.utc)
+        )
+        with pytest.raises(TenantMembershipLastOwnerError):
+            repository.demote_owner_atomically("owner-1", 7, "admin")
+        with pytest.raises(TenantMembershipLastOwnerError):
+            repository.remove_owner_atomically("owner-1", 7)
+        with pytest.raises(TenantMembershipRowNotFoundError):
+            repository.update_role("missing", 7, "admin")
     finally:
         engine.dispose()

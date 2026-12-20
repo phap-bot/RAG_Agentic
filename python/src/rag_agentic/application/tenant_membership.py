@@ -51,6 +51,16 @@ class TenantMembershipRepository(TenantMembershipLookup, Protocol):
 
     def has_any_active_members(self, tenant_id: int) -> bool: ...
 
+    def update_role(self, user_id: str, tenant_id: int, role: str) -> None: ...
+
+    def soft_delete(self, user_id: str, tenant_id: int) -> None: ...
+
+    def demote_owner_atomically(
+        self, user_id: str, tenant_id: int, new_role: str
+    ) -> None: ...
+
+    def remove_owner_atomically(self, user_id: str, tenant_id: int) -> None: ...
+
 
 __all__ = [
     "TENANT_ROLES",

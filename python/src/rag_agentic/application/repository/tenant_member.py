@@ -1,4 +1,4 @@
-"""SQL lookup for one user and tenant membership, matching Go repository Get."""
+"""Tenant membership SQL persistence matching Go repository semantics."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from sqlalchemy import (
     func,
     insert,
     select,
+    update,
 )
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -63,6 +64,14 @@ Index(
 
 class TenantMembershipRepositoryError(RuntimeError):
     """A tenant membership operation failed at the SQL boundary."""
+
+
+class TenantMembershipRowNotFoundError(TenantMembershipRepositoryError):
+    """A live membership row disappeared before a required mutation."""
+
+
+class TenantMembershipLastOwnerError(TenantMembershipRepositoryError):
+    """An owner mutation would leave no other active owner in the tenant."""
 
 
 class SQLTenantMembershipRepository(TenantMembershipRepository):
@@ -122,6 +131,108 @@ class SQLTenantMembershipRepository(TenantMembershipRepository):
             created_at=created_at,
             updated_at=created_at,
         )
+
+    def update_role(self, user_id: str, tenant_id: int, role: str) -> None:
+        statement = (
+            update(tenant_members)
+            .where(
+                tenant_members.c.user_id == user_id,
+                tenant_members.c.tenant_id == tenant_id,
+                tenant_members.c.deleted_at.is_(None),
+            )
+            .values(role=role, updated_at=datetime.now(timezone.utc))
+        )
+        try:
+            with self._sessions.begin() as session:
+                result = session.execute(statement)
+                if result.rowcount == 0:
+                    raise TenantMembershipRowNotFoundError(
+                        "tenant membership not found"
+                    )
+        except TenantMembershipRepositoryError:
+            raise
+        except Exception as exc:
+            raise TenantMembershipRepositoryError(
+                "update tenant membership role"
+            ) from exc
+
+    def soft_delete(self, user_id: str, tenant_id: int) -> None:
+        statement = (
+            update(tenant_members)
+            .where(
+                tenant_members.c.user_id == user_id,
+                tenant_members.c.tenant_id == tenant_id,
+                tenant_members.c.deleted_at.is_(None),
+            )
+            .values(deleted_at=datetime.now(timezone.utc))
+        )
+        try:
+            with self._sessions.begin() as session:
+                session.execute(statement)
+        except Exception as exc:
+            raise TenantMembershipRepositoryError(
+                "soft-delete tenant membership"
+            ) from exc
+
+    def demote_owner_atomically(
+        self, user_id: str, tenant_id: int, new_role: str
+    ) -> None:
+        other_owners = self._other_active_owners_statement(user_id, tenant_id)
+        target = (
+            update(tenant_members)
+            .where(
+                tenant_members.c.user_id == user_id,
+                tenant_members.c.tenant_id == tenant_id,
+                tenant_members.c.deleted_at.is_(None),
+            )
+            .values(role=new_role, updated_at=datetime.now(timezone.utc))
+        )
+        self._mutate_owner_atomically(other_owners, target, "demote tenant owner")
+
+    def remove_owner_atomically(self, user_id: str, tenant_id: int) -> None:
+        other_owners = self._other_active_owners_statement(user_id, tenant_id)
+        target = (
+            update(tenant_members)
+            .where(
+                tenant_members.c.user_id == user_id,
+                tenant_members.c.tenant_id == tenant_id,
+                tenant_members.c.deleted_at.is_(None),
+            )
+            .values(deleted_at=datetime.now(timezone.utc))
+        )
+        self._mutate_owner_atomically(other_owners, target, "remove tenant owner")
+
+    @staticmethod
+    def _other_active_owners_statement(user_id: str, tenant_id: int):
+        return (
+            select(tenant_members.c.id)
+            .where(
+                tenant_members.c.tenant_id == tenant_id,
+                tenant_members.c.user_id != user_id,
+                tenant_members.c.role == "owner",
+                tenant_members.c.status == "active",
+                tenant_members.c.deleted_at.is_(None),
+            )
+            .with_for_update()
+        )
+
+    def _mutate_owner_atomically(self, other_owners, target, operation: str) -> None:
+        try:
+            with self._sessions.begin() as session:
+                locked = session.execute(other_owners).all()
+                if not locked:
+                    raise TenantMembershipLastOwnerError(
+                        "cannot demote or remove the last active owner of the tenant"
+                    )
+                result = session.execute(target)
+                if result.rowcount == 0:
+                    raise TenantMembershipRowNotFoundError(
+                        "tenant membership not found"
+                    )
+        except TenantMembershipRepositoryError:
+            raise
+        except Exception as exc:
+            raise TenantMembershipRepositoryError(operation) from exc
 
     def list_by_user(self, user_id: str) -> list[TenantMembership]:
         statement = (
@@ -205,6 +316,8 @@ def _as_utc(value: datetime) -> datetime:
 
 __all__ = [
     "SQLTenantMembershipRepository",
+    "TenantMembershipLastOwnerError",
+    "TenantMembershipRowNotFoundError",
     "TenantMembershipRepositoryError",
     "metadata",
     "tenant_members",
