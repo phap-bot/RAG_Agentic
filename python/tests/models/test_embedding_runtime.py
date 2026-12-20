@@ -626,6 +626,46 @@ def test_real_volcengine_catalog_fuses_single_text_and_image_requests(monkeypatc
     ]
 
 
+def test_disabled_message_batching_admits_text_and_images_one_at_a_time(monkeypatch):
+    _allow_test_base_url(monkeypatch)
+    runtime = ModelRuntime()
+    embedder = create_remote_embedder(
+        EmbeddingConfig(
+            source="remote",
+            provider="generic",
+            base_url="https://vllm.example/v1",
+            model_name="Qwen/Qwen3-VL-Embedding-8B",
+            spec={"compat": {"batch_messages": False}},
+        ),
+        runtime=runtime,
+    )
+    requests = []
+
+    def send(url, body, **_kwargs):
+        requests.append((url, body))
+        return {"data": [{"index": 0, "embedding": [1.0]}]}
+
+    monkeypatch.setattr(embedder.inner.client.endpoint, "post_json_with_retry", send)
+    meter_calls = []
+    original_meter = embedding_runtime.run_metered_batch
+
+    def record_meter(model_name, texts, image_count, call):
+        meter_calls.append((len(texts), image_count))
+        return original_meter(model_name, texts, image_count, call)
+
+    monkeypatch.setattr(embedding_runtime, "run_metered_batch", record_meter)
+    assert embedder.batch_embed(["first", "second"]) == [[1.0], [1.0]]
+    assert meter_calls == [(1, 0), (1, 0)]
+    assert len(requests) == 2
+
+    meter_calls.clear()
+    assert embedder.batch_embed_images(
+        [EmbeddingImage(b"one", "image/png"), EmbeddingImage(b"two", "image/png")]
+    ) == [[1.0], [1.0]]
+    assert meter_calls == [(0, 1), (0, 1)]
+    assert len(requests) == 4
+
+
 def test_unknown_aliyun_text_model_keeps_openai_compatible_wire_contract(monkeypatch):
     _allow_test_base_url(monkeypatch)
     model_name = "qwen3.8-text-embedding"

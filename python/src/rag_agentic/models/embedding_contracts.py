@@ -132,10 +132,18 @@ class EmbeddingsSettings:
         return ""
 
     def batch_limits(self) -> BatchLimits:
+        max_items = self.max_batch_size
+        if self.text_as_messages and not self.batch_messages:
+            max_items = 1
         return BatchLimits(
-            max_items=self.max_batch_size,
+            max_items=max_items,
             max_item_runes=self.max_input_chars,
         )
+
+    def image_batch_limit(self) -> int:
+        if self.openai_image_format() == "messages" and not self.batch_messages:
+            return 1
+        return self.max_image_batch_size if self.max_image_batch_size > 0 else 1
 
     def input_type_value(self, kind: EmbedInputType | str) -> str:
         if not self.input_type_field:

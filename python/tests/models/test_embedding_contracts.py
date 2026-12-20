@@ -49,6 +49,22 @@ def test_embedding_settings_map_input_kind_and_image_format():
     )
 
 
+def test_message_batch_limits_match_server_batch_capability():
+    settings = EmbeddingsSettings(
+        max_batch_size=12,
+        max_image_batch_size=7,
+        text_as_messages=True,
+        image_format="messages",
+    )
+
+    assert settings.batch_limits() == BatchLimits(max_items=1)
+    assert settings.image_batch_limit() == 1
+
+    settings.batch_messages = True
+    assert settings.batch_limits() == BatchLimits(max_items=12)
+    assert settings.image_batch_limit() == 7
+
+
 def test_split_batches_obeys_item_and_total_character_limits_in_order():
     batches = split_batches(
         ["ab", "cd", "e", "f"],

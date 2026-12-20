@@ -170,9 +170,7 @@ class _RemoteEmbeddingAdapter:
                     f"{self._model_name} embedding: image {index}: {exc}"
                 ) from exc
 
-        batch_size = self.settings.max_image_batch_size
-        if batch_size <= 0:
-            batch_size = 1
+        batch_size = self.settings.image_batch_limit()
         output: list[list[float] | None] = [None] * len(images)
         kind = current_embed_input_type()
         for start in range(0, len(images), batch_size):
