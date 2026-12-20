@@ -39,7 +39,11 @@ class _Files:
         return BytesIO(self.files[reference])
 
 
-def _write_xlsx(path: Path, sheets: dict[str, list[list[object | None]]]) -> None:
+def _write_xlsx(
+    path: Path,
+    sheets: dict[str, list[list[object | None]]],
+    merges: dict[str, list[str]] | None = None,
+) -> None:
     main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     pkg_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -112,6 +116,17 @@ def _write_xlsx(path: Path, sheets: dict[str, list[list[object | None]]]) -> Non
                     raw_value.text = (
                         str(value).lower() if isinstance(value, bool) else str(value)
                     )
+        sheet_merges = (merges or {}).get(name, [])
+        if sheet_merges:
+            merge_cells = ET.SubElement(
+                root, f"{{{main_ns}}}mergeCells", {"count": str(len(sheet_merges))}
+            )
+            for merge_ref in sheet_merges:
+                ET.SubElement(
+                    merge_cells,
+                    f"{{{main_ns}}}mergeCell",
+                    {"ref": merge_ref},
+                )
         sheet_xml[f"xl/worksheets/sheet{index}.xml"] = ET.tostring(
             root, encoding="utf-8", xml_declaration=True
         )
@@ -226,6 +241,60 @@ def test_xlsx_skips_title_rows_and_keeps_blank_leading_header_column(
         assert session.query("doc-1", 'SELECT "C0", Region FROM dataset') == [
             {"C0": "Jan", "Region": "East"},
             {"C0": "Feb", "Region": "West"},
+        ]
+    finally:
+        session.cleanup()
+
+
+def test_xlsx_uses_merged_banner_to_find_header(tmp_path: Path) -> None:
+    workbook_path = tmp_path / "merged-banner.xlsx"
+    _write_xlsx(
+        workbook_path,
+        {
+            "Sheet1": [
+                ["Quarterly report"],
+                ["Region", "Product", "Units", "Revenue"],
+                ["West", "Gadget", 3, 45],
+            ]
+        },
+        {"Sheet1": ["A1:D1"]},
+    )
+    session = _session(workbook_path.read_bytes())
+    try:
+        schema = session.load_document("doc-1")
+        assert schema.row_count == 1
+        assert [column.name for column in schema.columns] == [
+            "Region",
+            "Product",
+            "Units",
+            "Revenue",
+            "__sheet_name",
+        ]
+    finally:
+        session.cleanup()
+
+
+def test_xlsx_skips_sparse_metadata_above_wide_header(tmp_path: Path) -> None:
+    workbook_path = tmp_path / "sparse-metadata.xlsx"
+    _write_xlsx(
+        workbook_path,
+        {
+            "Sheet1": [
+                ["Department: Sales", None, None, "Currency: USD"],
+                ["Region", "Product", "Units", "Revenue"],
+                ["West", "Gadget", 3, 45],
+            ]
+        },
+    )
+    session = _session(workbook_path.read_bytes())
+    try:
+        schema = session.load_document("doc-1")
+        assert schema.row_count == 1
+        assert [column.name for column in schema.columns][:4] == [
+            "Region",
+            "Product",
+            "Units",
+            "Revenue",
         ]
     finally:
         session.cleanup()

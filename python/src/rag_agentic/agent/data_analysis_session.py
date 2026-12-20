@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
+from xml.etree import ElementTree as ET
 
 import duckdb
 from python_calamine import CalamineWorkbook
@@ -308,6 +310,9 @@ class DataAnalysisSession:
 
             loaded_sheets: list[tuple[str, list[str], list[list[str | None]]]] = []
             try:
+                merged_ranges = (
+                    _excel_merged_ranges(local_path) if file_type == "xlsx" else {}
+                )
                 for sheet_name in workbook.sheet_names:
                     if cancellation_event is not None and cancellation_event.is_set():
                         raise InterruptedError("data analysis cancelled")
@@ -315,7 +320,9 @@ class DataAnalysisSession:
                     rows = sheet.to_python(skip_empty_area=False)
                     if not any(_row_has_value(row) for row in rows):
                         continue
-                    header_index, trim_at_blank = _detect_excel_header_row(rows)
+                    header_index, trim_at_blank = _detect_excel_header_row(
+                        rows, merged_ranges.get(sheet_name, ())
+                    )
                     if header_index is None:
                         continue
                     data_rows: list[list[str | None]] = []
@@ -425,37 +432,50 @@ def _row_has_value(row: Sequence[Any]) -> bool:
 
 def _detect_excel_header_row(
     rows: Sequence[Sequence[Any]],
+    merges: Sequence[tuple[int, int, int, int]] = (),
 ) -> tuple[int | None, bool]:
-    """Skip leading title/metadata rows and return (header index, trim flag)."""
-    nonempty = [index for index, row in enumerate(rows) if _row_has_value(row)]
+    """Mirror Go's merge-aware Excel preamble/header decision."""
+    nonempty = [index for index, row in enumerate(rows) if _row_has_value(row)][:30]
     if not nonempty:
         return None, False
-    cursor = 0
-    skipped_preamble = False
-    for _ in range(min(10, len(nonempty) - 1)):
-        current_index = nonempty[cursor]
-        next_index = nonempty[cursor + 1]
-        current_count = sum(
-            value is not None and str(value) != "" for value in rows[current_index]
+    probes = [(index + 1, _excel_probe_cells(rows[index])) for index in nonempty]
+    if len(probes) < 2 or max((len(cells) for _, cells in probes[1:]), default=0) < 2:
+        return nonempty[0], False
+    h = 0
+    merged_banner = False
+    limit = min(len(probes) - 1, 10)
+    while h < limit:
+        row_num, cells = probes[h]
+        if len(cells) == 1:
+            if _row_has_non_banner_vertical_merge(row_num, 1, merges):
+                break
+            next_banner = merged_banner or _row_has_horizontal_banner_merge(
+                row_num, cells[0][0], merges
+            )
+            if not _has_header_target_after_single(
+                probes, h, limit, merges, next_banner
+            ):
+                break
+            merged_banner = next_banner
+            h += 1
+        elif len(cells) == 2:
+            if h + 1 >= len(probes) or not _is_sparse_excel_metadata(
+                row_num, cells, probes[h + 1][1], merges, h > 0
+            ):
+                break
+            h += 1
+        else:
+            break
+    _, header_cells = probes[h]
+    if (
+        h == 0
+        or len(header_cells) < 2
+        or not (
+            merged_banner or _is_text_header_row([value for _, value in header_cells])
         )
-        next_row = rows[next_index]
-        next_count = sum(value is not None and str(value) != "" for value in next_row)
-        if current_count == 1 and next_count >= 2:
-            cursor += 1
-            skipped_preamble = True
-            continue
-        if current_count == 2 and next_count >= 4 and _is_text_header_row(next_row):
-            cursor += 1
-            skipped_preamble = True
-            continue
-        break
-    header_index = nonempty[cursor]
-    header_count = sum(
-        value is not None and str(value) != "" for value in rows[header_index]
-    )
-    if header_count < 2 and not skipped_preamble:
-        return header_index, False
-    return header_index, skipped_preamble
+    ):
+        return nonempty[0], False
+    return nonempty[h], True
 
 
 def _is_text_header_row(row: Sequence[Any]) -> bool:
@@ -463,6 +483,135 @@ def _is_text_header_row(row: Sequence[Any]) -> bool:
     return bool(values) and sum(
         not _is_numeric_header(value) for value in values
     ) * 2 > len(values)
+
+
+def _excel_probe_cells(row: Sequence[Any]) -> list[tuple[int, Any]]:
+    return [
+        (i + 1, value)
+        for i, value in enumerate(row)
+        if value is not None and str(value) != ""
+    ]
+
+
+def _has_header_target_after_single(probes, idx, limit, merges, merged_banner) -> bool:
+    for target in range(idx + 1, min(limit, len(probes) - 1) + 1):
+        row_num, cells = probes[target]
+        if len(cells) == 1:
+            if _row_has_non_banner_vertical_merge(row_num, 1, merges):
+                return False
+            merged_banner |= _row_has_horizontal_banner_merge(
+                row_num, cells[0][0], merges
+            )
+            continue
+        if (
+            len(cells) == 2
+            and target + 1 <= limit
+            and _is_sparse_excel_metadata(
+                row_num, cells, probes[target + 1][1], merges, True
+            )
+        ):
+            return True
+        return len(cells) >= 2 and (
+            merged_banner or _is_text_header_row([v for _, v in cells])
+        )
+    return False
+
+
+def _is_sparse_excel_metadata(row_num, cells, next_cells, merges, prev_banner) -> bool:
+    if (
+        len(cells) != 2
+        or len(next_cells) < 4
+        or not _is_text_header_row([v for _, v in next_cells])
+    ):
+        return False
+    if (
+        _row_has_non_banner_vertical_merge(row_num, 2, merges)
+        or _row_covered_columns(row_num, cells, merges) > 2
+    ):
+        return False
+    span = max(col for col, _ in cells) - min(col for col, _ in cells) + 1
+    return prev_banner or span > len(cells)
+
+
+def _row_has_horizontal_banner_merge(row_num, col, merges) -> bool:
+    return any(
+        r1 <= row_num <= r2 and c1 <= col <= c2 and c2 > c1 for c1, r1, c2, r2 in merges
+    )
+
+
+def _row_has_non_banner_vertical_merge(row_num, cell_count, merges) -> bool:
+    return any(
+        r1 == row_num and r2 > row_num and not (cell_count == 1 and c2 > c1)
+        for c1, r1, c2, r2 in merges
+    )
+
+
+def _row_covered_columns(row_num, cells, merges) -> int:
+    covered = {col for col, _ in cells}
+    for col, _ in cells:
+        for c1, r1, c2, r2 in merges:
+            if r1 <= row_num <= r2 and c1 <= col <= c2:
+                covered.update(range(c1, c2 + 1))
+    return len(covered)
+
+
+def _excel_merged_ranges(path: Path):
+    """Read merged-cell refs through workbook relationships (XLSX only)."""
+    ns = {
+        "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "p": "http://schemas.openxmlformats.org/package/2006/relationships",
+    }
+    result = {}
+    with zipfile.ZipFile(path) as archive:
+        workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+        rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+        targets = {
+            rel.attrib["Id"]: rel.attrib["Target"]
+            for rel in rels.findall("p:Relationship", ns)
+        }
+        for sheet in workbook.findall("m:sheets/m:sheet", ns):
+            name = sheet.attrib.get("name", "")
+            target = targets.get(sheet.attrib.get(f"{{{ns['r']}}}id", ""))
+            if not name or not target:
+                continue
+            part = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
+            parts = []
+            for segment in part.split("/"):
+                if segment == "..":
+                    if parts:
+                        parts.pop()
+                elif segment not in {"", "."}:
+                    parts.append(segment)
+            part = "/".join(parts)
+            try:
+                root = ET.fromstring(archive.read(part))
+            except KeyError:
+                continue
+            result[name] = [
+                bounds
+                for item in root.findall("m:mergeCells/m:mergeCell", ns)
+                if (bounds := _parse_excel_range(item.attrib.get("ref", "")))
+                is not None
+            ]
+    return result
+
+
+def _parse_excel_range(ref: str):
+    try:
+        first, last = ref.split(":", 1)
+        return (*_parse_excel_cell(first), *_parse_excel_cell(last))
+    except (ValueError, IndexError):
+        return None
+
+
+def _parse_excel_cell(cell: str):
+    letters = "".join(char for char in cell if char.isalpha()).upper()
+    digits = "".join(char for char in cell if char.isdigit())
+    col = 0
+    for char in letters:
+        col = col * 26 + ord(char) - 64
+    return col, int(digits)
 
 
 def _is_numeric_header(value: Any) -> bool:
