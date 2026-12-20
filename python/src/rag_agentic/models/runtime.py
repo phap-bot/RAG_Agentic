@@ -414,6 +414,17 @@ class ModelRef:
     app_secret: str = field(default="", repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class ModelCost:
+    """Catalog price per million tokens, matching Go's ``models.ModelCost``."""
+
+    input: float = 0.0
+    output: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    currency: str = ""
+
+
 @dataclass
 class ResolvedChatModel:
     provider: str
@@ -427,6 +438,7 @@ class ResolvedChatModel:
     input: tuple[str, ...] = ()
     context_window: int = 0
     max_output_tokens: int = 0
+    cost: ModelCost | None = None
     thinking_format: str = ""
     max_tokens_field: str = ""
     max_concurrency: int = 0
@@ -546,6 +558,35 @@ class _EndpointConnection:
     deployment_secret_origin: str
     deployment_auth: bool
     deployment_header_keys: set[str]
+
+
+def _resolved_model_cost(value: Any) -> ModelCost | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("catalog: model cost must be an object")
+    allowed = {"input", "output", "cache_read", "cache_write", "currency"}
+    unknown = set(value) - allowed
+    if unknown:
+        raise ValueError(f"catalog: unknown model cost fields: {', '.join(sorted(unknown))}")
+    numbers = {key: value.get(key, 0.0) for key in allowed - {"currency"}}
+    if any(
+        isinstance(number, bool)
+        or not isinstance(number, (int, float))
+        or number < 0
+        for number in numbers.values()
+    ):
+        raise ValueError("catalog: model cost values must be non-negative numbers")
+    currency = value.get("currency", "")
+    if not isinstance(currency, str):
+        raise ValueError("catalog: model cost currency must be a string")
+    return ModelCost(
+        input=float(numbers["input"]),
+        output=float(numbers["output"]),
+        cache_read=float(numbers["cache_read"]),
+        cache_write=float(numbers["cache_write"]),
+        currency=currency,
+    )
 
 
 class ModelRuntime:
@@ -1321,6 +1362,7 @@ class ModelRuntime:
             input=tuple(spec.get("input") or ()),
             context_window=int(spec.get("context_window") or 0),
             max_output_tokens=int(spec.get("max_output_tokens") or 0),
+            cost=_resolved_model_cost(spec.get("cost")),
             thinking_format=self._resolved_thinking_format(
                 resolved_protocol,
                 thinking_settings,
@@ -1340,6 +1382,7 @@ class ModelRuntime:
             responses_settings=responses_settings,
             google_settings=google_settings,
         )
+
 
     @staticmethod
     def _resolved_thinking_format(

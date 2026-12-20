@@ -9,7 +9,7 @@ from rag_agentic.models.protocols.anthropic_messages_client import (
     AnthropicMessagesClient,
 )
 from rag_agentic.models.protocols.openai_responses_client import OpenAIResponsesClient
-from rag_agentic.models.runtime import ModelRef, ModelRuntime
+from rag_agentic.models.runtime import ModelCost, ModelRef, ModelRuntime
 
 
 def test_runtime_resolves_openai_embedding_settings_and_remote_model_name():
@@ -556,6 +556,7 @@ def test_runtime_resolves_deepseek_vendor_defaults_and_thinking_contract():
     assert resolved.thinking_settings.format == "thinking-type"
     assert resolved.thinking_settings.supports_reasoning_effort
     assert resolved.response_settings.prompt_cache_accounting
+    assert resolved.cost == ModelCost(input=0.66, output=1.98, cache_read=0.022)
     assert resolved.thinking_levels.value("medium") == "high"
     assert resolved.thinking_levels.value("xhigh") == "max"
     headers = {}
