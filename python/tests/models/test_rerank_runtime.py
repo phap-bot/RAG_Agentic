@@ -1529,3 +1529,29 @@ def test_rerank_debug_client_redacts_image_payload_and_forwards_capabilities(tmp
     assert "<image/png, 4 bytes>" in contents
     assert "safe" not in contents
     assert "image result" in contents
+
+
+def test_rerank_debug_image_call_matches_go_zero_duration(tmp_path):
+    from rag_agentic.models.llm_debug import LLMDebugLogger
+    from rag_agentic.models.rerank_debug import RerankDebugClient
+
+    class ImageReranker:
+        def get_model_name(self):
+            return "vision-reranker"
+
+        def get_model_id(self):
+            return "vision-row"
+
+        def accepts_images(self):
+            return True
+
+        def rerank_images(self, _query, _images, *, cancellation_event=None):
+            return []
+
+    client = RerankDebugClient(ImageReranker(), LLMDebugLogger(tmp_path))
+    client.rerank_images("describe", [EmbeddingImage(b"safe", "image/png")])
+
+    contents = "\n".join(
+        path.read_text(encoding="utf-8") for path in tmp_path.glob("*.log")
+    )
+    assert "Duration:" not in contents

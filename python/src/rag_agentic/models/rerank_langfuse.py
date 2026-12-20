@@ -174,8 +174,6 @@ class LangfuseReranker:
     ):
         method = getattr(self._inner, "rerank_images", None)
         if method is None or not self.accepts_images():
-            if method is not None:
-                return method(query, images, cancellation_event=cancellation_event)
             raise NotImplementedError("rerank model does not accept images")
         manager = self.manager
         if manager is None or not manager.enabled:

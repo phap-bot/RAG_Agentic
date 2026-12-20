@@ -175,6 +175,16 @@ def test_disabled_wrapper_is_identity():
     manager.shutdown()
 
 
+def test_langfuse_wrapper_rejects_image_call_when_inner_model_declines_support():
+    inner = FakeReranker(images=False)
+    client = LangfuseReranker(inner, manager=None)
+
+    with pytest.raises(NotImplementedError, match="does not accept images"):
+        client.rerank_images("what?", [EmbeddingImage(b"private", "image/png")])
+
+    assert inner.calls == []
+
+
 def test_remote_factory_installs_langfuse_outside_protocol_reranker(monkeypatch):
     import rag_agentic.models.rerank_runtime as rerank_runtime
     from rag_agentic.models.rerank_runtime import RerankConfig, create_remote_reranker
