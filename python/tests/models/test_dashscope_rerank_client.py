@@ -60,6 +60,45 @@ def test_decode_results_and_dashscope_in_body_errors(monkeypatch):
         client.rerank("q", ["a"])
 
 
+def test_null_string_and_document_fields_match_go_zero_values(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "code": None,
+            "message": None,
+            "output": {
+                "results": [
+                    {"index": 0, "relevance_score": 0.5, "document": None}
+                ]
+            },
+        },
+    )
+
+    result = client.rerank("q", ["a"])[0]
+
+    assert (result.index, result.score, result.text) == (0, 0.5, "")
+
+
+def test_rejects_non_object_dashscope_document(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: {
+            "output": {
+                "results": [
+                    {"index": 0, "relevance_score": 0.5, "document": ""}
+                ]
+            }
+        },
+    )
+
+    with pytest.raises(ValueError, match="document must be an object"):
+        client.rerank("q", ["a"])
+
+
 def test_rejects_missing_and_duplicate_result_indices(monkeypatch):
     client = _client()
     monkeypatch.setattr(

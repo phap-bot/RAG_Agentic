@@ -52,6 +52,21 @@ def test_response_is_bare_array_and_indices_are_preserved(monkeypatch):
     assert [(item.index, item.score) for item in results] == [(1, 0.9), (0, 0.2)]
 
 
+def test_null_text_matches_go_zero_value(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(
+        client.endpoint,
+        "post_json_with_retry",
+        lambda *_args, **_kwargs: [
+            {"index": 0, "score": 0.5, "text": None}
+        ],
+    )
+
+    result = client.rerank("q", ["a"])[0]
+
+    assert (result.index, result.score, result.text) == (0, 0.5, "")
+
+
 @pytest.mark.parametrize(
     ("payload", "message"),
     [

@@ -53,7 +53,11 @@ class DashScopeRerankClient:
             label="rerank",
             cancellation_event=cancellation_event,
         )
+        # Go's encoding/json leaves string fields at their zero value for
+        # null, so treat null like an omitted code or message.
         code, message = decoded.get("code", ""), decoded.get("message", "")
+        code = "" if code is None else code
+        message = "" if message is None else message
         if not isinstance(code, str) or not isinstance(message, str):
             raise ValueError("decode response: DashScope code/message must be strings")
         if code:
@@ -87,12 +91,17 @@ class DashScopeRerankClient:
             score = float(score)
             if not math.isfinite(score):
                 raise ValueError("DashScope rerank score must be finite")
-            document = item.get("document") or {}
-            if not isinstance(document, dict):
+            document = item.get("document", {})
+            if document is None:
+                # A null Go struct field remains its zero value.
+                text = ""
+            elif not isinstance(document, dict):
                 raise ValueError(
                     "decode response: DashScope document must be an object"
                 )
-            text = document.get("text", "")
+            else:
+                text = document.get("text", "")
+                text = "" if text is None else text
             if not isinstance(text, str):
                 raise ValueError(
                     "decode response: DashScope document text must be a string"

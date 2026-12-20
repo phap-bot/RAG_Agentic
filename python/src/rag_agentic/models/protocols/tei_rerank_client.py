@@ -92,7 +92,10 @@ class TeiRerankClient:
             score = float(score)
             if not math.isfinite(score):
                 raise ValueError("TEI rerank score must be finite")
+            # encoding/json leaves Go string fields empty when the response
+            # explicitly supplies null.
             text = item.get("text", "")
+            text = "" if text is None else text
             if not isinstance(text, str):
                 raise ValueError("decode response: TEI text must be a string")
             seen.add(index)
