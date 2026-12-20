@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,6 +14,7 @@ from rag_agentic.application.tenant_invitation import (
     TenantInvitationForbiddenError,
     TenantInvitationNotFoundError,
     TenantInvitationNotPendingError,
+    TenantInvitationTokenInvalidError,
 )
 from rag_agentic.application.tenant_invitation_service import (
     TenantInvitationService,
@@ -28,10 +30,13 @@ from rag_agentic.application.tenant_membership_service import (
 
 
 class _Repository:
-    def __init__(self, *, error=None, mark_error=None, sweep_error=None):
+    def __init__(
+        self, *, error=None, mark_error=None, sweep_error=None, increment_error=None
+    ):
         self.error = error
         self.mark_error = mark_error
         self.sweep_error = sweep_error
+        self.increment_error = increment_error
         self.rows = []
 
     def create(self, invitation):
@@ -56,6 +61,21 @@ class _Repository:
             ),
             None,
         )
+
+    def get_active_by_token(self, token):
+        return next(
+            (
+                row
+                for row in self.rows
+                if row.token == token and row.status == INVITATION_PENDING
+            ),
+            None,
+        )
+
+    def increment_accepted_count(self, invitation_id):
+        if self.increment_error:
+            raise self.increment_error
+        self.get_by_id(invitation_id).accepted_count += 1
 
     def list_by_tenant(self, tenant_id, include_terminal):
         return self._by_tenant(tenant_id, include_terminal)
@@ -129,7 +149,13 @@ class _Members:
         self.calls.append((user_id, tenant_id))
         if self.error:
             raise self.error
-        return self.membership
+        if (
+            self.membership is not None
+            and self.membership.user_id == user_id
+            and self.membership.tenant_id == tenant_id
+        ):
+            return self.membership
+        return None
 
     def add_member(self, user_id, tenant_id, role, invited_by=None, *, actor=None):
         self.add_calls.append((user_id, tenant_id, role, invited_by, actor))
@@ -167,12 +193,16 @@ def _service(
     repo_error=None,
     mark_error=None,
     sweep_error=None,
+    increment_error=None,
     audit=None,
     now=None,
     ttl=None,
 ):
     repository = _Repository(
-        error=repo_error, mark_error=mark_error, sweep_error=sweep_error
+        error=repo_error,
+        mark_error=mark_error,
+        sweep_error=sweep_error,
+        increment_error=increment_error,
     )
     members = _Members(member)
     service = TenantInvitationService(
@@ -437,3 +467,107 @@ def test_pending_count_sweeps_and_excludes_terminal_invitations():
     assert service.count_pending_by_invitee("user-a") == 1
     assert service.list_by_invitee("user-a", False)[0].id == active.id
     assert service.list_by_invitee("user-a", True)[0].id == expired.id
+
+
+def test_create_share_link_persists_256_bit_base64url_token():
+    service, repository, members = _service()
+    invitation, plain_token = service.create_share_link(
+        9, "contributor", "owner-1", "Join our workspace"
+    )
+    decoded = base64.urlsafe_b64decode(plain_token + "=" * (-len(plain_token) % 4))
+
+    assert len(decoded) == 32
+    assert invitation.token == plain_token
+    assert invitation.invitee_user_id == ""
+    assert invitation.status == INVITATION_PENDING
+    assert repository.get_by_id(invitation.id).token == plain_token
+    assert members.calls == []
+
+
+def test_create_share_link_rejects_invalid_role_and_api_key_owner():
+    service, repository, _ = _service()
+    with pytest.raises(InvalidTenantRoleError):
+        service.create_share_link(9, "wizard")
+    with pytest.raises(APIKeyCannotAssignOwnerError):
+        service.create_share_link(
+            9, "owner", actor=TenantMembershipActor(api_key_scoped=True)
+        )
+    assert repository.rows == []
+
+
+def test_lookup_by_token_trims_and_collapses_unknown_expired_or_revoked():
+    service, _, _ = _service()
+    invitation, token = service.create_share_link(9, "viewer")
+    assert service.lookup_by_token(f"  {token}  ").id == invitation.id
+
+    with pytest.raises(TenantInvitationTokenInvalidError):
+        service.lookup_by_token("unknown")
+    with pytest.raises(TenantInvitationTokenInvalidError):
+        service.lookup_by_token("   ")
+
+    invitation.expires_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    with pytest.raises(TenantInvitationTokenInvalidError):
+        service.lookup_by_token(token)
+
+
+def test_share_link_accept_is_multi_use_increments_count_and_keeps_pending():
+    service, repository, members = _service()
+    invitation, token = service.create_share_link(9, "admin", "owner-1")
+
+    alice = service.accept_by_token(token, "user-alice")
+    bob = service.accept_by_token(token, "user-bob")
+
+    assert alice.user_id == "user-alice"
+    assert bob.user_id == "user-bob"
+    assert members.add_calls[0][1:4] == (9, "admin", "owner-1")
+    stored = repository.get_by_id(invitation.id)
+    assert stored.status == INVITATION_PENDING
+    assert stored.accepted_count == 2
+
+
+def test_share_link_accept_reconciles_direct_invitation_and_is_idempotent():
+    service, repository, members = _service()
+    direct = service.create(9, "user-alice", "viewer")
+    share, token = service.create_share_link(9, "viewer")
+
+    member = service.accept_by_token(token, "user-alice")
+    assert member.user_id == "user-alice"
+    assert repository.get_by_id(direct.id).status == INVITATION_ACCEPTED
+    assert repository.get_by_id(share.id).accepted_count == 1
+
+    second_direct = service.create(10, "user-existing", "contributor")
+    second_share, second_token = service.create_share_link(10, "viewer")
+    existing = TenantMembership(
+        id=99,
+        user_id="user-existing",
+        tenant_id=10,
+        role="admin",
+        status="active",
+        invited_by=None,
+        joined_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        created_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+    )
+    members.membership = existing
+    members.add_error = MembershipAlreadyExistsError("already exists")
+
+    assert service.accept_by_token(second_token, "user-existing") == existing
+    assert repository.get_by_id(second_direct.id).status == INVITATION_ACCEPTED
+    assert repository.get_by_id(second_share.id).accepted_count == 0
+
+
+def test_share_link_accept_requires_user_and_accepted_count_is_best_effort():
+    service, repository, _ = _service(
+        increment_error=RuntimeError("counter unavailable")
+    )
+    invitation, token = service.create_share_link(9, "viewer")
+    with pytest.raises(ValueError, match="newUserID is required"):
+        service.accept_by_token(token, "")
+
+    member = service.accept_by_token(token, "user-alice")
+    assert member.user_id == "user-alice"
+    assert repository.get_by_id(invitation.id).status == INVITATION_PENDING
+
+    service.revoke(invitation.id)
+    with pytest.raises(TenantInvitationTokenInvalidError):
+        service.accept_by_token(token, "user-bob")

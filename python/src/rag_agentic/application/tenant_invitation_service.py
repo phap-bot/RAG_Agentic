@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
+import secrets
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 
@@ -19,6 +20,7 @@ from rag_agentic.application.tenant_invitation import (
     TenantInvitationForbiddenError,
     TenantInvitationNotFoundError,
     TenantInvitationNotPendingError,
+    TenantInvitationTokenInvalidError,
     TenantInvitation,
     TenantInvitationMemberLookup,
     TenantInvitationRepository,
@@ -165,6 +167,104 @@ class TenantInvitationService:
         self._emit_created(invitation, actor)
         return invitation
 
+    def create_share_link(
+        self,
+        tenant_id: int,
+        role: str,
+        invited_by: str | None = None,
+        message: str = "",
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> tuple[TenantInvitation, str]:
+        if role not in TENANT_ROLES:
+            raise InvalidTenantRoleError("invalid tenant role")
+        if role == "owner" and actor is not None and actor.api_key_scoped:
+            raise APIKeyCannotAssignOwnerError("API keys cannot assign the owner role")
+
+        plain_token = secrets.token_urlsafe(32)
+        now = self._now()
+        invitation = TenantInvitation(
+            tenant_id=tenant_id,
+            invitee_user_id="",
+            role=role,
+            status=INVITATION_PENDING,
+            invited_by=invited_by,
+            message=message,
+            expires_at=now + self._ttl_provider(),
+            token=plain_token,
+        )
+        self._repository.create(invitation)
+        self._emit_created(invitation, actor)
+        return invitation, plain_token
+
+    def lookup_by_token(self, plain_token: str) -> TenantInvitation:
+        token = plain_token.strip()
+        if not token:
+            raise TenantInvitationTokenInvalidError(
+                "invitation token is invalid or has been revoked"
+            )
+        self._sweep()
+        invitation = self._repository.get_active_by_token(token)
+        if invitation is None or invitation.is_expired(self._now()):
+            raise TenantInvitationTokenInvalidError(
+                "invitation token is invalid or has been revoked"
+            )
+        return invitation
+
+    def accept_by_token(
+        self,
+        plain_token: str,
+        new_user_id: str,
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> TenantMembership:
+        if not new_user_id:
+            raise ValueError("newUserID is required")
+        invitation = self.lookup_by_token(plain_token)
+        try:
+            member = self._member_lookup.add_member(
+                new_user_id,
+                invitation.tenant_id,
+                invitation.role,
+                invitation.invited_by,
+                actor=actor,
+            )
+        except MembershipAlreadyExistsError:
+            try:
+                existing = self._member_lookup.get_membership(
+                    new_user_id, invitation.tenant_id
+                )
+            except Exception:
+                existing = None
+            if existing is not None:
+                self._reconcile_pending_invitation(invitation.tenant_id, new_user_id)
+                return existing
+            logger.exception(
+                "share-link %s accept failed for user %s",
+                invitation.id,
+                new_user_id,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "share-link %s accept failed for user %s",
+                invitation.id,
+                new_user_id,
+            )
+            raise
+
+        try:
+            self._repository.increment_accepted_count(invitation.id)
+        except Exception:
+            logger.warning(
+                "share-link %s accepted_count bump failed",
+                invitation.id,
+                exc_info=True,
+            )
+        self._reconcile_pending_invitation(invitation.tenant_id, new_user_id)
+        self._emit_transition(invitation, "rbac.invitation_accepted", actor)
+        return member
+
     def get_by_id(self, invitation_id: int) -> TenantInvitation | None:
         """Read one invitation without running a full expiry sweep."""
         return self._repository.get_by_id(invitation_id)
@@ -304,6 +404,19 @@ class TenantInvitationService:
         self._repository.mark_status_if_pending(
             invitation.id, INVITATION_ACCEPTED, self._now()
         )
+
+    def _reconcile_pending_invitation(
+        self, tenant_id: int, invitee_user_id: str
+    ) -> None:
+        try:
+            self.mark_pending_accepted_if_exists(tenant_id, invitee_user_id)
+        except Exception:
+            logger.warning(
+                "failed to reconcile pending invitation for tenant=%s user=%s",
+                tenant_id,
+                invitee_user_id,
+                exc_info=True,
+            )
 
     def _emit_created(
         self, invitation: TenantInvitation, actor: TenantMembershipActor | None

@@ -56,6 +56,8 @@ class TenantInvitationRepository(Protocol):
         self, tenant_id: int, invitee_user_id: str
     ) -> TenantInvitation | None: ...
 
+    def get_active_by_token(self, token: str) -> TenantInvitation | None: ...
+
     def list_by_tenant(
         self, tenant_id: int, include_terminal: bool
     ) -> list[TenantInvitation]: ...
@@ -77,6 +79,8 @@ class TenantInvitationRepository(Protocol):
     ) -> None: ...
 
     def sweep_expired(self, now: datetime) -> int: ...
+
+    def increment_accepted_count(self, invitation_id: int) -> None: ...
 
 
 class TenantInvitationMemberLookup(Protocol):
@@ -121,6 +125,10 @@ class TenantInvitationForbiddenError(PermissionError):
     """The caller is not the invitee allowed to act on the invitation."""
 
 
+class TenantInvitationTokenInvalidError(PermissionError):
+    """The share token is unknown, expired, or revoked."""
+
+
 __all__ = [
     "INVITATION_ACCEPTED",
     "INVITATION_DECLINED",
@@ -136,4 +144,5 @@ __all__ = [
     "TenantInvitationNotFoundError",
     "TenantInvitationNotPendingError",
     "TenantInvitationRepository",
+    "TenantInvitationTokenInvalidError",
 ]
