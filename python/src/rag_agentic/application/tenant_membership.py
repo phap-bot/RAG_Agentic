@@ -61,6 +61,12 @@ class TenantMembershipRepository(TenantMembershipLookup, Protocol):
 
     def remove_owner_atomically(self, user_id: str, tenant_id: int) -> None: ...
 
+    def count_filtered_by_tenant(self, tenant_id: int, search: str) -> int: ...
+
+    def list_paged_by_tenant(
+        self, tenant_id: int, search: str, offset: int, limit: int
+    ) -> list[TenantMembership]: ...
+
 
 __all__ = [
     "TENANT_ROLES",

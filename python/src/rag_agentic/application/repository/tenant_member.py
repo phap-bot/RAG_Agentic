@@ -13,8 +13,10 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    and_,
     func,
     insert,
+    or_,
     select,
     update,
 )
@@ -50,6 +52,15 @@ tenant_members = Table(
     Column(
         "updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()
     ),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+user_metadata = MetaData()
+users = Table(
+    "users",
+    user_metadata,
+    Column("id", String(36), primary_key=True),
+    Column("username", String(100), nullable=False),
+    Column("email", String(255), nullable=False),
     Column("deleted_at", DateTime(timezone=True)),
 )
 Index(
@@ -250,6 +261,29 @@ class SQLTenantMembershipRepository(TenantMembershipRepository):
         )
         return self._list(statement, "list memberships by tenant")
 
+    def count_filtered_by_tenant(self, tenant_id: int, search: str) -> int:
+        from_clause, filters = self._tenant_search_scope(tenant_id, search)
+        statement = select(func.count()).select_from(from_clause).where(*filters)
+        try:
+            with self._sessions() as session:
+                return session.execute(statement).scalar_one()
+        except Exception as exc:
+            raise TenantMembershipRepositoryError("count tenant memberships") from exc
+
+    def list_paged_by_tenant(
+        self, tenant_id: int, search: str, offset: int, limit: int
+    ) -> list[TenantMembership]:
+        from_clause, filters = self._tenant_search_scope(tenant_id, search)
+        statement = (
+            select(*self._membership_columns())
+            .select_from(from_clause)
+            .where(*filters)
+            .order_by(tenant_members.c.joined_at.asc(), tenant_members.c.id.asc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return self._list(statement, "list paged tenant memberships")
+
     def has_any_active_members(self, tenant_id: int) -> bool:
         statement = (
             select(tenant_members.c.id)
@@ -270,7 +304,13 @@ class SQLTenantMembershipRepository(TenantMembershipRepository):
 
     @staticmethod
     def _live_memberships():
-        return select(
+        return select(*SQLTenantMembershipRepository._membership_columns()).where(
+            tenant_members.c.deleted_at.is_(None)
+        )
+
+    @staticmethod
+    def _membership_columns():
+        return (
             tenant_members.c.id,
             tenant_members.c.user_id,
             tenant_members.c.tenant_id,
@@ -280,7 +320,32 @@ class SQLTenantMembershipRepository(TenantMembershipRepository):
             tenant_members.c.joined_at,
             tenant_members.c.created_at,
             tenant_members.c.updated_at,
-        ).where(tenant_members.c.deleted_at.is_(None))
+        )
+
+    @staticmethod
+    def _tenant_search_scope(tenant_id: int, search: str):
+        search = search.strip()
+        filters = [
+            tenant_members.c.tenant_id == tenant_id,
+            tenant_members.c.deleted_at.is_(None),
+        ]
+        from_clause = tenant_members
+        if search:
+            from_clause = tenant_members.join(
+                users,
+                and_(
+                    users.c.id == tenant_members.c.user_id,
+                    users.c.deleted_at.is_(None),
+                ),
+            )
+            pattern = f"%{_escape_like_keyword(search)}%"
+            filters.append(
+                or_(
+                    func.lower(users.c.email).like(func.lower(pattern), escape="\\"),
+                    func.lower(users.c.username).like(func.lower(pattern), escape="\\"),
+                )
+            )
+        return from_clause, filters
 
     @staticmethod
     def _membership(row) -> TenantMembership:
@@ -321,4 +386,10 @@ __all__ = [
     "TenantMembershipRepositoryError",
     "metadata",
     "tenant_members",
+    "user_metadata",
+    "users",
 ]
+
+
+def _escape_like_keyword(keyword: str) -> str:
+    return keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

@@ -71,6 +71,20 @@ class _RemovalCleanup:
             raise RuntimeError("cleanup unavailable")
 
 
+class _PagingRepository:
+    def __init__(self):
+        self.count_args = None
+        self.page_args = None
+
+    def count_filtered_by_tenant(self, tenant_id, search):
+        self.count_args = (tenant_id, search)
+        return 247
+
+    def list_paged_by_tenant(self, tenant_id, search, offset, limit):
+        self.page_args = (tenant_id, search, offset, limit)
+        return []
+
+
 def _repository():
     engine = create_engine("sqlite+pysqlite:///:memory:")
     metadata.create_all(engine)
@@ -273,3 +287,17 @@ def test_sql_repository_atomic_owner_helpers_and_missing_role_update():
             repository.update_role("missing", 7, "admin")
     finally:
         engine.dispose()
+
+
+def test_list_members_page_trims_search_and_clamps_pagination():
+    repository = _PagingRepository()
+    service = TenantMembershipService(repository)
+
+    members, total = service.list_members_page(7, "  Alice  ", 0, 0)
+    assert members == []
+    assert total == 247
+    assert repository.count_args == (7, "Alice")
+    assert repository.page_args == (7, "Alice", 0, 20)
+
+    service.list_members_page(7, "", 3, 500)
+    assert repository.page_args == (7, "", 200, 100)

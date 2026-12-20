@@ -18,6 +18,8 @@ from rag_agentic.application.tenant_membership import (
 )
 
 logger = logging.getLogger(__name__)
+LIST_MEMBERS_DEFAULT_PAGE_SIZE = 20
+LIST_MEMBERS_MAX_PAGE_SIZE = 100
 
 
 class InvalidTenantRoleError(ValueError):
@@ -149,6 +151,26 @@ class TenantMembershipService:
                     )
                     return winner
             raise
+
+    def list_members_page(
+        self, tenant_id: int, query: str, page: int, page_size: int
+    ) -> tuple[list[TenantMembership], int]:
+        if tenant_id < 0:
+            raise ValueError("tenant id must be non-negative")
+        query = query.strip()
+        if page < 1:
+            page = 1
+        if page_size < 1:
+            page_size = LIST_MEMBERS_DEFAULT_PAGE_SIZE
+        if page_size > LIST_MEMBERS_MAX_PAGE_SIZE:
+            page_size = LIST_MEMBERS_MAX_PAGE_SIZE
+
+        total = self._repository.count_filtered_by_tenant(tenant_id, query)
+        offset = (page - 1) * page_size
+        members = self._repository.list_paged_by_tenant(
+            tenant_id, query, offset, page_size
+        )
+        return members, total
 
     def update_role(
         self,
@@ -286,6 +308,8 @@ def _is_duplicate_membership_error(error: BaseException) -> bool:
 __all__ = [
     "APIKeyCannotAssignOwnerError",
     "InvalidTenantRoleError",
+    "LIST_MEMBERS_DEFAULT_PAGE_SIZE",
+    "LIST_MEMBERS_MAX_PAGE_SIZE",
     "LastActiveOwnerError",
     "MembershipAlreadyExistsError",
     "TenantMembershipActor",
