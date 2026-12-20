@@ -91,12 +91,25 @@ def resolve_image_for_ollama(
         return None
 
 
+def _parse_go_atoi(value: str) -> int | None:
+    """Parse the signed ASCII decimal form accepted by Go's ``strconv.Atoi``."""
+    if not value:
+        return None
+    digits = value[1:] if value[0] in "+-" else value
+    if not digits or any(char < "0" or char > "9" for char in digits):
+        return None
+    parsed = int(value)
+    if not -(1 << 63) <= parsed <= (1 << 63) - 1:
+        return None
+    return parsed
+
+
 def _tool_call_from(call: ToolCall, position: int) -> dict[str, Any]:
-    try:
-        parsed_id = int(call.id)
+    parsed_id = _parse_go_atoi(call.id)
+    if parsed_id is not None:
         call_id = ""
         index = parsed_id
-    except (TypeError, ValueError):
+    else:
         call_id = call.id
         index = position
     try:
@@ -132,11 +145,8 @@ def _convert_messages(
             ]
         if message.role == "tool":
             item["tool_name"] = message.name
-            try:
-                int(message.tool_call_id)
-            except (TypeError, ValueError):
-                if message.tool_call_id:
-                    item["tool_call_id"] = message.tool_call_id
+            if message.tool_call_id and _parse_go_atoi(message.tool_call_id) is None:
+                item["tool_call_id"] = message.tool_call_id
 
         image_urls = list(message.images)
         if message.multi_content:

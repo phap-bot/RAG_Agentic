@@ -127,6 +127,59 @@ def test_build_chat_request_maps_multicontent_tools_and_runtime_options():
     ]
 
 
+@pytest.mark.parametrize(
+    "tool_id",
+    ["٧", " 7", "7 ", "9223372036854775808", "-9223372036854775809"],
+)
+def test_ollama_tool_ids_follow_go_atoi_rules(tool_id):
+    request = build_chat_request(
+        [
+            Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id=tool_id,
+                        function=FunctionCall(name="lookup", arguments="{}"),
+                    )
+                ],
+            ),
+            Message(role="tool", name="lookup", tool_call_id=tool_id),
+        ],
+        Options(),
+        model="qwen3",
+        stream=False,
+    )
+
+    call = request["messages"][0]["tool_calls"][0]
+    assert call["id"] == tool_id
+    assert call["function"]["index"] == 0
+    assert request["messages"][1]["tool_call_id"] == tool_id
+
+
+def test_ollama_tool_ids_accept_signed_ascii_ints_in_go_range():
+    request = build_chat_request(
+        [
+            Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id="+7",
+                        function=FunctionCall(name="lookup", arguments="{}"),
+                    )
+                ],
+            ),
+            Message(role="tool", name="lookup", tool_call_id="-7"),
+        ],
+        Options(),
+        model="qwen3",
+        stream=False,
+    )
+
+    assert request["messages"][0]["tool_calls"][0]["function"]["index"] == 7
+    assert "id" not in request["messages"][0]["tool_calls"][0]
+    assert "tool_call_id" not in request["messages"][1]
+
+
 def test_tool_schema_matches_ollama_typed_schema_fields():
     request = build_chat_request(
         [],
