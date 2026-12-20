@@ -23,6 +23,17 @@ def test_keeps_accepted_color_image_bytes_unchanged():
     assert prepared.mime_type == "image/png"
 
 
+def test_keeps_accepted_color_jpeg_bytes_unchanged():
+    output = BytesIO()
+    Image.effect_noise((16, 16), 40).convert("RGB").save(output, format="JPEG")
+    source = output.getvalue()
+
+    prepared = prepare_embedding_image(source, ImageInputLimits())
+
+    assert prepared.data == source
+    assert prepared.mime_type == "image/jpeg"
+
+
 def test_converts_disallowed_image_to_an_accepted_format():
     output = BytesIO()
     Image.new("RGB", (8, 8), "red").save(output, format="GIF")
@@ -33,6 +44,19 @@ def test_converts_disallowed_image_to_an_accepted_format():
     with Image.open(BytesIO(prepared.data)) as decoded:
         assert decoded.format == "PNG"
         assert decoded.mode in {"RGB", "RGBA"}
+
+
+def test_prefers_jpeg_when_reencoding_and_both_formats_are_accepted():
+    output = BytesIO()
+    Image.new("RGB", (8, 8), "red").save(output, format="GIF")
+
+    prepared = prepare_embedding_image(
+        output.getvalue(), ImageInputLimits(mime_types=("image/png", "image/jpeg"))
+    )
+
+    assert prepared.mime_type == "image/jpeg"
+    with Image.open(BytesIO(prepared.data)) as decoded:
+        assert decoded.format == "JPEG"
 
 
 def test_reencodes_grayscale_png_to_color_channels_losslessly():
