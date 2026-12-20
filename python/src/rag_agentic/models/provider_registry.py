@@ -34,6 +34,9 @@ class ProviderDefinition:
     embeddings_compat: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    rerank_compat: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     default_base_urls: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
@@ -712,6 +715,49 @@ _EMBEDDINGS_COMPAT = {
     },
     "zhipu": {"dimensions_field": "dimensions"},
 }
+_RERANK_COMPAT = {
+    "aliyun": {"send_return_documents": True, "max_documents": 500},
+    "cohere": {"max_documents": 1000},
+    "generic": {"accepts_truncate_prompt_tokens": True},
+    "gpustack": {
+        "accepts_truncate_prompt_tokens": True,
+        "score_scale": "logit",
+    },
+    "huggingface_tei": {"max_documents": 32},
+    "jina": {"send_return_documents": True, "image_field": "image"},
+    "lkeap": {
+        "max_documents": 60,
+        "max_request_chars": 2000,
+        "max_concurrency": 1,
+    },
+    "nvidia": {
+        "score_scale": "logit",
+        "truncate": "END",
+        "max_documents": 512,
+        "max_image_batch_size": 512,
+        "image_mime_types": (
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "image/bmp",
+            "image/tiff",
+        ),
+    },
+    "qianfan": {
+        "max_documents": 64,
+        "max_query_chars": 1600,
+        "max_document_chars": 4096,
+    },
+    "volcengine": {"max_documents": 200, "max_concurrency": 4},
+    "weknoracloud": {"path": "/api/v1/rerank", "request_timeout_seconds": 60},
+    "zhipu": {
+        "send_return_documents": True,
+        "max_documents": 128,
+        "max_query_chars": 4096,
+        "max_document_chars": 4096,
+    },
+}
 _STATIC_HEADERS = {"pinecone": {"X-Pinecone-Api-Version": "2026-07"}}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
@@ -733,6 +779,7 @@ BUILTIN_PROVIDERS = MappingProxyType(
             embeddings_compat=MappingProxyType(
                 _EMBEDDINGS_COMPAT.get(provider_id, {})
             ),
+            rerank_compat=MappingProxyType(_RERANK_COMPAT.get(provider_id, {})),
             headers=MappingProxyType(_STATIC_HEADERS.get(provider_id, {})),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),
             rerank_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(

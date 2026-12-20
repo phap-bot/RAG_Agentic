@@ -259,6 +259,39 @@ def test_provider_registry_covers_go_embedding_compat_defaults():
         ] = "document"
 
 
+def test_provider_registry_covers_go_rerank_compat_defaults():
+    expected_provider_ids = {
+        "aliyun",
+        "cohere",
+        "generic",
+        "gpustack",
+        "huggingface_tei",
+        "jina",
+        "lkeap",
+        "nvidia",
+        "qianfan",
+        "volcengine",
+        "weknoracloud",
+        "zhipu",
+    }
+
+    assert {
+        provider_id
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+        if provider.rerank_compat
+    } == expected_provider_ids
+    assert BUILTIN_PROVIDERS["nvidia"].rerank_compat["image_mime_types"] == (
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+    )
+    with pytest.raises(TypeError):
+        BUILTIN_PROVIDERS["nvidia"].rerank_compat["score_scale"] = "probability"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"

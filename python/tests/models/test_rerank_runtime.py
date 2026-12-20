@@ -1132,6 +1132,7 @@ def test_volcengine_catalog_selects_signed_knowledge_rerank(monkeypatch):
     )
     assert resolved.settings.max_documents == 200
     assert resolved.settings.max_concurrency == 4
+    assert resolved.settings.request_timeout_seconds == 60
 
     reranker = create_remote_reranker(
         RerankConfig(

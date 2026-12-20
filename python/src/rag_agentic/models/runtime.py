@@ -1554,63 +1554,12 @@ class ModelRuntime:
         if spec is None:
             spec = {"id": ref.model, "type": "Rerank"}
 
-        settings = RerankSettings(
-            max_documents=(
-                1000
-                if provider == "cohere"
-                else 64
-                if provider == "qianfan"
-                else 500
-                if provider == "aliyun"
-                else 512
-                if provider == "nvidia"
-                else 32
-                if provider == "huggingface_tei"
-                else 200
-                if provider == "volcengine"
-                else 60
-                if provider == "lkeap"
-                else 100
-                if provider == "pinecone"
-                else 128
-                if provider == "zhipu"
-                else 0
-            ),
-            max_query_chars=(
-                1600 if provider == "qianfan" else 4096 if provider == "zhipu" else 0
-            ),
-            max_document_chars=(
-                4096 if provider in ("qianfan", "zhipu") else 0
-            ),
-            send_return_documents=provider in ("zhipu", "jina"),
-            max_request_chars=2000 if provider == "lkeap" else 0,
-            max_concurrency=(
-                1 if provider == "lkeap" else 4 if provider == "volcengine" else 0
-            ),
-            request_timeout_seconds=30 if provider == "volcengine" else 60,
-            score_scale="logit" if provider in ("nvidia", "gpustack") else "probability",
-            truncate="END" if provider == "nvidia" else "",
-            max_image_batch_size=512 if provider == "nvidia" else 0,
-            image_mime_types=(
-                [
-                    "image/png",
-                    "image/jpeg",
-                    "image/webp",
-                    "image/gif",
-                    "image/bmp",
-                    "image/tiff",
-                ]
-                if provider == "nvidia"
-                else []
-            ),
-            accepts_truncate_prompt_tokens=provider in ("generic", "gpustack"),
-            image_field="image" if provider == "jina" else "",
-        )
-        if provider == "weknoracloud":
-            settings.path = "/api/v1/rerank"
-            settings.request_timeout_seconds = 60
-        elif provider == "litellm":
+        settings = RerankSettings()
+        if provider == "litellm":
             settings.path = "/rerank"
+        definition = get_provider(provider)
+        if definition is not None:
+            self._apply_rerank_compat(settings, definition.rerank_compat)
         self._apply_rerank_compat(settings, spec.get("compat") or {})
         override = ref.override or {}
         if not isinstance(override, Mapping):
@@ -1938,7 +1887,7 @@ class ModelRuntime:
             elif expected is dict:
                 valid = isinstance(value, dict)
             elif expected is list:
-                valid = isinstance(value, list) and all(
+                valid = isinstance(value, (list, tuple)) and all(
                     isinstance(item, str) for item in value
                 )
             else:
@@ -2067,7 +2016,7 @@ class ModelRuntime:
                     setattr(settings, field_name, {**current, **value})
                 continue
             elif key == "image_mime_types":
-                if not isinstance(value, list) or any(
+                if not isinstance(value, (list, tuple)) or any(
                     not isinstance(item, str) for item in value
                 ):
                     raise ValueError(
