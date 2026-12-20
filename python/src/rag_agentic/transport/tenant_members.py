@@ -12,6 +12,12 @@ from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
 from rag_agentic.application.tenant_membership import TenantMembership
+from rag_agentic.application.tenant_membership_service import (
+    APIKeyCannotAssignOwnerError,
+    InvalidTenantRoleError,
+    MembershipAlreadyExistsError,
+    TenantMembershipActor,
+)
 
 logger = logging.getLogger(__name__)
 _POSITIVE_OR_SIGNED_INTEGER = re.compile(r"[+-]?[0-9]+\Z")
@@ -26,6 +32,21 @@ class _TenantMemberServiceFailure(RuntimeError):
     def __init__(self, cause: Exception) -> None:
         super().__init__("failed to list members")
         self.details = str(cause)
+
+
+class _TenantMemberOperationFailure(RuntimeError):
+    def __init__(
+        self,
+        status_code: int,
+        error_code: int,
+        message: str,
+        details: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.message = message
+        self.details = details
 
 
 class _TenantMemberRoute(APIRoute):
@@ -45,11 +66,23 @@ class _TenantMemberRoute(APIRoute):
                 return _error_response(exc.status_code, code, message)
             except _TenantMemberServiceFailure as exc:
                 return _error_response(500, 1007, "failed to list members", exc.details)
+            except _TenantMemberOperationFailure as exc:
+                return _error_response(
+                    exc.status_code,
+                    exc.error_code,
+                    exc.message,
+                    exc.details,
+                )
             except Exception:
+                message = (
+                    "failed to add member"
+                    if request.method == "POST"
+                    else "failed to list members"
+                )
                 logger.exception(
                     "tenant member request failed path=%s", request.url.path
                 )
-                return _error_response(500, 1007, "failed to list members")
+                return _error_response(500, 1007, message)
 
         return handle
 
@@ -68,17 +101,20 @@ def _error_response(
 
 @dataclass(frozen=True, slots=True)
 class TenantMemberPrincipal:
-    """Trusted host authorization result for tenant roster reads.
+    """Trusted host authorization result for tenant membership operations.
 
-    The host resolves active membership and Viewer+ access, including API-key
-    capability/full-access rules. The adapter checks path-tenant matching and
-    permits a mismatch only for a trusted cross-tenant superuser.
+    The host resolves active membership and endpoint role access, including
+    API-key capability/full-access rules. The adapter checks path-tenant
+    matching and permits a mismatch only for a trusted cross-tenant superuser.
     """
 
     tenant_id: int
     can_view_members: bool
     cross_tenant_superuser: bool = False
     api_key_scoped: bool = False
+    can_manage_members: bool = False
+    user_id: str = ""
+    actor_role: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,16 +124,40 @@ class TenantMemberUser:
     avatar: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class TenantMemberAccount:
+    user_id: str
+    email: str
+    username: str
+    avatar: str = ""
+
+
+class TenantMemberUserNotFoundError(LookupError):
+    """The email does not belong to a registered user."""
+
+
 class TenantMemberService(Protocol):
     def list_members_page(
         self, tenant_id: int, query: str, page: int, page_size: int
     ) -> tuple[list[TenantMembership], int]: ...
+
+    def add_member(
+        self,
+        user_id: str,
+        tenant_id: int,
+        role: str,
+        invited_by: str | None = None,
+        *,
+        actor: TenantMembershipActor | None = None,
+    ) -> TenantMembership: ...
 
 
 class TenantMemberUserLookup(Protocol):
     def get_users_by_ids(
         self, user_ids: list[str]
     ) -> Mapping[str, TenantMemberUser | None]: ...
+
+    def get_user_by_email(self, email: str) -> TenantMemberAccount: ...
 
 
 def _query_values(request: Request, name: str) -> str | None:
@@ -127,6 +187,20 @@ def _tenant_id(raw: str) -> int:
     if tenant_id <= 0 or tenant_id > _UINT64_MAX:
         raise HTTPException(
             status_code=400, detail="workspace id must be a positive integer"
+        )
+    return tenant_id
+
+
+def _tenant_id_for_add(raw: str) -> int:
+    value = raw.strip()
+    if not _POSITIVE_OR_SIGNED_INTEGER.fullmatch(value) or len(value.lstrip("+")) > 20:
+        raise _TenantMemberOperationFailure(
+            400, 1010, "workspace id must be a positive integer"
+        )
+    tenant_id = int(value, 10)
+    if tenant_id <= 0 or tenant_id > _UINT64_MAX:
+        raise _TenantMemberOperationFailure(
+            400, 1010, "workspace id must be a positive integer"
         )
     return tenant_id
 
@@ -168,6 +242,43 @@ def _member_payload(
     if member.invited_by is not None:
         payload["invited_by"] = member.invited_by
     return payload
+
+
+def _is_email(value: str) -> bool:
+    if len(value) > 254 or any(character.isspace() for character in value):
+        return False
+    local, separator, domain = value.rpartition("@")
+    if (
+        not separator
+        or not local
+        or len(local) > 64
+        or not domain
+        or value.count("@") != 1
+    ):
+        return False
+    local_characters = set(".!#$%&'*+/=?^_`{|}~-")
+    if any(
+        not (character.isascii() and character.isalnum())
+        and character not in local_characters
+        for character in local
+    ):
+        return False
+    if domain.startswith(".") or domain.endswith(".") or "." not in domain:
+        return False
+    return all(
+        label
+        and len(label) <= 63
+        and not label.startswith("-")
+        and not label.endswith("-")
+        and all(character.isalnum() or character == "-" for character in label)
+        for label in domain.split(".")
+    )
+
+
+def _human_actor_id(user_id: str) -> str | None:
+    if re.fullmatch(r"system-[0-9]+", user_id):
+        return None
+    return user_id or None
 
 
 def create_tenant_member_router(
@@ -250,12 +361,113 @@ def create_tenant_member_router(
             },
         }
 
+    @router.post("/tenants/{tenant_id}/members", status_code=201)
+    async def add_member(
+        tenant_id: str,
+        request: Request,
+        principal: TenantMemberPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, TenantMemberPrincipal):
+            raise RuntimeError("principal dependency must return TenantMemberPrincipal")
+        if principal.tenant_id <= 0:
+            raise _TenantMemberOperationFailure(401, 1001, "workspace context missing")
+        requested_tenant_id = _tenant_id_for_add(tenant_id)
+        if (
+            requested_tenant_id != principal.tenant_id
+            and not principal.cross_tenant_superuser
+        ):
+            raise _TenantMemberOperationFailure(
+                403,
+                1002,
+                "Access denied: URL workspace does not match the active workspace",
+            )
+        if not principal.can_manage_members:
+            raise _TenantMemberOperationFailure(
+                403, 1002, "workspace owner access required"
+            )
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", str(exc)
+            ) from exc
+        if not isinstance(payload, dict):
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", "request body must be a JSON object"
+            )
+        email = payload.get("email")
+        role = payload.get("role")
+        if not isinstance(email, str) or not _is_email(email):
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", "email must be a valid email address"
+            )
+        if not isinstance(role, str) or not role:
+            raise _TenantMemberOperationFailure(
+                400, 1010, "invalid request body", "role is required"
+            )
+        if role not in {"owner", "admin", "contributor", "viewer"}:
+            raise _TenantMemberOperationFailure(
+                400,
+                1010,
+                "role must be one of owner/admin/contributor/viewer",
+            )
+
+        try:
+            user = user_lookup.get_user_by_email(email.strip())
+        except TenantMemberUserNotFoundError as exc:
+            raise _TenantMemberOperationFailure(
+                404,
+                1003,
+                "user with this email is not registered; ask them to sign up first",
+            ) from exc
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                500, 1007, "failed to look up user", str(exc)
+            ) from exc
+
+        actor_id = _human_actor_id(principal.user_id)
+        invited_by = actor_id
+        actor = TenantMembershipActor(
+            user_id=actor_id or "",
+            role=principal.actor_role,
+            api_key_scoped=principal.api_key_scoped,
+        )
+        try:
+            member = member_service.add_member(
+                user.user_id,
+                requested_tenant_id,
+                role,
+                invited_by,
+                actor=actor,
+            )
+        except InvalidTenantRoleError as exc:
+            raise _TenantMemberOperationFailure(400, 1010, str(exc)) from exc
+        except APIKeyCannotAssignOwnerError as exc:
+            raise _TenantMemberOperationFailure(403, 1002, str(exc)) from exc
+        except MembershipAlreadyExistsError as exc:
+            raise _TenantMemberOperationFailure(409, 1005, str(exc)) from exc
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                500, 1007, "failed to add member", str(exc)
+            ) from exc
+
+        return {
+            "success": True,
+            "data": _member_payload(
+                member,
+                TenantMemberUser(user.email, user.username, user.avatar),
+            ),
+        }
+
     return router
 
 
 __all__ = [
     "TenantMemberPrincipal",
+    "TenantMemberAccount",
     "TenantMemberUser",
+    "TenantMemberUserNotFoundError",
     "TenantMemberUserLookup",
     "create_tenant_member_router",
 ]

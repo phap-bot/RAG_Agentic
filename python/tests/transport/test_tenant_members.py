@@ -4,19 +4,30 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from rag_agentic.application.tenant_membership import TenantMembership
+from rag_agentic.application.tenant_membership_service import (
+    APIKeyCannotAssignOwnerError,
+    MembershipAlreadyExistsError,
+)
 from rag_agentic.transport.tenant_members import (
+    TenantMemberAccount,
     TenantMemberPrincipal,
     TenantMemberUser,
+    TenantMemberUserNotFoundError,
     create_tenant_member_router,
 )
 
 
 class _MemberService:
-    def __init__(self, members=None, total=0, *, fail=False):
+    def __init__(
+        self, members=None, total=0, *, fail=False, add_result=None, add_error=None
+    ):
         self.members = members or []
         self.total = total
         self.fail = fail
+        self.add_result = add_result
+        self.add_error = add_error
         self.calls = []
+        self.add_calls = []
 
     def list_members_page(self, tenant_id, query, page, page_size):
         self.calls.append((tenant_id, query, page, page_size))
@@ -24,18 +35,35 @@ class _MemberService:
             raise RuntimeError("database unavailable")
         return self.members, self.total
 
+    def add_member(self, user_id, tenant_id, role, invited_by=None, *, actor=None):
+        self.add_calls.append((user_id, tenant_id, role, invited_by, actor))
+        if self.add_error:
+            raise self.add_error
+        return self.add_result
+
 
 class _Users:
-    def __init__(self, users=None, *, fail=False):
+    def __init__(self, users=None, *, account=None, email_error=None, fail=False):
         self.users = users or {}
+        self.account = account or TenantMemberAccount(
+            "user-2", "bob@example.com", "Bob", "bob.png"
+        )
+        self.email_error = email_error
         self.fail = fail
         self.calls = []
+        self.email_calls = []
 
     def get_users_by_ids(self, user_ids):
         self.calls.append(user_ids)
         if self.fail:
             raise RuntimeError("user query unavailable")
         return self.users
+
+    def get_user_by_email(self, email):
+        self.email_calls.append(email)
+        if self.email_error:
+            raise self.email_error
+        return self.account
 
 
 def _membership(user_id="user-1", *, invited_by="admin-1", joined_at=None):
@@ -202,3 +230,152 @@ def test_list_members_maps_service_failure_to_internal_error_envelope():
         },
     }
     assert users.calls == []
+
+
+def test_add_member_resolves_trimmed_email_and_returns_created_member():
+    now = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+    member = TenantMembership(
+        id=2,
+        user_id="user-2",
+        tenant_id=7,
+        role="viewer",
+        status="active",
+        invited_by="owner-1",
+        joined_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    service = _MemberService(add_result=member)
+    users = _Users()
+    principal = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=True,
+        user_id="owner-1",
+        actor_role="owner",
+    )
+    client, _, _ = _client(service, users, principal)
+
+    response = client.post(
+        "/tenants/7/members",
+        json={"email": "bob@example.com", "role": "viewer"},
+    )
+
+    assert response.status_code == 201
+    assert users.email_calls == ["bob@example.com"]
+    assert service.add_calls[0][:4] == ("user-2", 7, "viewer", "owner-1")
+    assert service.add_calls[0][4].user_id == "owner-1"
+    assert response.json() == {
+        "success": True,
+        "data": {
+            "user_id": "user-2",
+            "email": "bob@example.com",
+            "username": "Bob",
+            "avatar": "bob.png",
+            "role": "viewer",
+            "status": "active",
+            "invited_by": "owner-1",
+            "joined_at": "2026-12-20T12:00:00Z",
+        },
+    }
+
+
+def test_add_member_rejects_invalid_role_before_user_lookup():
+    users = _Users()
+    principal = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    client, service, _ = _client(users=users, principal=principal)
+
+    response = client.post(
+        "/tenants/7/members", json={"email": "bob@example.com", "role": "wizard"}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == 1010
+    assert users.email_calls == []
+    assert service.add_calls == []
+
+
+def test_add_member_rejects_invalid_email_and_requires_owner_context():
+    owner = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    client, service, users = _client(principal=owner)
+    for email in ("bad", "two@@example.com", " bob@example.com "):
+        response = client.post(
+            "/tenants/7/members", json={"email": email, "role": "viewer"}
+        )
+        assert response.status_code == 400
+    assert users.email_calls == []
+    assert service.add_calls == []
+
+    viewer_client, viewer_service, viewer_users = _client(
+        principal=TenantMemberPrincipal(tenant_id=7, can_view_members=True)
+    )
+    viewer = viewer_client.post(
+        "/tenants/7/members",
+        json={"email": "bob@example.com", "role": "viewer"},
+    )
+    assert viewer.status_code == 403
+    assert viewer_service.add_calls == []
+    assert viewer_users.email_calls == []
+
+    mismatch_client, mismatch_service, mismatch_users = _client(
+        principal=TenantMemberPrincipal(
+            tenant_id=8, can_view_members=True, can_manage_members=True
+        )
+    )
+    mismatch = mismatch_client.post(
+        "/tenants/7/members",
+        json={"email": "bob@example.com", "role": "viewer"},
+    )
+    assert mismatch.status_code == 403
+    assert mismatch_service.add_calls == []
+    assert mismatch_users.email_calls == []
+
+
+def test_add_member_maps_unknown_user_duplicate_and_api_key_owner_errors():
+    owner = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, can_manage_members=True
+    )
+    request_body = {"email": "bob@example.com", "role": "viewer"}
+
+    missing_client, missing_service, missing_users = _client(
+        users=_Users(email_error=TenantMemberUserNotFoundError()), principal=owner
+    )
+    missing = missing_client.post("/tenants/7/members", json=request_body)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == 1003
+    assert missing_service.add_calls == []
+
+    duplicate_client, _, _ = _client(
+        _MemberService(add_error=MembershipAlreadyExistsError("already a member")),
+        principal=owner,
+    )
+    duplicate = duplicate_client.post("/tenants/7/members", json=request_body)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["message"] == "already a member"
+
+    api_key = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=True,
+        api_key_scoped=True,
+        user_id="system-7",
+    )
+    api_client, api_service, _ = _client(
+        _MemberService(
+            add_error=APIKeyCannotAssignOwnerError(
+                "API keys cannot assign the owner role"
+            )
+        ),
+        principal=api_key,
+    )
+    api_response = api_client.post(
+        "/tenants/7/members",
+        json={"email": "bob@example.com", "role": "owner"},
+    )
+    assert api_response.status_code == 403
+    assert api_service.add_calls[0][3] is None
+    assert api_service.add_calls[0][4].api_key_scoped is True
