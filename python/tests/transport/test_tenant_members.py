@@ -1,0 +1,204 @@
+from datetime import datetime, timezone
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from rag_agentic.application.tenant_membership import TenantMembership
+from rag_agentic.transport.tenant_members import (
+    TenantMemberPrincipal,
+    TenantMemberUser,
+    create_tenant_member_router,
+)
+
+
+class _MemberService:
+    def __init__(self, members=None, total=0, *, fail=False):
+        self.members = members or []
+        self.total = total
+        self.fail = fail
+        self.calls = []
+
+    def list_members_page(self, tenant_id, query, page, page_size):
+        self.calls.append((tenant_id, query, page, page_size))
+        if self.fail:
+            raise RuntimeError("database unavailable")
+        return self.members, self.total
+
+
+class _Users:
+    def __init__(self, users=None, *, fail=False):
+        self.users = users or {}
+        self.fail = fail
+        self.calls = []
+
+    def get_users_by_ids(self, user_ids):
+        self.calls.append(user_ids)
+        if self.fail:
+            raise RuntimeError("user query unavailable")
+        return self.users
+
+
+def _membership(user_id="user-1", *, invited_by="admin-1", joined_at=None):
+    joined_at = joined_at or datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+    return TenantMembership(
+        id=1,
+        user_id=user_id,
+        tenant_id=7,
+        role="contributor",
+        status="active",
+        invited_by=invited_by,
+        joined_at=joined_at,
+        created_at=joined_at,
+        updated_at=joined_at,
+    )
+
+
+def _client(service=None, users=None, principal=None):
+    service = service or _MemberService([_membership()], total=1)
+    users = users or _Users(
+        {"user-1": TenantMemberUser("user@example.com", "User One", "avatar.png")}
+    )
+
+    def current_principal():
+        return principal or TenantMemberPrincipal(tenant_id=7, can_view_members=True)
+
+    app = FastAPI()
+    app.include_router(
+        create_tenant_member_router(
+            service,
+            users,
+            principal_dependency=current_principal,
+        )
+    )
+    return TestClient(app), service, users
+
+
+def test_list_members_validates_and_hydrates_with_one_batch_lookup():
+    client, service, users = _client()
+    response = client.get(
+        "/tenants/7/members",
+        params={"q": "  One  ", "page": "2", "page_size": "10"},
+    )
+    assert response.status_code == 200
+    assert service.calls == [(7, "One", 2, 10)]
+    assert users.calls == [["user-1"]]
+    assert response.json() == {
+        "success": True,
+        "data": {
+            "members": [
+                {
+                    "user_id": "user-1",
+                    "email": "user@example.com",
+                    "username": "User One",
+                    "avatar": "avatar.png",
+                    "role": "contributor",
+                    "status": "active",
+                    "invited_by": "admin-1",
+                    "joined_at": "2026-12-20T12:00:00Z",
+                }
+            ],
+            "total": 1,
+            "page": 2,
+            "page_size": 10,
+        },
+    }
+
+
+def test_list_members_keeps_dangling_members_when_user_batch_lookup_fails():
+    member = _membership("ghost-user", invited_by=None)
+    users = _Users(fail=True)
+    client, _, users = _client(
+        _MemberService([member], total=1),
+        users,
+    )
+    response = client.get("/tenants/7/members")
+    assert response.status_code == 200
+    assert users.calls == [["ghost-user"]]
+    assert response.json()["data"]["members"] == [
+        {
+            "user_id": "ghost-user",
+            "email": "",
+            "username": "",
+            "role": "contributor",
+            "status": "active",
+            "joined_at": "2026-12-20T12:00:00Z",
+        }
+    ]
+
+
+def test_list_members_rejects_invalid_tenant_and_pagination():
+    client, service, _ = _client()
+    for path, expected in (
+        ("/tenants/0/members", 400),
+        ("/tenants/not-a-number/members", 400),
+        ("/tenants/18446744073709551616/members", 400),
+        ("/tenants/7/members?page=0", 400),
+        ("/tenants/7/members?page=abc", 400),
+        ("/tenants/7/members?page=9223372036854775808", 400),
+        ("/tenants/7/members?page_size=101", 400),
+        ("/tenants/7/members?page_size=nope", 400),
+    ):
+        response = client.get(path)
+        assert response.status_code == expected
+        assert response.json()["success"] is False
+    assert service.calls == []
+
+
+def test_list_members_enforces_viewer_and_path_tenant_rules():
+    denied, service, _ = _client(
+        principal=TenantMemberPrincipal(tenant_id=7, can_view_members=False)
+    )
+    assert denied.get("/tenants/7/members").status_code == 403
+    mismatch, _, _ = _client(
+        principal=TenantMemberPrincipal(tenant_id=8, can_view_members=True)
+    )
+    assert mismatch.get("/tenants/7/members").status_code == 403
+    cross_admin, _, _ = _client(
+        principal=TenantMemberPrincipal(
+            tenant_id=8,
+            can_view_members=True,
+            cross_tenant_superuser=True,
+        )
+    )
+    assert cross_admin.get("/tenants/7/members").status_code == 200
+    no_workspace, _, _ = _client(
+        principal=TenantMemberPrincipal(tenant_id=0, can_view_members=True)
+    )
+    assert no_workspace.get("/tenants/7/members").status_code == 401
+    assert service.calls == []
+
+
+def test_list_current_members_uses_session_tenant_and_rejects_api_key():
+    client, service, _ = _client(
+        principal=TenantMemberPrincipal(tenant_id=9, can_view_members=True)
+    )
+    response = client.get("/tenants/current/members")
+    assert response.status_code == 200
+    assert service.calls == [(9, "", 1, 20)]
+
+    api_key_client, api_key_service, _ = _client(
+        principal=TenantMemberPrincipal(
+            tenant_id=9, can_view_members=True, api_key_scoped=True
+        )
+    )
+    denied = api_key_client.get("/tenants/current/members")
+    assert denied.status_code == 403
+    assert (
+        denied.json()["error"]["message"] == "current workspace requires a user session"
+    )
+    assert api_key_service.calls == []
+
+
+def test_list_members_maps_service_failure_to_internal_error_envelope():
+    client, _, users = _client(_MemberService(fail=True))
+    response = client.get("/tenants/7/members")
+    assert response.status_code == 500
+    assert response.json() == {
+        "success": False,
+        "error": {
+            "code": 1007,
+            "message": "failed to list members",
+            "details": "database unavailable",
+        },
+    }
+    assert users.calls == []
