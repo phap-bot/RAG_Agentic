@@ -111,14 +111,16 @@ class RedisModelLimiter:
                     return _NOOP
                 now_ms = int(time.time() * 1000)
                 try:
-                    admitted = self._client.eval(
-                        _ACQUIRE_SCRIPT,
-                        1,
-                        redis_key,
-                        now_ms,
-                        limit,
-                        token,
-                        self._lease_ttl_ms,
+                    admitted = int(
+                        self._client.eval(
+                            _ACQUIRE_SCRIPT,
+                            1,
+                            redis_key,
+                            now_ms,
+                            limit,
+                            token,
+                            self._lease_ttl_ms,
+                        )
                     )
                 except Exception as exc:
                     logger.warning(
@@ -128,7 +130,7 @@ class RedisModelLimiter:
                     )
                     return _NOOP
 
-                if int(admitted) == 1:
+                if admitted == 1:
                     return self._hold(redis_key, token)
                 if cancellation_event is not None:
                     if cancellation_event.wait(self._poll_interval):

@@ -95,6 +95,16 @@ def test_redis_limiter_fails_open_for_disabled_inputs_and_backend_errors():
     assert callable(RedisModelLimiter(BrokenClient()).acquire("model", 1))
 
 
+def test_redis_limiter_fails_open_for_invalid_acquire_response():
+    class MalformedClient:
+        def eval(self, *_args):
+            return "not-an-integer"
+
+    release = RedisModelLimiter(MalformedClient()).acquire("model", 1)
+    assert callable(release)
+    release()
+
+
 def test_redis_limiter_heartbeat_renews_member_and_key_ttl():
     limiter, client = _limiter(ttl=0.24, poll=0.01)
     release = limiter.acquire("live", 1)
