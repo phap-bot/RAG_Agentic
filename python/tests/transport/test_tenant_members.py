@@ -509,3 +509,60 @@ def test_remove_member_requires_owner_and_matching_tenant():
         response = client.delete("/tenants/7/members/user-2")
         assert response.status_code == 403
         assert service.remove_calls == []
+
+
+def test_leave_tenant_removes_the_session_caller_without_owner_role():
+    principal = TenantMemberPrincipal(
+        tenant_id=7,
+        can_view_members=True,
+        can_manage_members=False,
+        user_id="user-self",
+        actor_role="viewer",
+    )
+    client, service, _ = _client(principal=principal)
+
+    response = client.post("/tenants/7/leave")
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True}
+    assert service.remove_calls[0][:2] == ("user-self", 7)
+    assert service.remove_calls[0][2].user_id == "user-self"
+
+
+def test_leave_tenant_rejects_missing_caller_or_wrong_tenant():
+    no_caller = TenantMemberPrincipal(tenant_id=7, can_view_members=True)
+    no_caller_client, no_caller_service, _ = _client(principal=no_caller)
+    missing_caller = no_caller_client.post("/tenants/7/leave")
+    assert missing_caller.status_code == 401
+    assert (
+        missing_caller.json()["error"]["message"]
+        == "caller user id missing from context"
+    )
+    assert no_caller_service.remove_calls == []
+
+    mismatch = TenantMemberPrincipal(
+        tenant_id=8, can_view_members=True, user_id="user-self"
+    )
+    mismatch_client, mismatch_service, _ = _client(principal=mismatch)
+    denied = mismatch_client.post("/tenants/7/leave")
+    assert denied.status_code == 403
+    assert mismatch_service.remove_calls == []
+
+
+def test_leave_tenant_maps_missing_membership_and_last_owner():
+    principal = TenantMemberPrincipal(
+        tenant_id=7, can_view_members=True, user_id="user-self"
+    )
+    client, service, _ = _client(principal=principal)
+
+    service.remove_error = TenantMembershipNotFoundError("missing")
+    missing = client.post("/tenants/7/leave")
+    assert missing.status_code == 404
+    assert (
+        missing.json()["error"]["message"] == "you are not a member of this workspace"
+    )
+
+    service.remove_error = LastActiveOwnerError("cannot leave as last owner")
+    last_owner = client.post("/tenants/7/leave")
+    assert last_owner.status_code == 409
+    assert last_owner.json()["error"]["message"] == "cannot leave as last owner"

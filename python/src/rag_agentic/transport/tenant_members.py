@@ -613,6 +613,59 @@ def create_tenant_member_router(
 
         return {"success": True}
 
+    @router.post("/tenants/{tenant_id}/leave")
+    async def leave_tenant(
+        tenant_id: str,
+        principal: TenantMemberPrincipal = Depends(principal_dependency),
+    ) -> dict[str, bool]:
+        if not isinstance(principal, TenantMemberPrincipal):
+            raise RuntimeError("principal dependency must return TenantMemberPrincipal")
+        if principal.tenant_id <= 0:
+            raise _TenantMemberOperationFailure(401, 1001, "workspace context missing")
+        requested_tenant_id = _tenant_id_for_add(tenant_id)
+        if (
+            requested_tenant_id != principal.tenant_id
+            and not principal.cross_tenant_superuser
+        ):
+            raise _TenantMemberOperationFailure(
+                403,
+                1002,
+                "Access denied: URL workspace does not match the active workspace",
+            )
+        if not principal.can_view_members:
+            raise _TenantMemberOperationFailure(
+                403, 1002, "workspace viewer access required"
+            )
+        caller_id = principal.user_id
+        if not caller_id:
+            raise _TenantMemberOperationFailure(
+                401, 1001, "caller user id missing from context"
+            )
+
+        actor = TenantMembershipActor(
+            user_id=caller_id,
+            role=principal.actor_role,
+            api_key_scoped=principal.api_key_scoped,
+        )
+        try:
+            member_service.remove_member(
+                caller_id,
+                requested_tenant_id,
+                actor=actor,
+            )
+        except TenantMembershipNotFoundError as exc:
+            raise _TenantMemberOperationFailure(
+                404, 1003, "you are not a member of this workspace"
+            ) from exc
+        except LastActiveOwnerError as exc:
+            raise _TenantMemberOperationFailure(409, 1005, str(exc)) from exc
+        except Exception as exc:
+            raise _TenantMemberOperationFailure(
+                500, 1007, "failed to leave workspace", str(exc)
+            ) from exc
+
+        return {"success": True}
+
     return router
 
 
