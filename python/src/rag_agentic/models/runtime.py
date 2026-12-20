@@ -786,22 +786,29 @@ class ModelRuntime:
     def _apply_auth_style(
         self, provider: str, protocol: API | None, default_auth, api_key: str
     ):
-        """Apply overlay AuthStyle after provider protocol-specific defaults."""
-        style = self._provider_options.get(provider, {}).get("auth")
-        # Gemini's Go definition has AuthByAPI entries, which take precedence
-        # over vendor-wide Auth for its OpenAI facade, even when an overlay
-        # changes Auth. Other protocols use the overlaid vendor-wide style.
-        if not style or (provider == "gemini" and protocol == API.OPENAI_COMPLETIONS):
+        """Resolve built-in AuthByAPI, then a deployment auth override."""
+        definition = get_provider(provider)
+        options = self._provider_options.get(provider, {})
+        protocol_key = str(protocol) if protocol is not None else None
+        style = (
+            definition.auth_style_for(protocol_key, options.get("auth", ""))
+            if definition
+            else options.get("auth", "")
+        )
+        if not style or not api_key:
             return default_auth
         if style == "bearer":
             return bearer_auth(api_key)
         if style == "api-key":
-            return header_auth("api-key", api_key)
+            header_name = "Api-Key" if provider == "pinecone" else "api-key"
+            return header_auth(header_name, api_key)
         if style == "x-api-key":
             return header_auth("x-api-key", api_key)
         if style == "x-goog-api-key":
             return header_auth("x-goog-api-key", api_key)
-        return no_auth()
+        if style in {"none", "signed"}:
+            return no_auth()
+        return default_auth
 
     @classmethod
     def _upsert_overlay_model(

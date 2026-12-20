@@ -115,3 +115,24 @@ def test_provider_registry_normalizes_default_protocols_and_urls():
     assert BUILTIN_PROVIDERS["gemini"].embedding_api == "google-embeddings"
     assert BUILTIN_PROVIDERS["volcengine"].embedding_api == "ark-embeddings"
     assert BUILTIN_PROVIDERS["mimo"].transcription_api == "openai-chat-audio"
+
+
+def test_provider_registry_auth_by_api_overrides_provider_auth():
+    assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
+    assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"
+    assert (
+        BUILTIN_PROVIDERS["gemini"].auth_style_for("openai-completions")
+        == "bearer"
+    )
+    assert (
+        BUILTIN_PROVIDERS["gemini"].auth_style_for("google-generative-ai")
+        == "x-goog-api-key"
+    )
+    assert (
+        BUILTIN_PROVIDERS["gemini"].auth_style_for(
+            "openai-completions", "x-api-key"
+        )
+        == "bearer"
+    )
+    assert BUILTIN_PROVIDERS["anthropic"].auth_style_for(None, "bearer") == "bearer"
+    assert BUILTIN_PROVIDERS["weknoracloud"].auth_style_for() == "signed"

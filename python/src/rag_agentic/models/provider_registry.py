@@ -35,6 +35,16 @@ class ProviderDefinition:
             model_type, self.default_base_urls.get("KnowledgeQA", "")
         )
 
+    def auth_style_for(
+        self, protocol: str | None = None, override: str = ""
+    ) -> str:
+        """Resolve AuthByAPI, deployment override, then provider auth."""
+        if protocol:
+            protocol_style = self.auth_by_api.get(protocol)
+            if protocol_style:
+                return protocol_style
+        return override or self.auth
+
     @property
     def rerank_runtime_protocol(self) -> str:
         """Adapt Go API IDs to the existing Python rerank client selectors."""
