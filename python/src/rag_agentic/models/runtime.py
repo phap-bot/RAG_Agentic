@@ -56,6 +56,7 @@ from rag_agentic.models.protocols.openai_completions import (
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.weknora_cloud_signing import WeKnoraCloudSigner
+from rag_agentic.models.provider_registry import detect_provider
 
 
 CATALOG_RELATIVE_PATH = Path("internal/models/catalog/data/models.generated.json")
@@ -237,41 +238,6 @@ _EMBEDDING_STRING_FIELDS = {
     "image_field",
     "image_format",
     "image_prompt",
-}
-_PROVIDER_URL_PATTERNS = {
-    # (UI order, URL substrings), mirrored from internal/models/providers.
-    "aliyun": (10, ("dashscope.aliyuncs.com",)),
-    "anthropic": (32, ("api.anthropic.com",)),
-    "azure_openai": (31, ("openai.azure.com",)),
-    "cohere": (57, ("api.cohere.com",)),
-    "deepseek": (30, ("api.deepseek.com",)),
-    "gemini": (33, ("generativelanguage.googleapis.com",)),
-    "gpustack": (60, ("gpustack",)),
-    "hunyuan": (13, ("hunyuan.cloud.tencent.com",)),
-    "jina": (50, ("api.jina.ai",)),
-    "litellm": (41, ("litellm",)),
-    "lkeap": (
-        23,
-        ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
-    ),
-    "longcat": (22, ("longcat.chat",)),
-    "mimo": (18, ("xiaomimimo.com",)),
-    "minimax": (16, ("minimax.cn", "minimax.io", "minimaxi.com")),
-    "modelscope": (19, ("modelscope.cn",)),
-    "moonshot": (17, ("moonshot.ai", "moonshot.cn")),
-    "novita": (52, ("api.novita.ai", "novita.ai")),
-    "nvidia": (51, ("nvidia.com",)),
-    "openai": (30, ("api.openai.com",)),
-    "openrouter": (40, ("openrouter.ai",)),
-    "pinecone": (56, ("api.pinecone.io",)),
-    "qianfan": (20, ("qianfan.baidubce.com", "baidubce.com")),
-    "qiniu": (21, ("qiniuapi.com", "qiniu", "qnaigc.com", "modelink.ai")),
-    "requesty": (42, ("router.requesty.ai", "requesty.ai")),
-    "runcrate": (53, ("api.runcrate.ai",)),
-    "siliconflow": (14, ("siliconflow.cn",)),
-    "volcengine": (12, ("volces.com", "volcengine")),
-    "weknoracloud": (1, ("weknora.weixin.qq.com",)),
-    "zhipu": (11, ("open.bigmodel.cn", "zhipu")),
 }
 _RERANK_COMPAT_FIELDS = {
     "path": ("path", str),
@@ -2311,14 +2277,7 @@ class ModelRuntime:
             setattr(settings, attribute, value)
 
     def _detect_provider(self, base_url: str) -> str:
-        lowered = base_url.lower()
-        matches = [
-            (-len(pattern), order, provider)
-            for provider, (order, patterns) in _PROVIDER_URL_PATTERNS.items()
-            for pattern in patterns
-            if pattern and pattern in lowered
-        ]
-        return min(matches)[2] if matches else "generic"
+        return detect_provider(base_url)
 
     def _detect_provider_from_patterns(self, base_url: str) -> str:
         return self._detect_provider(base_url)

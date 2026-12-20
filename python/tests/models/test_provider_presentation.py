@@ -2,16 +2,47 @@ from rag_agentic.models.provider_presentation import (
     BUILTIN_PROVIDER_PRESENTATION,
     get_provider_presentation,
 )
+from rag_agentic.models.provider_registry import (
+    BUILTIN_PROVIDERS,
+    detect_provider,
+    get_provider,
+    list_providers,
+)
 
 
 def test_provider_presentation_covers_every_builtin_go_provider():
     assert set(BUILTIN_PROVIDER_PRESENTATION) == {
-        "aliyun", "anthropic", "azure_openai", "cohere", "deepseek", "gemini",
-        "generic", "gpustack", "huggingface_tei", "hunyuan", "jina", "litellm",
-        "lkeap", "longcat", "mimo", "minimax", "modelscope", "moonshot",
-        "novita", "nvidia", "openai", "openrouter", "pinecone", "qianfan",
-        "qiniu", "requesty", "runcrate", "siliconflow", "volcengine",
-        "weknoracloud", "zhipu",
+        "aliyun",
+        "anthropic",
+        "azure_openai",
+        "cohere",
+        "deepseek",
+        "gemini",
+        "generic",
+        "gpustack",
+        "huggingface_tei",
+        "hunyuan",
+        "jina",
+        "litellm",
+        "lkeap",
+        "longcat",
+        "mimo",
+        "minimax",
+        "modelscope",
+        "moonshot",
+        "novita",
+        "nvidia",
+        "openai",
+        "openrouter",
+        "pinecone",
+        "qianfan",
+        "qiniu",
+        "requesty",
+        "runcrate",
+        "siliconflow",
+        "volcengine",
+        "weknoracloud",
+        "zhipu",
     }
     assert len(BUILTIN_PROVIDER_PRESENTATION) == 31
 
@@ -35,3 +66,32 @@ def test_provider_presentation_preserves_provider_specific_facade_details():
     assert gemini is not None and "/openai" in gemini.description
     assert minimax is not None and "api.minimax.io/v1" in minimax.description
     assert zhipu is not None and "api/anthropic" in zhipu.descriptions["zh-CN"]
+
+
+def test_provider_registry_covers_go_builtins_and_runtime_defaults():
+    assert set(BUILTIN_PROVIDERS) == set(BUILTIN_PROVIDER_PRESENTATION)
+    assert len(list_providers()) == 31
+    assert [item.id for item in list_providers()[:3]] == [
+        "generic",
+        "weknoracloud",
+        "aliyun",
+    ]
+
+    anthropic = get_provider(" ANTHROPIC ")
+    gemini = get_provider("gemini")
+    pinecone = get_provider("pinecone")
+    generic = get_provider("generic")
+    assert anthropic is not None and anthropic.api == "anthropic-messages"
+    assert anthropic.auth == "x-api-key" and anthropic.requires_auth
+    assert gemini is not None and gemini.api == "google-generative-ai"
+    assert gemini.auth_by_api["openai-completions"] == "bearer"
+    assert pinecone is not None and pinecone.auth == "api-key"
+    assert generic is not None and not generic.requires_auth
+    assert "Rerank" in BUILTIN_PROVIDERS["cohere"].model_types
+    assert "ASR" in BUILTIN_PROVIDERS["mimo"].model_types
+
+
+def test_provider_registry_detection_uses_longest_pattern_then_order():
+    assert detect_provider("https://my-resource.openai.azure.com/v1") == "azure_openai"
+    assert detect_provider("https://api.openai.com/v1") == "openai"
+    assert detect_provider("http://localhost:8000/v1") == "generic"
