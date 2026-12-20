@@ -48,10 +48,6 @@ from rag_agentic.models.protocols.openai_completions import (
     ResponseSettings,
     ThinkingSettings,
     THINKING_FORMAT_CHAT_TEMPLATE_KWARGS,
-    THINKING_FORMAT_ENABLE_THINKING,
-    THINKING_FORMAT_OPENAI,
-    THINKING_FORMAT_OPENROUTER,
-    THINKING_FORMAT_THINKING_TYPE,
 )
 from rag_agentic.models.protocols.openai_responses import OpenAIResponsesSettings
 from rag_agentic.models.weknora_cloud_signing import WeKnoraCloudSigner
@@ -968,8 +964,16 @@ class ModelRuntime:
             _apply_anthropic_compat(settings, override.get("compat") or {})
         elif resolved_protocol == API.OPENAI_COMPLETIONS:
             request_settings, message_settings, response_settings, thinking_settings = (
-                _default_openai_settings(provider)
+                _default_openai_settings()
             )
+            if definition is not None:
+                _apply_openai_compat(
+                    request_settings,
+                    message_settings,
+                    response_settings,
+                    thinking_settings,
+                    definition.openai_completions_compat,
+                )
             model_compat = _compat_for_protocol(spec, catalog_api, resolved_protocol)
             _apply_openai_compat(
                 request_settings,
@@ -2168,116 +2172,16 @@ def _compat_for_protocol(
     return (spec.get("alternate_compat") or {}).get(str(resolved_api), {})
 
 
-def _default_openai_settings(
-    provider: str,
-) -> tuple[RequestSettings, MessageSettings, ResponseSettings, ThinkingSettings]:
+def _default_openai_settings() -> tuple[
+    RequestSettings, MessageSettings, ResponseSettings, ThinkingSettings
+]:
     request = RequestSettings()
     message = MessageSettings()
     response = ResponseSettings()
-    thinking = ThinkingSettings(thinking_enabled_value="enabled")
-    if provider == "qianfan":
-        request.max_tokens_field = "max_completion_tokens"
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-        thinking.thinking_budget_field = "thinking_budget"
-        response.prompt_cache_accounting = True
-    elif provider == "qiniu":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        thinking.supports_reasoning_effort = True
-    elif provider == "zhipu":
-        request.max_tokens_field = "max_tokens"
-        request.tool_choice_modes = ("auto",)
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    elif provider == "modelscope":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-    elif provider == "siliconflow":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-        thinking.thinking_budget_field = "thinking_budget"
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    elif provider == "volcengine":
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    elif provider == "mimo":
-        request.tool_choice_modes = ("auto",)
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        response.prompt_cache_accounting = True
-    elif provider == "litellm":
-        thinking.format = THINKING_FORMAT_OPENAI
-        thinking.supports_reasoning_effort = True
-    elif provider == "weknoracloud":
-        message.supports_multi_content = False
-    elif provider in {"nvidia", "gpustack"}:
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
-    elif provider == "minimax":
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        thinking.thinking_enabled_value = "adaptive"
-        response.prompt_cache_accounting = True
-    elif provider == "moonshot":
-        request.tool_choice_modes = ("none", "auto")
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        response.prompt_cache_accounting = True
-    elif provider == "lkeap":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-    elif provider == "longcat":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-    elif provider == "hunyuan":
-        request.max_tokens_field = "max_tokens"
-        request.tool_choice_modes = ("none", "auto")
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-    elif provider == "aliyun":
-        request.max_tokens_field = "max_completion_tokens"
-        request.cache_control_format = "anthropic"
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-        thinking.thinking_budget_field = "thinking_budget"
-        thinking.supports_reasoning_effort = False
-        response.prompt_cache_accounting = True
-    elif provider == "deepseek":
-        request.max_tokens_field = "max_tokens"
-        request.supports_store = False
-        request.tool_choice_modes = ("none", "auto")
-        thinking.format = THINKING_FORMAT_THINKING_TYPE
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    elif provider == "novita":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_ENABLE_THINKING
-    elif provider == "requesty":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_OPENAI
-        thinking.supports_reasoning_effort = True
-    elif provider == "runcrate":
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_OPENAI
-        thinking.supports_reasoning_effort = True
-    elif provider == "openrouter":
-        request.prompt_cache_key = True
-        thinking.format = THINKING_FORMAT_OPENROUTER
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    elif provider in {"openai", "azure_openai"}:
-        request.supports_store = True
-        request.prompt_cache_key = True
-        message.supports_developer_role = True
-        thinking.format = THINKING_FORMAT_OPENAI
-        thinking.supports_reasoning_effort = True
-        response.prompt_cache_accounting = True
-    else:
-        request.max_tokens_field = "max_tokens"
-        thinking.format = THINKING_FORMAT_CHAT_TEMPLATE_KWARGS
-        if provider == "gemini":
-            message.tool_call_extra_fields = ("extra_content",)
-            thinking.format = THINKING_FORMAT_OPENAI
-            thinking.supports_reasoning_effort = True
-            response.prompt_cache_accounting = True
+    thinking = ThinkingSettings(
+        thinking_enabled_value="enabled",
+        reasoning_effort_field="reasoning_effort",
+    )
     return request, message, response, thinking
 
 

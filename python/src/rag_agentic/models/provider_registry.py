@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlsplit
 
 from rag_agentic.models.provider_presentation import get_provider_presentation
@@ -26,6 +26,9 @@ class ProviderDefinition:
     url_patterns: tuple[str, ...] = ()
     auth_by_api: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     thinking_levels: Mapping[str, str | None] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    openai_completions_compat: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
     headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
@@ -490,6 +493,148 @@ _THINKING_LEVELS = {
         "max": "max",
     },
 }
+_OPENAI_COMPLETIONS_COMPAT = {
+    "aliyun": {
+        "max_tokens_field": "max_completion_tokens",
+        "thinking_format": "enable-thinking",
+        "thinking_budget_field": "thinking_budget",
+        "cache_control_format": "anthropic",
+        "prompt_cache_accounting": True,
+        "supports_reasoning_effort": False,
+    },
+    "azure_openai": {
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+        "supports_developer_role": True,
+        "supports_store": True,
+        "prompt_cache_key": True,
+        "prompt_cache_accounting": True,
+    },
+    "deepseek": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "thinking-type",
+        "supports_reasoning_effort": True,
+        "prompt_cache_accounting": True,
+        "supports_store": False,
+        "tool_choice_modes": ("none", "auto"),
+    },
+    "gemini": {
+        "tool_call_extra_fields": ("extra_content",),
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+        "prompt_cache_accounting": True,
+    },
+    "generic": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "chat-template-kwargs",
+    },
+    "gpustack": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "chat-template-kwargs",
+    },
+    "hunyuan": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "enable-thinking",
+        "tool_choice_modes": ("none", "auto"),
+    },
+    "litellm": {
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+    },
+    "lkeap": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "thinking-type",
+    },
+    "longcat": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "thinking-type",
+    },
+    "mimo": {
+        "thinking_format": "thinking-type",
+        "prompt_cache_accounting": True,
+        "tool_choice_modes": ("auto",),
+    },
+    "minimax": {
+        "thinking_format": "thinking-type",
+        "thinking_enabled_value": "adaptive",
+        "prompt_cache_accounting": True,
+    },
+    "modelscope": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "enable-thinking",
+    },
+    "moonshot": {
+        "thinking_format": "thinking-type",
+        "prompt_cache_accounting": True,
+        "tool_choice_modes": ("none", "auto"),
+    },
+    "nvidia": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "chat-template-kwargs",
+    },
+    "novita": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "enable-thinking",
+    },
+    "openai": {
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+        "supports_developer_role": True,
+        "supports_store": True,
+        "prompt_cache_key": True,
+        "prompt_cache_accounting": True,
+    },
+    "openrouter": {
+        "thinking_format": "openrouter",
+        "supports_reasoning_effort": True,
+        "prompt_cache_key": True,
+        "prompt_cache_accounting": True,
+    },
+    "qianfan": {
+        "max_tokens_field": "max_completion_tokens",
+        "thinking_format": "enable-thinking",
+        "thinking_budget_field": "thinking_budget",
+        "prompt_cache_accounting": True,
+    },
+    "qiniu": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "thinking-type",
+        "supports_reasoning_effort": True,
+    },
+    "requesty": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+    },
+    "runcrate": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "openai",
+        "supports_reasoning_effort": True,
+    },
+    "siliconflow": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "enable-thinking",
+        "thinking_budget_field": "thinking_budget",
+        "supports_reasoning_effort": True,
+        "prompt_cache_accounting": True,
+    },
+    "volcengine": {
+        "thinking_format": "thinking-type",
+        "supports_reasoning_effort": True,
+        "prompt_cache_accounting": True,
+    },
+    "weknoracloud": {
+        "supports_multi_content": False,
+        "prompt_cache_accounting": False,
+    },
+    "zhipu": {
+        "max_tokens_field": "max_tokens",
+        "thinking_format": "thinking-type",
+        "supports_reasoning_effort": True,
+        "prompt_cache_accounting": True,
+        "tool_choice_modes": ("auto",),
+    },
+}
 _STATIC_HEADERS = {"pinecone": {"X-Pinecone-Api-Version": "2026-07"}}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
@@ -504,6 +649,9 @@ BUILTIN_PROVIDERS = MappingProxyType(
             provider,
             thinking_levels=MappingProxyType(
                 _THINKING_LEVELS.get(provider_id, {})
+            ),
+            openai_completions_compat=MappingProxyType(
+                _OPENAI_COMPLETIONS_COMPAT.get(provider_id, {})
             ),
             headers=MappingProxyType(_STATIC_HEADERS.get(provider_id, {})),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),

@@ -2121,6 +2121,22 @@ def test_runtime_applies_catalog_compat_and_row_overrides():
     assert resolved.endpoint.headers["x-tenant"] == "tenant-1"
 
 
+def test_runtime_uses_protocol_baseline_when_provider_has_no_openai_compat():
+    resolved = ModelRuntime().resolve(
+        ModelRef(
+            provider="anthropic",
+            model="custom-model",
+            api_key="secret",
+            extra={"api": "openai-completions"},
+        )
+    )
+
+    assert resolved.protocol == API.OPENAI_COMPLETIONS
+    assert resolved.request_settings.max_tokens_field == "max_completion_tokens"
+    assert resolved.thinking_settings.format == "none"
+    assert resolved.thinking_settings.reasoning_effort_field == "reasoning_effort"
+
+
 def test_runtime_detects_native_anthropic_by_url_when_provider_is_omitted():
     resolved = ModelRuntime().resolve(
         ModelRef(

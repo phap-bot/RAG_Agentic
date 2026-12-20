@@ -177,6 +177,49 @@ def test_provider_registry_ports_static_vendor_headers():
         pinecone.headers["X-Pinecone-Api-Version"] = "other"
 
 
+def test_provider_registry_covers_go_openai_completions_compat_defaults():
+    expected_provider_ids = {
+        "aliyun",
+        "azure_openai",
+        "deepseek",
+        "gemini",
+        "generic",
+        "gpustack",
+        "hunyuan",
+        "litellm",
+        "lkeap",
+        "longcat",
+        "mimo",
+        "minimax",
+        "modelscope",
+        "moonshot",
+        "novita",
+        "nvidia",
+        "openai",
+        "openrouter",
+        "qianfan",
+        "qiniu",
+        "requesty",
+        "runcrate",
+        "siliconflow",
+        "volcengine",
+        "weknoracloud",
+        "zhipu",
+    }
+
+    assert {
+        provider_id
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+        if provider.openai_completions_compat
+    } == expected_provider_ids
+    assert BUILTIN_PROVIDERS["anthropic"].openai_completions_compat == {}
+    assert BUILTIN_PROVIDERS["pinecone"].openai_completions_compat == {}
+    with pytest.raises(TypeError):
+        BUILTIN_PROVIDERS["deepseek"].openai_completions_compat[
+            "thinking_format"
+        ] = "none"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"
