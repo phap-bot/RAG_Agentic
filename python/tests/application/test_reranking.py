@@ -155,6 +155,37 @@ def test_rerank_degrades_high_threshold_before_top_one_fallback():
     assert output.diagnostics.effective_threshold == pytest.approx(0.35)
 
 
+def test_rerank_threshold_and_fallback_boundaries_are_inclusive():
+    at_threshold = rerank(
+        StubReranker([0.3, 0.2999]),
+        "q",
+        rows("at threshold", "below threshold"),
+        RerankOptions(threshold=0.3, fallback_min_score=0.15),
+    )
+    assert ids(at_threshold.results) == ["c1"]
+    assert at_threshold.diagnostics.outcome == "ok"
+    assert at_threshold.diagnostics.effective_threshold == 0.3
+
+    at_degrade_floor = rerank(
+        StubReranker([0.3]),
+        "q",
+        rows("at degrade floor"),
+        RerankOptions(threshold=0.4, fallback_min_score=0.15),
+    )
+    assert ids(at_degrade_floor.results) == ["c1"]
+    assert at_degrade_floor.diagnostics.outcome == "threshold_degraded"
+    assert at_degrade_floor.diagnostics.effective_threshold == 0.3
+
+    at_fallback_minimum = rerank(
+        StubReranker([0.15]),
+        "q",
+        rows("at fallback minimum"),
+        RerankOptions(threshold=0.3, fallback_min_score=0.15),
+    )
+    assert ids(at_fallback_minimum.results) == ["c1"]
+    assert at_fallback_minimum.diagnostics.outcome == "fallback_top1"
+
+
 def test_rerank_fallback_keeps_best_only_and_respects_explicit_scope():
     output = rerank(
         StubReranker([0.05, 0.2]),
