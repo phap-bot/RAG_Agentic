@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from rag_agentic.application.tenant_membership import TenantMembership
+
 INVITATION_PENDING = "pending"
 INVITATION_ACCEPTED = "accepted"
 INVITATION_DECLINED = "declined"
@@ -52,7 +54,9 @@ class TenantInvitationRepository(Protocol):
 class TenantInvitationMemberLookup(Protocol):
     """Read active tenant membership before sending an invitation."""
 
-    def get_membership(self, user_id: str, tenant_id: int): ...
+    def get_membership(
+        self, user_id: str, tenant_id: int
+    ) -> TenantMembership | None: ...
 
 
 class PendingInvitationExistsError(ValueError):

@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
-from typing import Callable, Protocol
+from dataclasses import dataclass
+from typing import Callable, Mapping, Protocol
 
 from rag_agentic.application.tenant_invitation import (
     INVITATION_PENDING,
@@ -20,7 +21,6 @@ from rag_agentic.application.tenant_membership_service import (
     APIKeyCannotAssignOwnerError,
     InvalidTenantRoleError,
     TenantMembershipActor,
-    TenantMembershipAuditEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,20 @@ _MAX_DURATION_NS = (1 << 63) - 1
 
 
 class TenantInvitationAuditSink(Protocol):
-    def log(self, event: TenantMembershipAuditEvent) -> None: ...
+    def log(self, event: TenantInvitationAuditEvent) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TenantInvitationAuditEvent:
+    tenant_id: int
+    actor_user_id: str
+    actor_role: str
+    action: str
+    target_type: str
+    target_id: str
+    target_user_id: str
+    outcome: str
+    details: Mapping[str, object]
 
 
 def _parse_go_duration(raw: str) -> timedelta | None:
@@ -146,14 +159,17 @@ class TenantInvitationService:
     ) -> None:
         if self._audit_sink is None:
             return
-        event = TenantMembershipAuditEvent(
+        event = TenantInvitationAuditEvent(
             tenant_id=invitation.tenant_id,
             actor_user_id=actor.user_id if actor else "",
             actor_role=actor.role if actor else "",
             action="rbac.invitation_sent",
+            target_type="tenant_invitation",
+            target_id=str(invitation.id),
             target_user_id=invitation.invitee_user_id,
+            outcome="success",
             details={
-                "invitation_id": str(invitation.id),
+                "invitation_id": invitation.id,
                 "role": invitation.role,
             },
         )
@@ -169,6 +185,7 @@ class TenantInvitationService:
 
 __all__ = [
     "DEFAULT_INVITATION_TTL",
+    "TenantInvitationAuditEvent",
     "TenantInvitationAuditSink",
     "TenantInvitationService",
     "invitation_ttl",

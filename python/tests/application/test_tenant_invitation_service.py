@@ -91,7 +91,9 @@ def test_create_persists_pending_invitation_with_expiry_and_audit():
     assert audit.events[0].action == "rbac.invitation_sent"
     assert audit.events[0].actor_user_id == "owner-1"
     assert audit.events[0].target_user_id == "user-2"
-    assert audit.events[0].details == {"invitation_id": "1", "role": "contributor"}
+    assert audit.events[0].target_type == "tenant_invitation"
+    assert audit.events[0].target_id == "1"
+    assert audit.events[0].details == {"invitation_id": 1, "role": "contributor"}
 
 
 def test_create_rejects_invalid_role_and_api_key_owner_before_lookup():
