@@ -754,20 +754,30 @@ def complete_governed_chat(
                 ),
                 reserve=True,
             )
-            started = clock().astimezone(timezone.utc)
-            event = _usage_event(
-                event_id=str(uuid4()),
-                call_id=call_id,
-                tenant_id=tenant_id,
-                primary_id=primary_model_id,
-                target=target,
-                purpose=purpose,
-                session_id=attribution_session,
-                source="shared" if shared_model else "chat",
-                attempt=attempt_number,
-                trigger_reason=trigger_reason,
-                now=started,
-            )
+            def release_chat_slot() -> None:
+                return None
+
+            acquire_for_call = getattr(model, "acquire_for_call", None)
+            if callable(acquire_for_call):
+                model, release_chat_slot = acquire_for_call()
+            try:
+                started = clock().astimezone(timezone.utc)
+                event = _usage_event(
+                    event_id=str(uuid4()),
+                    call_id=call_id,
+                    tenant_id=tenant_id,
+                    primary_id=primary_model_id,
+                    target=target,
+                    purpose=purpose,
+                    session_id=attribution_session,
+                    source="shared" if shared_model else "chat",
+                    attempt=attempt_number,
+                    trigger_reason=trigger_reason,
+                    now=started,
+                )
+            except Exception:
+                release_chat_slot()
+                raise
             dimensions = {
                 "source": "shared" if shared_model else "chat",
                 "model": model_id,
@@ -785,8 +795,13 @@ def complete_governed_chat(
                 )
                 attempt_number += 1
             except ModelPolicyRevisionConflictError as exc:
+                release_chat_slot()
                 raise ModelRouteConflictError("model route changed") from exc
+            except Exception:
+                release_chat_slot()
+                raise
             if rejection is not None:
+                release_chat_slot()
                 if rejection == "budget":
                     raise ModelBudgetExceededError("model budget exceeded")
                 if rejection == "unpriced":
@@ -910,6 +925,7 @@ def complete_governed_chat(
             finally:
                 if timeout_timer is not None:
                     timeout_timer.cancel()
+                release_chat_slot()
             reason = _chat_failure_reason(failure) if failure is not None else ""
             current_event = attempt_state.get("event")
             if current_event is not None:

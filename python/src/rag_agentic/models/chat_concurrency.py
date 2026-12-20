@@ -136,6 +136,8 @@ class ConcurrencyChatClient:
     def __init__(self, inner, max_concurrency: int = 0):
         self._inner = inner
         self._limit = max_concurrency
+        self._acquired = False
+        self._acquired_release = None
 
     @property
     def inner(self):
@@ -151,6 +153,15 @@ class ConcurrencyChatClient:
     def get_model_id(self) -> str:
         return self._inner.get_model_id()
 
+    def acquire_for_call(self, *, cancellation_event: Event | None = None):
+        """Acquire before governance admission and return a no-double-gate view."""
+        release = _ReleaseOnce(self._acquire(cancellation_event))
+        ready = object.__new__(type(self))
+        ready.__dict__.update(self.__dict__)
+        ready._acquired = True
+        ready._acquired_release = release
+        return ready, release
+
     def output_limit(self, options=None) -> int:
         resolve = getattr(self._inner, "output_limit", None)
         if callable(resolve):
@@ -158,7 +169,11 @@ class ConcurrencyChatClient:
         return options.completion_budget() if options is not None else 0
 
     def chat(self, messages, options=None, *, cancellation_event: Event | None = None):
-        release = _ReleaseOnce(self._acquire(cancellation_event))
+        release = (
+            _ReleaseOnce(self._acquire(cancellation_event))
+            if not self._acquired
+            else _ReleaseOnce(lambda: None)
+        )
         try:
             if cancellation_event is None:
                 return self._inner.chat(messages, options)
@@ -171,7 +186,11 @@ class ConcurrencyChatClient:
     def chat_stream(
         self, messages, options=None, *, cancellation_event: Event | None = None
     ) -> Iterator:
-        release = _ReleaseOnce(self._acquire(cancellation_event))
+        release = (
+            self._acquired_release
+            if self._acquired
+            else _ReleaseOnce(self._acquire(cancellation_event))
+        )
         provider_cancellation_event = Event()
         if cancellation_event is not None and cancellation_event.is_set():
             provider_cancellation_event.set()

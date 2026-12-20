@@ -180,7 +180,9 @@ def test_route_request_profile_uses_utf8_runes_and_allows_empty_options():
     assert profile.opaque_provider_state is False
 
 
-def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
+def test_governed_knowledge_chat_admits_after_slot_and_then_fails_over_to_backup(
+    monkeypatch,
+):
     engine = create_engine("sqlite+pysqlite:///:memory:")
     governance_metadata.create_all(engine)
     repository = SQLModelGovernancePolicyRepository(sessionmaker(bind=engine))
@@ -207,6 +209,31 @@ def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
         for model_id in ("primary", "backup")
     }
 
+    timeline = []
+
+    class TrackedChat:
+        def __init__(self, model_id, inner):
+            self.model_id = model_id
+            self.inner = inner
+
+        def acquire_for_call(self):
+            timeline.append(("acquire", self.model_id))
+            return self, lambda: timeline.append(("release", self.model_id))
+
+        def chat(self, messages, options, *, cancellation_event=None):
+            timeline.append(("call", self.model_id))
+            return self.inner.chat(
+                messages, options, cancellation_event=cancellation_event
+            )
+
+    reserve_attempt = repository.reserve_attempt_atomic
+
+    def tracked_reserve(**kwargs):
+        timeline.append(("reserve", kwargs["event"]["model_id"]))
+        return reserve_attempt(**kwargs)
+
+    monkeypatch.setattr(repository, "reserve_attempt_atomic", tracked_reserve)
+
     class RoutedModelService:
         def __init__(self):
             self.calls = []
@@ -224,12 +251,15 @@ def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
                         assert cancellation_event is not None
                         raise HTTPError(429, "busy", {})
 
-                return RateLimited()
-            return RecordingChat(
-                ChatResponse(
-                    content="backup answer",
-                    usage=TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
-                )
+                return TrackedChat(model_id, RateLimited())
+            return TrackedChat(
+                model_id,
+                RecordingChat(
+                    ChatResponse(
+                        content="backup answer",
+                        usage=TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+                    )
+                ),
             )
 
     now = datetime(2026, 12, 8, 10, tzinfo=timezone.utc)
@@ -250,6 +280,16 @@ def test_governed_knowledge_chat_settles_primary_then_fails_over_to_backup():
 
     assert response.content == "backup answer"
     assert service.calls == ["primary", "backup"]
+    assert timeline == [
+        ("acquire", "primary"),
+        ("reserve", "primary"),
+        ("call", "primary"),
+        ("release", "primary"),
+        ("acquire", "backup"),
+        ("reserve", "backup"),
+        ("call", "backup"),
+        ("release", "backup"),
+    ]
     with repository._sessions() as session:
         events = session.execute(
             select(model_usage_events).order_by(model_usage_events.c.attempt)
