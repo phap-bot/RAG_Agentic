@@ -13,6 +13,7 @@ from rag_agentic.models.endpoint import ResponseTooLargeError
 from rag_agentic.models.runtime import ModelRuntime
 from rag_agentic.models.vlm_runtime import (
     ConcurrencyVLM,
+    DebugVLM,
     LangfuseVLM,
     OllamaVLM,
     PredictOptions,
@@ -119,6 +120,39 @@ def test_langfuse_vlm_records_errors_and_ends_generation():
     assert span.status.description == "vision endpoint failed"
     assert span.attributes["langfuse.observation.output"] == json.dumps("")
     manager.shutdown()
+
+
+def test_debug_vlm_records_image_summary_prompt_response_and_error():
+    class RecordingLogger:
+        enabled = True
+
+        def __init__(self):
+            self.records = []
+
+        def log(self, record):
+            self.records.append(record)
+
+    logger = RecordingLogger()
+    vlm = DebugVLM(FakeVLM(), logger)
+    assert vlm.predict([b"one", b"two"], "describe") == "caption text"
+
+    record = logger.records[0]
+    assert record.call_type == "VLM"
+    assert record.model == "vision-model"
+    assert record.duration_seconds >= 0
+    assert record.sections[0].title == "Input"
+    assert record.sections[0].content == (
+        "Images: count=2, total_size=6 bytes\n\n[prompt]\ndescribe\n"
+    )
+    assert record.sections[1].title == "Response"
+    assert record.sections[1].content == "caption text"
+    assert record.error == ""
+
+    failing = DebugVLM(FakeVLM(error=RuntimeError("provider failed")), logger)
+    with pytest.raises(RuntimeError, match="provider failed"):
+        failing.predict([b"image"], "read")
+    assert logger.records[-1].error == "provider failed"
+    assert not any(section.title == "Response" for section in logger.records[-1].sections)
 
 
 def test_remote_vlm_builds_multimodal_chat_request_and_honors_options(monkeypatch):
@@ -266,6 +300,37 @@ def test_remote_vlm_factory_uses_catalog_resolved_chat_protocol(monkeypatch):
     vlm = create_vlm(config, runtime=ModelRuntime())
     assert vlm.get_model_name() == "vision-model"
     assert vlm.get_model_id() == "vision-1"
+
+
+def test_vlm_factory_installs_debug_wrapper_before_optional_tracing(monkeypatch):
+    import rag_agentic.models.vlm_runtime as vlm_runtime
+
+    class RecordingLogger:
+        enabled = True
+
+    class DisabledManager:
+        enabled = False
+
+    logger = RecordingLogger()
+    monkeypatch.setattr(vlm_runtime, "validate_url_for_ssrf", lambda _url: None)
+    monkeypatch.setattr(
+        "rag_agentic.models.chat_debug.get_default_llm_debug_logger",
+        lambda: logger,
+    )
+    vlm = create_vlm(
+        VLMConfig(
+            source="remote",
+            base_url="http://127.0.0.1:8000/v1",
+            model_name="vision-model",
+            provider="generic",
+            api_key="secret",
+        ),
+        runtime=ModelRuntime(),
+        manager=DisabledManager(),
+    )
+
+    assert isinstance(vlm, ConcurrencyVLM)
+    assert isinstance(vlm._inner, DebugVLM)
 
 
 def test_remote_vlm_factory_uses_vllm_provider_default_url(monkeypatch):

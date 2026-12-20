@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import string
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ from rag_agentic.models.deadline import DeadlineEvent
 from rag_agentic.models.embedding_concurrency import gate_named
 from rag_agentic.models.endpoint import Endpoint, ResponseTooLargeError
 from rag_agentic.models.http_transport import HTTPError
+from rag_agentic.models.llm_debug import LLMCallRecord, RecordSection
 from rag_agentic.models.protocols.ollama_client import OllamaChatClient
 from rag_agentic.models.protocols.ollama_service import OllamaService
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
@@ -362,6 +364,74 @@ class WeKnoraCloudVLM:
             raise ValueError(f"weknoracloud VLM: unmarshal: {exc}") from exc
 
 
+class DebugVLM:
+    """Write the same opt-in prompt/result record as Go's debugVLM."""
+
+    def __init__(self, inner, debug_logger):
+        self._inner = inner
+        self._logger = debug_logger
+
+    @property
+    def inner(self):
+        return self._inner
+
+    def get_model_name(self) -> str:
+        return self._inner.get_model_name()
+
+    def get_model_id(self) -> str:
+        return self._inner.get_model_id()
+
+    def output_limit(self, options: PredictOptions | None = None) -> int:
+        return vlm_output_limit(self._inner, options)
+
+    def predict(self, image_bytes, prompt, options=None, *, cancellation_event=None):
+        return self.predict_with_options(
+            image_bytes, prompt, options, cancellation_event=cancellation_event
+        )
+
+    def predict_with_options(
+        self, image_bytes, prompt, options=None, *, cancellation_event=None
+    ):
+        started = time.monotonic()
+        response = ""
+        error = None
+        try:
+            method = getattr(self._inner, "predict_with_options", None)
+            if method is None:
+                method = self._inner.predict
+            if cancellation_event is None:
+                response = method(image_bytes, prompt, options)
+            else:
+                response = method(
+                    image_bytes,
+                    prompt,
+                    options,
+                    cancellation_event=cancellation_event,
+                )
+            return response
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            total_size = sum(len(image) for image in image_bytes)
+            record = LLMCallRecord(
+                call_type="VLM",
+                model=self.get_model_name(),
+                duration_seconds=time.monotonic() - started,
+                sections=[
+                    RecordSection(
+                        "Input",
+                        f"Images: count={len(image_bytes)}, total_size={total_size} bytes\n\n"
+                        f"[prompt]\n{prompt}\n",
+                    )
+                ],
+                error=str(error) if error is not None else "",
+            )
+            if response:
+                record.sections.append(RecordSection("Response", response))
+            self._logger.log(record)
+
+
 class LangfuseVLM:
     """Record VLM calls without attaching raw image data to traces."""
 
@@ -508,6 +578,11 @@ def create_vlm(config: VLMConfig, *, runtime: ModelRuntime | None = None,
         # interactive chat. Protocol adapters expose this shared call timeout.
         if hasattr(vlm.chat, "chat_timeout"):
             vlm.chat.chat_timeout = vlm_http_timeout()
+    from rag_agentic.models.chat_debug import get_default_llm_debug_logger
+
+    debug_logger = get_default_llm_debug_logger()
+    if debug_logger.enabled:
+        vlm = DebugVLM(vlm, debug_logger)
     manager = manager or get_manager()
     if manager is not None and manager.enabled:
         vlm = LangfuseVLM(vlm, manager)
