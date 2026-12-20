@@ -15,7 +15,7 @@ from rag_agentic.application.repository.model_governance import (
     metadata,
 )
 from rag_agentic.application.repository.tenant_member import (
-    SQLTenantMembershipLookup,
+    SQLTenantMembershipRepository,
     metadata as membership_metadata,
     tenant_members,
 )
@@ -77,7 +77,7 @@ def _client(principal=None, *, now=None, membership=("admin", "active")):
         create_model_governance_router(
             policy_service,
             report_service,
-            membership_lookup=SQLTenantMembershipLookup(sessions),
+            membership_lookup=SQLTenantMembershipRepository(sessions),
             principal_dependency=current_principal,
         ),
         prefix="/api/v1",
