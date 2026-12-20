@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+
+from rag_agentic.application.text_encoding import new_reader
+
 
 def decode_text_content(data: bytes) -> str:
     """Decode UTF-8, BOM-marked UTF-16, legacy Chinese/Windows text, or Latin-1.
@@ -11,22 +15,8 @@ def decode_text_content(data: bytes) -> str:
     """
     if not isinstance(data, bytes):
         raise TypeError("text content must be bytes")
-
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return data.decode("utf-16", errors="replace")
-        except (LookupError, UnicodeError):
-            pass
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-
-    for encoding in ("gb18030", "cp1252"):
-        decoded = data.decode(encoding, errors="replace")
-        if "\ufffd" not in decoded:
-            return decoded
-    return data.decode("latin-1")
+    reader, _ = new_reader(BytesIO(data))
+    return reader.read().decode("utf-8")
 
 
 __all__ = ["decode_text_content"]
