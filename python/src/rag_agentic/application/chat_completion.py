@@ -57,6 +57,75 @@ class ChatCompletionConfig:
     reasoning_effort: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class ChatRouteRequestProfile:
+    """Request facts that govern chat backup eligibility and token holds."""
+
+    estimated_input_tokens: int
+    has_images: bool
+    opaque_provider_state: bool
+
+
+def _estimated_text_tokens(*values: str) -> int:
+    """Use Go model governance's UTF-8 plus rune-count approximation."""
+    return sum(
+        (len(value.encode("utf-8")) + len(value) + 6) // 7 for value in values
+    )
+
+
+def _raw_format_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def profile_chat_route_request(
+    messages: Sequence[Message], options: Options | None
+) -> ChatRouteRequestProfile:
+    """Port Go's request token, image and opaque-state scan for route planning."""
+    input_tokens = 0
+    has_images = False
+    opaque = False
+    for message in messages:
+        input_tokens += 4 + _estimated_text_tokens(
+            message.content,
+            message.reasoning_content,
+            message.name,
+            message.tool_call_id,
+        )
+        input_tokens += 1024 * len(message.images)
+        has_images = has_images or bool(message.images)
+        opaque = opaque or bool(message.reasoning_signature or message.reasoning_metadata)
+        for part in message.multi_content:
+            input_tokens += _estimated_text_tokens(part.text)
+            if part.image_url is not None or part.type == "image_url":
+                has_images = True
+                input_tokens += 1024
+        for call in message.tool_calls:
+            opaque = opaque or bool(call.provider_metadata)
+            input_tokens += _estimated_text_tokens(
+                call.function.arguments,
+                call.function.name,
+            )
+
+    if options is not None:
+        input_tokens += _estimated_text_tokens(
+            options.runtime_notice,
+            _raw_format_text(options.format),
+        )
+        for tool in options.tools:
+            input_tokens += _estimated_text_tokens(
+                tool.function.name,
+                tool.function.description,
+                _raw_format_text(tool.function.parameters),
+            )
+    return ChatRouteRequestProfile(input_tokens, has_images, opaque)
+
+
 def build_chat_options(config: ChatCompletionConfig, session_id: str) -> Options:
     """Map persisted chat settings onto the provider-neutral request contract."""
     return Options(
@@ -185,6 +254,7 @@ def complete_knowledge_chat(
 
 __all__ = [
     "ChatCompletionConfig",
+    "ChatRouteRequestProfile",
     "ChatClient",
     "ChatModelService",
     "build_chat_options",
@@ -192,4 +262,5 @@ __all__ = [
     "complete_knowledge_chat",
     "encode_model_messages",
     "prompt_prefix_fingerprint",
+    "profile_chat_route_request",
 ]

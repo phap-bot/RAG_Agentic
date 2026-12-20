@@ -10,9 +10,20 @@ from rag_agentic.application.chat_completion import (
     complete_chat,
     complete_knowledge_chat,
     prompt_prefix_fingerprint,
+    profile_chat_route_request,
 )
 from rag_agentic.models import chat_langfuse
-from rag_agentic.models.api import ChatResponse, Message, Options
+from rag_agentic.models.api import (
+    ChatResponse,
+    FunctionCall,
+    FunctionDef,
+    ImageURL,
+    Message,
+    MessageContentPart,
+    Options,
+    Tool,
+    ToolCall,
+)
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.usage_log import log_usage
 
@@ -106,6 +117,45 @@ def test_prefix_fingerprint_ignores_dynamic_turn_content_but_tracks_system_promp
     assert prompt_prefix_fingerprint(first, options) != prompt_prefix_fingerprint(
         changed_system, options
     )
+
+
+def test_route_request_profile_matches_go_token_image_and_provider_state_scan():
+    messages = [
+        Message(
+            role="user",
+            content="你好",
+            images=["inline-image"],
+            multi_content=[
+                MessageContentPart(type="text", text="hi"),
+                MessageContentPart(type="image_url", image_url=ImageURL("https://img")),
+            ],
+            tool_calls=[
+                ToolCall(
+                    function=FunctionCall(name="lookup", arguments="{}"),
+                    provider_metadata={"signed": True},
+                )
+            ],
+        )
+    ]
+    options = Options(
+        runtime_notice="notice",
+        format={"type": "json_object"},
+        tools=[Tool(function=FunctionDef(name="search", description="query", parameters={"q": "string"}))],
+    )
+
+    profile = profile_chat_route_request(messages, options)
+
+    expected = 2075
+    assert profile.estimated_input_tokens == expected
+    assert profile.has_images is True
+    assert profile.opaque_provider_state is True
+
+
+def test_route_request_profile_uses_utf8_runes_and_allows_empty_options():
+    profile = profile_chat_route_request([Message(role="user", content="你好")], None)
+    assert profile.estimated_input_tokens == 6
+    assert profile.has_images is False
+    assert profile.opaque_provider_state is False
 
 
 def test_provider_failure_propagates_and_call_metadata_is_reset():
