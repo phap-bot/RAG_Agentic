@@ -9,6 +9,8 @@ from threading import Thread
 from typing import Any, Callable, Mapping, MutableMapping, Protocol
 
 from rag_agentic.application.audio_transcription import Transcriber
+from rag_agentic.application.governed_vlm import GovernedVLM
+from rag_agentic.application.model_governance import ModelGovernancePolicyRepository
 from rag_agentic.models.transcription_runtime import (
     TranscriptionConfig,
     config_from_model,
@@ -228,9 +230,11 @@ class ModelService:
         default_settings_resolver: DefaultSettingsResolver | None = None,
         ollama_service: OllamaService | None = None,
         usage_repository: ModelUsageRepository | None = None,
+        model_governance_repository: ModelGovernancePolicyRepository | None = None,
     ) -> None:
         self._repository = repository
         self._usage_repository = usage_repository
+        self._model_governance_repository = model_governance_repository
         self._transcriber_factory = transcriber_factory or create_remote_transcriber
         self._reranker_factory = reranker_factory or create_remote_reranker
         self._vlm_factory = vlm_factory or create_vlm
@@ -953,7 +957,15 @@ class ModelService:
         )
         logger.info("initializing VLM model name=%s source=%s", config.model_name, config.source)
         try:
-            return self._vlm_factory(config)
+            model_client = self._vlm_factory(config)
+            if self._model_governance_repository is not None:
+                model_client = GovernedVLM(
+                    model_client,
+                    self._model_governance_repository,
+                    tenant_id,
+                    model,
+                )
+            return model_client
         except Exception:
             logger.exception(
                 "failed to initialize VLM model model_id=%s name=%s",
