@@ -121,6 +121,54 @@ def test_provider_registry_normalizes_default_protocols_and_urls():
     assert BUILTIN_PROVIDERS["mimo"].transcription_api == "openai-chat-audio"
 
 
+def test_provider_registry_ports_go_vendor_thinking_level_defaults():
+    expected = {
+        "anthropic": {"minimal": "low"},
+        "deepseek": {
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "max",
+            "max": "max",
+        },
+        "litellm": {"off": "none", "xhigh": "xhigh", "max": "max"},
+        "openrouter": {"xhigh": "xhigh", "max": "max"},
+        "requesty": {
+            "off": "none",
+            "minimal": "min",
+            "xhigh": "xhigh",
+            "max": "max",
+        },
+        "runcrate": {"off": "none", "xhigh": "xhigh", "max": "max"},
+        "volcengine": {
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max",
+        },
+        "zhipu": {
+            "off": "none",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max",
+        },
+    }
+
+    assert {
+        provider_id: dict(provider.thinking_levels)
+        for provider_id, provider in BUILTIN_PROVIDERS.items()
+        if provider.thinking_levels
+    } == expected
+    with pytest.raises(TypeError):
+        BUILTIN_PROVIDERS["deepseek"].thinking_levels["medium"] = "medium"
+
+
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"

@@ -195,7 +195,6 @@ _RERANK_COMPAT_FIELDS = {
     "max_image_bytes": ("max_image_bytes", int),
     "image_mime_types": ("image_mime_types", list),
 }
-_ANTHROPIC_VENDOR_LEVELS = {"minimal": "low"}
 _ANTHROPIC_COMPAT_FIELDS = {
     "thinking_mode": "thinking_mode",
     "thinking_off_type": "thinking_off_type",
@@ -947,53 +946,8 @@ class ModelRuntime:
 
         model = ref.extra.get("remote_model_name", "").strip() or ref.model
         levels: dict[str, str | None] = {}
-        if provider == "anthropic":
-            levels.update(_ANTHROPIC_VENDOR_LEVELS)
-        elif provider == "deepseek":
-            levels.update({
-                "minimal": "low",
-                "low": "low",
-                "medium": "high",
-                "high": "high",
-                "xhigh": "max",
-                "max": "max",
-            })
-        elif provider == "requesty":
-            levels.update({
-                "off": "none",
-                "minimal": "min",
-                "xhigh": "xhigh",
-                "max": "max",
-            })
-        elif provider == "runcrate":
-            levels.update({"off": "none", "xhigh": "xhigh", "max": "max"})
-        elif provider == "openrouter":
-            levels.update({"xhigh": "xhigh", "max": "max"})
-        elif provider == "volcengine":
-            levels.update({
-                "minimal": "minimal",
-                "low": "low",
-                "medium": "medium",
-                "high": "high",
-                "xhigh": "xhigh",
-                "max": "max",
-            })
-        elif provider == "litellm":
-            levels.update({
-                "off": "none",
-                "xhigh": "xhigh",
-                "max": "max",
-            })
-        elif provider == "zhipu":
-            levels.update({
-                "off": "none",
-                "minimal": "minimal",
-                "low": "low",
-                "medium": "medium",
-                "high": "high",
-                "xhigh": "xhigh",
-                "max": "max",
-            })
+        if definition is not None:
+            levels.update(definition.thinking_levels)
         levels.update(spec.get("thinking_levels") or {})
         levels.update(override.get("thinking_levels") or {})
         reasoning = bool(spec.get("reasoning", False))

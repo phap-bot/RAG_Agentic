@@ -25,6 +25,9 @@ class ProviderDefinition:
     order: int
     url_patterns: tuple[str, ...] = ()
     auth_by_api: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    thinking_levels: Mapping[str, str | None] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     default_base_urls: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -449,6 +452,43 @@ _PROTOCOL_DEFAULTS = {
         "rerank_api": "volcengine-knowledge",
     },
 }
+_THINKING_LEVELS = {
+    "anthropic": {"minimal": "low"},
+    "deepseek": {
+        "minimal": "low",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "max",
+        "max": "max",
+    },
+    "litellm": {"off": "none", "xhigh": "xhigh", "max": "max"},
+    "openrouter": {"xhigh": "xhigh", "max": "max"},
+    "requesty": {
+        "off": "none",
+        "minimal": "min",
+        "xhigh": "xhigh",
+        "max": "max",
+    },
+    "runcrate": {"off": "none", "xhigh": "xhigh", "max": "max"},
+    "volcengine": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    },
+    "zhipu": {
+        "off": "none",
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    },
+}
 _ENDPOINT_HOOKS = {
     "aliyun": _aliyun_endpoint,
     "azure_openai": _azure_openai_endpoint,
@@ -460,6 +500,9 @@ BUILTIN_PROVIDERS = MappingProxyType(
     {
         provider_id: replace(
             provider,
+            thinking_levels=MappingProxyType(
+                _THINKING_LEVELS.get(provider_id, {})
+            ),
             default_base_urls=MappingProxyType(_BASE_URLS.get(provider_id, {})),
             rerank_api=_PROTOCOL_DEFAULTS.get(provider_id, {}).get(
                 "rerank_api",
