@@ -14,6 +14,7 @@ from rag_agentic.application.model_governance import (
 from rag_agentic.application.repository.model_governance import (
     SQLModelGovernancePolicyRepository,
     metadata,
+    model_circuits,
     model_usage_days,
     model_usage_events,
 )
@@ -27,10 +28,10 @@ def repository():
     engine.dispose()
 
 
-def usage_event(event_id="event-1"):
+def usage_event(event_id="event-1", started_ms=1_797_724_800_000):
     return {
         "id": event_id, "tenant_id": 17, "call_id": event_id,
-        "started_ms": 1_797_724_800_000, "day": "2026-12-08",
+        "started_ms": started_ms, "day": "2026-12-08",
         "duration_ms": 0, "model_id": "chat-a", "primary_id": "chat-a",
         "model_name": "Chat A", "provider": "openai", "kind": "chat",
         "attempt": 1, "trigger_reason": "", "status": "pending", "reason": "",
@@ -212,3 +213,92 @@ def test_reservation_serializes_budget_check_counter_and_event(repository):
         events = session.execute(select(model_usage_events)).all()
     assert {(row.calls, row.tokens, row.micros) for row in counters} == {(1, 40, 500)}
     assert {event.status for event in events} == {"pending", "blocked"}
+
+
+def test_open_circuit_blocks_new_reservation_without_daily_charge(repository):
+    with repository._sessions.begin() as session:
+        session.execute(
+            model_circuits.insert().values(
+                tenant_id=17, model_id="chat-a", failures=2, until_ms=2_000_000
+            )
+        )
+        event, rejection = repository.reserve_attempt(
+            session,
+            event=usage_event("event-circuit", started_ms=1_900_000),
+            dimensions={"model": "chat-a"},
+            reserved_tokens=20,
+            reserved_micros=100,
+            circuit_threshold=2,
+        )
+
+    assert rejection == "circuit"
+    assert event["status"] == "blocked"
+    with repository._sessions() as session:
+        assert session.execute(select(model_usage_days)).all() == []
+        assert session.execute(select(model_usage_events)).one().reason == "circuit"
+
+
+def test_transient_failure_opens_circuit_and_stale_success_cannot_close_it(repository):
+    with repository._sessions.begin() as session:
+        session.execute(model_usage_events.insert().values(**usage_event("event-fail")))
+    with repository._sessions.begin() as session:
+        assert repository.settle_attempt(
+            session,
+            tenant_id=17,
+            event_id="event-fail",
+            updates={"status": "failed", "reason": "timeout"},
+            day="2026-12-08",
+            currency="USD",
+            dimensions={"model": "chat-a"},
+            token_delta=0,
+            micros_delta=0,
+            started_ms=100,
+            circuit_threshold=1,
+            circuit_cooldown=30,
+            now_ms=1_000,
+        )
+
+    with repository._sessions.begin() as session:
+        session.execute(model_usage_events.insert().values(**usage_event("event-old")))
+    with repository._sessions.begin() as session:
+        assert repository.settle_attempt(
+            session,
+            tenant_id=17,
+            event_id="event-old",
+            updates={"status": "success", "reason": ""},
+            day="2026-12-08",
+            currency="USD",
+            dimensions={"model": "chat-a"},
+            token_delta=0,
+            micros_delta=0,
+            started_ms=999,
+            circuit_threshold=1,
+            circuit_cooldown=30,
+            now_ms=2_000,
+        )
+
+    with repository._sessions() as session:
+        circuit = session.execute(select(model_circuits)).one()
+    assert circuit.failures == 1
+    assert circuit.until_ms == 31_000
+
+    with repository._sessions.begin() as session:
+        session.execute(model_usage_events.insert().values(**usage_event("event-new")))
+    with repository._sessions.begin() as session:
+        assert repository.settle_attempt(
+            session,
+            tenant_id=17,
+            event_id="event-new",
+            updates={"status": "success", "reason": ""},
+            day="2026-12-08",
+            currency="USD",
+            dimensions={"model": "chat-a"},
+            token_delta=0,
+            micros_delta=0,
+            started_ms=31_000,
+            circuit_threshold=1,
+            circuit_cooldown=30,
+            now_ms=32_000,
+        )
+    with repository._sessions() as session:
+        assert session.execute(select(model_circuits)).all() == []

@@ -83,6 +83,14 @@ model_usage_events = Table(
     Column("reserved_tokens", BigInteger, nullable=False),
     Column("reserved_micros", BigInteger, nullable=False),
 )
+model_circuits = Table(
+    "model_circuits",
+    metadata,
+    Column("tenant_id", BigInteger, primary_key=True, autoincrement=False),
+    Column("model_id", Text, primary_key=True),
+    Column("failures", BigInteger, nullable=False),
+    Column("until_ms", BigInteger, nullable=False),
+)
 
 
 class ModelGovernanceRepositoryError(RuntimeError):
@@ -269,6 +277,15 @@ class SQLModelGovernancePolicyRepository:
             )
         session.execute(statement)
 
+    def circuit_state(self, session: Session, tenant_id: int, model_id: str) -> tuple[int, int]:
+        row = session.execute(
+            select(model_circuits.c.failures, model_circuits.c.until_ms).where(
+                model_circuits.c.tenant_id == tenant_id,
+                model_circuits.c.model_id == model_id,
+            )
+        ).first()
+        return (0, 0) if row is None else (int(row.failures), int(row.until_ms))
+
     def reserve_attempt(
         self,
         session: Session,
@@ -277,6 +294,7 @@ class SQLModelGovernancePolicyRepository:
         dimensions: Mapping[str, str],
         reserved_tokens: int,
         reserved_micros: int,
+        circuit_threshold: int = 0,
     ) -> tuple[dict[str, object], str | None]:
         """Authorize, reserve counters, and persist one attempt atomically.
 
@@ -318,16 +336,23 @@ class SQLModelGovernancePolicyRepository:
         persisted["reserved_tokens"] = reserved_tokens
         persisted["reserved_micros"] = reserved_micros
         rejection: str | None = None
-        try:
-            authorize_model_usage(
-                policy,
-                attempt,
-                lambda budget, current: self.spent(session, budget, current),
+        if circuit_threshold > 0:
+            _, until_ms = self.circuit_state(
+                session, tenant_id, str(event["model_id"])
             )
-        except ModelBudgetExceededError:
-            rejection = "budget"
-        except ModelUnpricedBudgetError:
-            rejection = "unpriced"
+            if until_ms > int(event["started_ms"]):
+                rejection = "circuit"
+        if rejection is None:
+            try:
+                authorize_model_usage(
+                    policy,
+                    attempt,
+                    lambda budget, current: self.spent(session, budget, current),
+                )
+            except ModelBudgetExceededError:
+                rejection = "budget"
+            except ModelUnpricedBudgetError:
+                rejection = "unpriced"
 
         if rejection is not None:
             persisted["status"] = "blocked"
@@ -364,6 +389,10 @@ class SQLModelGovernancePolicyRepository:
         dimensions: Mapping[str, str],
         token_delta: int,
         micros_delta: int,
+        started_ms: int | None = None,
+        circuit_threshold: int = 0,
+        circuit_cooldown: int = 0,
+        now_ms: int = 0,
     ) -> bool:
         """Settle one pending receipt and its counter deltas in one transaction.
 
@@ -377,6 +406,17 @@ class SQLModelGovernancePolicyRepository:
         }
         if not updates or not updates.keys() <= allowed:
             raise ValueError("invalid model usage settlement fields")
+        model_id = dimensions.get("model", "")
+        if circuit_threshold > 0 and not model_id:
+            raise ValueError("model dimension is required for circuit settlement")
+        self._seed_row(session, tenant_id)
+        policy_lock = session.execute(
+            select(model_governance.c.tenant_id)
+            .where(model_governance.c.tenant_id == tenant_id)
+            .with_for_update()
+        ).first()
+        if policy_lock is None:
+            raise ModelGovernanceRepositoryError("lock model governance policy")
         result = session.execute(
             update(model_usage_events)
             .where(
@@ -398,6 +438,51 @@ class SQLModelGovernancePolicyRepository:
             tokens=token_delta,
             micros=micros_delta,
         )
+        reason = str(updates.get("reason", ""))
+        successful = updates.get("status") == "success"
+        transient = reason in {"timeout", "rate_limit", "server", "transport", "early_eof"}
+        if circuit_threshold > 0 and (successful or transient):
+            if started_ms is None:
+                raise ValueError("started_ms is required for circuit settlement")
+            failures, until_ms = self.circuit_state(session, tenant_id, model_id)
+            if until_ms <= started_ms:
+                if successful:
+                    session.execute(
+                        model_circuits.delete().where(
+                            model_circuits.c.tenant_id == tenant_id,
+                            model_circuits.c.model_id == model_id,
+                        )
+                    )
+                else:
+                    values = {
+                        "tenant_id": tenant_id,
+                        "model_id": model_id,
+                        "failures": failures + 1,
+                        "until_ms": now_ms + circuit_cooldown * 1000
+                        if failures + 1 >= circuit_threshold
+                        else until_ms,
+                    }
+                    bind = session.get_bind()
+                    if bind.dialect.name == "sqlite":
+                        statement = sqlite_insert(model_circuits).values(**values)
+                    elif bind.dialect.name == "postgresql":
+                        statement = postgresql_insert(model_circuits).values(**values)
+                    else:
+                        raise ModelGovernanceRepositoryError(
+                            f"unsupported model governance database: {bind.dialect.name}"
+                        )
+                    session.execute(
+                        statement.on_conflict_do_update(
+                            index_elements=[
+                                model_circuits.c.tenant_id,
+                                model_circuits.c.model_id,
+                            ],
+                            set_={
+                                "failures": values["failures"],
+                                "until_ms": values["until_ms"],
+                            },
+                        )
+                    )
         return True
 
 
@@ -407,4 +492,5 @@ __all__ = [
     "metadata",
     "model_usage_events",
     "model_usage_days",
+    "model_circuits",
 ]
