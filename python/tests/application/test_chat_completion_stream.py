@@ -325,6 +325,8 @@ def test_stream_error_chunk_is_forwarded_and_nil_stream_fails_at_start():
 def test_governed_stream_retries_transient_failure_before_first_frame_and_settles(
     startup_error,
 ):
+    timeline = []
+
     class AttemptsRepository:
         def __init__(self):
             self.reservations = []
@@ -340,6 +342,7 @@ def test_governed_stream_retries_transient_failure_before_first_frame_and_settle
 
         def reserve_attempt_atomic(self, **kwargs):
             self.reservations.append(kwargs)
+            timeline.append(("reserve", kwargs["event"]["model_id"]))
             return {}, None
 
         def settle_attempt_atomic(self, **kwargs):
@@ -382,6 +385,36 @@ def test_governed_stream_retries_transient_failure_before_first_frame_and_settle
                 ]
             )
 
+    class TrackedChat:
+        def __init__(self, model_id, inner, release=None):
+            self.model_id = model_id
+            self.inner = inner
+            self.release = release
+
+        def acquire_for_call(self, *, cancellation_event=None):
+            timeline.append(("acquire", self.model_id))
+
+            def release():
+                timeline.append(("release", self.model_id))
+
+            return TrackedChat(self.model_id, self.inner, release), release
+
+        def chat_stream(self, messages, options, *, cancellation_event=None):
+            timeline.append(("call", self.model_id))
+            source = self.inner.chat_stream(
+                messages, options, cancellation_event=cancellation_event
+            )
+            if self.release is None:
+                return source
+
+            def relay():
+                try:
+                    yield from source
+                finally:
+                    self.release()
+
+            return relay()
+
     class RoutedModelService:
         records = {
             model_id: {
@@ -396,7 +429,10 @@ def test_governed_stream_retries_transient_failure_before_first_frame_and_settle
         }
 
         def __init__(self):
-            self.models = {"primary": RaisingChat(), "backup": SuccessfulChat()}
+            self.models = {
+                "primary": TrackedChat("primary", RaisingChat()),
+                "backup": TrackedChat("backup", SuccessfulChat()),
+            }
 
         def get_model_by_id(self, _tenant_id, model_id):
             return self.records[model_id]
@@ -429,6 +465,16 @@ def test_governed_stream_retries_transient_failure_before_first_frame_and_settle
     assert repository.settlements[1]["updates"]["quality"] == "reported"
     assert repository.settlements[1]["updates"]["total_tokens"] == 14
     assert all(event.data.get("no_replay") is True for event in events)
+    assert timeline == [
+        ("acquire", "primary"),
+        ("reserve", "primary"),
+        ("call", "primary"),
+        ("release", "primary"),
+        ("acquire", "backup"),
+        ("reserve", "backup"),
+        ("call", "backup"),
+        ("release", "backup"),
+    ]
 
 
 def test_governed_stream_never_retries_after_first_provider_frame():

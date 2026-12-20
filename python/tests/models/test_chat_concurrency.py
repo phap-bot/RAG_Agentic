@@ -113,6 +113,22 @@ def test_acquire_for_call_holds_the_slot_without_acquiring_twice():
     assert limiter.runtime_stats()[0].active == 0
 
 
+def test_preacquired_chat_stream_releases_slot_when_stream_is_drained():
+    limiter = LocalModelLimiter()
+    configure_governor(limiter, 1)
+    wrapped = ConcurrencyChatClient(CountingChat())
+
+    with background_task():
+        prepared, release = wrapped.acquire_for_call()
+        stream = prepared.chat_stream([])
+    assert limiter.runtime_stats()[0].active == 1
+    assert [item.content for item in stream] == ["done"]
+    assert limiter.runtime_stats()[0].active == 0
+
+    release()
+    assert limiter.runtime_stats()[0].active == 0
+
+
 def test_chat_stream_holds_slot_until_exhausted():
     limiter = LocalModelLimiter()
     configure_governor(limiter, 1)

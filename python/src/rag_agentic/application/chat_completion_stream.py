@@ -420,20 +420,32 @@ def _start_governed_knowledge_chat_stream(
                 ),
                 reserve=True,
             )
-            started = clock().astimezone(timezone.utc)
-            event = _usage_event(
-                event_id=str(uuid4()),
-                call_id=call_id,
-                tenant_id=tenant_id,
-                primary_id=primary_model_id,
-                target=target,
-                purpose="knowledge_qa",
-                session_id=attribution_session,
-                source="shared" if shared_model else "chat",
-                attempt=attempt_number,
-                trigger_reason=trigger_reason,
-                now=started,
-            )
+            def release_chat_slot() -> None:
+                return None
+
+            acquire_for_call = getattr(model, "acquire_for_call", None)
+            if callable(acquire_for_call):
+                model, release_chat_slot = acquire_for_call(
+                    cancellation_event=cancellation_event
+                )
+            try:
+                started = clock().astimezone(timezone.utc)
+                event = _usage_event(
+                    event_id=str(uuid4()),
+                    call_id=call_id,
+                    tenant_id=tenant_id,
+                    primary_id=primary_model_id,
+                    target=target,
+                    purpose="knowledge_qa",
+                    session_id=attribution_session,
+                    source="shared" if shared_model else "chat",
+                    attempt=attempt_number,
+                    trigger_reason=trigger_reason,
+                    now=started,
+                )
+            except Exception:
+                release_chat_slot()
+                raise
             dimensions = {
                 "source": "shared" if shared_model else "chat",
                 "model": current_id,
@@ -450,9 +462,14 @@ def _start_governed_knowledge_chat_stream(
                     expected_revision=policy.revision,
                 )
             except ModelPolicyRevisionConflictError as exc:
+                release_chat_slot()
                 raise ModelRouteConflictError("model route changed") from exc
+            except Exception:
+                release_chat_slot()
+                raise
             attempt_number += 1
             if rejection is not None:
+                release_chat_slot()
                 if rejection == "budget":
                     raise ModelBudgetExceededError("model budget exceeded")
                 if rejection == "unpriced":
@@ -583,6 +600,7 @@ def _start_governed_knowledge_chat_stream(
                     raise EOFError("chat stream returned nil channel")
                 attempt.stream = iter(stream)
             except Exception as error:
+                release_chat_slot()
                 failure = (
                     TimeoutError("model route timed out")
                     if timeout_event.is_set()
