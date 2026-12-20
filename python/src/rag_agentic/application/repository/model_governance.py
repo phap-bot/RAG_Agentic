@@ -377,6 +377,26 @@ class SQLModelGovernancePolicyRepository:
         session.execute(insert(model_usage_events).values(**persisted))
         return persisted, rejection
 
+    def reserve_attempt_atomic(
+        self,
+        *,
+        event: Mapping[str, object],
+        dimensions: Mapping[str, str],
+        reserved_tokens: int,
+        reserved_micros: int,
+        circuit_threshold: int = 0,
+    ) -> tuple[dict[str, object], str | None]:
+        """Run admission, reservation and receipt insertion as one transaction."""
+        with self._sessions.begin() as session:
+            return self.reserve_attempt(
+                session,
+                event=event,
+                dimensions=dimensions,
+                reserved_tokens=reserved_tokens,
+                reserved_micros=reserved_micros,
+                circuit_threshold=circuit_threshold,
+            )
+
     def settle_attempt(
         self,
         session: Session,
@@ -484,6 +504,40 @@ class SQLModelGovernancePolicyRepository:
                         )
                     )
         return True
+
+    def settle_attempt_atomic(
+        self,
+        *,
+        tenant_id: int,
+        event_id: str,
+        updates: Mapping[str, object],
+        day: str,
+        currency: str,
+        dimensions: Mapping[str, str],
+        token_delta: int,
+        micros_delta: int,
+        started_ms: int | None = None,
+        circuit_threshold: int = 0,
+        circuit_cooldown: int = 0,
+        now_ms: int = 0,
+    ) -> bool:
+        """Commit receipt settlement, counters and circuit in one transaction."""
+        with self._sessions.begin() as session:
+            return self.settle_attempt(
+                session,
+                tenant_id=tenant_id,
+                event_id=event_id,
+                updates=updates,
+                day=day,
+                currency=currency,
+                dimensions=dimensions,
+                token_delta=token_delta,
+                micros_delta=micros_delta,
+                started_ms=started_ms,
+                circuit_threshold=circuit_threshold,
+                circuit_cooldown=circuit_cooldown,
+                now_ms=now_ms,
+            )
 
 
 __all__ = [

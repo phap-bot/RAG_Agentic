@@ -154,11 +154,8 @@ def test_settlement_updates_pending_event_and_counters_once(repository):
         "micros_delta": 450,
     }
 
-    with repository._sessions.begin() as session:
-        assert repository.settle_attempt(session, **args) is True
-
-    with repository._sessions.begin() as session:
-        assert repository.settle_attempt(session, **args) is False
+    assert repository.settle_attempt_atomic(**args) is True
+    assert repository.settle_attempt_atomic(**args) is False
 
     with repository._sessions() as session:
         event = session.execute(
@@ -183,26 +180,22 @@ def test_reservation_serializes_budget_check_counter_and_event(repository):
         )
     )
     dimensions = {"model": "chat-a"}
-    with repository._sessions.begin() as session:
-        accepted, rejection = repository.reserve_attempt(
-            session,
-            event=usage_event("event-accepted"),
-            dimensions=dimensions,
-            reserved_tokens=40,
-            reserved_micros=500,
-        )
+    accepted, rejection = repository.reserve_attempt_atomic(
+        event=usage_event("event-accepted"),
+        dimensions=dimensions,
+        reserved_tokens=40,
+        reserved_micros=500,
+    )
     assert rejection is None
     assert accepted["status"] == "pending"
     assert accepted["reserved_tokens"] == 40
 
-    with repository._sessions.begin() as session:
-        blocked, rejection = repository.reserve_attempt(
-            session,
-            event=usage_event("event-blocked"),
-            dimensions=dimensions,
-            reserved_tokens=40,
-            reserved_micros=500,
-        )
+    blocked, rejection = repository.reserve_attempt_atomic(
+        event=usage_event("event-blocked"),
+        dimensions=dimensions,
+        reserved_tokens=40,
+        reserved_micros=500,
+    )
     assert rejection == "budget"
     assert blocked["status"] == "blocked"
     assert blocked["reason"] == "budget"
