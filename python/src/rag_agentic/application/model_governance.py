@@ -40,6 +40,14 @@ class ModelPolicyRevisionConflictError(RuntimeError):
     """Another writer saved this tenant policy at a newer revision."""
 
 
+class ModelBudgetExceededError(RuntimeError):
+    """A new provider attempt would exceed a blocking workspace budget."""
+
+
+class ModelUnpricedBudgetError(RuntimeError):
+    """A monetary budget applies but this attempt has no currency price."""
+
+
 class ModelInventory(Protocol):
     def list_for_tenant(self, tenant_id: int) -> list[Mapping[str, Any]]: ...
 
@@ -125,6 +133,53 @@ class ModelUsageEstimate:
     total_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetAdmission:
+    """Reserved attempt dimensions and amounts checked before provider I/O."""
+
+    tenant_id: int
+    day: str
+    kind: str
+    currency: str
+    reserved_tokens: int
+    reserved_micros: int
+    dimensions: Mapping[str, str] = field(default_factory=dict)
+
+
+def authorize_model_usage(
+    policy: ModelGovernancePolicy,
+    attempt: BudgetAdmission,
+    spent: Any,
+) -> None:
+    """Reject attempts violating any matching blocking budget.
+
+    ``spent`` receives (budget, attempt) and must read counters in the same
+    transaction that will write the reservation.
+    """
+    dimensions = {
+        **{key: value for key, value in attempt.dimensions.items() if key in MODEL_GOVERNANCE_SCOPES},
+        "tenant": "",
+    }
+    for budget in policy.budgets:
+        if not budget.block or dimensions.get(budget.scope, "") != budget.target:
+            continue
+        if budget.metric == "tokens":
+            if attempt.kind == "asr":
+                continue
+            amount = attempt.reserved_tokens
+        elif budget.metric == "calls":
+            amount = 1
+        else:
+            if not attempt.currency:
+                raise ModelUnpricedBudgetError("model price unavailable for enforced budget")
+            if attempt.currency != budget.metric:
+                continue
+            amount = attempt.reserved_micros
+        used = spent(budget, attempt)
+        if used >= budget.limit or amount > budget.limit - used:
+            raise ModelBudgetExceededError("model budget exceeded")
 
 
 @dataclass(frozen=True, slots=True)

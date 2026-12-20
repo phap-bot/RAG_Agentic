@@ -92,3 +92,24 @@ def test_policy_service_validates_then_saves(repository):
 
     assert saved.revision == 1
     assert service.policy(17) == saved
+
+
+def test_daily_counters_upsert_and_sum_day_month_and_currency(repository):
+    from rag_agentic.application.model_governance import Budget, BudgetAdmission
+
+    with repository._sessions.begin() as session:
+        repository.adjust_daily(
+            session, tenant_id=17, day="2026-12-01", currency="USD",
+            dimensions={"kb": "kb-1"}, calls=1, tokens=10, micros=100,
+        )
+        repository.adjust_daily(
+            session, tenant_id=17, day="2026-12-08", currency="USD",
+            dimensions={"kb": "kb-1"}, calls=1, tokens=20, micros=200,
+        )
+
+    attempt = BudgetAdmission(17, "2026-12-08", "chat", "USD", 1, 1)
+    with repository._sessions() as session:
+        assert repository.spent(session, Budget("tenant", "", "month", "calls", 9, 80, True), attempt) == 2
+        assert repository.spent(session, Budget("tenant", "", "month", "tokens", 9, 80, True), attempt) == 30
+        assert repository.spent(session, Budget("tenant", "", "month", "USD", 9, 80, True), attempt) == 300
+        assert repository.spent(session, Budget("tenant", "", "month", "CNY", 9, 80, True), attempt) == 0

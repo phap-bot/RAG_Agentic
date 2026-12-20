@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
-from sqlalchemy import BigInteger, Column, MetaData, Table, Text, select, update
+from sqlalchemy import BigInteger, Column, MetaData, String, Table, Text, func, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,6 +23,18 @@ model_governance = Table(
     Column("tenant_id", BigInteger, primary_key=True, autoincrement=False),
     Column("revision", BigInteger, nullable=False, default=0),
     Column("document", Text, nullable=False, default="{}"),
+)
+model_usage_days = Table(
+    "model_usage_days",
+    metadata,
+    Column("tenant_id", BigInteger, primary_key=True),
+    Column("scope", String(64), primary_key=True),
+    Column("target", String(2048), primary_key=True),
+    Column("day", String(10), primary_key=True),
+    Column("currency", String(8), primary_key=True),
+    Column("calls", BigInteger, nullable=False, default=0),
+    Column("tokens", BigInteger, nullable=False, default=0),
+    Column("micros", BigInteger, nullable=False, default=0),
 )
 
 
@@ -119,9 +132,100 @@ class SQLModelGovernancePolicyRepository:
             )
         session.execute(statement)
 
+    def spent(self, session: Session, budget, attempt) -> int:
+        """Read inclusive UTC daily/monthly usage inside the caller transaction."""
+        start_day = attempt.day[:8] + "01" if budget.period == "month" else attempt.day
+        column = budget.metric if budget.metric in {"calls", "tokens"} else "micros"
+        statement = select(func.coalesce(func.sum(model_usage_days.c[column]), 0)).where(
+            model_usage_days.c.tenant_id == attempt.tenant_id,
+            model_usage_days.c.scope == budget.scope,
+            model_usage_days.c.target == budget.target,
+            model_usage_days.c.day >= start_day,
+            model_usage_days.c.day <= attempt.day,
+        )
+        if column == "micros":
+            statement = statement.where(model_usage_days.c.currency == budget.metric)
+        return int(session.execute(statement).scalar_one())
+
+    def adjust_daily(
+        self,
+        session: Session,
+        *,
+        tenant_id: int,
+        day: str,
+        currency: str,
+        dimensions: Mapping[str, str],
+        calls: int,
+        tokens: int,
+        micros: int,
+    ) -> None:
+        """Add one attempt's reservation or settlement deltas atomically."""
+        if calls == 0 and tokens == 0 and micros == 0:
+            return
+        rows = [
+            {
+                "tenant_id": tenant_id,
+                "scope": scope,
+                "target": target,
+                "day": day,
+                "currency": currency,
+                "calls": calls,
+                "tokens": tokens,
+                "micros": micros,
+            }
+            for scope, target in {
+                **{
+                    key: value
+                    for key, value in dimensions.items()
+                    if key in {"source", "model", "principal", "api_key", "agent", "kb", "channel", "automation", "data_source", "task", "purpose", "kind"}
+                },
+                "tenant": "",
+            }.items()
+            if scope == "tenant" or target
+        ]
+        bind = session.get_bind()
+        if bind.dialect.name == "sqlite":
+            statement = sqlite_insert(model_usage_days).values(rows)
+            excluded = statement.excluded
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    model_usage_days.c.tenant_id,
+                    model_usage_days.c.scope,
+                    model_usage_days.c.target,
+                    model_usage_days.c.day,
+                    model_usage_days.c.currency,
+                ],
+                set_={
+                    name: model_usage_days.c[name] + getattr(excluded, name)
+                    for name in ("calls", "tokens", "micros")
+                },
+            )
+        elif bind.dialect.name == "postgresql":
+            statement = postgresql_insert(model_usage_days).values(rows)
+            excluded = statement.excluded
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    model_usage_days.c.tenant_id,
+                    model_usage_days.c.scope,
+                    model_usage_days.c.target,
+                    model_usage_days.c.day,
+                    model_usage_days.c.currency,
+                ],
+                set_={
+                    name: model_usage_days.c[name] + getattr(excluded, name)
+                    for name in ("calls", "tokens", "micros")
+                },
+            )
+        else:
+            raise ModelGovernanceRepositoryError(
+                f"unsupported model governance database: {bind.dialect.name}"
+            )
+        session.execute(statement)
+
 
 __all__ = [
     "ModelGovernanceRepositoryError",
     "SQLModelGovernancePolicyRepository",
     "metadata",
+    "model_usage_days",
 ]

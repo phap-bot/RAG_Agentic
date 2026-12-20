@@ -3,12 +3,16 @@ import math
 import pytest
 
 from rag_agentic.application.model_governance import (
+    BudgetAdmission,
     Budget,
     InvalidModelPolicyError,
+    ModelBudgetExceededError,
     ModelGovernancePolicy,
+    ModelUnpricedBudgetError,
     Price,
     Route,
     validate_model_governance_policy,
+    authorize_model_usage,
 )
 
 
@@ -156,3 +160,47 @@ def test_policy_validation_rejects_invalid_envelope_and_collection_sizes():
     ):
         with pytest.raises(InvalidModelPolicyError):
             validate_model_governance_policy(policy, _models())
+
+
+def test_budget_admission_checks_matching_calls_tokens_and_currency():
+    policy = ModelGovernancePolicy(
+        tenant_id=7,
+        budgets=(
+            Budget("tenant", "", "day", "calls", 2, 80, True),
+            Budget("kb", "kb-1", "day", "tokens", 100, 80, True),
+            Budget("tenant", "", "day", "USD", 500, 80, True),
+        ),
+    )
+    attempt = BudgetAdmission(
+        7, "2026-12-08", "chat", "USD", 40, 100,
+        {"kb": "kb-1", "source": "chat"},
+    )
+
+    authorize_model_usage(policy, attempt, lambda _budget, _attempt: 0)
+
+    with pytest.raises(ModelBudgetExceededError):
+        authorize_model_usage(policy, attempt, lambda _budget, _attempt: 2)
+    with pytest.raises(ModelBudgetExceededError):
+        authorize_model_usage(
+            policy, attempt, lambda budget, _attempt: 100 if budget.metric == "tokens" else 0
+        )
+
+
+def test_budget_admission_rejects_unpriced_currency_and_skips_asr_tokens():
+    policy = ModelGovernancePolicy(
+        tenant_id=7,
+        budgets=(
+            Budget("tenant", "", "day", "CNY", 10, 80, True),
+            Budget("tenant", "", "day", "tokens", 1, 80, True),
+        ),
+    )
+    unpriced = BudgetAdmission(7, "2026-12-08", "chat", "", 100, 100)
+    with pytest.raises(ModelUnpricedBudgetError):
+        authorize_model_usage(policy, unpriced, lambda _budget, _attempt: 0)
+
+    asr = BudgetAdmission(7, "2026-12-08", "asr", "USD", 100, 0)
+    authorize_model_usage(
+        ModelGovernancePolicy(tenant_id=7, budgets=(policy.budgets[1],)),
+        asr,
+        lambda _budget, _attempt: 100,
+    )
