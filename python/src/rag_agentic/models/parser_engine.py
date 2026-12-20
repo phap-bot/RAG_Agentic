@@ -394,9 +394,7 @@ def validate_parser_engine_override_urls(overrides: Mapping[str, str] | None) ->
 class ParserEngineConfig:
     """Tenant overrides for parser engines, preserving Go pointer bools as ``None``."""
 
-    chat_parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] | None = field(
-        default_factory=list
-    )
+    chat_parser_engine_rules: list[ParserEngineRule | Mapping[str, Any]] | None = None
     mineru_endpoint: str = ""
     mineru_api_key: str = ""
     mineru_server_api_key: str = ""

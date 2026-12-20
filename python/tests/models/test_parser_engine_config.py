@@ -200,6 +200,16 @@ def test_tenant_config_returns_none_when_no_overrides_are_set():
     assert ParserEngineConfig().to_overrides_map() is None
 
 
+def test_default_parser_config_preserves_existing_chat_rules_on_update():
+    existing = ParserEngineConfig(
+        chat_parser_engine_rules=[ParserEngineRule(("pdf",), "mineru")]
+    )
+
+    merged = merge_parser_engine_config_for_update(ParserEngineConfig(), existing)
+
+    assert merged.chat_parser_engine_rules == existing.chat_parser_engine_rules
+
+
 def test_tenant_chat_rules_fall_back_to_type_default():
     config = ParserEngineConfig(
         chat_parser_engine_rules=[ParserEngineRule(file_types=("pdf",), engine="mineru")]
