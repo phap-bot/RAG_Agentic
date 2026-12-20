@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from rag_agentic.agent.data_analysis_consistency import check_query_result_consistency
 from rag_agentic.agent.data_analysis_session import AnalysisSchema, DataAnalysisSession
 from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.models.agent import ToolResult
@@ -89,17 +90,21 @@ class _DataAnalysisHandler:
             rows = self._tool_set.session.query(
                 knowledge_id, sql, context.cancellation_event
             )
-            output = format_query_results(rows, sql)
+            warnings = check_query_result_consistency(sql, rows)
+            output = format_query_results(rows, sql, warnings)
+            data: dict[str, Any] = {
+                "rows": rows,
+                "row_count": len(rows),
+                "query": sql,
+                "display_type": TOOL_DATA_ANALYSIS,
+                "session_id": self._tool_set.session.session_id,
+            }
+            if warnings:
+                data["warnings"] = warnings
             return ToolResult(
                 success=True,
                 output=output,
-                data={
-                    "rows": rows,
-                    "row_count": len(rows),
-                    "query": sql,
-                    "display_type": TOOL_DATA_ANALYSIS,
-                    "session_id": self._tool_set.session.session_id,
-                },
+                data=data,
             )
         except (
             TypeError,
@@ -223,7 +228,9 @@ def _skip_block_comment(sql: str, start: int) -> int | None:
     return None
 
 
-def format_query_results(rows: list[dict[str, str]], query: str) -> str:
+def format_query_results(
+    rows: list[dict[str, str]], query: str, warnings: list[str] | None = None
+) -> str:
     output = [
         "=== DuckDB Query Results ===",
         "",
@@ -247,6 +254,9 @@ def format_query_results(rows: list[dict[str, str]], query: str) -> str:
         f"record {index}: {json.dumps(row, ensure_ascii=False, separators=(',', ':'))}"
         for index, row in enumerate(rows, start=1)
     )
+    if warnings:
+        output.extend(("", "=== Consistency Warnings ===", ""))
+        output.extend(f"- {warning}" for warning in warnings)
     return "\n".join(output) + "\n"
 
 

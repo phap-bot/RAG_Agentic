@@ -33,12 +33,22 @@ class _Knowledge:
 
 
 class _Files:
+    def __init__(
+        self,
+        content: bytes = b'Order Status,note\npaid,"\\"orderstatus\\""\n',
+    ) -> None:
+        self.content = content
+
     def get_file(self, _reference: str):
-        return BytesIO(b'Order Status,note\npaid,"\\"orderstatus\\""\n')
+        return BytesIO(self.content)
 
 
-def _tools() -> DataAnalysisToolSet:
-    session = DataAnalysisSession(_Knowledge(), lambda _: _Files(), session_id="turn-7")
+def _tools(content: bytes | None = None) -> DataAnalysisToolSet:
+    session = DataAnalysisSession(
+        _Knowledge(),
+        lambda _: _Files() if content is None else _Files(content),
+        session_id="turn-7",
+    )
     return DataAnalysisToolSet(session)
 
 
@@ -99,6 +109,23 @@ def test_handler_suggests_canonical_column_name_on_duckdb_binding_error() -> Non
         )
         assert not result.success
         assert 'Did you mean "Order Status"?' in result.error
+    finally:
+        tools.cleanup()
+
+
+def test_handler_returns_consistency_warnings_in_data_and_output() -> None:
+    tools = _tools(b"region,share\nEast,0.50\nSouth,0.35\n")
+    try:
+        result = tools.handlers[TOOL_DATA_ANALYSIS].execute_with_context(
+            {"knowledge_id": "doc-1", "sql": "SELECT region, share FROM dataset"},
+            ToolCallContext("call-4", 0),
+        )
+        assert result.success
+        assert result.data is not None
+        warnings = result.data["warnings"]
+        assert len(warnings) == 1
+        assert 'Column "share"' in warnings[0]
+        assert "=== Consistency Warnings ===" in result.output
     finally:
         tools.cleanup()
 
@@ -168,6 +195,16 @@ def test_format_query_results_handles_empty_and_large_results() -> None:
     output = format_query_results(rows, "SELECT n FROM dataset")
     assert "Showing all 11 records" in output
     assert 'record 11: {"n":"10"}' in output
+
+
+def test_format_query_results_includes_advisory_warnings() -> None:
+    output = format_query_results(
+        [{"share": "0.85"}],
+        "SELECT share FROM dataset",
+        ['Column "share": values sum to 0.85.'],
+    )
+    assert "=== Consistency Warnings ===" in output
+    assert '- Column "share": values sum to 0.85.' in output
 
 
 @pytest.mark.parametrize(
