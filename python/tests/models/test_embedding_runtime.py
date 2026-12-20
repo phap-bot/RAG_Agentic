@@ -1328,6 +1328,34 @@ def test_local_factory_builds_ollama_embedder_from_model_config():
     assert request["keep_alive"] == "1h0m0s"
 
 
+def test_local_embedding_factory_uses_shared_batch_pooler_by_default(monkeypatch):
+    class RecordingPooler:
+        def __init__(self):
+            self.model = None
+            self.texts = None
+
+        def batch_embed_with_pool(self, model, texts, *, cancellation_event=None):
+            self.model = model
+            self.texts = list(texts)
+            return [[float(index)] for index, _ in enumerate(texts)]
+
+    pooler = RecordingPooler()
+    monkeypatch.setattr(
+        embedding_runtime, "default_batch_embedder", lambda: pooler
+    )
+    embedder = create_local_ollama_embedder(
+        EmbeddingConfig(source="local", model_name="bge-m3"),
+        service=OllamaService(base_url="http://localhost:11434", optional=True),
+    )
+
+    assert embedder.batch_embed_with_pool(["first", "second"]) == [
+        [0.0],
+        [1.0],
+    ]
+    assert pooler.model is embedder
+    assert pooler.texts == ["first", "second"]
+
+
 def test_local_factory_preserves_ollama_zero_value_defaults():
     embedder = create_local_ollama_embedder(
         EmbeddingConfig(source="local"),
