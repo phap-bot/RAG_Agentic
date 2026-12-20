@@ -8,6 +8,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from PIL import Image
 
 from rag_agentic.models.api import ChatResponse
+from rag_agentic.models.endpoint import ResponseTooLargeError
 from rag_agentic.models.runtime import ModelRuntime
 from rag_agentic.models.vlm_runtime import (
     ConcurrencyVLM,
@@ -16,6 +17,7 @@ from rag_agentic.models.vlm_runtime import (
     PredictOptions,
     RemoteAPIVLM,
     VLMConfig,
+    VLMTruncatedCompletion,
     WeKnoraCloudVLM,
     create_vlm,
     prepare_vlm_image,
@@ -332,6 +334,78 @@ def test_weknora_cloud_vlm_signs_exact_json_and_parses_result(monkeypatch):
     )
     assert request.headers["X-Signature"] == expected["X-Signature"]
     assert captured["kwargs"]["timeout"] == 180
+
+
+def test_weknora_cloud_vlm_rejects_oversized_success_response(monkeypatch):
+    import rag_agentic.models.vlm_runtime as vlm_runtime
+
+    monkeypatch.setattr(vlm_runtime, "MAX_RESPONSE_BYTES", 64)
+    vlm = WeKnoraCloudVLM(
+        VLMConfig(base_url="https://weknora.weixin.qq.com", model_name="vision",
+                  app_id="app", app_secret="secret")
+    )
+
+    class Response:
+        status = 200
+
+        def read(self, size=-1):
+            body = b'{"choices":[{"message":{"content":"ok"}}]}' + b" " * 100
+            return body[:size]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vlm.endpoint, "do", lambda *_args, **_kwargs: Response())
+    with pytest.raises(ResponseTooLargeError, match="response exceeds maximum size"):
+        vlm.predict([], "describe")
+
+
+def test_weknora_cloud_vlm_bounds_error_preview_and_keeps_utf8_valid(monkeypatch):
+    import rag_agentic.models.vlm_runtime as vlm_runtime
+
+    monkeypatch.setattr(vlm_runtime, "MAX_CLOUD_ERROR_PREVIEW_BYTES", 8)
+    vlm = WeKnoraCloudVLM(
+        VLMConfig(base_url="https://weknora.weixin.qq.com", model_name="vision",
+                  app_id="app", app_secret="secret")
+    )
+
+    class Response:
+        status = 502
+
+        def read(self, size=-1):
+            return ("错" * 100).encode("utf-8")[:size]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vlm.endpoint, "do", lambda *_args, **_kwargs: Response())
+    with pytest.raises(RuntimeError, match="status 502") as raised:
+        vlm.predict([], "describe")
+    assert "�" not in str(raised.value)
+    assert len(str(raised.value)) < 80
+
+
+def test_weknora_cloud_vlm_rejects_truncated_completion(monkeypatch):
+    vlm = WeKnoraCloudVLM(
+        VLMConfig(base_url="https://weknora.weixin.qq.com", model_name="vision",
+                  app_id="app", app_secret="secret")
+    )
+
+    class Response:
+        status = 200
+
+        def read(self, size=-1):
+            return (
+                b'{"choices":[{"message":{"content":"partial"},'
+                b'"finish_reason":"length"}]}'
+            )[:size]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vlm.endpoint, "do", lambda *_args, **_kwargs: Response())
+    with pytest.raises(VLMTruncatedCompletion, match="finish_reason=length"):
+        vlm.predict([], "describe")
 
 
 def test_create_weknora_cloud_vlm_uses_deployment_vllm_url_when_row_url_is_empty(monkeypatch):

@@ -25,7 +25,7 @@ from opentelemetry import context as otel_context
 
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
 from rag_agentic.models.embedding_concurrency import gate_named
-from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.endpoint import Endpoint, ResponseTooLargeError
 from rag_agentic.models.http_transport import HTTPError
 from rag_agentic.models.protocols.ollama_client import OllamaChatClient
 from rag_agentic.models.protocols.ollama_service import OllamaService
@@ -334,7 +334,9 @@ class WeKnoraCloudVLM:
                 raise RuntimeError(f"weknoracloud VLM: status {response.status}: {preview}")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
-                raise ValueError(f"response exceeds maximum size ({MAX_RESPONSE_BYTES} bytes)")
+                raise ResponseTooLargeError(
+                    f"response exceeds maximum size ({MAX_RESPONSE_BYTES} bytes)"
+                )
         finally:
             response.close()
         try:
