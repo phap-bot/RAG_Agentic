@@ -15,10 +15,11 @@ from rag_agentic.models.api import FunctionDef, Tool
 
 TOOL_DATA_ANALYSIS = "data_analysis"
 _DESCRIPTION = (
-    "Use this tool when the knowledge is a CSV file. It loads the selected "
+    "Use this tool when the knowledge is a CSV or Excel file. It loads the selected "
     "document into DuckDB and executes a read-only SQL query. The selected document "
     "is exposed as the single table dataset; write SQL against that name and pass "
-    "the document only through knowledge_id."
+    "the document only through knowledge_id. Excel sheets are combined by column "
+    "name and include a __sheet_name column."
 )
 _PARAMETERS = {
     "type": "object",
@@ -83,7 +84,7 @@ class _DataAnalysisHandler:
             ):
                 raise InterruptedError("data analysis cancelled")
 
-            schema = self._tool_set.session.load_csv(
+            schema = self._tool_set.session.load_document(
                 knowledge_id, context.cancellation_event
             )
             sql, _ = reconcile_sql_columns_with_schema(sql, schema)

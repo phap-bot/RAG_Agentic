@@ -1,13 +1,15 @@
 """Session-scoped CSV analysis backed by DuckDB.
 
-Ports the CSV branch of Go's ``DataAnalysisTool``. Storage and authorization
-remain injected boundaries so deployments can bind their tenant-aware
-repositories and provider-specific file services without exposing them to SQL.
+Ports CSV and Excel document loading from Go's ``DataAnalysisTool``. Storage
+and authorization remain injected boundaries so deployments can bind their
+tenant-aware repositories and provider-specific file services without exposing
+them to SQL.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
 import duckdb
+from python_calamine import CalamineWorkbook
 
 from rag_agentic.agent.data_analysis_sql import validate_data_analysis_sql
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
@@ -105,6 +108,11 @@ class DataAnalysisSession:
     def load_csv(
         self, knowledge_id: str, cancellation_event: Event | None = None
     ) -> AnalysisSchema:
+        return self.load_document(knowledge_id, cancellation_event)
+
+    def load_document(
+        self, knowledge_id: str, cancellation_event: Event | None = None
+    ) -> AnalysisSchema:
         knowledge_id = knowledge_id.strip()
         if not knowledge_id:
             raise ValueError("knowledge_id is required")
@@ -115,14 +123,18 @@ class DataAnalysisSession:
                 raise LookupError(f"document {knowledge_id} not found")
             self._authorize(knowledge_id, knowledge)
             file_type = str(knowledge.get("file_type") or "").strip().casefold()
-            if file_type != "csv":
+            if file_type not in {"csv", "xlsx", "xls"}:
                 raise ValueError(
-                    f"unsupported file type: {file_type} (supported type: csv)"
+                    f"unsupported file type: {file_type} "
+                    "(supported types: csv, xlsx, xls)"
                 )
 
             table = self._table_name(knowledge_id)
             if table not in self._loaded_tables:
-                self._create_csv_table(table, knowledge, cancellation_event)
+                if file_type == "csv":
+                    self._create_csv_table(table, knowledge, cancellation_event)
+                else:
+                    self._create_excel_table(table, knowledge, cancellation_event)
             return self._read_schema(table)
 
     def query(
@@ -131,7 +143,7 @@ class DataAnalysisSession:
         sql: str,
         cancellation_event: Event | None = None,
     ) -> list[dict[str, str]]:
-        schema = self.load_csv(knowledge_id, cancellation_event)
+        schema = self.load_document(knowledge_id, cancellation_event)
         validate_data_analysis_sql(sql, physical_table=schema.physical_table)
         with self._lock:
             self._ensure_open()
@@ -262,6 +274,111 @@ class DataAnalysisSession:
             )
             self._loaded_tables.add(table)
 
+    def _create_excel_table(
+        self,
+        table: str,
+        knowledge: Mapping[str, Any],
+        cancellation_event: Event | None,
+    ) -> None:
+        reference = str(knowledge.get("file_path") or "")
+        file_type = str(knowledge.get("file_type") or "xlsx").strip().casefold()
+        if not reference:
+            raise ValueError("knowledge file_path is required")
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise InterruptedError("data analysis cancelled")
+
+        with tempfile.TemporaryDirectory(prefix="rag-agentic-analysis-") as temp_dir:
+            local_path = Path(temp_dir) / f"source.{file_type}"
+            source = self._file_service_for(knowledge).get_file(reference)
+            try:
+                with local_path.open("wb") as destination:
+                    _copy_cancellable(source, destination, cancellation_event)
+            finally:
+                source.close()
+
+            try:
+                workbook = CalamineWorkbook.from_path(local_path)
+            except Exception as exc:
+                if file_type == "xls":
+                    raise ValueError(
+                        "legacy binary .xls workbooks could not be read; re-save the "
+                        "workbook as .xlsx or export the sheet as .csv"
+                    ) from exc
+                raise ValueError(f"failed to open Excel workbook: {exc}") from exc
+
+            loaded_sheets: list[tuple[str, list[str], list[list[str | None]]]] = []
+            try:
+                for sheet_name in workbook.sheet_names:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        raise InterruptedError("data analysis cancelled")
+                    sheet = workbook.get_sheet_by_name(sheet_name)
+                    rows = sheet.to_python(skip_empty_area=False)
+                    if not any(_row_has_value(row) for row in rows):
+                        continue
+                    header_index, trim_at_blank = _detect_excel_header_row(rows)
+                    if header_index is None:
+                        continue
+                    data_rows: list[list[str | None]] = []
+                    for row in rows[header_index + 1 :]:
+                        if not _row_has_value(row):
+                            if trim_at_blank:
+                                break
+                            continue
+                        values = [_excel_cell_text(value) for value in row]
+                        data_rows.append(values)
+                    header = _excel_column_names(rows[header_index], data_rows)
+                    if not header:
+                        continue
+                    data_rows = [row[: len(header)] for row in data_rows]
+                    loaded_sheets.append((sheet_name, header, data_rows))
+            finally:
+                workbook.close()
+
+            if not loaded_sheets:
+                raise ValueError("excel workbook contains no non-empty worksheets")
+
+            columns: list[str] = []
+            column_by_key: dict[str, str] = {}
+            for _, header, _ in loaded_sheets:
+                for name in header:
+                    key = name.casefold()
+                    if key not in column_by_key:
+                        column_by_key[key] = name
+                        columns.append(name)
+            sheet_name_column = "__sheet_name"
+            suffix = 1
+            while sheet_name_column.casefold() in column_by_key:
+                sheet_name_column = f"__sheet_name_{suffix}"
+                suffix += 1
+            column_by_key[sheet_name_column.casefold()] = sheet_name_column
+            columns.append(sheet_name_column)
+            self._created_tables.append(table)
+            quoted_columns = ", ".join(
+                f"{_quote_identifier(name)} VARCHAR" for name in columns
+            )
+            self._db.execute(f'CREATE TABLE "{table}" ({quoted_columns})')
+            quoted_table_columns = ", ".join(
+                _quote_identifier(name) for name in columns
+            )
+            placeholders = ", ".join("?" for _ in columns)
+            insert_sql = f'INSERT INTO "{table}" ({quoted_table_columns}) VALUES ({placeholders})'
+            rows_to_insert: list[tuple[str | None, ...]] = []
+            for sheet_name, header, data_rows in loaded_sheets:
+                for row in data_rows:
+                    values_by_name = {
+                        column_by_key[name.casefold()]: (
+                            row[index] if index < len(row) else None
+                        )
+                        for index, name in enumerate(header)
+                    }
+                    values_by_name[sheet_name_column] = sheet_name
+                    rows_to_insert.append(
+                        tuple(values_by_name.get(name) for name in columns)
+                    )
+            if rows_to_insert:
+                self._db.executemany(insert_sql, rows_to_insert)
+            self._loaded_tables.add(table)
+
     def _read_schema(self, table: str) -> AnalysisSchema:
         rows = self._db.execute(f'DESCRIBE "{table}"').fetchall()
         columns = tuple(
@@ -297,6 +414,108 @@ def _string_value(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return str(value)
+
+
+_CURRENCY_PREFIXES = "$¥€£"
+
+
+def _row_has_value(row: Sequence[Any]) -> bool:
+    return any(value is not None and str(value) != "" for value in row)
+
+
+def _detect_excel_header_row(
+    rows: Sequence[Sequence[Any]],
+) -> tuple[int | None, bool]:
+    """Skip leading title/metadata rows and return (header index, trim flag)."""
+    nonempty = [index for index, row in enumerate(rows) if _row_has_value(row)]
+    if not nonempty:
+        return None, False
+    cursor = 0
+    skipped_preamble = False
+    for _ in range(min(10, len(nonempty) - 1)):
+        current_index = nonempty[cursor]
+        next_index = nonempty[cursor + 1]
+        current_count = sum(
+            value is not None and str(value) != "" for value in rows[current_index]
+        )
+        next_row = rows[next_index]
+        next_count = sum(value is not None and str(value) != "" for value in next_row)
+        if current_count == 1 and next_count >= 2:
+            cursor += 1
+            skipped_preamble = True
+            continue
+        if current_count == 2 and next_count >= 4 and _is_text_header_row(next_row):
+            cursor += 1
+            skipped_preamble = True
+            continue
+        break
+    header_index = nonempty[cursor]
+    header_count = sum(
+        value is not None and str(value) != "" for value in rows[header_index]
+    )
+    if header_count < 2 and not skipped_preamble:
+        return header_index, False
+    return header_index, skipped_preamble
+
+
+def _is_text_header_row(row: Sequence[Any]) -> bool:
+    values = [value for value in row if value is not None and str(value) != ""]
+    return bool(values) and sum(
+        not _is_numeric_header(value) for value in values
+    ) * 2 > len(values)
+
+
+def _is_numeric_header(value: Any) -> bool:
+    cleaned = str(value).strip().lstrip(_CURRENCY_PREFIXES).removesuffix("%")
+    cleaned = cleaned.replace(",", "").strip()
+    if not cleaned:
+        return False
+    try:
+        number = float(cleaned)
+    except ValueError:
+        return False
+    return math.isfinite(number)
+
+
+def _excel_column_names(
+    header: Sequence[Any], data_rows: Sequence[Sequence[str | None]]
+) -> list[str]:
+    used_width = max(
+        (
+            index + 1
+            for row in (header, *data_rows)
+            for index, value in enumerate(row)
+            if value is not None and str(value) != ""
+        ),
+        default=0,
+    )
+    names: list[str] = []
+    seen: dict[str, int] = {}
+    for index in range(used_width):
+        value = header[index] if index < len(header) else None
+        base = _excel_cell_text(value)
+        if base is None or not base.strip():
+            base = f"C{index}"
+        occurrence = seen.get(base.casefold(), 0)
+        seen[base.casefold()] = occurrence + 1
+        names.append(base if occurrence == 0 else f"{base}_{occurrence}")
+    return names
+
+
+def _excel_cell_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return str(int(value))
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _quote_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
 
 
 __all__ = [

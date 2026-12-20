@@ -26,6 +26,7 @@ dependencies = [
     "mcp>=1.30,<2",
     "sqlglot>=30.36,<31",
     "duckdb>=1.5.5,<1.6",
+    "python-calamine>=0.8.3,<0.11",
 ]
 
 [project.optional-dependencies]
