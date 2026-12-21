@@ -80,6 +80,35 @@ def test_neighbor_from_another_knowledge_is_not_included():
     assert result.content_rewritten
 
 
+def test_neighbor_prefetch_failure_retries_during_per_hit_expansion():
+    class FlakyNeighborStore(ChunkStore):
+        def __init__(self, chunks):
+            super().__init__(chunks)
+            self.neighbor_attempts = 0
+
+        def fetch_chunks_by_ids(self, tenant_id, ids):
+            if tuple(ids) == ("next",):
+                self.neighbor_attempts += 1
+                if self.neighbor_attempts == 1:
+                    raise RuntimeError("temporary read failure")
+            return super().fetch_chunks_by_ids(tenant_id, ids)
+
+    base_text = "B" * 250
+    next_text = "N" * 120
+    store = FlakyNeighborStore(
+        [
+            chunk("base", base_text, next_chunk_id="next"),
+            chunk("next", next_text, previous_chunk_id="base"),
+        ]
+    )
+
+    expanded = ChatNeighborExpander(store).expand(3, [hit("base", base_text)])[0]
+
+    assert store.neighbor_attempts == 2
+    assert expanded.passage.content == base_text + "\n\n" + next_text
+    assert expanded.sub_chunk_ids == ("next",)
+
+
 def test_long_hit_is_never_cut_and_budget_left_by_short_side_goes_to_other():
     base = "base"
     content = merge_ordered_content("short prev", base, "n" * 100, 60)

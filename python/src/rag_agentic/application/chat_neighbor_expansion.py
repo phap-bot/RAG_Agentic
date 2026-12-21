@@ -56,7 +56,18 @@ class ChatNeighborExpander:
             for neighbor_id in (chunk.previous_chunk_id, chunk.next_chunk_id)
             if neighbor_id and neighbor_id not in chunks
         )
-        _fetch_missing(self._storage, tenant_id, chunks, initial_neighbor_ids)
+        if initial_neighbor_ids:
+            # This batch is only a prefetch. Go's equivalent leaves failed or
+            # absent IDs uncached so the per-hit fetch below gets one chance
+            # to recover from a transient lookup failure or incomplete batch.
+            try:
+                prefetched = self._storage.fetch_chunks_by_ids(
+                    tenant_id, initial_neighbor_ids
+                )
+            except Exception:
+                logger.warning("Chat neighbor prefetch failed", exc_info=True)
+            else:
+                chunks.update({chunk.id: chunk for chunk in prefetched})
 
         output = list(results)
         for output_index, result in targets:
