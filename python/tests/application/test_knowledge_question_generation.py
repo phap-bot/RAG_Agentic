@@ -1,6 +1,8 @@
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,6 +40,32 @@ def test_prompt_renders_context_language_and_custom_instructions():
     assert "<question_generation_business_instructions>" in prompt
     assert "Use product terminology." in prompt
     assert "system-owned output format" in prompt
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected"),
+    [("es-ES", "Spanish"), ("pt-BR", "Portuguese")],
+)
+def test_prompt_uses_go_language_names_for_supported_locales(locale, expected):
+    prompt = build_question_generation_prompt(
+        "{{language}}", content="body", question_count=1, language=locale
+    )
+
+    assert prompt == expected
+
+
+def test_prompt_weekday_placeholder_is_english_independent_of_host_locale(monkeypatch):
+    fixed_date = datetime(2024, 6, 3, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "rag_agentic.application.knowledge_question_generation.datetime",
+        SimpleNamespace(now=lambda: fixed_date),
+    )
+
+    prompt = build_question_generation_prompt(
+        "{{current_week}}", content="body", question_count=1
+    )
+
+    assert prompt == "Monday"
 
 
 @pytest.mark.parametrize(

@@ -42,6 +42,15 @@ QUESTION_MAX_TOKENS_ENV = "GENERATE_QUESTIONS_MAX_TOKENS"
 TEXT_CHUNK_SOURCE_TYPE = 0
 _LIST_MARKER = re.compile(r"^(?:\d+[.)、]\s+|\d+[)、]|\d+\.(\D)|[-*•]\s*)")
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+_ENGLISH_WEEKDAYS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
 
 
 class QuestionGenerationRepository(Protocol):
@@ -198,7 +207,7 @@ def build_question_generation_prompt(
     now = datetime.now().astimezone()
     for key, value in (
         ("current_time", now.date().isoformat()),
-        ("current_week", now.strftime("%A")),
+        ("current_week", _ENGLISH_WEEKDAYS[now.weekday()]),
         ("yesterday", (now.date() - timedelta(days=1)).isoformat()),
     ):
         if "{{" + key + "}}" in prompt:
@@ -657,6 +666,8 @@ def _language_name(locale: str) -> str:
         "ja-JP": "Japanese", "ko": "Korean", "ko-KR": "Korean",
         "ru": "Russian", "ru-RU": "Russian", "fr": "French", "fr-FR": "French",
         "de": "German", "de-DE": "German",
+        "es": "Spanish", "es-ES": "Spanish",
+        "pt": "Portuguese", "pt-BR": "Portuguese",
     }.get(locale, locale or "English")
 
 
