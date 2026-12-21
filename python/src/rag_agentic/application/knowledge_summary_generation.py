@@ -175,6 +175,28 @@ class SummaryGenerationConfig:
     min_text_runes: int = 10
     output_format: str = ""
 
+    @classmethod
+    def from_prompt_template(
+        cls,
+        template: Mapping[str, Any],
+        *,
+        max_input_chars: int = DEFAULT_SUMMARY_MAX_INPUT_CHARS,
+        max_completion_tokens: int = DEFAULT_SUMMARY_MAX_TOKENS,
+        min_text_runes: int = 10,
+    ) -> SummaryGenerationConfig:
+        """Resolve the template content and its declared output contract."""
+        prompt = template.get("content")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("summary prompt template content is required")
+        output_format = template.get("output_format")
+        return cls(
+            prompt=prompt,
+            max_input_chars=max_input_chars,
+            max_completion_tokens=max_completion_tokens,
+            min_text_runes=min_text_runes,
+            output_format=output_format if isinstance(output_format, str) else "",
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SummaryGenerationDependencies:

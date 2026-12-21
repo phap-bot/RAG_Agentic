@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 from threading import Event
 
 from sqlalchemy import create_engine, insert, select, update
 from sqlalchemy.orm import sessionmaker
+import yaml
 
 from rag_agentic.application.knowledge_summary_generation import (
     KnowledgeSummaryChunkIndexer,
@@ -128,6 +130,26 @@ def _payload(**overrides):
         "attempt": 2,
     }
     return payload | overrides
+
+
+def test_default_summary_template_declares_json_contract_and_resolves_it():
+    template_path = (
+        Path(__file__).resolve().parents[3]
+        / "config"
+        / "prompt_templates"
+        / "generate_summary.yaml"
+    )
+    document = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+    template = next(
+        item for item in document["templates"] if item["id"] == "default_summary"
+    )
+
+    config = SummaryGenerationConfig.from_prompt_template(template)
+    custom = SummaryGenerationConfig.from_prompt_template({"content": "Free prose."})
+
+    assert config.output_format == "json"
+    assert "Return strict JSON only" in config.prompt
+    assert custom.output_format == ""
 
 
 def _run(repo, model, payload=None, *, task_context=None, **kwargs):
