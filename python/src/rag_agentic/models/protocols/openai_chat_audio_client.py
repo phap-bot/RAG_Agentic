@@ -49,6 +49,8 @@ class OpenAIChatAudioClient:
         self.settings = settings
 
     def url(self) -> str:
+        if self.endpoint.url:
+            return self.endpoint.resolve("")
         path = "/chat/completions"
         if self.endpoint.base_url.rstrip("/").endswith(path):
             path = ""

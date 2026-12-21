@@ -6,6 +6,8 @@ from threading import Thread
 
 import pytest
 
+from rag_agentic.models.endpoint import Endpoint
+from rag_agentic.models.protocols.openai_chat_audio_client import OpenAIChatAudioClient
 from rag_agentic.models.runtime import ModelRuntime, ModelRef
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 from rag_agentic.models.transcription_contracts import (
@@ -13,6 +15,7 @@ from rag_agentic.models.transcription_contracts import (
     TranscriptionRequest,
     TranscriptionResult,
     TranscriptionSegment,
+    TranscriptionsSettings,
 )
 from rag_agentic.models.transcription_langfuse import LangfuseTranscriber
 from rag_agentic.models.transcription_runtime import (
@@ -329,6 +332,21 @@ def test_chat_audio_recognizes_windows_style_file_names():
     )
     data_uri = body["messages"][0]["content"][0]["input_audio"]["data"]
     assert data_uri.startswith("data:audio/wav;base64,")
+
+
+def test_chat_audio_prefers_resolved_provider_endpoint_and_query():
+    client = OpenAIChatAudioClient(
+        Endpoint(
+            base_url="https://provider.example/v1",
+            url="https://provider.example/custom/asr",
+            query={"deployment": "voice-model"},
+        ),
+        TranscriptionsSettings(),
+    )
+
+    assert client.url() == (
+        "https://provider.example/custom/asr?deployment=voice-model"
+    )
 
 
 class FakeTranscriber:
