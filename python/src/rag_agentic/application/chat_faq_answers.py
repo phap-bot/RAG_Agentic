@@ -11,6 +11,7 @@ from typing import Protocol
 
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
 from rag_agentic.application.knowledge_search_service import SearchHit
+from rag_agentic.application.search_text import _trim_go_space
 
 logger = logging.getLogger(__name__)
 
@@ -103,14 +104,14 @@ def build_faq_answer_content(metadata: Mapping[str, object] | None) -> str:
     """Format sanitized FAQ metadata exactly as the chat merge stage does."""
     if metadata is None:
         return ""
-    question = str(metadata.get("standard_question") or "").strip()
+    question = _trim_go_space(str(metadata.get("standard_question") or ""))
     raw_answers = metadata.get("answers") or ()
     answers: list[str] = []
     seen: set[str] = set()
     for answer in raw_answers:
         if not isinstance(answer, str):
             continue
-        answer = answer.strip()
+        answer = _trim_go_space(answer)
         if answer and answer not in seen:
             seen.add(answer)
             answers.append(answer)
@@ -121,7 +122,7 @@ def build_faq_answer_content(metadata: Mapping[str, object] | None) -> str:
         sections.append(f"Q: {question}")
     if answers:
         sections.append("Answer:\n" + "\n".join(f"- {answer}" for answer in answers))
-    return "\n".join(sections).strip()
+    return _trim_go_space("\n".join(sections))
 
 
 __all__ = ["FAQAnswerPopulator", "FAQChunkStorage", "build_faq_answer_content"]

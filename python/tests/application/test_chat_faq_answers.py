@@ -59,6 +59,12 @@ def test_question_and_answer_sections_are_independently_optional():
     assert build_faq_answer_content({"standard_question": " ", "answers": [" "]}) == ""
 
 
+def test_faq_trim_uses_go_unicode_space_table():
+    assert build_faq_answer_content(
+        {"standard_question": " \u001cQuestion\u001c ", "answers": ["\u001cAnswer\u001c"]}
+    ) == "Q: \u001cQuestion\u001c\nAnswer:\n- \u001cAnswer\u001c"
+
+
 def test_invalid_metadata_or_missing_chunk_leaves_search_hit_unchanged():
     original = hit("faq", "question only")
     store = ChunkStore([chunk("faq", '{"standard_question": 123}')])
