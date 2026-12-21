@@ -14,7 +14,13 @@ import json
 
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.models.rerank_passage import validate_image_info
-from rag_agentic.application.search_text import token_overlap_ratio, tokenize_simple
+from rag_agentic.application.search_text import (
+    _simple_lower,
+    _split_go_fields,
+    _trim_go_space,
+    token_overlap_ratio,
+    tokenize_simple,
+)
 
 MATCH_TYPE_HISTORY = 3
 IMAGE_VECTOR_CHUNK_TYPE = "image_vector"
@@ -25,7 +31,7 @@ IMAGE_KEEP_REASON = "image_vector"
 
 def build_content_signature(content: str) -> str:
     """Return Go-compatible MD5 for lowercase, whitespace-collapsed content."""
-    normalized = " ".join(content.lower().split())
+    normalized = normalize_content(content)
     if not normalized:
         return ""
     return hashlib.md5(normalized.encode("utf-8")).hexdigest()
@@ -192,7 +198,8 @@ def remove_partial_overlaps(results: Sequence[SearchHit]) -> tuple[SearchHit, ..
 
 def normalize_content(content: str) -> str:
     """Lowercase and collapse Unicode whitespace, matching Go NormalizeContent."""
-    return " ".join(content.lower().split())
+    lowered = _simple_lower(_trim_go_space(content))
+    return " ".join(_split_go_fields(lowered))
 
 
 def _shorter_only_fraction(short: set[str], long: set[str]) -> float:

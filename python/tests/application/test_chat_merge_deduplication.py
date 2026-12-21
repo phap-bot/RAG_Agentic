@@ -6,6 +6,7 @@ from rag_agentic.application.chat_merge_deduplication import (
     capture_image_evidence,
     deduplicate_chat_results,
     is_image_evidence,
+    normalize_content,
     remove_partial_overlaps,
 )
 from rag_agentic.application.knowledge_search_service import SearchHit
@@ -45,6 +46,11 @@ def test_content_signature_matches_go_case_and_unicode_whitespace_rules():
 
     assert build_content_signature("  CAFÉ\tA\nB  ") == md5(normalized.encode()).hexdigest()
     assert build_content_signature(" \t\n ") == ""
+
+
+def test_content_normalization_uses_go_simple_lowercase_and_space_table():
+    assert normalize_content("  İ  A\u001cB\n") == "i a\u001cb"
+    assert build_content_signature("İ A") == md5(b"i a").hexdigest()
 
 
 def test_dedup_uses_id_and_content_but_keeps_distinct_siblings():
