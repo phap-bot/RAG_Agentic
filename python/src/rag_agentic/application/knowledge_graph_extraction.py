@@ -183,6 +183,8 @@ def parse_graph_extraction_output(content: str) -> dict[str, Any]:
     rows = [decoded] if isinstance(decoded, Mapping) else decoded
     if not isinstance(rows, list):
         raise ValueError("graph extraction output must be an object or array")
+    if rows and not any(isinstance(row, Mapping) for row in rows):
+        raise ValueError("each item in the sequence must be a mapping")
 
     nodes: list[dict[str, Any]] = []
     node_map: dict[str, dict[str, Any]] = {}
@@ -199,8 +201,12 @@ def parse_graph_extraction_output(content: str) -> dict[str, Any]:
                 node_map[name] = node
                 nodes.append(node)
             else:
-                existing = node_map[name]["attributes"]
-                existing.extend(item for item in attributes if item not in existing)
+                # Match Go Formater.rebuildGraph: each later duplicate's
+                # attributes precede the earlier node's attributes, and
+                # repeated values are preserved.
+                node_map[name]["attributes"] = (
+                    attributes + node_map[name]["attributes"]
+                )
         elif row.get("entity1") is not None and row.get("entity2") is not None:
             source_name = _string_value(row.get("entity1"))
             target_name = _string_value(row.get("entity2"))

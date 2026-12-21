@@ -167,12 +167,36 @@ def test_parse_graph_merges_duplicate_nodes_and_adds_relation_endpoints():
     )
 
     assert graph["node"] == [
-        {"name": "Alice", "chunks": [], "attributes": ["person", "founder"]},
+        {"name": "Alice", "chunks": [], "attributes": ["founder", "person"]},
         {"name": "Acme", "chunks": [], "attributes": []},
     ]
     assert graph["relation"] == [
         {"node1": "Alice", "node2": "Acme", "type": "works_at"}
     ]
+
+
+def test_parse_graph_preserves_duplicate_attributes_in_go_merge_order():
+    graph = parse_graph_extraction_output(
+        '[{"entity":"Alice","entity_attributes":["person"]},'
+        '{"entity":"Alice","entity_attributes":["person","founder"]}]'
+    )
+
+    assert graph["node"][0]["attributes"] == ["person", "founder", "person"]
+
+
+def test_parse_graph_skips_non_objects_but_rejects_arrays_without_objects():
+    graph = parse_graph_extraction_output(
+        '[{"entity":"Alice"},null,"stray",{"entity":"Bob"}]'
+    )
+
+    assert [node["name"] for node in graph["node"]] == ["Alice", "Bob"]
+    with pytest.raises(ValueError, match="each item in the sequence must be a mapping"):
+        parse_graph_extraction_output('[null,"stray",3]')
+    assert parse_graph_extraction_output("[]") == {
+        "text": "",
+        "node": [],
+        "relation": [],
+    }
 
 
 def test_parse_graph_repairs_unescaped_quotes_in_object_values():
