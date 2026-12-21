@@ -17,6 +17,7 @@ from typing import Protocol
 from rag_agentic.application.chat_merge_deduplication import capture_image_evidence
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
 from rag_agentic.application.knowledge_search_service import SearchHit
+from rag_agentic.models.rerank_passage import validate_image_info
 from rag_agentic.searchutil import join_chunk_content
 
 logger = logging.getLogger(__name__)
@@ -209,9 +210,21 @@ def _collect_scoped_image_info(
             return
         if not isinstance(infos, list):
             return
+        for raw in infos:
+            # Go decodes the complete slice into []types.ImageInfo. A null
+            # element is a zero value, but any other invalid element rejects
+            # this chunk's whole image_info payload.
+            if raw is None:
+                continue
+            if not isinstance(raw, dict):
+                return
+            try:
+                validate_image_info(raw)
+            except (TypeError, ValueError):
+                return
         by_url = aggregate.setdefault(target_id, {})
         for raw in infos:
-            if not isinstance(raw, dict):
+            if raw is None:
                 continue
             key = raw.get("url") or raw.get("original_url")
             if not isinstance(key, str) or not key:

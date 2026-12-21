@@ -138,6 +138,33 @@ def test_child_lookup_failure_still_expands_context_without_unscoped_images():
     assert expanded.content_rewritten
 
 
+def test_malformed_image_info_array_drops_all_entries_like_go_unmarshal():
+    store = ChunkStore(
+        [
+            chunk(
+                "parent",
+                "Parent context\n![image](https://img/image)",
+                chunk_type="parent_text",
+            ),
+            chunk("child", "Current child", parent_chunk_id="parent"),
+            chunk(
+                "image-child",
+                "caption",
+                parent_chunk_id="child",
+                chunk_type="image_caption",
+                image_info_json='[{"url":"https://img/image","caption":"caption"},42]',
+            ),
+        ]
+    )
+
+    expanded = ChatParentChunkExpander(store).expand(
+        2, [hit("child", "Current child", parent_chunk_id="parent")]
+    )[0]
+
+    assert expanded.image_info_json == ""
+    assert "![image](https://img/image)" not in expanded.passage.content
+
+
 def test_join_chunk_content_uses_codepoint_overlap_and_safe_fallback():
     overlap = "界" * 12
 
