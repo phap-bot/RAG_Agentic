@@ -121,6 +121,45 @@ def test_provider_registry_normalizes_default_protocols_and_urls():
     assert BUILTIN_PROVIDERS["mimo"].transcription_api == "openai-chat-audio"
 
 
+def test_provider_registry_preserves_go_extra_fields_and_credential_labels():
+    azure = BUILTIN_PROVIDERS["azure_openai"].extra_fields[0]
+    assert azure.key == "api_version"
+    assert azure.localized_placeholder("zh-CN").startswith("留空走 /openai/v1")
+    assert azure.applies_to("Embedding")
+
+    generic = BUILTIN_PROVIDERS["generic"].extra_fields_for("Rerank")
+    assert [item.key for item in generic] == ["score_scale", "truncate_prompt_tokens"]
+    assert [option.value for option in generic[0].options] == ["logit", "probability"]
+    assert generic[0].options[0].localized_label("zh-CN").startswith("未归一化")
+    assert BUILTIN_PROVIDERS["generic"].extra_fields_for("Embedding") == (
+        BUILTIN_PROVIDERS["generic"].extra_fields[1],
+    )
+
+    lkeap = BUILTIN_PROVIDERS["lkeap"]
+    assert (
+        lkeap.credential_label_for("Rerank").localized_label("zh-CN")
+        == "SecretId（TC3 签名）"
+    )
+    assert lkeap.credential_label_for("KnowledgeQA") is None
+    assert lkeap.extra_fields[0].secret
+    assert lkeap.extra_fields[1].default == "ap-guangzhou"
+
+    volcengine = BUILTIN_PROVIDERS["volcengine"]
+    credential = volcengine.credential_label_for("Rerank")
+    assert credential is not None and credential.label == "Access Key ID"
+    assert [item.key for item in volcengine.extra_fields_for("Rerank")] == [
+        "secret_key",
+        "region",
+        "instruction",
+    ]
+
+
+def test_provider_metadata_is_immutable():
+    field = BUILTIN_PROVIDERS["lkeap"].extra_fields[0]
+    with pytest.raises(TypeError):
+        field.labels["en"] = "changed"
+
+
 def test_provider_registry_ports_go_vendor_thinking_level_defaults():
     expected = {
         "anthropic": {"minimal": "low"},
@@ -215,9 +254,9 @@ def test_provider_registry_covers_go_openai_completions_compat_defaults():
     assert BUILTIN_PROVIDERS["anthropic"].openai_completions_compat == {}
     assert BUILTIN_PROVIDERS["pinecone"].openai_completions_compat == {}
     with pytest.raises(TypeError):
-        BUILTIN_PROVIDERS["deepseek"].openai_completions_compat[
-            "thinking_format"
-        ] = "none"
+        BUILTIN_PROVIDERS["deepseek"].openai_completions_compat["thinking_format"] = (
+            "none"
+        )
 
 
 def test_provider_registry_covers_go_embedding_compat_defaults():
@@ -323,18 +362,13 @@ def test_provider_registry_covers_go_transcription_compat_defaults():
 def test_provider_registry_auth_by_api_overrides_provider_auth():
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for() == "x-api-key"
     assert BUILTIN_PROVIDERS["azure_openai"].auth_style_for() == "api-key"
-    assert (
-        BUILTIN_PROVIDERS["gemini"].auth_style_for("openai-completions")
-        == "bearer"
-    )
+    assert BUILTIN_PROVIDERS["gemini"].auth_style_for("openai-completions") == "bearer"
     assert (
         BUILTIN_PROVIDERS["gemini"].auth_style_for("google-generative-ai")
         == "x-goog-api-key"
     )
     assert (
-        BUILTIN_PROVIDERS["gemini"].auth_style_for(
-            "openai-completions", "x-api-key"
-        )
+        BUILTIN_PROVIDERS["gemini"].auth_style_for("openai-completions", "x-api-key")
         == "bearer"
     )
     assert BUILTIN_PROVIDERS["anthropic"].auth_style_for(None, "bearer") == "bearer"
@@ -439,15 +473,23 @@ def test_provider_registry_validates_gpustack_provider_config():
 
     with pytest.raises(ValueError, match="^config is nil$"):
         gpustack.validate_config(None)
-    with pytest.raises(ValueError, match="^base URL is required for GPUStack provider$"):
+    with pytest.raises(
+        ValueError, match="^base URL is required for GPUStack provider$"
+    ):
         gpustack.validate_config(ProviderConfig(api_key="key", model_name="model"))
     with pytest.raises(ValueError, match="^API key is required for GPUStack provider$"):
-        gpustack.validate_config(ProviderConfig(base_url="https://gpu.example", model_name="model"))
+        gpustack.validate_config(
+            ProviderConfig(base_url="https://gpu.example", model_name="model")
+        )
     with pytest.raises(ValueError, match="^model name is required$"):
-        gpustack.validate_config(ProviderConfig(base_url="https://gpu.example", api_key="key"))
+        gpustack.validate_config(
+            ProviderConfig(base_url="https://gpu.example", api_key="key")
+        )
 
     gpustack.validate_config(
-        ProviderConfig(base_url="https://gpu.example", api_key="key", model_name="model")
+        ProviderConfig(
+            base_url="https://gpu.example", api_key="key", model_name="model"
+        )
     )
 
 
@@ -464,7 +506,9 @@ def test_provider_registry_validates_huggingface_tei_provider_config():
     with pytest.raises(ValueError, match="^model name is required$"):
         tei.validate_config(ProviderConfig(base_url="https://tei.example"))
 
-    tei.validate_config(ProviderConfig(base_url="https://tei.example", model_name="model"))
+    tei.validate_config(
+        ProviderConfig(base_url="https://tei.example", model_name="model")
+    )
 
 
 def test_provider_registry_keeps_weknora_cloud_config_validation_as_noop():

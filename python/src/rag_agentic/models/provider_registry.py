@@ -15,6 +15,72 @@ from urllib.parse import quote, urlsplit
 from rag_agentic.models.provider_presentation import get_provider_presentation
 
 
+def _localized(locale: str, values: Mapping[str, str], fallback: str) -> str:
+    return values.get(locale) or fallback
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraFieldOption:
+    label: str
+    value: str
+    labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    def localized_label(self, locale: str) -> str:
+        return _localized(locale, self.labels, self.label)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraFieldDefinition:
+    key: str
+    label: str
+    type: str
+    labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    required: bool = False
+    default: str = ""
+    placeholder: str = ""
+    placeholders: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    options: tuple[ExtraFieldOption, ...] = ()
+    model_types: frozenset[str] = frozenset()
+    secret: bool = False
+
+    def applies_to(self, model_type: str) -> bool:
+        return not self.model_types or model_type in self.model_types
+
+    def localized_label(self, locale: str) -> str:
+        return _localized(locale, self.labels, self.label)
+
+    def localized_placeholder(self, locale: str) -> str:
+        return _localized(locale, self.placeholders, self.placeholder)
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialLabelDefinition:
+    label: str
+    labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    placeholder: str = ""
+    placeholders: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    hint: str = ""
+    hints: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    model_types: frozenset[str] = frozenset()
+    required: bool = False
+
+    def applies_to(self, model_type: str) -> bool:
+        return not self.model_types or model_type in self.model_types
+
+    def localized_label(self, locale: str) -> str:
+        return _localized(locale, self.labels, self.label)
+
+    def localized_placeholder(self, locale: str) -> str:
+        return _localized(locale, self.placeholders, self.placeholder)
+
+    def localized_hint(self, locale: str) -> str:
+        return _localized(locale, self.hints, self.hint)
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderDefinition:
     id: str
@@ -23,6 +89,8 @@ class ProviderDefinition:
     requires_auth: bool
     auth: str
     order: int
+    extra_fields: tuple[ExtraFieldDefinition, ...] = ()
+    credential_labels: tuple[CredentialLabelDefinition, ...] = ()
     url_patterns: tuple[str, ...] = ()
     auth_by_api: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     thinking_levels: Mapping[str, str | None] = field(
@@ -56,15 +124,24 @@ class ProviderDefinition:
             model_type, self.default_base_urls.get("KnowledgeQA", "")
         )
 
-    def auth_style_for(
-        self, protocol: str | None = None, override: str = ""
-    ) -> str:
+    def auth_style_for(self, protocol: str | None = None, override: str = "") -> str:
         """Resolve AuthByAPI, deployment override, then provider auth."""
         if protocol:
             protocol_style = self.auth_by_api.get(protocol)
             if protocol_style:
                 return protocol_style
         return override or self.auth
+
+    def credential_label_for(self, model_type: str) -> CredentialLabelDefinition | None:
+        """Return the first credential override that covers this model type."""
+        return next(
+            (item for item in self.credential_labels if item.applies_to(model_type)),
+            None,
+        )
+
+    def extra_fields_for(self, model_type: str) -> tuple[ExtraFieldDefinition, ...]:
+        """Return editor fields applicable to a model type, preserving order."""
+        return tuple(item for item in self.extra_fields if item.applies_to(model_type))
 
     def preferred_api(self, base_url: str, model_type: str) -> str | None:
         """Return the OpenAI Responses preference for its first-party host."""
@@ -158,8 +235,7 @@ def _aliyun_endpoint(request: EndpointRequest) -> EndpointRoute | None:
             root = root.split(marker, 1)[0]
     if request.embedding_api == "dashscope-embeddings":
         return EndpointRoute(
-            root
-            + "/api/v1/services/embeddings/multimodal-embedding/"
+            root + "/api/v1/services/embeddings/multimodal-embedding/"
             "multimodal-embedding"
         )
     return EndpointRoute(root + "/compatible-mode/v1/embeddings")
@@ -171,7 +247,9 @@ def _azure_openai_endpoint(request: EndpointRequest) -> EndpointRoute:
     elif request.model_type == "ASR":
         path = "/audio/transcriptions"
     else:
-        path = "/responses" if request.api == "openai-responses" else "/chat/completions"
+        path = (
+            "/responses" if request.api == "openai-responses" else "/chat/completions"
+        )
     root = request.base_url.rstrip("/")
     version = request.extra.get("api_version", "").strip()
     if version:
@@ -219,6 +297,8 @@ def _provider(
     auth: str = "bearer",
     requires_auth: bool = True,
     auth_by_api: Mapping[str, str] | None = None,
+    extra_fields: tuple[ExtraFieldDefinition, ...] = (),
+    credential_labels: tuple[CredentialLabelDefinition, ...] = (),
 ) -> ProviderDefinition:
     return ProviderDefinition(
         id=provider_id,
@@ -227,9 +307,53 @@ def _provider(
         requires_auth=requires_auth,
         auth=auth,
         order=order,
+        extra_fields=extra_fields,
+        credential_labels=credential_labels,
         url_patterns=patterns,
         auth_by_api=MappingProxyType(dict(auth_by_api or {})),
     )
+
+
+def _labels(**values: str) -> Mapping[str, str]:
+    return MappingProxyType(values)
+
+
+_RERANK_ONLY = frozenset({"Rerank"})
+_SCORE_SCALE_FIELD = ExtraFieldDefinition(
+    key="score_scale",
+    label="Rerank score scale",
+    type="select",
+    labels=_labels(**{"zh-CN": "Rerank 分数标度"}),
+    placeholder="match the endpoint output; vLLM Qwen3 no/yes recipe: probability",
+    placeholders=_labels(
+        **{"zh-CN": "按端点输出选择；vLLM Qwen3 no/yes 配方选择 probability"}
+    ),
+    options=(
+        ExtraFieldOption(
+            "Unnormalized logits (apply sigmoid)",
+            "logit",
+            _labels(**{"zh-CN": "未归一化的 logit（应用 sigmoid）"}),
+        ),
+        ExtraFieldOption(
+            "Already normalized relevance (0..1)",
+            "probability",
+            _labels(**{"zh-CN": "已归一化的相关度（0~1）"}),
+        ),
+    ),
+    model_types=_RERANK_ONLY,
+)
+_TRUNCATE_TOKENS_FIELD = ExtraFieldDefinition(
+    key="truncate_prompt_tokens",
+    label="Rerank prompt truncation (vLLM)",
+    type="number",
+    labels=_labels(**{"zh-CN": "Rerank 提示词截断长度（vLLM）"}),
+    placeholder="empty unless the backend rejects long documents",
+)
+_RERANK_TRUNCATE_TOKENS_FIELD = replace(
+    _TRUNCATE_TOKENS_FIELD,
+    placeholders=_labels(**{"zh-CN": "留空，除非后端因文档过长而报错"}),
+    model_types=_RERANK_ONLY,
+)
 
 
 _BUILTINS = (
@@ -253,6 +377,18 @@ _BUILTINS = (
         31,
         ("openai.azure.com",),
         auth="api-key",
+        extra_fields=(
+            ExtraFieldDefinition(
+                key="api_version",
+                label="API Version (legacy deployments path)",
+                labels=_labels(**{"zh-CN": "API 版本（旧版 deployments 路径）"}),
+                type="string",
+                placeholder="leave empty for /openai/v1, or e.g. 2025-04-01-preview",
+                placeholders=_labels(
+                    **{"zh-CN": "留空走 /openai/v1，或填如 2025-04-01-preview"}
+                ),
+            ),
+        ),
     ),
     _provider("cohere", "Rerank", 57, ("api.cohere.com",)),
     _provider("deepseek", "KnowledgeQA", 30, ("api.deepseek.com",)),
@@ -266,18 +402,76 @@ _BUILTINS = (
         auth_by_api={"openai-completions": "bearer"},
     ),
     _provider(
-        "generic", "KnowledgeQA Embedding Rerank VLLM ASR", 0, requires_auth=False
+        "generic",
+        "KnowledgeQA Embedding Rerank VLLM ASR",
+        0,
+        requires_auth=False,
+        extra_fields=(_SCORE_SCALE_FIELD, _TRUNCATE_TOKENS_FIELD),
     ),
-    _provider("gpustack", "KnowledgeQA Embedding Rerank VLLM ASR", 60, ("gpustack",)),
+    _provider(
+        "gpustack",
+        "KnowledgeQA Embedding Rerank VLLM ASR",
+        60,
+        ("gpustack",),
+        extra_fields=(_SCORE_SCALE_FIELD, _RERANK_TRUNCATE_TOKENS_FIELD),
+    ),
     _provider("huggingface_tei", "Rerank", 61, requires_auth=False),
     _provider("hunyuan", "KnowledgeQA Embedding", 13, ("hunyuan.cloud.tencent.com",)),
     _provider("jina", "Embedding Rerank", 50, ("api.jina.ai",)),
-    _provider("litellm", "KnowledgeQA Embedding Rerank VLLM ASR", 41, ("litellm",)),
+    _provider(
+        "litellm",
+        "KnowledgeQA Embedding Rerank VLLM ASR",
+        41,
+        ("litellm",),
+        extra_fields=(_SCORE_SCALE_FIELD, _TRUNCATE_TOKENS_FIELD),
+    ),
     _provider(
         "lkeap",
         "KnowledgeQA Rerank",
         23,
         ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
+        credential_labels=(
+            CredentialLabelDefinition(
+                label="SecretId",
+                labels=_labels(**{"zh-CN": "SecretId（TC3 签名）"}),
+                placeholder="Tencent Cloud SecretId (AKID...)",
+                placeholders=_labels(**{"zh-CN": "腾讯云 SecretId（AKID 开头）"}),
+                hint="Rerank is signed with a CAM key pair; this is not an sk- API key.",
+                hints=_labels(
+                    **{"zh-CN": "Rerank 使用 CAM 密钥对签名，不是 sk- 开头的 API Key。"}
+                ),
+                model_types=_RERANK_ONLY,
+                required=True,
+            ),
+        ),
+        extra_fields=(
+            ExtraFieldDefinition(
+                key="secret_key",
+                label="Secret Key",
+                type="password",
+                required=True,
+                labels=_labels(**{"zh-CN": "SecretKey（TC3 签名）"}),
+                placeholder="Tencent Cloud SecretKey (the API Key field holds the SecretId)",
+                placeholders=_labels(
+                    **{"zh-CN": "腾讯云 SecretKey（API Key 那一栏填的是 SecretId）"}
+                ),
+                model_types=_RERANK_ONLY,
+                secret=True,
+            ),
+            ExtraFieldDefinition(
+                key="region",
+                label="Region",
+                type="select",
+                default="ap-guangzhou",
+                labels=_labels(**{"zh-CN": "地域"}),
+                placeholder="ap-guangzhou",
+                options=(
+                    ExtraFieldOption("ap-guangzhou", "ap-guangzhou"),
+                    ExtraFieldOption("ap-beijing", "ap-beijing"),
+                ),
+                model_types=_RERANK_ONLY,
+            ),
+        ),
     ),
     _provider("longcat", "KnowledgeQA", 22, ("longcat.chat",)),
     _provider("mimo", "KnowledgeQA ASR", 18, ("xiaomimimo.com",)),
@@ -325,6 +519,58 @@ _BUILTINS = (
         "KnowledgeQA Embedding Rerank VLLM",
         12,
         ("volces.com", "volcengine"),
+        credential_labels=(
+            CredentialLabelDefinition(
+                label="Access Key ID",
+                labels=_labels(**{"zh-CN": "Access Key ID（AK/SK 签名）"}),
+                placeholder="Volcengine IAM access key id (AKLT...)",
+                placeholders=_labels(
+                    **{"zh-CN": "火山引擎 IAM Access Key ID（AKLT 开头）"}
+                ),
+                hint="Rerank is signed with an IAM key pair; this is not an Ark API key.",
+                hints=_labels(
+                    **{"zh-CN": "Rerank 使用 IAM 密钥对签名，不是方舟的 API Key。"}
+                ),
+                model_types=_RERANK_ONLY,
+                required=True,
+            ),
+        ),
+        extra_fields=(
+            ExtraFieldDefinition(
+                key="secret_key",
+                label="Secret Key",
+                type="password",
+                required=True,
+                labels=_labels(**{"zh-CN": "Secret Key（AK/SK 签名）"}),
+                placeholder="Volcengine IAM secret key (the API Key field holds the access key)",
+                placeholders=_labels(
+                    **{
+                        "zh-CN": "火山引擎 IAM Secret Access Key（API Key 那一栏填的是 Access Key ID）"
+                    }
+                ),
+                model_types=_RERANK_ONLY,
+                secret=True,
+            ),
+            ExtraFieldDefinition(
+                key="region",
+                label="Region",
+                type="string",
+                default="cn-beijing",
+                labels=_labels(**{"zh-CN": "地域"}),
+                placeholder="cn-beijing",
+                model_types=_RERANK_ONLY,
+            ),
+            ExtraFieldDefinition(
+                key="instruction",
+                label="Rerank Instruction",
+                type="string",
+                labels=_labels(**{"zh-CN": "重排指令"}),
+                default="Whether the document answers the query or matches the content retrieval intent",
+                placeholder="Instruction passed to the rerank model",
+                placeholders=_labels(**{"zh-CN": "传给重排模型的 instruction"}),
+                model_types=_RERANK_ONLY,
+            ),
+        ),
     ),
     _provider(
         "weknoracloud",
@@ -821,15 +1067,11 @@ BUILTIN_PROVIDERS = MappingProxyType(
     {
         provider_id: replace(
             provider,
-            thinking_levels=MappingProxyType(
-                _THINKING_LEVELS.get(provider_id, {})
-            ),
+            thinking_levels=MappingProxyType(_THINKING_LEVELS.get(provider_id, {})),
             openai_completions_compat=MappingProxyType(
                 _OPENAI_COMPLETIONS_COMPAT.get(provider_id, {})
             ),
-            embeddings_compat=MappingProxyType(
-                _EMBEDDINGS_COMPAT.get(provider_id, {})
-            ),
+            embeddings_compat=MappingProxyType(_EMBEDDINGS_COMPAT.get(provider_id, {})),
             rerank_compat=MappingProxyType(_RERANK_COMPAT.get(provider_id, {})),
             transcriptions_compat=MappingProxyType(
                 _TRANSCRIPTIONS_COMPAT.get(provider_id, {})
@@ -883,8 +1125,11 @@ def detect_provider(base_url: str) -> str:
 
 __all__ = [
     "BUILTIN_PROVIDERS",
+    "CredentialLabelDefinition",
     "EndpointRequest",
     "EndpointRoute",
+    "ExtraFieldDefinition",
+    "ExtraFieldOption",
     "ProviderConfig",
     "ProviderDefinition",
     "detect_provider",

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from threading import RLock
 from collections.abc import Iterable
 
+from rag_agentic.models.provider_registry import list_providers
+
 
 @dataclass(frozen=True, slots=True)
 class ProviderSecretDefinition:
@@ -86,17 +88,19 @@ class ProviderSecretRegistry:
 DEFAULT_PROVIDER_SECRET_REGISTRY = ProviderSecretRegistry(
     (
         ProviderSecretDefinition(
-            "lkeap",
-            frozenset({"secret_key"}),
-            ("lkeap.cloud.tencent.com", "api.lkeap", "lkeap.tencentcloudapi.com"),
-            order=23,
-        ),
-        ProviderSecretDefinition(
-            "volcengine",
-            frozenset({"secret_key"}),
-            ("volces.com", "volcengine"),
-            order=12,
-        ),
+            provider.id,
+            frozenset(
+                field.key
+                for field in provider.extra_fields
+                if field.secret or field.type == "password"
+            ),
+            provider.url_patterns,
+            order=provider.order,
+        )
+        for provider in list_providers()
+        if any(
+            field.secret or field.type == "password" for field in provider.extra_fields
+        )
     )
 )
 
