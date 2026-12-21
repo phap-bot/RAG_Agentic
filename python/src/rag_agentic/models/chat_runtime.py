@@ -22,6 +22,7 @@ class ChatConfig:
     """The chat fields mapped from one tenant-scoped model row."""
 
     source: str = ""
+    model_type: str = ""
     base_url: str = ""
     model_name: str = ""
     api_key: str = field(default="", repr=False)
@@ -49,6 +50,7 @@ def config_from_model(
         raise ValueError("model parameters spec must be an object")
     return ChatConfig(
         source=_string(model.get("source"), "model source"),
+        model_type=_string(model.get("type"), "model type"),
         base_url=_string(parameters.get("base_url"), "model base_url"),
         model_name=_string(model.get("name"), "model name"),
         api_key=_string(parameters.get("api_key"), "model api_key"),
@@ -89,6 +91,7 @@ def create_chat_model(
         ModelRef(
             provider=config.provider,
             model=config.model_name,
+            model_type=config.model_type,
             base_url=config.base_url,
             api_key=config.api_key,
             model_id=config.model_id,

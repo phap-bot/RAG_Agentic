@@ -17,6 +17,7 @@ def test_config_from_model_maps_chat_fields_and_validates_config_maps():
             "id": "chat-1",
             "name": "deployment",
             "source": "remote",
+            "type": "VLLM",
             "parameters": {
                 "base_url": "https://provider.example/v1",
                 "api_key": "secret",
@@ -33,6 +34,7 @@ def test_config_from_model_maps_chat_fields_and_validates_config_maps():
 
     assert config == ChatConfig(
         source="remote",
+        model_type="VLLM",
         base_url="https://provider.example/v1",
         model_name="deployment",
         api_key="secret",
@@ -68,6 +70,7 @@ def test_create_remote_chat_resolves_runtime_and_uses_runtime_decorators():
     runtime = Runtime()
     config = ChatConfig(
         source="remote",
+        model_type="VLLM",
         base_url="https://provider.example/v1",
         model_name="deployment",
         api_key="secret",
@@ -86,6 +89,7 @@ def test_create_remote_chat_resolves_runtime_and_uses_runtime_decorators():
     assert result is client
     assert runtime.reference.provider == "generic"
     assert runtime.reference.model == "deployment"
+    assert runtime.reference.model_type == "VLLM"
     assert runtime.reference.base_url == "https://provider.example/v1"
     assert runtime.reference.api_key == "secret"
     assert runtime.reference.model_id == "chat-1"
