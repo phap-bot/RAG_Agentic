@@ -153,6 +153,25 @@ def test_subchunk_image_resource_is_recorded_for_message_file_authorization():
     assert attached.evidence_handles == (image_ref,)
 
 
+def test_malformed_image_info_does_not_create_citation_or_evidence_handle():
+    image_ref = "resource://AbCdEfGhIjKlMnOpQrStUv"
+    anchor = record("anchor", "Text passage", parent_chunk_id="document", content_revision=1)
+    image = record(
+        "image-child",
+        "OCR body",
+        parent_chunk_id="anchor",
+        chunk_type="image_ocr",
+        image_info_json='[{"url":"' + image_ref + '"},42]',
+    )
+
+    attached = ChatCitationSourceExpander(ChunkStore([anchor, image])).attach(
+        7, [rewritten(content="Text passage")]
+    )[0]
+
+    assert [source.id for source in attached.citation_sources] == ["anchor"]
+    assert attached.evidence_handles == ()
+
+
 def test_subchunk_identity_is_included_even_when_context_does_not_contain_full_body():
     anchor = record("anchor", "context", content_revision=1)
     subchunk = record("sub", "exact passage", chunk_index=2)

@@ -16,6 +16,7 @@ from typing import Protocol
 
 from rag_agentic.application.chat_references import ChatReference
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
+from rag_agentic.models.rerank_passage import validate_image_info
 
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _HTML_IMAGE_SRC = re.compile(r"(?i)<img\b([^>]*?)\ssrc\s*=\s*(['\"])(.*?)\2([^>]*)>")
@@ -225,7 +226,22 @@ def _image_info(image_info_json: str) -> list[dict[str, object]]:
         value = json.loads(image_info_json)
     except (json.JSONDecodeError, TypeError):
         return []
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+    if not isinstance(value, list):
+        return []
+    infos: list[dict[str, object]] = []
+    for item in value:
+        # Go's []types.ImageInfo decoder accepts null as a zero value. Any
+        # other malformed element makes the entire payload unusable.
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            return []
+        try:
+            validate_image_info(item)
+        except (TypeError, ValueError):
+            return []
+        infos.append(item)
+    return infos
 
 
 def _filter_image_info(content: str, image_info_json: str) -> str:
