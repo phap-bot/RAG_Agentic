@@ -104,6 +104,16 @@ def test_unparseable_and_blank_output_leave_state_unchanged():
         )
 
 
+def test_json_null_matches_go_empty_output_and_resets_classified_state():
+    state = QueryUnderstandingState(
+        rewrite_query="original query", intent="kb_search", image_description="old"
+    )
+
+    assert parse_query_understanding_output("null") is not None
+    assert apply_query_understanding_output(state, "null")
+    assert state == QueryUnderstandingState(rewrite_query="original query")
+
+
 def test_unknown_intents_normalize_to_empty_so_retrieval_remains_safe():
     assert normalize_query_intent("KB_SEARCH") == "kb_search"
     assert normalize_query_intent("kb-search") == "kb_search"

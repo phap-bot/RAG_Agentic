@@ -707,6 +707,10 @@ def _parse_json_object(content: str) -> QueryUnderstandingOutput | None:
         value = json.loads(content)
     except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
         return None
+    if value is None:
+        # Go's json.Unmarshal accepts JSON null into a nil map and returns an
+        # empty query-understanding result. Preserve that state-reset behavior.
+        return QueryUnderstandingOutput("", "", "")
     if not isinstance(value, dict):
         return None
     rewrite = _first_string(value, _REWRITE_KEYS).strip()
