@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 import logging
 from typing import Any, Callable, Mapping
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
+from rag_agentic.models.endpoint import Endpoint
 from rag_agentic.models.provider_presentation import (
     get_provider_icon_data_uri,
     get_provider_presentation,
 )
 from rag_agentic.models.provider_registry import (
+    EndpointRequest,
     ProviderDefinition,
+    detect_provider,
     get_provider,
     list_providers,
 )
-from rag_agentic.models.api import ThinkingLevelMap
+from rag_agentic.models.api import API, ThinkingLevelMap
 from rag_agentic.models.runtime import ModelRef, ModelRuntime, ResolvedChatModel
 
 logger = logging.getLogger(__name__)
@@ -40,6 +44,7 @@ _FRONTEND_MODEL_TYPES = {
     "VLLM": "vllm",
     "ASR": "asr",
 }
+_PREVIEW_CREDENTIAL = "model-catalog-preview"
 
 
 class _ModelCatalogRoute(APIRoute):
@@ -57,6 +62,8 @@ class _ModelCatalogRoute(APIRoute):
                     exc.detail if isinstance(exc.detail, str) else "Request failed"
                 )
                 return _error_response(exc.status_code, code, message)
+            except ValueError as exc:
+                return _error_response(400, 1000, str(exc))
             except Exception:
                 logger.exception(
                     "model catalog request failed path=%s", request.url.path
@@ -133,7 +140,15 @@ def _catalog_entry(
         result["cost"] = cost
     if effective_type == "KnowledgeQA":
         try:
-            resolved = runtime.resolve(ModelRef(provider=provider_id, model=model_id))
+            resolved = runtime.resolve(
+                ModelRef(
+                    provider=provider_id,
+                    model=model_id,
+                    api_key=_PREVIEW_CREDENTIAL,
+                    app_id=_PREVIEW_CREDENTIAL,
+                    app_secret=_PREVIEW_CREDENTIAL,
+                )
+            )
         except (NotImplementedError, ValueError, KeyError):
             pass
         else:
@@ -168,7 +183,9 @@ def _provider_payload(
     descriptions = dict(presentation.descriptions) if presentation else {}
     model_types = list(definition.model_types)
     default_urls = {
-        _FRONTEND_MODEL_TYPES.get(item, item): definition.get_default_url(item)
+        _FRONTEND_MODEL_TYPES.get(item, item): runtime.default_base_url(
+            definition.id, item
+        )
         for item in model_types
     }
     result: dict[str, Any] = {
@@ -198,7 +215,13 @@ def _provider_payload(
         ]
     try:
         resolved = runtime.resolve(
-            ModelRef(provider=definition.id, model="__vendor_default__")
+            ModelRef(
+                provider=definition.id,
+                model="__vendor_default__",
+                api_key=_PREVIEW_CREDENTIAL,
+                app_id=_PREVIEW_CREDENTIAL,
+                app_secret=_PREVIEW_CREDENTIAL,
+            )
         )
     except NotImplementedError:
         result["thinking"] = {
@@ -281,6 +304,344 @@ def _credential_label(label) -> dict[str, Any]:
     return result
 
 
+def _resolve_model_type(raw: str) -> str:
+    """Go's resolve route treats an invalid model_type as the chat default."""
+    return _MODEL_TYPES.get(raw.strip().casefold(), "KnowledgeQA")
+
+
+def _find_model_spec(
+    runtime: ModelRuntime, provider_id: str, model_name: str, model_type: str
+) -> dict[str, Any] | None:
+    needle = model_name.strip().casefold()
+    if not needle:
+        return None
+    entries = []
+    for item in runtime.models(provider_id):
+        item_type = str(item.get("type") or "KnowledgeQA")
+        if model_type in ("VLLM", "KnowledgeQA"):
+            matches_type = item_type == "KnowledgeQA"
+        else:
+            matches_type = item_type == model_type
+        if matches_type:
+            entries.append(item)
+    for item in entries:
+        if str(item.get("id", "")).casefold() == needle:
+            return item
+    for item in entries:
+        if any(str(alias).casefold() == needle for alias in item.get("aliases", [])):
+            return item
+    patterns = [
+        item
+        for item in entries
+        if isinstance(item.get("match"), str)
+        and fnmatchcase(needle, str(item["match"]).casefold())
+    ]
+    if patterns:
+        return max(patterns, key=lambda item: len(str(item["match"]).split("*", 1)[0]))
+    return None
+
+
+def _model_spec_payload(
+    entry: Mapping[str, Any] | None,
+    *,
+    model_name: str,
+    model_type: str,
+    override: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if entry is None:
+        result: dict[str, Any] = {
+            "id": model_name,
+            "type": "KnowledgeQA"
+            if model_type in ("KnowledgeQA", "VLLM")
+            else model_type,
+            "reasoning": False,
+        }
+    else:
+        allowed = {
+            "id",
+            "name",
+            "type",
+            "api",
+            "aliases",
+            "match",
+            "reasoning",
+            "input",
+            "context_window",
+            "max_output_tokens",
+            "cost",
+            "thinking_levels",
+            "compat",
+            "alternate_compat",
+            "dimension",
+            "deprecated",
+            "source",
+        }
+        result = {key: value for key, value in entry.items() if key in allowed}
+        result["reasoning"] = bool(result.get("reasoning", False))
+    if override:
+        api = override.get("api")
+        if isinstance(api, str) and api:
+            result["api"] = api
+        reasoning = override.get("reasoning")
+        if type(reasoning) is bool:
+            result["reasoning"] = reasoning
+        input_types = override.get("input")
+        if isinstance(input_types, list) and input_types:
+            result["input"] = input_types
+        for key in ("context_window", "max_output_tokens"):
+            value = override.get(key)
+            if type(value) is int and value > 0:
+                result[key] = value
+    return result
+
+
+def _decode_resolve_body(body: Any) -> tuple[dict[str, str], Mapping[str, Any] | None]:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid resolve request")
+    values: dict[str, str] = {}
+    override: Mapping[str, Any] | None = None
+    for key, value in body.items():
+        if key == "spec":
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            if (
+                "api" in value
+                and value["api"] is not None
+                and not isinstance(value["api"], str)
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            if (
+                "reasoning" in value
+                and value["reasoning"] is not None
+                and type(value["reasoning"]) is not bool
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            if (
+                "input" in value
+                and value["input"] is not None
+                and (
+                    not isinstance(value["input"], list)
+                    or any(not isinstance(item, str) for item in value["input"])
+                )
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            for integer_field in ("context_window", "max_output_tokens"):
+                if (
+                    integer_field in value
+                    and value[integer_field] is not None
+                    and type(value[integer_field]) is not int
+                ):
+                    raise HTTPException(status_code=400, detail="invalid model spec")
+            if "thinking_levels" in value and (
+                value["thinking_levels"] is not None
+                and not isinstance(value["thinking_levels"], dict)
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            if (
+                "thinking_levels" in value
+                and isinstance(value["thinking_levels"], dict)
+                and (
+                    any(
+                        item is not None and not isinstance(item, str)
+                        for item in value["thinking_levels"].values()
+                    )
+                )
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            if (
+                "compat" in value
+                and value["compat"] is not None
+                and not isinstance(value["compat"], dict)
+            ):
+                raise HTTPException(status_code=400, detail="invalid model spec")
+            override = value
+        elif isinstance(value, str):
+            values[key] = value
+        elif value is None:
+            values[key] = ""
+        else:
+            raise HTTPException(status_code=400, detail=f"invalid resolve field: {key}")
+    return values, override
+
+
+def _model_payload(spec: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(spec)
+    if not result.get("id"):
+        result["id"] = ""
+    return result
+
+
+def _resolved_payload(
+    runtime: ModelRuntime,
+    *,
+    provider_id: str,
+    model_name: str,
+    base_url: str,
+    model_type: str,
+    extra: Mapping[str, str],
+    override: Mapping[str, Any] | None,
+    include_endpoint: bool,
+) -> dict[str, Any]:
+    provider_id = provider_id.strip().lower() or detect_provider(base_url)
+    definition = get_provider(provider_id) or get_provider("generic")
+    if definition is None:
+        raise ValueError("catalog: no vendors registered")
+    provider_id = definition.id
+    spec_entry = _find_model_spec(runtime, provider_id, model_name, model_type)
+    spec = _model_spec_payload(
+        spec_entry,
+        model_name=model_name,
+        model_type=model_type,
+        override=override,
+    )
+    if not spec.get("api"):
+        spec["api"] = definition.api
+    configured_url = base_url.strip().rstrip("/") or runtime.default_base_url(
+        provider_id, model_type
+    )
+    api_name = str((override or {}).get("api") or spec.get("api") or definition.api)
+    if model_type in ("KnowledgeQA", "VLLM") and extra.get("api"):
+        api_name = extra["api"]
+    remote_model = extra.get("remote_model_name", "").strip() or model_name
+    model_input = tuple(spec.get("input") or ())
+    reasoning = bool(spec.get("reasoning", False))
+    context_window = int(spec.get("context_window") or 0)
+    max_output_tokens = int(spec.get("max_output_tokens") or 0)
+    cataloged = spec_entry is not None
+    thinking_levels: list[str] = []
+    thinking_format = ""
+    max_tokens_field = ""
+    embedding_api = ""
+    resolved_url = configured_url
+
+    # The Python runtime owns protocol-specific resolution where that provider
+    # boundary has been transferred. Known Go-only providers still return the
+    # credential-free catalog facts until their protocol unit is ported.
+    ref = ModelRef(
+        provider=provider_id,
+        model=model_name,
+        base_url=base_url,
+        api_key=_PREVIEW_CREDENTIAL,
+        model_type=model_type,
+        extra=extra,
+        override=override,
+        app_id=_PREVIEW_CREDENTIAL,
+        app_secret=_PREVIEW_CREDENTIAL,
+    )
+    resolved_chat: ResolvedChatModel | None = None
+    if model_type in ("KnowledgeQA", "VLLM"):
+        try:
+            resolved_chat = runtime.resolve(ref)
+        except NotImplementedError:
+            pass
+        if resolved_chat is not None:
+            provider_id = resolved_chat.provider
+            api_name = str(resolved_chat.protocol)
+            remote_model = resolved_chat.model
+            resolved_url = resolved_chat.base_url
+            cataloged = resolved_chat.cataloged
+            spec["id"] = str((spec_entry or {}).get("id") or model_name)
+            spec["reasoning"] = resolved_chat.reasoning
+            if resolved_chat.input:
+                spec["input"] = list(resolved_chat.input)
+            if resolved_chat.context_window > 0:
+                spec["context_window"] = resolved_chat.context_window
+            if resolved_chat.max_output_tokens > 0:
+                spec["max_output_tokens"] = resolved_chat.max_output_tokens
+            thinking_levels = _thinking_levels(resolved_chat)
+            thinking_format = resolved_chat.thinking_format
+            max_tokens_field = resolved_chat.max_tokens_field
+            reasoning = resolved_chat.reasoning
+            model_input = resolved_chat.input
+            context_window = resolved_chat.context_window
+            max_output_tokens = resolved_chat.max_output_tokens
+        if resolved_chat is None and not API(api_name).known():
+            raise ValueError(
+                f"catalog: unknown api {api_name!r} for provider {provider_id}"
+            )
+    elif model_type == "Embedding":
+        try:
+            resolved = runtime.resolve_embedding(ref)
+        except NotImplementedError:
+            pass
+        else:
+            provider_id, remote_model, resolved_url = (
+                resolved.provider,
+                resolved.remote_model,
+                resolved.base_url,
+            )
+            cataloged = resolved.cataloged
+            embedding_api = str(resolved.protocol)
+    elif model_type == "Rerank":
+        try:
+            resolved = runtime.resolve_rerank(ref)
+        except NotImplementedError:
+            pass
+        else:
+            provider_id, remote_model, resolved_url = (
+                resolved.provider,
+                resolved.remote_model,
+                resolved.base_url,
+            )
+            cataloged = resolved.cataloged
+    elif model_type == "ASR":
+        try:
+            resolved = runtime.resolve_transcription(ref)
+        except NotImplementedError:
+            pass
+        else:
+            provider_id, remote_model, resolved_url = (
+                resolved.provider,
+                resolved.remote_model,
+                resolved.base_url,
+            )
+            cataloged = resolved.cataloged
+
+    capabilities = {
+        "provider": provider_id,
+        "api": api_name,
+        "cataloged": cataloged,
+        "reasoning": reasoning,
+        "thinking_levels": thinking_levels,
+        "thinking_format": thinking_format,
+    }
+    if model_input:
+        capabilities["input"] = list(model_input)
+    if context_window:
+        capabilities["context_window"] = context_window
+    if max_output_tokens:
+        capabilities["max_output_tokens"] = max_output_tokens
+    if max_tokens_field:
+        capabilities["max_tokens_field"] = max_tokens_field
+    data: dict[str, Any] = {
+        "provider": provider_id,
+        "api": api_name,
+        "remote_model": remote_model,
+        "cataloged": cataloged,
+        "model": _model_payload(spec),
+        "capabilities": capabilities,
+    }
+    if include_endpoint:
+        data["base_url"] = resolved_url
+        definition = get_provider(provider_id)
+        if definition is not None:
+            route = definition.route_endpoint(
+                EndpointRequest(
+                    base_url=resolved_url,
+                    model=remote_model,
+                    model_type=model_type,
+                    api=api_name,
+                    embedding_api=embedding_api,
+                    extra=extra,
+                )
+            )
+            if route is not None:
+                data["url"] = Endpoint(url=route.url, query=route.query).resolve("")
+    return data
+
+
 def create_model_catalog_router(
     *,
     principal_dependency: Callable[..., ModelCatalogPrincipal],
@@ -343,6 +704,63 @@ def create_model_catalog_router(
                 keyword=keyword,
             ),
         }
+
+    @router.get("/models/catalog/resolve")
+    @router.post("/models/catalog/resolve")
+    async def resolve_catalog(
+        request: Request,
+        principal: ModelCatalogPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, ModelCatalogPrincipal):
+            raise RuntimeError("principal dependency must return ModelCatalogPrincipal")
+        override: Mapping[str, Any] | None = None
+        if request.method == "POST":
+            try:
+                body = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                raise HTTPException(
+                    status_code=400, detail="invalid resolve request"
+                ) from None
+            values, override = _decode_resolve_body(body)
+            query = values.get
+        else:
+            query = request.query_params.get
+
+        provider_id = query("provider", "").strip()
+        model_name = query("model", "").strip()
+        base_url = query("base_url", "").strip()
+        model_type = _resolve_model_type(query("model_type", ""))
+        extra: dict[str, str] = {}
+        for key in ("api", "thinking_control", "remote_model_name"):
+            value = query(key, "").strip()
+            if value:
+                extra[key] = value
+        provider = (
+            get_provider(provider_id)
+            if provider_id
+            else get_provider(detect_provider(base_url))
+        )
+        if provider is not None:
+            for field in provider.extra_fields:
+                if field.secret or field.type == "password":
+                    continue
+                value = query(field.key, "").strip()
+                if value:
+                    extra[field.key] = value
+        try:
+            data = _resolved_payload(
+                catalog,
+                provider_id=provider_id,
+                model_name=model_name,
+                base_url=base_url,
+                model_type=model_type,
+                extra=extra,
+                override=override,
+                include_endpoint=principal.can_view_integration_secrets,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"success": True, "data": data}
 
     return router
 

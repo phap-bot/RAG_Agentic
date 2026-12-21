@@ -920,6 +920,12 @@ class ModelRuntime:
             or (definition.api if definition else API.OPENAI_COMPLETIONS)
         )
         override = ref.override or {}
+        if "input" in override and override["input"]:
+            spec = {**spec, "input": override["input"]}
+        for key in ("context_window", "max_output_tokens"):
+            value = override.get(key, 0)
+            if type(value) is int and value > 0:
+                spec = {**spec, key: value}
         if "api" in override and override["api"]:
             spec = {**spec, "api": override["api"]}
         resolved_protocol = API(spec.get("api") or catalog_api)
