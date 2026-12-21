@@ -317,6 +317,8 @@ def classify_existing_tags(
     )
     parsed = _parse_response(response.content)
     raw_matches = parsed.get("matches")
+    if raw_matches is None:
+        return ()
     if not isinstance(raw_matches, list):
         raise AutoTagOutputError("auto-tag response must include a matches array")
     matches: list[AutoTagMatch] = []

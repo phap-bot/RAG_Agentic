@@ -1,3 +1,5 @@
+import pytest
+
 from rag_agentic.application.knowledge_auto_tag import (
     AutoTagMatch,
     KnowledgeAutoTagService,
@@ -186,6 +188,15 @@ def test_match_parser_handles_prose_and_missing_or_percentage_confidence():
 
     assert matches == (AutoTagMatch(1), AutoTagMatch(2, 90.0))
     assert [match.score for match in matches] == [1.0, 0.9]
+
+
+@pytest.mark.parametrize("response", ['{"matches":null}', '{"other":true}'])
+def test_match_parser_treats_missing_or_null_matches_as_empty(response):
+    matches = classify_existing_tags(
+        _Model(response), ({"id": "a", "name": "Alpha"},), "Document text", 1
+    )
+
+    assert matches == ()
 
 
 def test_match_parser_rejects_wrong_field_types_like_go_json_decoder():
