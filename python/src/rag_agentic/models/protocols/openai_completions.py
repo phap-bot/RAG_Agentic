@@ -449,16 +449,22 @@ def parse_response(
         _wire_string(api_error.get("type"), "error.type")
         if error_message:
             raise ValueError(f"API error: {error_message}")
-    choices = envelope.get("choices") or []
+    choices = envelope.get("choices")
+    if choices is None:
+        choices = []
     if not isinstance(choices, list):
         raise ValueError("decode response: choices must be an array")
     if not choices:
         raise ValueError("no response from API")
-    choice = choices[0] or {}
+    choice = choices[0]
+    if choice is None:
+        choice = {}
     if not isinstance(choice, dict):
         raise ValueError("decode response: choice must be an object")
     _wire_int(choice.get("index"), "choice.index")
-    message = choice.get("message") or {}
+    message = choice.get("message")
+    if message is None:
+        message = {}
     if not isinstance(message, dict):
         raise ValueError("decode response: message must be an object")
     _wire_string(message.get("role"), "message.role")

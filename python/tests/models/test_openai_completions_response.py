@@ -105,3 +105,22 @@ def test_parse_response_rejects_non_object_envelopes_and_incompatible_wire_types
     ):
         with pytest.raises(ValueError):
             parse_response(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"choices":""}',
+        '{"choices":{}}',
+        '{"choices":[[]]}',
+        '{"choices":[{"message":[]}]}',
+    ],
+)
+def test_parse_response_rejects_falsy_values_with_incompatible_go_wire_types(raw):
+    with pytest.raises(ValueError, match="must be an array|must be an object"):
+        parse_response(raw)
+
+
+def test_parse_response_treats_null_choices_as_missing_like_go():
+    with pytest.raises(ValueError, match="no response from API"):
+        parse_response('{"choices":null}')
