@@ -68,6 +68,11 @@ def capture_image_evidence(result: SearchHit | None) -> SearchHit | None:
         return result
     try:
         for item in image_info:
+            # encoding/json accepts null for a struct value and leaves its
+            # zero value in place; keep that behavior when validating the
+            # otherwise typed ImageInfo slice.
+            if item is None:
+                continue
             if not isinstance(item, Mapping):
                 return result
             validate_image_info(dict(item))

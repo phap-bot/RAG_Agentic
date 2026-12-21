@@ -147,6 +147,21 @@ def test_capture_uses_original_url_and_rejects_invalid_image_info_shapes():
     assert capture_image_evidence(invalid).matched_images == ()
 
 
+def test_capture_matches_go_null_image_info_slice_elements():
+    vector = hit(
+        "vector-with-null-sibling",
+        "caption",
+        chunk_type="image_vector",
+        image_info_json='[{"url":"resource://image"},null]',
+    )
+
+    captured = capture_image_evidence(vector)
+
+    assert captured.matched_images == (
+        {"chunk_id": "vector-with-null-sibling", "knowledge_base_id": "kb", "url": "resource://image"},
+    )
+
+
 def test_blank_content_has_no_signature_and_is_not_deduplicated():
     unique = deduplicate_chat_results((hit("blank-a", "  \n"), hit("blank-b", "\t")))
 
