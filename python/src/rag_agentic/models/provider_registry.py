@@ -85,7 +85,7 @@ class CredentialLabelDefinition:
 class ProviderDefinition:
     id: str
     api: str
-    model_types: frozenset[str]
+    model_types: tuple[str, ...]
     requires_auth: bool
     auth: str
     order: int
@@ -303,7 +303,7 @@ def _provider(
     return ProviderDefinition(
         id=provider_id,
         api=api,
-        model_types=frozenset(model_types.split()),
+        model_types=tuple(model_types.split()),
         requires_auth=requires_auth,
         auth=auth,
         order=order,
