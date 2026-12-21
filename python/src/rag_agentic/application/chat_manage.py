@@ -15,6 +15,14 @@ from threading import Event
 from typing import Any
 
 
+@dataclass(frozen=True, slots=True)
+class RetrievalTruncation:
+    """First ranked retrieval stage that dropped candidate passages."""
+
+    stage: str
+    candidates: int
+
+
 @dataclass
 class PipelineRequest:
     """Request-scoped inputs resolved before pipeline execution."""
@@ -128,6 +136,11 @@ class ChatManage(PipelineRequest, PipelineState, PipelineContext):
             return self.web_search_enabled
         return self.intent in {"", "kb_search", "clarification"}
 
+    def record_retrieval_cut(self, stage: str, candidates: int) -> None:
+        """Record the first real cut, preserving the original candidate pool."""
+        if self.truncation is None and candidates > 0:
+            self.truncation = RetrievalTruncation(stage, candidates)
+
     def clone(self) -> ChatManage:
         """Copy reusable request/query context, dropping execution-only state.
 
@@ -166,4 +179,10 @@ class ChatManage(PipelineRequest, PipelineState, PipelineContext):
         return clone
 
 
-__all__ = ["ChatManage", "PipelineContext", "PipelineRequest", "PipelineState"]
+__all__ = [
+    "ChatManage",
+    "PipelineContext",
+    "PipelineRequest",
+    "PipelineState",
+    "RetrievalTruncation",
+]
