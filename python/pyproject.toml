@@ -37,6 +37,9 @@ test = ["fakeredis[lua]>=2.26,<3", "fastapi>=0.115,<1", "python-multipart>=0.0.1
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+rag_agentic = ["models/provider_icons/*.svg"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

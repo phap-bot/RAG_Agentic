@@ -1,3 +1,5 @@
+import base64
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -28,6 +30,13 @@ def test_provider_list_filters_types_and_hides_default_urls_from_viewers():
     assert providers
     assert all("rerank" in provider["modelTypes"] for provider in providers)
     assert all(provider["defaultUrls"] is None for provider in providers)
+    assert all(
+        provider["icon"].startswith("data:image/svg+xml;base64,")
+        for provider in providers
+    )
+    for provider in providers:
+        icon = provider["icon"].split(",", 1)[1]
+        assert base64.b64decode(icon).lstrip().startswith(b"<svg")
     cohere = next(provider for provider in providers if provider["value"] == "cohere")
     assert cohere["models"]
 

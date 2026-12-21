@@ -10,7 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
-from rag_agentic.models.provider_presentation import get_provider_presentation
+from rag_agentic.models.provider_presentation import (
+    get_provider_icon_data_uri,
+    get_provider_presentation,
+)
 from rag_agentic.models.provider_registry import (
     ProviderDefinition,
     get_provider,
@@ -171,6 +174,7 @@ def _provider_payload(
     result: dict[str, Any] = {
         "value": definition.id,
         "label": presentation.name if presentation else definition.id,
+        "icon": get_provider_icon_data_uri(definition.id),
         "description": presentation.description if presentation else "",
         "api": definition.api,
         "auth": definition.auth,

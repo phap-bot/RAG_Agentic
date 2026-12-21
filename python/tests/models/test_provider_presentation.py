@@ -2,6 +2,7 @@ import pytest
 
 from rag_agentic.models.provider_presentation import (
     BUILTIN_PROVIDER_PRESENTATION,
+    get_provider_icon_data_uri,
     get_provider_presentation,
 )
 from rag_agentic.models.provider_registry import (
@@ -60,6 +61,14 @@ def test_provider_presentation_resolves_localized_fallbacks_and_lookup_case():
     assert descriptor.descriptions["zh-CN"].startswith("任意 OpenAI 兼容接口")
     assert descriptor.website == ""
     assert get_provider_presentation("not-registered") is None
+
+
+def test_provider_icon_data_uri_uses_bundled_svg_and_safe_generic_fallback():
+    icon = get_provider_icon_data_uri("OPENAI")
+    assert icon.startswith("data:image/svg+xml;base64,")
+    assert get_provider_icon_data_uri("../openai") == get_provider_icon_data_uri(
+        "generic"
+    )
 
 
 def test_provider_presentation_preserves_provider_specific_facade_details():

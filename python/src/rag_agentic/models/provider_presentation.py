@@ -7,7 +7,9 @@ module owns the stable labels and descriptions consumed by catalog views.
 
 from __future__ import annotations
 
+from base64 import b64encode
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
@@ -254,8 +256,25 @@ def get_provider_presentation(provider_id: str) -> ProviderPresentation | None:
     return BUILTIN_PROVIDER_PRESENTATION.get(provider_id.strip().lower())
 
 
+def get_provider_icon_data_uri(provider_id: str) -> str:
+    """Return the provider's bundled SVG icon in the Go DTO wire format."""
+    icon_dir = Path(__file__).with_name("provider_icons")
+    icon_name = provider_id.strip().lower()
+    if not icon_name.replace("_", "").isalnum():
+        icon_name = "generic"
+    icon_path = icon_dir / f"{icon_name}.svg"
+    if not icon_path.is_file():
+        icon_path = icon_dir / "generic.svg"
+    try:
+        svg = icon_path.read_bytes()
+    except OSError:
+        return ""
+    return "data:image/svg+xml;base64," + b64encode(svg).decode("ascii")
+
+
 __all__ = [
     "BUILTIN_PROVIDER_PRESENTATION",
     "ProviderPresentation",
+    "get_provider_icon_data_uri",
     "get_provider_presentation",
 ]
