@@ -184,6 +184,21 @@ def test_parse_graph_repairs_unescaped_quotes_in_object_values():
     assert graph["node"][0]["attributes"] == []
 
 
+@pytest.mark.parametrize(
+    "content, expected_name",
+    [
+        ('Answer: [{"entity":"Alice"}] done.', "Alice"),
+        ('```json\n[{"entity":"Bob"}]', "Bob"),
+        ('`[{"entity":"Carol"}]`', "Carol"),
+        ('Result: {"entity":"Dora"} -- end.', "Dora"),
+    ],
+)
+def test_parse_graph_recovers_embedded_json_and_open_fences(content, expected_name):
+    graph = parse_graph_extraction_output(content)
+
+    assert [node["name"] for node in graph["node"]] == [expected_name]
+
+
 def test_parse_graph_distinguishes_declined_prose_from_malformed_json():
     with pytest.raises(ModelDeclinedError):
         parse_graph_extraction_output("I cannot extract a graph from this text.")

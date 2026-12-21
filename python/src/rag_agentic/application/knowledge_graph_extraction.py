@@ -161,8 +161,10 @@ def parse_graph_extraction_output(content: str) -> dict[str, Any]:
     ]
     if valid_fences:
         source = valid_fences[0].group(2).strip()
-    elif len(fences) == 1:
+    elif fences:
         source = fences[0].group(2).strip()
+    else:
+        source = _strip_fences_and_extract(source) or source
     try:
         decoded = json.loads(source)
     except json.JSONDecodeError as exc:
@@ -217,6 +219,65 @@ def parse_graph_extraction_output(content: str) -> dict[str, Any]:
                     node_map[name] = node
                     nodes.append(node)
     return {"text": "", "node": nodes, "relation": relations}
+
+
+def _strip_fences_and_extract(content: str) -> str:
+    """Recover an open Markdown fence or JSON payload embedded in prose."""
+    trimmed = content.strip()
+    if not trimmed:
+        return ""
+    fence_start = trimmed.find("```")
+    if fence_start >= 0:
+        remainder = trimmed[fence_start + 3 :]
+        newline = remainder.find("\n")
+        if newline >= 0:
+            first_line = remainder[:newline].strip()
+            if not first_line or _is_likely_language_tag(first_line):
+                remainder = remainder[newline + 1 :]
+        fence_end = remainder.find("```")
+        if fence_end >= 0:
+            remainder = remainder[:fence_end]
+        recovered = remainder.strip().strip("`").strip()
+        if recovered:
+            return recovered
+    return _extract_json_like(trimmed)
+
+
+def _is_likely_language_tag(value: str) -> bool:
+    return bool(value) and len(value) <= 16 and all(
+        char.isascii() and (char.isalnum() or char in "_+-") for char in value
+    )
+
+
+def _extract_json_like(content: str) -> str:
+    """Return the first balanced outer JSON object or array substring."""
+    starts = [(content.find(char), char) for char in "{["]
+    starts = [(index, char) for index, char in starts if index >= 0]
+    if not starts:
+        return ""
+    start, opener = min(starts)
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_string = escaped = False
+    for index in range(start, len(content)):
+        char = content[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return content[start : index + 1].strip()
+    return ""
 
 
 def handle_graph_extraction_task(
