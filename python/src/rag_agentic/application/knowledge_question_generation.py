@@ -31,6 +31,7 @@ from rag_agentic.application.knowledge_search_hydration import ChunkRecord
 from rag_agentic.application.knowledge_ingest import KnowledgeIndex, VECTOR_RETRIEVER_TYPE
 from rag_agentic.application.knowledge_search_plan import KEYWORD_RETRIEVER
 from rag_agentic.models.api import Message, Options
+from rag_agentic.models.language import language_locale_name
 from rag_agentic.transport.sync_task import TaskExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -202,7 +203,7 @@ def build_question_generation_prompt(
         "content": content,
         "context": context,
         "doc_name": document_name,
-        "language": _language_name(language),
+        "language": language_locale_name(language or "en-US"),
     }
     now = datetime.now().astimezone()
     for key, value in (
@@ -654,21 +655,6 @@ def _explicit_question_model(kb: Mapping[str, Any], overrides: Any) -> bool:
         return True
     selected = getattr(overrides, "question_generation_config", None)
     return bool(selected and selected.model_id.strip())
-
-
-def _language_name(locale: str) -> str:
-    return {
-        "zh-CN": "Chinese (Simplified)", "zh": "Chinese (Simplified)",
-        "zh-Hans": "Chinese (Simplified)", "zh-TW": "Chinese (Traditional)",
-        "zh-HK": "Chinese (Traditional)", "zh-Hant": "Chinese (Traditional)",
-        "en": "English", "en-US": "English", "en-GB": "English",
-        "vi": "Vietnamese", "vi-VN": "Vietnamese", "ja": "Japanese",
-        "ja-JP": "Japanese", "ko": "Korean", "ko-KR": "Korean",
-        "ru": "Russian", "ru-RU": "Russian", "fr": "French", "fr-FR": "French",
-        "de": "German", "de-DE": "German",
-        "es": "Spanish", "es-ES": "Spanish",
-        "pt": "Portuguese", "pt-BR": "Portuguese",
-    }.get(locale, locale or "English")
 
 
 def _positive_max_tokens(value: int) -> int:

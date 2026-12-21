@@ -32,6 +32,7 @@ from rag_agentic.application.knowledge_ingest import (
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
 from rag_agentic.application.knowledge_search_plan import KEYWORD_RETRIEVER
 from rag_agentic.models.api import Message, Options
+from rag_agentic.models.language import language_locale_name
 from rag_agentic.transport.sync_task import TaskExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -319,7 +320,7 @@ def handle_summary_generation_task(
             )
             return SummaryGenerationResult("insufficient_content")
 
-        language = _language_name(str(payload.get("language") or "en-US"))
+        language = language_locale_name(str(payload.get("language") or "en-US"))
         prompt = dependencies.config.prompt.replace("{{language}}", language)
         model = dependencies.model_service.get_chat_model(tenant_id, model_id)
         messages = [
@@ -567,23 +568,6 @@ def _needs_vector_index(raw: object) -> bool:
         strategy.get("vector_enabled") is True
         or strategy.get("keyword_enabled") is True
     )
-
-
-def _language_name(locale: str) -> str:
-    return {
-        "zh-CN": "Chinese (Simplified)",
-        "zh": "Chinese (Simplified)",
-        "zh-TW": "Chinese (Traditional)",
-        "en": "English",
-        "en-US": "English",
-        "en-GB": "English",
-        "vi": "Vietnamese",
-        "vi-VN": "Vietnamese",
-        "ja": "Japanese",
-        "ja-JP": "Japanese",
-        "ko": "Korean",
-        "ko-KR": "Korean",
-    }.get(locale, locale)
 
 
 __all__ = [

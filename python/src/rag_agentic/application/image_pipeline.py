@@ -22,6 +22,7 @@ from rag_agentic.application.temporary_document_parse import (
     _validate_ocr_text,
 )
 from rag_agentic.models.chat_langfuse import llm_call_metadata
+from rag_agentic.models.language import language_locale_name
 from rag_agentic.models.vlm_runtime import PredictOptions, VLMTruncatedCompletion
 
 logger = logging.getLogger(__name__)
@@ -463,7 +464,7 @@ def run_default_image_pipeline(
         trace["caption.result"] = "skipped_disabled"
     else:
         caption_prompt = _caption_prompt(
-            description_language or _language_name(language), custom_instructions
+            description_language or language_locale_name(language), custom_instructions
         )
         trace["caption.thinking_enabled"] = caption_thinking
         try:
@@ -537,7 +538,7 @@ def build_image_attrs_prompt(
     custom_instructions: str = "",
     ask_geometry: bool = False,
 ) -> str:
-    display_language = description_language.strip() or _language_name(language)
+    display_language = description_language.strip() or language_locale_name(language)
     prompt = (
         f"Observe the following about the image, then describe its main content in {display_language}.\n\n"
         "Output one line per observation using exactly this format, then a DESCRIPTION line:\n\n"
@@ -615,19 +616,6 @@ def _preprocess_is_worthwhile(attrs: ImageAttrs) -> bool:
     croppable = attrs.margin() in {"", "large"}
     rotated = upright_observed and not upright
     return croppable or rotated
-
-
-def _language_name(locale: str) -> str:
-    names = {
-        "zh-CN": "Chinese (Simplified)", "zh": "Chinese (Simplified)", "zh-Hans": "Chinese (Simplified)",
-        "zh-TW": "Chinese (Traditional)", "zh-HK": "Chinese (Traditional)", "zh-Hant": "Chinese (Traditional)",
-        "en-US": "English", "en": "English", "en-GB": "English",
-        "vi-VN": "Vietnamese", "vi": "Vietnamese", "ko-KR": "Korean", "ko": "Korean",
-        "ja-JP": "Japanese", "ja": "Japanese", "ru-RU": "Russian", "ru": "Russian",
-        "fr-FR": "French", "fr": "French", "de-DE": "German", "de": "German",
-        "es-ES": "Spanish", "es": "Spanish", "pt-BR": "Portuguese", "pt": "Portuguese",
-    }
-    return names.get(locale, locale)
 
 
 def _default_language() -> str:

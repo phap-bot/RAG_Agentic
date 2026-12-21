@@ -22,6 +22,7 @@ from typing import Any, Iterable, Protocol
 from rag_agentic.application.document_summary import KnowledgeProfile
 from rag_agentic.application.chat_completion import ChatClient, complete_chat
 from rag_agentic.models.api import Message, Options
+from rag_agentic.models.language import language_locale_name
 
 MAX_PROFILE_TOPICS = 10
 MAX_PROFILE_QUESTIONS = 5
@@ -266,7 +267,7 @@ class KnowledgeBaseProfileService:
         if not force and not bool((profile_config or {}).get("enabled")):
             return "profile_generation_disabled"
         locale = payload.get("language")
-        language = _language_name(
+        language = language_locale_name(
             locale if isinstance(locale, str) and locale else "en-US"
         )
         try:
@@ -373,23 +374,6 @@ def _positive_int(value: object) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
-
-
-def _language_name(locale: str) -> str:
-    return {
-        "zh-CN": "Chinese (Simplified)",
-        "zh": "Chinese (Simplified)",
-        "zh-TW": "Chinese (Traditional)",
-        "en": "English",
-        "en-US": "English",
-        "en-GB": "English",
-        "vi": "Vietnamese",
-        "vi-VN": "Vietnamese",
-        "ja": "Japanese",
-        "ja-JP": "Japanese",
-        "ko": "Korean",
-        "ko-KR": "Korean",
-    }.get(locale, locale)
 
 
 @dataclass(slots=True)
