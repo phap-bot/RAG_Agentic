@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import sys
@@ -24,6 +24,7 @@ from rag_agentic.application.document_summary import (
     reconstruct_summary_content,
     validate_summary_response,
 )
+from rag_agentic.application.structured_output import response_format_unsupported
 from rag_agentic.application.knowledge_ingest import (
     VECTOR_RETRIEVER_TYPE,
     KnowledgeIndex,
@@ -41,6 +42,18 @@ SUMMARY_STATUS_COMPLETED = "completed"
 SUMMARY_STATUS_FAILED = "failed"
 PARSE_ABORTED = frozenset({"cancelled", "deleting"})
 SUMMARY_CHUNK_TYPES = ("text", "image_ocr", "image_caption", "image_vector")
+_SUMMARY_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "gist": {"type": "string"},
+        "topics": {"type": "array", "items": {"type": "string"}},
+        "doc_type": {"type": "string"},
+        "typical_question": {"type": "string"},
+    },
+    "required": ["summary", "gist", "topics", "doc_type", "typical_question"],
+    "additionalProperties": False,
+}
 
 
 class SummaryRepository(Protocol):
@@ -160,6 +173,7 @@ class SummaryGenerationConfig:
     max_input_chars: int = DEFAULT_SUMMARY_MAX_INPUT_CHARS
     max_completion_tokens: int = DEFAULT_SUMMARY_MAX_TOKENS
     min_text_runes: int = 10
+    output_format: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,23 +300,41 @@ def handle_summary_generation_task(
         language = _language_name(str(payload.get("language") or "en-US"))
         prompt = dependencies.config.prompt.replace("{{language}}", language)
         model = dependencies.model_service.get_chat_model(tenant_id, model_id)
-        response = complete_chat(
-            model,
-            [
-                Message(role="system", content=prompt),
-                Message(role="user", content=user_content),
-            ],
-            Options(
-                temperature=0.3,
-                max_tokens=(
-                    dependencies.config.max_completion_tokens
-                    if dependencies.config.max_completion_tokens > 0
-                    else DEFAULT_SUMMARY_MAX_TOKENS
-                ),
-                thinking=False,
+        messages = [
+            Message(role="system", content=prompt),
+            Message(role="user", content=user_content),
+        ]
+        options = Options(
+            temperature=0.3,
+            max_tokens=(
+                dependencies.config.max_completion_tokens
+                if dependencies.config.max_completion_tokens > 0
+                else DEFAULT_SUMMARY_MAX_TOKENS
             ),
-            purpose="document_summary",
+            thinking=False,
+            format=(
+                _SUMMARY_JSON_SCHEMA
+                if dependencies.config.output_format.casefold() == "json"
+                else None
+            ),
         )
+        try:
+            response = complete_chat(
+                model, messages, options, purpose="document_summary"
+            )
+        except Exception as error:
+            if (
+                options.format is None
+                or task_context.cancellation_event.is_set()
+                or not response_format_unsupported(error)
+            ):
+                raise
+            response = complete_chat(
+                model,
+                messages,
+                replace(options, format=None),
+                purpose="document_summary",
+            )
         summary = parse_document_summary_output(validate_summary_response(response))
 
         if not repository.summary_source_is_current(

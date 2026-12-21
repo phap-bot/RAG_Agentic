@@ -16,6 +16,7 @@ from rag_agentic.application.repository.knowledge_post_process import (
     SQLKnowledgePostProcessRepository,
 )
 from rag_agentic.models.api import ChatResponse
+from rag_agentic.models.http_transport import HTTPError
 from rag_agentic.transport.sync_task import TaskExecutionContext
 from rag_agentic.application.image_task_lifecycle import RetryMetadata
 
@@ -85,11 +86,19 @@ class _ChatModel:
         self.response = response
         self.messages = None
         self.options = None
+        self.calls = []
 
     def chat(self, messages, options):
         self.messages = messages
         self.options = options
-        return self.response
+        self.calls.append((messages, options))
+        if isinstance(self.response, list):
+            response = self.response.pop(0)
+        else:
+            response = self.response
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
 
 class _ModelService:
@@ -157,6 +166,7 @@ def test_summary_worker_calls_tenant_model_and_persists_profile():
     assert "owner: R&D" in model.messages[1].content
     assert model.options.temperature == 0.3
     assert model.options.max_tokens == 1024
+    assert model.options.format is None
     with sessions() as session:
         knowledge = (
             session.execute(
@@ -174,6 +184,37 @@ def test_summary_worker_calls_tenant_model_and_persists_profile():
     assert knowledge["summary_status"] == "completed"
     assert knowledge["profile"]["topics"] == ["Python", "backend"]
     assert chunk_count is None
+
+
+def test_json_contract_requests_structured_output_and_retries_only_unsupported_format():
+    _sessions, repo = _runtime()
+    model = _ChatModel(
+        [
+            HTTPError(
+                400,
+                '{"error":{"param":"response_format",'
+                '"code":"unsupported_parameter",'
+                '"message":"response_format is unsupported"}}',
+                {},
+            ),
+            ChatResponse(content='{"summary":"Fallback summary."}'),
+        ]
+    )
+    service = _ModelService(model)
+    dependencies = SummaryGenerationDependencies(
+        repository=repo,
+        model_service=service,
+        config=SummaryGenerationConfig(prompt="Strict JSON.", output_format="json"),
+    )
+
+    result = handle_summary_generation_task(
+        json.dumps(_payload()).encode(), _task_context(), dependencies
+    )
+
+    assert result.outcome == "completed"
+    assert len(model.calls) == 2
+    assert model.calls[0][1].format["type"] == "object"
+    assert model.calls[1][1].format is None
 
 
 def test_terminal_summary_result_requests_knowledge_base_profile_refresh():
