@@ -32,6 +32,7 @@ from rag_agentic.agent.empty_response_retry import (
 from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.background import BackgroundRun
 from rag_agentic.agent.context_window import ContextWindowController
+from rag_agentic.agent.json_repair import repair_json_detail
 from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
 from rag_agentic.agent.message_sanitizer import sanitize_messages
@@ -1316,11 +1317,35 @@ class AgentRoundRunner:
         """Execute one complete call and convert failures to model-visible results."""
         name = call.function.name
         call_id = normalize_tool_call_id(call.id, name, index)
-        arguments, parse_error = _decode_arguments(call.function.arguments)
+        raw_arguments = call.function.arguments
+        arguments, parse_error = _decode_arguments(raw_arguments)
+        truncated_arguments = False
+        if parse_error:
+            repaired, repair_truncated = repair_json_detail(raw_arguments)
+            _, repair_error = _decode_arguments(repaired)
+            if not repair_error and not repair_truncated:
+                original_model_arguments = call.model_arguments
+                call.function.arguments = repaired
+                call.model_arguments = ""
+                self.model_context.decode_tool_calls([call])
+                call.model_arguments = original_model_arguments
+                arguments, parse_error = _decode_arguments(call.function.arguments)
+            elif repair_error:
+                parse_error = (
+                    f"{parse_error}\n\nIf the JSON looks cut off, the previous round "
+                    "likely hit the output token cap. Retry with complete JSON "
+                    "(required fields first) and a smaller payload.\n\n"
+                    "[Analyze the error above and try a different approach.]"
+                )
+            else:
+                truncated_arguments = True
         started = perf_counter()
 
-        if parse_error:
-            args: Mapping[str, Any] = {"_raw": call.function.arguments}
+        if truncated_arguments:
+            args: Mapping[str, Any] = {"_raw": raw_arguments}
+            result = ToolResult(success=False, error=TRUNCATED_ARGUMENTS_ERROR)
+        elif parse_error:
+            args = {"_raw": raw_arguments}
             result = ToolResult(success=False, error=f"Invalid tool arguments: {parse_error}")
         elif call.unresolved_handles and not _web_fetch_validates_references(call):
             args = normalize_tool_arguments(arguments)

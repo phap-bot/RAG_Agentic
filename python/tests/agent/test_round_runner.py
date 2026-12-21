@@ -182,6 +182,56 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertIn("should be type 'integer'", result.error)
         self.assertEqual([], calls)
 
+    def test_tool_argument_trailing_comma_is_repaired_before_execution(self):
+        received = []
+        runner = AgentRoundRunner(
+            FakeChat(
+                [[answer(calls=[llm_call(args='{"query":"rag",}')])]]
+            ),
+            {"search": lambda args: (received.append(args) or ToolResult(success=True))},
+        )
+
+        state = AgentState()
+        runner.run_round([], state)
+
+        self.assertEqual([{"query": "rag"}], received)
+        self.assertTrue(state.round_steps[0].tool_calls[0].result.success)
+
+    def test_unrepairable_tool_arguments_remain_model_visible_and_skip_handler(self):
+        invoked = []
+        runner = AgentRoundRunner(
+            FakeChat(
+                [[answer(calls=[llm_call(args="{query: rag}")])]]
+            ),
+            {"search": lambda args: (invoked.append(args) or ToolResult(success=True))},
+        )
+
+        state = AgentState()
+        runner.run_round([], state)
+
+        self.assertEqual([], invoked)
+        result = state.round_steps[0].tool_calls[0].result
+        self.assertFalse(result.success)
+        self.assertIn("Invalid tool arguments", result.error)
+
+    def test_tool_arguments_closed_by_repair_are_refused_as_truncated(self):
+        invoked = []
+        runner = AgentRoundRunner(
+            FakeChat(
+                [[answer(finish="stop", calls=[llm_call(args='{"query":"partial')])]]
+            ),
+            {"search": lambda args: (invoked.append(args) or ToolResult(success=True))},
+        )
+
+        state = AgentState()
+        runner.run_round([], state)
+
+        self.assertEqual([], invoked)
+        recorded = state.round_steps[0].tool_calls[0]
+        self.assertEqual({"_raw": '{"query":"partial'}, recorded.args)
+        self.assertFalse(recorded.result.success)
+        self.assertIn("output was cut off", recorded.result.error)
+
     def test_tool_specific_validator_takes_precedence_over_schema(self):
         class ValidatedTool:
             def validate_arguments(self, _arguments):
