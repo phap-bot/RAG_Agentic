@@ -12,7 +12,7 @@ import unicodedata
 
 import jieba
 
-from rag_agentic.application.search_text import _is_han
+from rag_agentic.application.search_text import _is_han, _simple_lower
 
 
 _STOPWORDS = frozenset(
@@ -35,13 +35,13 @@ def expand_query_variants(rewrite_query: str, original_query: str = "") -> list[
         return []
 
     expansions: list[str] = []
-    seen = {query.lower(), original_query.lower()}
+    seen = {_simple_lower(query), _simple_lower(original_query)}
 
     def add_if_new(value: str) -> None:
         value = value.strip()
         if not value or len(value.encode("utf-8")) < 3:
             return
-        key = value.lower()
+        key = _simple_lower(value)
         if key not in seen:
             seen.add(key)
             expansions.append(value)
@@ -68,7 +68,7 @@ def _extract_keywords(text: str) -> list[str]:
     return [
         word
         for word in _tokenize(text)
-        if word.lower() not in _STOPWORDS and len(word) > 1
+        if _simple_lower(word) not in _STOPWORDS and len(word) > 1
     ]
 
 

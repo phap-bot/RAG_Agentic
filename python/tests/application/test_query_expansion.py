@@ -75,3 +75,11 @@ def test_split_segments_and_question_prefix_cleanup_are_included():
 def test_empty_query_and_duplicate_case_variants_return_no_redundancy():
     assert expand_query_variants("  ") == []
     assert expand_query_variants("RAG Search", "rag search") == ["Search"]
+
+
+def test_expansion_dedup_uses_go_simple_unicode_lowercase():
+    expansions = expand_query_variants(
+        "How İstanbul RAG?", "i\u0307stanbul RAG"
+    )
+
+    assert "İstanbul RAG" in expansions
