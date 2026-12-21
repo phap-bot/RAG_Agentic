@@ -47,6 +47,30 @@ def sanitize_steer_content(content: str) -> str:
     return content.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
+def has_pending_input(
+    sink: SteerSink,
+    session_id: str,
+    message_id: str,
+    *,
+    cancellation_event: Event | None = None,
+) -> bool:
+    """Peek for nonblank steer text without consuming or persisting it."""
+    try:
+        events, _ = sink.poll_steer(
+            session_id,
+            message_id,
+            0,
+            cancellation_event=cancellation_event,
+        )
+    except Exception:
+        return False
+    return any(
+        isinstance(event.get("content"), str)
+        and bool(sanitize_steer_content(event["content"]))
+        for event in events
+    )
+
+
 def steer_message_content(content: str) -> str:
     """Wrap steering text so the model treats it as an update to live work."""
     return (

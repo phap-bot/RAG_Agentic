@@ -26,7 +26,12 @@ from rag_agentic.agent.round_runner import (
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.protocol_artifact import ProtocolArtifactError
 from rag_agentic.agent.response_policy import is_length_finish_reason
-from rag_agentic.agent.steer import SteerSink, sanitize_steer_content, steer_message_content
+from rag_agentic.agent.steer import (
+    SteerSink,
+    has_pending_input,
+    sanitize_steer_content,
+    steer_message_content,
+)
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.agent.suspend import (
     RUN_SNAPSHOT_VERSION,
@@ -375,12 +380,12 @@ class AgentLoop:
             on_event(event)
 
         if is_parent and collaboration.has_input is None and steer_sink is not None:
-            collaboration.has_input = lambda: bool(steer_sink.poll_steer(
+            collaboration.has_input = lambda: has_pending_input(
+                steer_sink,
                 session_id,
                 message_id,
-                0,
                 cancellation_event=cancellation_event,
-            )[0])
+            )
         if not turn_state.turn_query:
             current_user = next((message for message in reversed(conversation) if message.role == "user"), None)
             if current_user is not None:
@@ -999,12 +1004,12 @@ class AgentLoop:
         session_id = session_id or collaboration.scope.session_id
         message_id = message_id or collaboration.scope.id
         if steer_sink is not None and collaboration.has_input is None:
-            collaboration.has_input = lambda: bool(steer_sink.poll_steer(
+            collaboration.has_input = lambda: has_pending_input(
+                steer_sink,
                 session_id,
                 message_id,
-                0,
                 cancellation_event=cancellation_event,
-            )[0])
+            )
             interrupted = collaboration.has_input()
         updated = not interrupted and any(event.sequence > cursor for event in group.events or [])
         collaboration.wait_cursor = max(collaboration.wait_cursor, group.next_sequence)

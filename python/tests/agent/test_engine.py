@@ -8,7 +8,7 @@ from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.background import BackgroundDelivery
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
-from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE
+from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE, has_pending_input
 from rag_agentic.agent.system_prompt import BuildSystemPromptOptions, KnowledgeBasePromptInfo
 from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.agent.token import Estimator
@@ -62,6 +62,30 @@ class FakeBackgroundRun:
         if self.seen_batches:
             return self.seen_batches.pop(0)
         return []
+
+
+def test_has_pending_input_ignores_blank_steer_events_without_consuming_them():
+    class Sink:
+        def __init__(self, events):
+            self.events = events
+            self.calls = []
+
+        def poll_steer(self, session_id, message_id, last_offset, *, cancellation_event=None):
+            self.calls.append((session_id, message_id, last_offset, cancellation_event))
+            return self.events, last_offset
+
+    sink = Sink(
+        [
+            {"content": " \r\n "},
+            {"content": 17},
+        ]
+    )
+
+    assert has_pending_input(sink, "session", "message") is False
+    sink.events.append({"content": "\r\ncontinue the task\r"})
+    assert has_pending_input(sink, "session", "message") is True
+    assert sink.calls == [("session", "message", 0, None)] * 2
+    assert len(sink.events) == 3
 
 
 class FakeParentCollaboration:
