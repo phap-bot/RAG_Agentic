@@ -172,6 +172,9 @@ def _decode_image_info(raw: str) -> list[dict[str, object]] | None:
             return None
         infos: list[dict[str, object]] = []
         for item in value:
+            # encoding/json treats null as the zero value for ImageInfo.
+            if item is None:
+                continue
             if not isinstance(item, dict):
                 return None
             validate_image_info(item)

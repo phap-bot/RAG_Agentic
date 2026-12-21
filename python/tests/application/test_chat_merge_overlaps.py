@@ -132,6 +132,30 @@ def test_image_evidence_and_image_info_survive_chunk_merge():
     ]
 
 
+def test_image_info_merge_accepts_null_slice_items_like_go():
+    first = hit(
+        "first",
+        "first image caption",
+        index=1,
+        chunk_type="image_caption",
+        image_info='[null,{"url":"https://img/one"}]',
+    )
+    second = hit(
+        "second",
+        "second image caption",
+        index=2,
+        chunk_type="image_caption",
+        image_info='[{"url":"https://img/two"}]',
+    )
+
+    merged = merge_sequential_chunks("doc", (first, second))[0]
+
+    assert [item["url"] for item in json.loads(merged.image_info_json)] == [
+        "https://img/one",
+        "https://img/two",
+    ]
+
+
 def test_group_order_is_deterministic_for_score_and_ties():
     results = (
         hit("z", "z", knowledge="kb-b", score=0.7),
