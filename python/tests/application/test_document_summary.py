@@ -168,6 +168,14 @@ def test_plain_text_remains_a_compatible_summary_and_gist_can_fallback():
     )
 
 
+def test_summary_repairs_unescaped_quotes_inside_json_string_values():
+    result = parse_document_summary_output(
+        '{"summary":"通过"参数"模块"完成配置"}'
+    )
+
+    assert result.summary == '通过"参数"模块"完成配置'
+
+
 def test_empty_and_truncated_responses_are_classified_before_parsing():
     with pytest.raises(EmptySummaryOutputError):
         validate_summary_response(ChatResponse(content="<think>internal</think>  "))

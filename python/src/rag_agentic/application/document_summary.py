@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 import unicodedata
 
 from rag_agentic.application.knowledge_search_hydration import ChunkRecord
+from rag_agentic.application.json_repair import repair_unescaped_value_quotes
 from rag_agentic.searchutil import merge_text_chunks
 from rag_agentic.models.api import ChatResponse
 
@@ -359,7 +360,13 @@ def _parse_json_response(content: str) -> Mapping[str, Any] | None:
         try:
             value = json.loads(candidate)
         except json.JSONDecodeError:
-            continue
+            repaired = repair_unescaped_value_quotes(candidate)
+            if repaired == candidate:
+                continue
+            try:
+                value = json.loads(repaired)
+            except json.JSONDecodeError:
+                continue
         if isinstance(value, Mapping):
             return value
     return None

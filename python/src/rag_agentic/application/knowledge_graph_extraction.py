@@ -16,6 +16,7 @@ import sys
 from typing import Any, Protocol
 
 from rag_agentic.application.chat_completion import ChatModelService, complete_chat
+from rag_agentic.application.json_repair import repair_unescaped_value_quotes
 from rag_agentic.application.knowledge_process_config import (
     ExtractProcessConfig,
     GraphNodeProcessConfig,
@@ -165,9 +166,18 @@ def parse_graph_extraction_output(content: str) -> dict[str, Any]:
     try:
         decoded = json.loads(source)
     except json.JSONDecodeError as exc:
-        if not any(char in content for char in "{["):
-            raise ModelDeclinedError("model output is prose, not extractable graph JSON") from exc
-        raise ValueError(f"invalid graph extraction JSON: {exc}") from exc
+        repaired = repair_unescaped_value_quotes(source)
+        repaired_ok = False
+        try:
+            if repaired != source:
+                decoded = json.loads(repaired)
+                repaired_ok = True
+        except json.JSONDecodeError:
+            pass
+        if not repaired_ok:
+            if not any(char in content for char in "{["):
+                raise ModelDeclinedError("model output is prose, not extractable graph JSON") from exc
+            raise ValueError(f"invalid graph extraction JSON: {exc}") from exc
     rows = [decoded] if isinstance(decoded, Mapping) else decoded
     if not isinstance(rows, list):
         raise ValueError("graph extraction output must be an object or array")

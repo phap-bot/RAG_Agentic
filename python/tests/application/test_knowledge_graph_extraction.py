@@ -175,6 +175,15 @@ def test_parse_graph_merges_duplicate_nodes_and_adds_relation_endpoints():
     ]
 
 
+def test_parse_graph_repairs_unescaped_quotes_in_object_values():
+    graph = parse_graph_extraction_output(
+        '[{"entity":"产品\"Pro\"版本","entity_attributes":[]}]'
+    )
+
+    assert graph["node"][0]["name"] == '产品"Pro"版本'
+    assert graph["node"][0]["attributes"] == []
+
+
 def test_parse_graph_distinguishes_declined_prose_from_malformed_json():
     with pytest.raises(ModelDeclinedError):
         parse_graph_extraction_output("I cannot extract a graph from this text.")
