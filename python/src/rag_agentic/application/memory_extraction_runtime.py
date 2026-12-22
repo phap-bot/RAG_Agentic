@@ -25,16 +25,20 @@ from rag_agentic.application.memory_extraction_worker import (
     MemoryExtractionPayload,
     MemoryExtractionWorker,
 )
+from rag_agentic.application.query_understanding import QueryUnderstandMemoryContext
 from rag_agentic.application.repository.memory import MemoryRepository
 from rag_agentic.application.repository.message import MessageRepository
 from rag_agentic.application.repository.model_usage import SQLModelUsageRepository
 from rag_agentic.models.memory import (
+    MEMORY_KIND_INTEREST,
+    MEMORY_KIND_PROFILE,
     MemoryItem,
     MemoryDocAffinity,
     MemoryDocView,
     MemoryScope,
     MemorySettings,
     MemoryTopicView,
+    sanitize_memory_content,
 )
 from rag_agentic.models.default_settings import pick_utility_model
 from rag_agentic.transport.memory_extraction_task import (
@@ -165,6 +169,49 @@ class MemoryExtractionRuntime:
             )
         except Exception:
             _logger.warning("memory: record answer sources failed", exc_info=True)
+
+    def retrieval_context_for(self, scope: MemoryScope) -> QueryUnderstandMemoryContext:
+        """Build the small profile context used to rewrite a retrieval query."""
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is None or not config.retrieval_conditioning_enabled:
+            return QueryUnderstandMemoryContext()
+        try:
+            subject = self.repository.get_subject(scope)
+            if subject is None or not subject.enabled:
+                return QueryUnderstandMemoryContext()
+            items = self.repository.list_active_by_kinds(
+                scope, (MEMORY_KIND_PROFILE, MEMORY_KIND_INTEREST), limit=30
+            )
+            background: list[str] = []
+            interests: list[str] = []
+            used_items: list[MemoryItem] = []
+            budget = 0
+            for item in items:
+                line = sanitize_memory_content(item.content)
+                if not line:
+                    continue
+                cost = len(line) + 2
+                if budget + cost > 240:
+                    break
+                budget += cost
+                used_items.append(item)
+                if item.kind == MEMORY_KIND_INTEREST:
+                    interests.append(line)
+                else:
+                    background.append(line)
+            documents, _ = self.repository.list_familiar_documents(
+                scope, limit=5, offset=0
+            )
+            titles = tuple(row.title for row in documents if row.title.strip())
+            return QueryUnderstandMemoryContext(
+                background="；".join(background),
+                interests=tuple(interests),
+                documents=titles,
+                items=tuple(used_items),
+            )
+        except Exception:
+            _logger.warning("memory: load retrieval context failed", exc_info=True)
+            return QueryUnderstandMemoryContext()
 
 
 def register_sql_memory_extraction_runtime(

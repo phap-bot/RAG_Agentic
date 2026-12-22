@@ -212,6 +212,10 @@ def test_sql_runtime_wires_manual_create_and_update_effects():
     documents, total = runtime.list_documents(scope, limit=10, offset=0)
     assert total == 1 and documents[0].title == "Runbook" and documents[0].hits == 2
     assert runtime.document_affinity(scope, ["doc-1"]) == {"doc-1": 2}
+    retrieval_context = runtime.retrieval_context_for(scope)
+    assert retrieval_context.background == "Uses Python 3.13"
+    assert retrieval_context.interests == ("RAG quality",)
+    assert retrieval_context.documents == ("Runbook",)
     runtime.delete_document(scope, documents[0].id)
     assert runtime.document_affinity(scope, ["doc-1"]) == {}
     disabled = runtime.set_enabled(scope, False)
