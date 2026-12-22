@@ -28,6 +28,7 @@ class LexicalMemoryItem:
     topic: str = ""
     importance: int = 3
     valid_from: datetime | None = None
+    id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
