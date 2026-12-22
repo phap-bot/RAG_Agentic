@@ -111,9 +111,9 @@ def create_memory_router(
             items, total = runtime.repository.list_items(
                 scope, status=status, limit=page_limit, offset=page_offset
             )
-        except Exception:
+        except Exception as error:
             _logger.exception("memory list failed tenant_id=%s", scope.tenant_id)
-            raise _internal_error("Failed to list memories") from None
+            raise _internal_error("Failed to list memories", error) from None
         return {
             "success": True,
             "data": [_memory_item_json(item) for item in items],
@@ -133,9 +133,9 @@ def create_memory_router(
             raise HTTPException(status_code=400, detail=str(error)) from None
         except MemoryConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
-        except Exception:
+        except Exception as error:
             _logger.exception("memory create failed tenant_id=%s", scope.tenant_id)
-            raise _internal_error("Failed to create memory") from None
+            raise _internal_error("Failed to create memory", error) from None
         return {"success": True, "data": _memory_item_json(item)}
 
     @router.put("/memory/items/{item_id}")
@@ -154,9 +154,9 @@ def create_memory_router(
             raise HTTPException(status_code=400, detail=str(error)) from None
         except MemoryConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
-        except Exception:
+        except Exception as error:
             _logger.exception("memory update failed tenant_id=%s", scope.tenant_id)
-            raise _internal_error("Failed to update memory") from None
+            raise _internal_error("Failed to update memory", error) from None
         return {"success": True, "data": _memory_item_json(item)}
 
     @router.post("/memory/consolidate")
