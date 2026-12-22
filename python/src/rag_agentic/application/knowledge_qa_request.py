@@ -74,6 +74,7 @@ class KnowledgeQASetupRequest:
     session_tenant_id: int
     session_owner_id: str
     query: str
+    request_id: str = ""
     assistant_message_id: str = ""
     user_message_id: str = ""
     effective_tenant_id: int = 0
