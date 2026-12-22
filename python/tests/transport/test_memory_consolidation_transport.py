@@ -114,7 +114,10 @@ def test_memory_consolidate_rejects_missing_or_disabled_memory_principals():
     )
     disabled = client.post("/memory/consolidate")
     assert disabled.status_code == 400
-    assert disabled.json()["detail"] == "memory is disabled"
+    assert disabled.json() == {
+        "success": False,
+        "error": {"code": 1000, "message": "memory is disabled"},
+    }
 
 
 def test_memory_list_items_uses_principal_and_bounds_pagination():
@@ -140,6 +143,7 @@ def test_memory_list_items_rejects_unsupported_status_and_uses_go_parse_defaults
 
     invalid = client.get("/memory/items?status=deleted")
     assert invalid.status_code == 400
+    assert invalid.json()["error"]["code"] == 1000
     assert runtime.repository.calls == []
 
     response = client.get("/memory/items?limit=invalid&offset=invalid")
@@ -180,9 +184,32 @@ def test_manual_item_routes_map_sensitive_input_and_missing_items():
     client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
     rejected = client.post("/memory/items", json={"content": "token", "importance": 3})
     assert rejected.status_code == 400
+    assert rejected.json()["error"]["message"] == "mostly sensitive"
 
     runtime.error = LookupError("memory item not found")
     missing = client.put(
         "/memory/items/missing", json={"content": "new content", "importance": 3}
     )
     assert missing.status_code == 404
+    assert missing.json()["error"] == {"code": 1003, "message": "memory not found"}
+
+
+def test_manual_item_routes_match_go_json_binding_failures():
+    runtime = _Runtime()
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+
+    wrong_field_type = client.post(
+        "/memory/items", json={"content": 7, "importance": 3}
+    )
+    wrong_integer_type = client.put(
+        "/memory/items/item-1", json={"content": "text", "importance": 3.5}
+    )
+    malformed = client.post(
+        "/memory/items",
+        content="{bad json",
+        headers={"content-type": "application/json"},
+    )
+
+    assert wrong_field_type.status_code == 400
+    assert wrong_integer_type.status_code == 400
+    assert malformed.status_code == 400

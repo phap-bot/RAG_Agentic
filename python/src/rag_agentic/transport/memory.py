@@ -6,8 +6,9 @@ from dataclasses import asdict, dataclass
 import logging
 from typing import Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.routing import APIRoute
+from starlette.responses import JSONResponse
 
 from rag_agentic.application.memory_extraction_runtime import (
     MemoryConsolidationDisabledError,
@@ -38,15 +39,44 @@ class MemoryAPIPrincipal:
     subject_id: str
 
 
-class _CreateMemoryItemRequest(BaseModel):
-    kind: str = ""
-    content: str
-    importance: int = 0
+class _MemoryRoute(APIRoute):
+    """Return the same success/error envelope as Go's API middleware."""
 
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
 
-class _UpdateMemoryItemRequest(BaseModel):
-    content: str
-    importance: int = 0
+        async def handle(request: Request):
+            try:
+                return await original_handler(request)
+            except HTTPException as error:
+                detail = error.detail
+                if isinstance(detail, dict):
+                    message = str(detail.get("message", "Request failed"))
+                    details = detail.get("details")
+                else:
+                    message = detail if isinstance(detail, str) else "Request failed"
+                    details = None
+                content: dict[str, object] = {
+                    "success": False,
+                    "error": {
+                        "code": _error_code(error.status_code),
+                        "message": message,
+                    },
+                }
+                if details is not None:
+                    content["error"]["details"] = details
+                return JSONResponse(content, status_code=error.status_code)
+            except Exception:
+                _logger.exception("memory request failed path=%s", request.url.path)
+                return JSONResponse(
+                    {
+                        "success": False,
+                        "error": {"code": 1007, "message": "Internal server error"},
+                    },
+                    status_code=500,
+                )
+
+        return handle
 
 
 def create_memory_router(
@@ -55,7 +85,7 @@ def create_memory_router(
     principal_dependency: Callable[..., MemoryAPIPrincipal],
 ) -> APIRouter:
     """Mount the user-owned consolidation endpoint under ``/memory``."""
-    router = APIRouter()
+    router = APIRouter(route_class=_MemoryRoute)
 
     @router.get("/memory/items")
     def list_items(
@@ -83,7 +113,7 @@ def create_memory_router(
             )
         except Exception:
             _logger.exception("memory list failed tenant_id=%s", scope.tenant_id)
-            raise HTTPException(status_code=500, detail="failed to list memories") from None
+            raise _internal_error("Failed to list memories") from None
         return {
             "success": True,
             "data": [_memory_item_json(item) for item in items],
@@ -91,35 +121,33 @@ def create_memory_router(
         }
 
     @router.post("/memory/items")
-    def create_item(
-        request: _CreateMemoryItemRequest,
+    async def create_item(
+        request: Request,
         principal: MemoryAPIPrincipal = Depends(principal_dependency),
     ) -> dict[str, object]:
         scope = _principal_scope(principal)
+        kind, content, importance = await _read_item_request(request, include_kind=True)
         try:
-            item = runtime.create_item(
-                scope, request.kind, request.content, request.importance
-            )
+            item = runtime.create_item(scope, kind, content, importance)
         except (MemoryItemDisabledError, MemoryItemSensitiveContentError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
         except MemoryConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
         except Exception:
             _logger.exception("memory create failed tenant_id=%s", scope.tenant_id)
-            raise HTTPException(status_code=500, detail="failed to create memory") from None
+            raise _internal_error("Failed to create memory") from None
         return {"success": True, "data": _memory_item_json(item)}
 
     @router.put("/memory/items/{item_id}")
-    def update_item(
+    async def update_item(
         item_id: str,
-        request: _UpdateMemoryItemRequest,
+        request: Request,
         principal: MemoryAPIPrincipal = Depends(principal_dependency),
     ) -> dict[str, object]:
         scope = _principal_scope(principal)
+        _, content, importance = await _read_item_request(request, include_kind=False)
         try:
-            item = runtime.update_item(
-                scope, item_id, request.content, request.importance
-            )
+            item = runtime.update_item(scope, item_id, content, importance)
         except LookupError:
             raise HTTPException(status_code=404, detail="memory not found") from None
         except MemoryItemSensitiveContentError as error:
@@ -128,7 +156,7 @@ def create_memory_router(
             raise HTTPException(status_code=409, detail=str(error)) from None
         except Exception:
             _logger.exception("memory update failed tenant_id=%s", scope.tenant_id)
-            raise HTTPException(status_code=500, detail="failed to update memory") from None
+            raise _internal_error("Failed to update memory") from None
         return {"success": True, "data": _memory_item_json(item)}
 
     @router.post("/memory/consolidate")
@@ -140,12 +168,12 @@ def create_memory_router(
             result = runtime.consolidate_now(scope)
         except MemoryConsolidationDisabledError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
-        except Exception:
+        except Exception as error:
             _logger.exception(
                 "manual memory consolidation failed tenant_id=%s",
                 scope.tenant_id,
             )
-            raise HTTPException(status_code=500, detail="failed to consolidate memories") from None
+            raise _internal_error("Failed to consolidate memories", error) from None
         data = asdict(result)
         if not result.skipped:
             data.pop("skipped")
@@ -156,10 +184,27 @@ def create_memory_router(
 
 def _principal_scope(principal: object) -> MemoryScope:
     if not isinstance(principal, MemoryAPIPrincipal):
-        raise RuntimeError("principal dependency must return MemoryAPIPrincipal")
+        raise HTTPException(status_code=401, detail="no principal in request")
     if principal.tenant_id <= 0 or not principal.subject_id.strip():
         raise HTTPException(status_code=401, detail="memory principal is required")
     return MemoryScope(principal.tenant_id, principal.subject_id)
+
+
+def _error_code(status_code: int) -> int:
+    return {
+        400: 1000,
+        401: 1001,
+        403: 1002,
+        404: 1003,
+        409: 1005,
+    }.get(status_code, 1007)
+
+
+def _internal_error(message: str, error: Exception | None = None) -> HTTPException:
+    detail: dict[str, object] = {"message": message}
+    if error is not None:
+        detail["details"] = str(error)
+    return HTTPException(status_code=500, detail=detail)
 
 
 def _parse_int(value: str, default: int) -> int:
@@ -167,6 +212,27 @@ def _parse_int(value: str, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+async def _read_item_request(
+    request: Request, *, include_kind: bool
+) -> tuple[str, str, int]:
+    try:
+        value = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid request data") from None
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=400, detail="Invalid request data")
+    kind = value.get("kind", "")
+    content = value.get("content", "")
+    importance = value.get("importance", 0)
+    if (
+        not isinstance(kind, str)
+        or not isinstance(content, str)
+        or type(importance) is not int
+    ):
+        raise HTTPException(status_code=400, detail="Invalid request data")
+    return (kind if include_kind else ""), content, importance
 
 
 def _memory_item_json(item: MemoryItem) -> dict[str, object]:
