@@ -67,3 +67,67 @@ def test_consumer_failure_emits_terminal_error_event():
     assert emitted[-1].done is True
     plugin.close()
     executor.shutdown()
+
+
+def test_plugin_persists_terminal_answer_before_emitting_it():
+    executor = ThreadPoolExecutor(max_workers=1)
+    completed = Event()
+    order = []
+    events = [
+        ChatCompletionStreamEvent("a", "final_answer", "s1", content="part"),
+        ChatCompletionStreamEvent("a", "final_answer", "s1", content="done", done=True),
+    ]
+
+    def emit(_bus, event):
+        order.append(("emit", event.content, event.type))
+        if event.done:
+            completed.set()
+
+    plugin = ChatCompletionStreamPlugin(
+        None,
+        lambda _chat: iter(events),
+        emit,
+        executor=executor,
+        finalize_turn=lambda _chat, event: order.append(("persist", event.content, event.type)),
+    )
+    assert plugin.on_event(
+        None, "chat_completion_stream", ChatManage(event_bus=object(), session_id="s1"), lambda: None
+    ) is None
+    assert completed.wait(1)
+    assert order == [
+        ("emit", "part", "final_answer"),
+        ("persist", "done", "final_answer"),
+        ("emit", "done", "final_answer"),
+    ]
+    plugin.close()
+    executor.shutdown()
+
+
+def test_plugin_emits_persistence_error_instead_of_success_terminal_event():
+    executor = ThreadPoolExecutor(max_workers=1)
+    completed = Event()
+    emitted = []
+
+    def emit(_bus, event):
+        emitted.append(event)
+        if event.done:
+            completed.set()
+
+    plugin = ChatCompletionStreamPlugin(
+        None,
+        lambda _chat: iter(
+            [ChatCompletionStreamEvent("a", "final_answer", "s1", content="answer", done=True)]
+        ),
+        emit,
+        executor=executor,
+        finalize_turn=lambda *_args: (_ for _ in ()).throw(OSError("database unavailable")),
+    )
+    assert plugin.on_event(
+        None, "chat_completion_stream", ChatManage(event_bus=object(), session_id="s1"), lambda: None
+    ) is None
+    assert completed.wait(1)
+    assert len(emitted) == 1
+    assert emitted[0].type == "error"
+    assert emitted[0].content == "Failed to save assistant message"
+    plugin.close()
+    executor.shutdown()

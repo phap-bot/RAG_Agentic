@@ -20,6 +20,7 @@ from rag_agentic.application.chat_pipeline import (
 logger = logging.getLogger(__name__)
 StreamStarter = Callable[[ChatManage], Iterable[ChatCompletionStreamEvent]]
 StreamEmitter = Callable[[Any, ChatCompletionStreamEvent], None]
+TurnFinalizer = Callable[[ChatManage, ChatCompletionStreamEvent], None]
 
 
 class ChatCompletionStreamPlugin:
@@ -32,9 +33,11 @@ class ChatCompletionStreamPlugin:
         emit_event: StreamEmitter,
         *,
         executor: Executor | None = None,
+        finalize_turn: TurnFinalizer | None = None,
     ) -> None:
         self._start_stream = start_stream
         self._emit_event = emit_event
+        self._finalize_turn = finalize_turn
         self._executor = executor or ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="chat-stream"
         )
@@ -67,6 +70,30 @@ class ChatCompletionStreamPlugin:
         def consume() -> None:
             try:
                 for event in stream:
+                    if (
+                        self._finalize_turn is not None
+                        and event.type == "final_answer"
+                        and event.done
+                    ):
+                        try:
+                            self._finalize_turn(chat_manage, event)
+                        except Exception:
+                            logger.exception(
+                                "chat assistant message persistence failed session_id=%s message_id=%s",
+                                chat_manage.session_id,
+                                chat_manage.message_id,
+                            )
+                            self._emit_event(
+                                event_bus,
+                                ChatCompletionStreamEvent(
+                                    id="chat-stream-persistence-error",
+                                    type="error",
+                                    session_id=session_id,
+                                    content="Failed to save assistant message",
+                                    done=True,
+                                ),
+                            )
+                            return
                     self._emit_event(event_bus, event)
             except Exception:
                 logger.warning("chat completion stream consumer failed session_id=%s", session_id, exc_info=True)
@@ -93,4 +120,4 @@ class ChatCompletionStreamPlugin:
             self._executor.shutdown(wait=wait)
 
 
-__all__ = ["ChatCompletionStreamPlugin", "StreamEmitter", "StreamStarter"]
+__all__ = ["ChatCompletionStreamPlugin", "StreamEmitter", "StreamStarter", "TurnFinalizer"]

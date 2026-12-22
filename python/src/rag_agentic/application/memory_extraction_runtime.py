@@ -137,6 +137,21 @@ class MemoryExtractionRuntime:
         message_id = str(getattr(transcript, "assistant_message_id", "") or "")
         state = getattr(turn, "state", None)
         references = getattr(state, "knowledge_refs", ()) if state is not None else ()
+        self.after_assistant_message_saved(
+            scope, session_id, message_id, "", references
+        )
+
+    def after_assistant_message_saved(
+        self,
+        scope: MemoryScope,
+        session_id: str,
+        message_id: str,
+        chat_model_id: str,
+        references: Sequence[object],
+        *,
+        language: str = "",
+    ) -> None:
+        """Record source affinity and schedule extraction after a durable turn."""
         documents: list[MemoryDocAffinity] = []
         seen: set[str] = set()
         for reference in references or ():
@@ -163,8 +178,13 @@ class MemoryExtractionRuntime:
                     title=title or filename,
                 )
             )
-        self.record_answer_sources(scope, documents)
-        self.schedule_extraction(scope, session_id, message_id, "")
+        try:
+            self.record_answer_sources(scope, documents)
+            self.schedule_extraction(
+                scope, session_id, message_id, chat_model_id, language=language
+            )
+        except Exception:
+            _logger.warning("memory: post-turn effects failed", exc_info=True)
 
     def list_topics(
         self, scope: MemoryScope, *, limit: int, offset: int
