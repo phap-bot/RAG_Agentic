@@ -1,6 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from threading import Event
+
+from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_prompt import ChatHistoryTurn
-from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.knowledge_qa_fallback import (
     KnowledgeQAFallbackHandler,
     build_fallback_kb_document_listing,
@@ -218,3 +222,34 @@ def test_fallback_stream_starter_reuses_governed_chat_stream_contract():
     assert events[-1].type == "final_answer"
     assert events[-1].content == "Fallback answer"
     assert events[-1].done
+def test_fallback_worker_preserves_request_contextvars():
+    trace_context = ContextVar("trace_context", default="missing")
+    trace_context.set("trace-123")
+    observed = []
+    terminal = Event()
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    def start_stream(_chat, _messages):
+        observed.append(trace_context.get())
+        return iter(())
+
+    handler = KnowledgeQAFallbackHandler(
+        lambda _kb_id: (),
+        lambda _bus, event: terminal.set() if event.done else None,
+        start_model_stream=start_stream,
+        executor=executor,
+    )
+    chat = ChatManage(
+        session_id="fallback-session",
+        event_bus=object(),
+        fallback_strategy="model",
+        fallback_prompt="Answer {{query}}",
+        fallback_response="Fixed response",
+    )
+
+    handler(None, chat)
+
+    assert terminal.wait(1)
+    assert observed == ["trace-123"]
+    handler.close()
+    executor.shutdown()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 import logging
 from typing import Any, Protocol
@@ -86,7 +87,8 @@ class KnowledgeQAFallbackHandler:
             logger.exception("knowledge QA fallback prompt preparation failed")
             self._publish_fixed(chat)
             return
-        self._executor.submit(self._consume_model_stream, chat, messages)
+        execution_context = copy_context()
+        self._executor.submit(execution_context.run, self._consume_model_stream, chat, messages)
 
     def _consume_model_stream(self, chat: ChatManage, messages: Sequence[Message]) -> None:
         try:
