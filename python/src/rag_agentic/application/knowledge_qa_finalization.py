@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, Protocol
+from uuid import uuid4
 
 from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.chat_manage import ChatManage
@@ -74,6 +75,35 @@ class KnowledgeQATurnFinalizer:
             )
 
 
+def publish_fallback_answer(
+    chat: ChatManage,
+    content: str,
+    emit_event: Callable[[Any, ChatCompletionStreamEvent], None],
+    *,
+    finalize_turn: Callable[[ChatManage, ChatCompletionStreamEvent], None] | None = None,
+) -> ChatCompletionStreamEvent:
+    """Persist then publish a Go-compatible terminal fallback answer event.
+
+    ``on_search_nothing`` handlers call this after selecting fixed or model
+    fallback content. Finalization runs before emission so a successful
+    terminal event always describes a persisted assistant turn.
+    """
+    event = ChatCompletionStreamEvent(
+        id=f"fallback-{uuid4()}",
+        type="final_answer",
+        session_id=chat.session_id,
+        content=content,
+        done=True,
+        data={"is_fallback": True},
+    )
+    chat.chat_response = {"content": content}
+    if finalize_turn is not None:
+        finalize_turn(chat, event)
+    if chat.event_bus is not None:
+        emit_event(chat.event_bus, event)
+    return event
+
+
 def _value(result: object, name: str, default: Any = None) -> Any:
     if isinstance(result, Mapping):
         return result.get(name, default)
@@ -110,4 +140,4 @@ def _search_result_wire(result: object) -> Mapping[str, object]:
     }
 
 
-__all__ = ["KnowledgeQATurnFinalizer"]
+__all__ = ["KnowledgeQATurnFinalizer", "publish_fallback_answer"]

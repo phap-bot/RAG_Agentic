@@ -6,7 +6,10 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.chat_manage import ChatManage
-from rag_agentic.application.knowledge_qa_finalization import KnowledgeQATurnFinalizer
+from rag_agentic.application.knowledge_qa_finalization import (
+    KnowledgeQATurnFinalizer,
+    publish_fallback_answer,
+)
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.application.repository.message import (
     ConversationMessage,
@@ -159,4 +162,40 @@ def test_finalizer_integrates_sql_message_affinity_and_extraction_queue():
     payload = json.loads(executor.enqueued[0].payload)
     assert payload["session_id"] == "session-2"
     assert payload["message_id"] == "assistant-2"
+    engine.dispose()
+
+
+def test_fallback_answer_is_persisted_before_fallback_terminal_event():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+    repository.create_message(
+        ConversationMessage("assistant-fallback", "session-fallback", "assistant", "")
+    )
+    finalizer = KnowledgeQATurnFinalizer(repository)
+    bus = object()
+    chat = ChatManage(
+        session_id="session-fallback",
+        message_id="assistant-fallback",
+        chat_model_id="chat-model",
+        event_bus=bus,
+    )
+    emitted = []
+
+    event = publish_fallback_answer(
+        chat,
+        "No matching knowledge found.",
+        lambda actual_bus, item: emitted.append(
+            (actual_bus, item, repository.get_message(chat.session_id, chat.message_id))
+        ),
+        finalize_turn=finalizer,
+    )
+
+    assert chat.chat_response == {"content": "No matching knowledge found."}
+    assert event.data["is_fallback"] is True
+    assert event.done
+    assert emitted[0][0] is bus
+    assert emitted[0][1] is event
+    assert emitted[0][2].content == event.content
+    assert emitted[0][2].is_completed
     engine.dispose()
