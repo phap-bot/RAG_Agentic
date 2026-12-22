@@ -7,6 +7,7 @@ from rag_agentic.application.knowledge_qa_request import (
     build_knowledge_qa_chat_manage,
     resolve_retrieval_tenant_id,
 )
+from rag_agentic.models.memory import MemoryScope
 
 
 class ScopeAccess:
@@ -117,6 +118,7 @@ def test_factory_resolves_scope_model_targets_and_chat_state_in_order():
     assert chat.chat_model_tenant_id == 9
     assert chat.chat_model_supports_vision
     assert chat.tenant_id == 9
+    assert chat.memory_scope == MemoryScope(4, "owner-1")
     assert targets.calls == [(9, ("kb-1",), (), ())]
     assert models.calls == [(9, "chat-model"), (9, "chat-model")]
     assert chat.max_rounds == 6

@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, fields
 from threading import Event
 from typing import Any
 
+from rag_agentic.models.memory import MemoryScope
+
 
 @dataclass(frozen=True, slots=True)
 class RetrievalTruncation:
@@ -77,6 +79,9 @@ class PipelineRequest:
     # Python locale is used by the history renderer; Go resolves this in its
     # message service rather than storing it directly on PipelineRequest.
     locale: str = "en-US"
+    # Identity-owned memory always uses the caller workspace even when an
+    # agent executes retrieval under another tenant.
+    memory_scope: MemoryScope | None = None
 
     def citations_enabled(self) -> bool:
         """Match Go's nil-means-enabled behavior for older requests."""

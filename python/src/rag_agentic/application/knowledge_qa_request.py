@@ -27,6 +27,7 @@ from rag_agentic.application.knowledge_scope_resolution import (
 )
 from rag_agentic.application.knowledge_search_targets import KnowledgeSearchTargetBuilder
 from rag_agentic.models.api import parse_reasoning_effort, reasoning_effort_enabled
+from rag_agentic.models.memory import MemoryScope
 
 
 class RerankModelResolver(Protocol):
@@ -329,6 +330,7 @@ def build_knowledge_qa_chat_manage(
         query=request.query,
         session_id=request.session_id,
         user_id=request.session_owner_id,
+        memory_scope=MemoryScope(request.session_tenant_id, request.session_owner_id),
         max_rounds=settings.max_rounds,
         knowledge_base_ids=list(scope.knowledge_base_ids),
         knowledge_ids=list(scope.knowledge_ids),

@@ -27,6 +27,7 @@ from rag_agentic.application.query_understanding import (
     select_query_understanding_model,
 )
 from rag_agentic.models.api import ChatResponse
+from rag_agentic.models.memory import MemoryScope
 
 
 def test_structured_output_normalizes_aliases_and_intent_labels():
@@ -471,6 +472,7 @@ def test_query_understanding_plugin_runs_pipeline_and_persists_image_caption():
         images=("data:image/png;base64,abc",),
         language="English",
         locale="zh-CN",
+        memory_scope=MemoryScope(9, "principal:alice"),
     )
 
     assert manager.trigger_pipeline(None, [QUERY_UNDERSTAND], state) is None
@@ -487,6 +489,7 @@ def test_query_understanding_plugin_runs_pipeline_and_persists_image_caption():
         ),
     ]
     assert models.calls == [(9, "vision")]
+    assert memory.context == MemoryScope(9, "principal:alice")
     assert len(model.calls) == 1
     sent_messages, options = model.calls[0]
     assert "User question: Earlier question" in sent_messages[0].content

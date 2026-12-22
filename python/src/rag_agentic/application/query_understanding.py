@@ -600,7 +600,10 @@ class QueryUnderstandingPlugin:
         memory_background = ""
         if self._memory_service is not None:
             try:
-                memory_context = self._memory_service.retrieval_context_for(context)
+                memory_scope = getattr(chat_manage, "memory_scope", None)
+                memory_context = self._memory_service.retrieval_context_for(
+                    memory_scope if memory_scope is not None else context
+                )
                 memory_background = format_memory_background(memory_context)
             except Exception:
                 _logger.warning(
