@@ -187,13 +187,12 @@ def test_runner_routes_search_nothing_to_fallback_and_stops_before_answer_stage(
     manager.register(SearchPlugin())
     manager.register(UnreachedPlugin())
     state = ChatManage(knowledge_base_ids=["kb-1"])
-    runner = KnowledgeQARunner(manager)
-
-    result = runner.run(
-        None,
-        state,
-        on_search_nothing=lambda context, manage: observed.append(("fallback", manage)),
+    runner = KnowledgeQARunner(
+        manager,
+        fallback_handler=lambda context, manage: observed.append(("fallback", manage)),
     )
+
+    result = runner.run(None, state)
 
     assert result is None
     assert observed == [("fallback", state)]

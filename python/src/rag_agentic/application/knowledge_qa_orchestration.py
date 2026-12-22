@@ -127,9 +127,11 @@ class KnowledgeQARunner:
         event_manager: EventManager,
         *,
         emit_references: Callable[[Any, ChatManage], None] | None = None,
+        fallback_handler: Callable[[Any, ChatManage], None] | None = None,
     ) -> None:
         self._event_manager = event_manager
         self._emit_references = emit_references
+        self._fallback_handler = fallback_handler
 
     def run(
         self,
@@ -147,13 +149,18 @@ class KnowledgeQARunner:
             if event_type == CHAT_COMPLETION_STREAM and self._emit_references:
                 self._emit_references(stage_context, state)
 
+        fallback_handler = (
+            on_search_nothing
+            if on_search_nothing is not None
+            else self._fallback_handler
+        )
         return self._event_manager.trigger_pipeline(
             context,
             plan.stages,
             chat_manage,
             cancellation_event=chat_manage.cancellation_event,
             before_stage=before_stage,
-            on_search_nothing=on_search_nothing,
+            on_search_nothing=fallback_handler,
         )
 
     def run_request(
