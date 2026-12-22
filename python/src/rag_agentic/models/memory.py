@@ -53,6 +53,13 @@ class MemoryScope:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryExtractionState:
+    generation: str = ""
+    lease_id: str = ""
+    lease_until: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MemorySubject:
     id: str
     tenant_id: int
@@ -61,6 +68,8 @@ class MemorySubject:
     block_text: str = ""
     item_count: int = 0
     extract_cursor: datetime | None = None
+    extraction_state: MemoryExtractionState = MemoryExtractionState()
+    extract_scheduled_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +113,7 @@ __all__ = [
     "MEMORY_STATUS_SUPERSEDED",
     "RESIDENT_MEMORY_KINDS",
     "MemoryItem",
+    "MemoryExtractionState",
     "MemoryScope",
     "MemorySubject",
 ]

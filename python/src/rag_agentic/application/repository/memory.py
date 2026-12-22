@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Sequence
+import uuid
 
 from sqlalchemy import (
     BigInteger,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     Index,
     Integer,
+    JSON,
     MetaData,
     String,
     Table,
@@ -19,21 +21,29 @@ from sqlalchemy import (
     UniqueConstraint,
     and_,
     func,
+    insert,
     or_,
     select,
+    update,
 )
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.models.memory import (
     MEMORY_ORIGIN_EXPLICIT,
     MEMORY_STATUS_ACTIVE,
     RESIDENT_MEMORY_KINDS,
+    MemoryExtractionState,
     MemoryItem,
     MemoryScope,
     MemorySubject,
 )
 
 metadata = MetaData()
+_json_type = JSON().with_variant(JSONB(), "postgresql")
 
 memory_subjects = Table(
     "memory_subjects",
@@ -43,8 +53,16 @@ memory_subjects = Table(
     Column("subject_id", String(512), nullable=False),
     Column("enabled", Boolean, nullable=False, default=True),
     Column("block_text", Text, nullable=False, default=""),
+    Column("block_updated_at", DateTime(timezone=True)),
     Column("item_count", Integer, nullable=False, default=0),
+    Column("last_extracted_at", DateTime(timezone=True)),
     Column("extract_cursor", DateTime(timezone=True)),
+    Column("extraction_state", _json_type),
+    Column("extract_scheduled_at", DateTime(timezone=True)),
+    Column("consolidated_at", DateTime(timezone=True)),
+    Column("forced_consolidated_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
     UniqueConstraint("tenant_id", "subject_id", name="idx_memory_subjects_scope"),
 )
 
@@ -77,8 +95,16 @@ Index("idx_memory_items_scope", memory_items.c.tenant_id, memory_items.c.subject
 Index("idx_memory_items_key", memory_items.c.tenant_id, memory_items.c.subject_id, memory_items.c.normalized_key)
 
 
-class MemoryReadRepository:
-    """Read-only SQL adapter that applies tenant+subject scope to every query."""
+class MemoryGenerationChangedError(RuntimeError):
+    """A clear or disable advanced the subject fence during a memory write."""
+
+
+class MemorySubjectNotFoundError(LookupError):
+    """A fenced memory write targeted a subject that no longer exists."""
+
+
+class MemoryRepository:
+    """SQL adapter that applies tenant+subject scope to every operation."""
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
@@ -92,6 +118,125 @@ class MemoryReadRepository:
         with self._sessions() as session:
             row = session.execute(statement).mappings().first()
         return _subject(row) if row is not None else None
+
+    def ensure_subject(self, scope: MemoryScope) -> MemorySubject:
+        """Create the subject once under its unique scope, then return its row."""
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        values = {
+            "id": str(uuid.uuid4()),
+            "tenant_id": scope.tenant_id,
+            "subject_id": scope.subject_id,
+            "enabled": True,
+            "block_text": "",
+            "item_count": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._sessions() as session:
+            with session.begin():
+                dialect = session.get_bind().dialect.name
+                if dialect == "sqlite":
+                    statement = sqlite_insert(memory_subjects).values(**values).on_conflict_do_nothing(
+                        index_elements=[memory_subjects.c.tenant_id, memory_subjects.c.subject_id]
+                    )
+                elif dialect == "postgresql":
+                    statement = pg_insert(memory_subjects).values(**values).on_conflict_do_nothing(
+                        index_elements=[memory_subjects.c.tenant_id, memory_subjects.c.subject_id]
+                    )
+                elif dialect in {"mysql", "mariadb"}:
+                    statement = mysql_insert(memory_subjects).values(**values).on_duplicate_key_update(
+                        id=memory_subjects.c.id
+                    )
+                else:
+                    statement = insert(memory_subjects).values(**values)
+                    # Other dialects use a nested transaction so a concurrent
+                    # unique-key winner does not poison the outer transaction.
+                    try:
+                        with session.begin_nested():
+                            session.execute(statement)
+                    except Exception as exc:
+                        if not isinstance(exc, IntegrityError):
+                            raise
+                if dialect in {"sqlite", "postgresql", "mysql", "mariadb"}:
+                    session.execute(statement)
+                row = session.execute(
+                    select(memory_subjects).where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                ).mappings().first()
+                if row is None:
+                    raise RuntimeError("memory subject vanished after upsert")
+                result = _subject(row)
+        return result
+
+    def update_subject_enabled(self, scope: MemoryScope, enabled: bool) -> None:
+        """Opt out by advancing the generation and clearing a stale lease."""
+        self.ensure_subject(scope)
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                row = session.execute(
+                    select(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .with_for_update()
+                ).mappings().first()
+                if row is None:
+                    raise MemorySubjectNotFoundError("memory subject not found")
+                values: dict[str, object] = {"enabled": enabled, "updated_at": now}
+                if bool(row["enabled"]) and not enabled:
+                    values["extraction_state"] = {
+                        "generation": str(uuid.uuid4()),
+                        "lease_id": "",
+                        "lease_until": None,
+                    }
+                    values["extract_scheduled_at"] = None
+                session.execute(
+                    update(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .values(**values)
+                )
+
+    def update_subject_block(self, scope: MemoryScope, block: str, item_count: int) -> None:
+        """Store rendered resident context, enforcing a supplied clear fence."""
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                if scope.generation is not None:
+                    row = session.execute(
+                        select(memory_subjects)
+                        .where(
+                            memory_subjects.c.tenant_id == scope.tenant_id,
+                            memory_subjects.c.subject_id == scope.subject_id,
+                        )
+                        .with_for_update()
+                    ).mappings().first()
+                    if row is None:
+                        raise MemorySubjectNotFoundError("memory subject not found")
+                    state = _extraction_state(row["extraction_state"])
+                    if state.generation != scope.generation:
+                        raise MemoryGenerationChangedError("memory generation changed")
+                session.execute(
+                    update(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .values(
+                        block_text=block,
+                        block_updated_at=now,
+                        item_count=item_count,
+                        updated_at=now,
+                    )
+                )
 
     def list_active_by_kinds(
         self, scope: MemoryScope, kinds: Sequence[str], limit: int = 0
@@ -181,7 +326,25 @@ def _subject(row: object) -> MemorySubject:
         block_text=str(row["block_text"] or ""),
         item_count=int(row["item_count"] or 0),
         extract_cursor=row["extract_cursor"],
+        extraction_state=_extraction_state(row["extraction_state"]),
+        extract_scheduled_at=row["extract_scheduled_at"],
     )
+
+
+def _extraction_state(value: object) -> MemoryExtractionState:
+    if isinstance(value, dict):
+        lease_until = value.get("lease_until")
+        if isinstance(lease_until, str):
+            try:
+                lease_until = datetime.fromisoformat(lease_until.replace("Z", "+00:00"))
+            except ValueError:
+                lease_until = None
+        return MemoryExtractionState(
+            generation=str(value.get("generation") or ""),
+            lease_id=str(value.get("lease_id") or ""),
+            lease_until=lease_until if isinstance(lease_until, datetime) else None,
+        )
+    return MemoryExtractionState()
 
 
 def _item(row: object) -> MemoryItem:
@@ -210,4 +373,11 @@ def _item(row: object) -> MemoryItem:
     )
 
 
-__all__ = ["MemoryReadRepository", "memory_items", "memory_subjects", "metadata"]
+__all__ = [
+    "MemoryGenerationChangedError",
+    "MemoryRepository",
+    "MemorySubjectNotFoundError",
+    "memory_items",
+    "memory_subjects",
+    "metadata",
+]

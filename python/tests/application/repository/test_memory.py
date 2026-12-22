@@ -5,7 +5,8 @@ from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.memory import (
-    MemoryReadRepository,
+    MemoryGenerationChangedError,
+    MemoryRepository,
     memory_items,
     memory_subjects,
     metadata,
@@ -30,6 +31,12 @@ def repository():
                     "enabled": True,
                     "block_text": "About Alice",
                     "item_count": 3,
+                    "extraction_state": {
+                        "generation": "generation-old",
+                        "lease_id": "lease-123",
+                        "lease_until": "2099-01-01T00:00:00+00:00",
+                    },
+                    "extract_scheduled_at": datetime(2098, 1, 1, tzinfo=timezone.utc),
                 },
                 {
                     "id": "subject-2",
@@ -38,6 +45,8 @@ def repository():
                     "enabled": False,
                     "block_text": "Other workspace",
                     "item_count": 1,
+                    "extraction_state": None,
+                    "extract_scheduled_at": None,
                 },
             ],
         )
@@ -66,7 +75,7 @@ def repository():
             ),
         ]
         session.execute(insert(memory_items), records)
-    yield MemoryReadRepository(sessions)
+    yield MemoryRepository(sessions)
     engine.dispose()
 
 
@@ -147,3 +156,49 @@ def test_list_items_count_filter_and_offset_are_consistent(repository):
 def test_reads_reject_invalid_scope_before_query(repository, scope):
     with pytest.raises(ValueError, match="memory scope"):
         repository.get_subject(scope)
+
+
+def test_ensure_subject_is_idempotent_and_preserves_existing_state(repository):
+    scope = MemoryScope(1, "new-user")
+    created = repository.ensure_subject(scope)
+    assert created.enabled
+    assert created.item_count == 0
+    assert repository.ensure_subject(scope) == created
+
+
+def test_disabling_subject_changes_generation_and_clears_worker_lease(repository):
+    scope = MemoryScope(1, "alice")
+    original = repository.get_subject(scope)
+    assert original is not None
+    assert original.extraction_state.generation == "generation-old"
+    assert original.extraction_state.lease_id == "lease-123"
+
+    repository.update_subject_enabled(scope, False)
+    disabled = repository.get_subject(scope)
+    assert disabled is not None
+    assert not disabled.enabled
+    assert disabled.extraction_state.generation
+    assert disabled.extraction_state.lease_id == ""
+    assert disabled.extraction_state.lease_until is None
+    assert disabled.extract_scheduled_at is None
+    first_generation = disabled.extraction_state.generation
+
+    repository.update_subject_enabled(scope, False)
+    assert repository.get_subject(scope).extraction_state.generation == first_generation
+    repository.update_subject_enabled(scope, True)
+    enabled = repository.get_subject(scope)
+    assert enabled.enabled
+    assert enabled.extraction_state.generation == first_generation
+
+
+def test_subject_block_write_obeys_generation_fence(repository):
+    scope = MemoryScope(1, "alice")
+    repository.update_subject_block(scope, "fresh", 2)
+    fresh = repository.get_subject(scope)
+    assert fresh.block_text == "fresh"
+    assert fresh.item_count == 2
+
+    repository.update_subject_enabled(scope, False)
+    with pytest.raises(MemoryGenerationChangedError, match="generation changed"):
+        repository.update_subject_block(scope.with_generation(""), "stale", 99)
+    assert repository.get_subject(scope).block_text == "fresh"
