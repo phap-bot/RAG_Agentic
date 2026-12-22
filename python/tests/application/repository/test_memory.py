@@ -619,6 +619,32 @@ def test_supersede_item_marks_active_target_and_pending_dependents(repository):
     assert status[dependent.id].superseded_by == "new-item-id"
 
 
+def test_expire_overdue_archives_only_expired_active_items(repository):
+    scope = MemoryScope(1, "expiry-user")
+    repository.ensure_subject(scope)
+    expired = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "task", "expired task", normalized_key="expired",
+            expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        ),
+    )
+    current = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "task", "current task", normalized_key="current",
+            expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        ),
+    )
+
+    assert repository.expire_overdue(scope) == 1
+
+    items, _ = repository.list_items(scope)
+    statuses = {item.id: item.status for item in items}
+    assert statuses[expired.id] == MEMORY_STATUS_ARCHIVED
+    assert statuses[current.id] == MEMORY_STATUS_ACTIVE
+
+
 def test_tombstone_store_keeps_only_the_newest_bounded_set(repository):
     scope = MemoryScope(1, "alice")
     start = datetime.now(timezone.utc) - timedelta(days=2)

@@ -703,6 +703,27 @@ class MemoryRepository:
                     )
                 )
 
+    def expire_overdue(self, scope: MemoryScope) -> int:
+        """Archive active memories whose expiry has elapsed, under the scope fence."""
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                result = session.execute(
+                    update(memory_items)
+                    .where(
+                        memory_items.c.tenant_id == scope.tenant_id,
+                        memory_items.c.subject_id == scope.subject_id,
+                        memory_items.c.status == MEMORY_STATUS_ACTIVE,
+                        memory_items.c.expires_at.is_not(None),
+                        memory_items.c.expires_at <= now,
+                    )
+                    .values(status=MEMORY_STATUS_ARCHIVED, updated_at=now)
+                )
+                return int(result.rowcount or 0)
+
     def save_item(
         self,
         scope: MemoryScope,

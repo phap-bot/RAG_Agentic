@@ -244,7 +244,12 @@ class MemoryDecisionRepository(Protocol):
     def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None: ...
 
     def save_item(
-        self, scope: MemoryScope, item: MemoryItem, *, replaces_id: str = ""
+        self,
+        scope: MemoryScope,
+        item: MemoryItem,
+        *,
+        replaces_id: str = "",
+        pending_limit: int = 200,
     ) -> MemoryItem: ...
 
 
@@ -433,6 +438,7 @@ def apply_extraction_decisions(
     decisions: Sequence[MemoryExtractionDecision],
     *,
     after_change: Callable[[MemoryScope], None],
+    pending_limit: int = 200,
 ) -> int:
     """Apply bounded decisions, delegating capacity/block/vector work to caller."""
     applied = 0
@@ -513,6 +519,7 @@ def apply_extraction_decisions(
                 scope,
                 item,
                 replaces_id=target.id if action == "update" and target is not None else "",
+                pending_limit=pending_limit,
             )
         except (MemoryPreviouslyForgottenError, MemoryConflictError):
             continue
