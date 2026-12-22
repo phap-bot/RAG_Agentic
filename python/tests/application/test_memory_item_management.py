@@ -3,11 +3,18 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
 from rag_agentic.application.memory_item_management import MemoryItemManager, MemoryItemWriteError
-from rag_agentic.application.repository.memory import MemoryRepository, metadata
+from rag_agentic.application.repository.memory import (
+    MemoryConflictError,
+    MemoryItemNotFoundError,
+    MemoryRepository,
+    metadata,
+)
 from rag_agentic.models.memory import (
     MEMORY_ORIGIN_MANUAL,
     MEMORY_STATUS_ACTIVE,
     MEMORY_STATUS_ARCHIVED,
+    MEMORY_STATUS_PENDING,
+    MemoryItem,
     MemoryScope,
     memory_fingerprint,
 )
@@ -106,5 +113,104 @@ def test_manual_write_rejects_empty_or_forgotten_content():
             assert "forgotten" in str(error)
         else:
             raise AssertionError("a tombstoned memory was recreated")
+    finally:
+        engine.dispose()
+
+
+def test_confirm_promotes_pending_item_and_supersedes_its_active_predecessor():
+    engine, repository, manager, changes, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        repository.ensure_subject(scope)
+        previous = repository.save_item(
+            scope,
+            MemoryItem(
+                id="",
+                tenant_id=1,
+                subject_id="alice",
+                kind="profile",
+                topic="database",
+                normalized_key="database",
+                content="Uses MySQL",
+                importance=3,
+                status=MEMORY_STATUS_ACTIVE,
+            ),
+        )
+        proposal = repository.save_item(
+            scope,
+            MemoryItem(
+                id="",
+                tenant_id=1,
+                subject_id="alice",
+                kind="profile",
+                topic="database",
+                normalized_key="database",
+                content="Uses PostgreSQL",
+                importance=4,
+                status=MEMORY_STATUS_PENDING,
+                replaces_id=previous.id,
+            ),
+        )
+
+        confirmed = manager.confirm_item(scope, proposal.id)
+
+        assert confirmed.status == MEMORY_STATUS_ACTIVE
+        assert repository.get_item(scope, previous.id).superseded_by == proposal.id
+        assert len(changes) == 1
+        assert manager.confirm_item(scope, proposal.id).id == proposal.id
+    finally:
+        engine.dispose()
+
+
+def test_reject_pending_tombstones_atomically_and_rejects_active_items():
+    engine, repository, manager, changes, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        repository.ensure_subject(scope)
+        pending = repository.save_item(
+            scope,
+            MemoryItem(
+                id="",
+                tenant_id=1,
+                subject_id="alice",
+                kind="fact",
+                content="Will relocate to Toronto",
+                normalized_key="relocation",
+                status=MEMORY_STATUS_PENDING,
+                source_message_id="source-1",
+            ),
+        )
+        manager.reject_item(scope, pending.id)
+        assert repository.get_item(scope, pending.id) is None
+        assert repository.has_tombstone(scope, memory_fingerprint(pending.content))
+        assert len(changes) == 1
+
+        active = manager.create_item(scope, "fact", "Uses Python", 3)
+        try:
+            manager.reject_item(scope, active.id)
+        except MemoryConflictError:
+            pass
+        else:
+            raise AssertionError("an active item was accepted as a pending rejection")
+    finally:
+        engine.dispose()
+
+
+def test_delete_tombstones_and_removes_item_without_cross_scope_access():
+    engine, repository, manager, changes, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        item = manager.create_item(scope, "fact", "Uses Python", 3)
+        manager.delete_item(scope, item.id)
+
+        assert repository.get_item(scope, item.id) is None
+        assert repository.has_tombstone(scope, memory_fingerprint(item.content))
+        assert len(changes) == 2
+        try:
+            manager.delete_item(MemoryScope(2, "alice"), item.id)
+        except MemoryItemNotFoundError:
+            pass
+        else:
+            raise AssertionError("a different tenant accessed the deleted item")
     finally:
         engine.dispose()

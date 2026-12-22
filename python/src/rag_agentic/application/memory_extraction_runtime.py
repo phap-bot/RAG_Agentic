@@ -79,6 +79,15 @@ class MemoryExtractionRuntime:
     ) -> MemoryItem:
         return self.item_manager.update_item(scope, item_id, content, importance)
 
+    def delete_item(self, scope: MemoryScope, item_id: str) -> None:
+        self.item_manager.delete_item(scope, item_id)
+
+    def confirm_item(self, scope: MemoryScope, item_id: str) -> MemoryItem:
+        return self.item_manager.confirm_item(scope, item_id)
+
+    def reject_item(self, scope: MemoryScope, item_id: str) -> None:
+        self.item_manager.reject_item(scope, item_id)
+
 
 def register_sql_memory_extraction_runtime(
     executor: SyncTaskExecutor,

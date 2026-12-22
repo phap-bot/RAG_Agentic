@@ -159,6 +159,57 @@ def create_memory_router(
             raise _internal_error("Failed to update memory", error) from None
         return {"success": True, "data": _memory_item_json(item)}
 
+    @router.delete("/memory/items/{item_id}")
+    def delete_item(
+        item_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            runtime.delete_item(scope, item_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception as error:
+            _logger.exception("memory delete failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to delete memory", error) from None
+        return {"success": True}
+
+    @router.post("/memory/items/{item_id}/confirm")
+    def confirm_item(
+        item_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            item = runtime.confirm_item(scope, item_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception as error:
+            _logger.exception("memory confirmation failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to confirm memory", error) from None
+        return {"success": True, "data": _memory_item_json(item)}
+
+    @router.post("/memory/items/{item_id}/reject")
+    def reject_item(
+        item_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            runtime.reject_item(scope, item_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception as error:
+            _logger.exception("memory rejection failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to reject memory", error) from None
+        return {"success": True}
+
     @router.post("/memory/consolidate")
     def consolidate(
         principal: MemoryAPIPrincipal = Depends(principal_dependency),

@@ -8,11 +8,16 @@ from typing import Callable
 
 from rag_agentic.application.memory_extraction_ranking import MemoryExtractionEmbeddingStore
 from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
-from rag_agentic.application.repository.memory import MemoryRepository
+from rag_agentic.application.repository.memory import (
+    MemoryConflictError,
+    MemoryItemNotFoundError,
+    MemoryRepository,
+)
 from rag_agentic.models.memory import (
     MEMORY_KINDS,
     MEMORY_ORIGIN_MANUAL,
     MEMORY_STATUS_ACTIVE,
+    MEMORY_STATUS_PENDING,
     MemoryItem,
     MemoryScope,
     is_mostly_redacted_memory,
@@ -138,6 +143,48 @@ class MemoryItemManager:
         else:
             self._rebuild_block_best_effort(scope)
         return updated
+
+    def delete_item(self, scope: MemoryScope, item_id: str) -> None:
+        scope = self._current_scope(scope)
+        existing = self._repository.get_item(scope, item_id)
+        if existing is None:
+            raise MemoryItemNotFoundError("memory item not found")
+        try:
+            self._repository.add_tombstone(
+                scope,
+                topic=existing.topic,
+                fingerprint=memory_fingerprint(existing.content),
+                source_message_id=existing.source_message_id or "",
+            )
+        except Exception:
+            _logger.warning("memory delete tombstone failed", exc_info=True)
+        self._repository.delete_item(scope, item_id)
+        self._rebuild_block_best_effort(scope)
+
+    def confirm_item(self, scope: MemoryScope, item_id: str) -> MemoryItem:
+        scope = self._current_scope(scope)
+        existing = self._repository.get_item(scope, item_id)
+        if existing is None:
+            raise MemoryItemNotFoundError("memory item not found")
+        self._repository.confirm_pending_item(scope, item_id)
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is not None:
+            self._enforce_capacity(scope, config)
+        self._rebuild_block_best_effort(scope)
+        confirmed = self._repository.get_item(scope, item_id)
+        if confirmed is None:
+            raise MemoryItemNotFoundError("memory item not found")
+        return confirmed
+
+    def reject_item(self, scope: MemoryScope, item_id: str) -> None:
+        scope = self._current_scope(scope)
+        existing = self._repository.get_item(scope, item_id)
+        if existing is None:
+            raise MemoryItemNotFoundError("memory item not found")
+        if existing.status != MEMORY_STATUS_PENDING:
+            raise MemoryConflictError("only pending items can be rejected")
+        self._repository.reject_pending_item(scope, item_id)
+        self._rebuild_block_best_effort(scope)
 
     def _enabled_config(self, scope: MemoryScope) -> MemoryExtractionConfig:
         config = self._config_for_tenant(scope.tenant_id)

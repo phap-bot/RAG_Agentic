@@ -50,6 +50,29 @@ class _Runtime:
             status="active",
         )
 
+    def delete_item(self, scope, item_id):
+        self.write_calls.append(("delete", scope, item_id))
+        if self.error is not None:
+            raise self.error
+
+    def confirm_item(self, scope, item_id):
+        self.write_calls.append(("confirm", scope, item_id))
+        if self.error is not None:
+            raise self.error
+        return MemoryItem(
+            id=item_id,
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind="fact",
+            content="Confirmed",
+            status="active",
+        )
+
+    def reject_item(self, scope, item_id):
+        self.write_calls.append(("reject", scope, item_id))
+        if self.error is not None:
+            raise self.error
+
 
 class _Repository:
     def __init__(self):
@@ -213,3 +236,22 @@ def test_manual_item_routes_match_go_json_binding_failures():
     assert wrong_field_type.status_code == 400
     assert wrong_integer_type.status_code == 400
     assert malformed.status_code == 400
+
+
+def test_manual_item_lifecycle_routes_use_principal_scope_and_go_responses():
+    runtime = _Runtime()
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+
+    confirmed = client.post("/memory/items/pending-item/confirm")
+    rejected = client.post("/memory/items/pending-item/reject")
+    deleted = client.delete("/memory/items/manual-item")
+
+    assert confirmed.status_code == 200
+    assert confirmed.json()["data"]["status"] == "active"
+    assert rejected.json() == {"success": True}
+    assert deleted.json() == {"success": True}
+    assert runtime.write_calls == [
+        ("confirm", MemoryScope(7, "user:alice"), "pending-item"),
+        ("reject", MemoryScope(7, "user:alice"), "pending-item"),
+        ("delete", MemoryScope(7, "user:alice"), "manual-item"),
+    ]
