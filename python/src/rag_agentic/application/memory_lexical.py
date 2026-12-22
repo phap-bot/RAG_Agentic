@@ -13,7 +13,7 @@ from typing import Iterable
 
 import jieba
 
-from rag_agentic.application.search_text import _is_han
+from rag_agentic.application.search_text import _is_han, _simple_lower
 
 MIN_RECALL_SCORE = 0.15
 WORD_HIT_WEIGHT = 4.0
@@ -48,7 +48,7 @@ def tokenize_memory_text(text: str) -> tuple[str, ...]:
             tokens.append("".join(current))
             current.clear()
 
-    for character in text.lower():
+    for character in _simple_lower(text):
         if _is_han(character):
             flush()
             tokens.append(character)

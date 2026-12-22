@@ -1,8 +1,9 @@
-"""Tenant-scoped memory reads ported from Go's memory repository."""
+"""Tenant-scoped memory persistence ported from Go's memory repository."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 from typing import Sequence
 import uuid
 
@@ -34,12 +35,21 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.models.memory import (
     MEMORY_ORIGIN_EXPLICIT,
+    MEMORY_ORIGIN_EXTRACTED,
     MEMORY_STATUS_ACTIVE,
+    MEMORY_STATUS_ARCHIVED,
+    MEMORY_STATUS_PENDING,
+    MEMORY_STATUS_SUPERSEDED,
+    MEMORY_DEFAULT_MAX_ITEMS,
+    MEMORY_MAX_TOMBSTONES,
+    MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS,
     RESIDENT_MEMORY_KINDS,
     MemoryExtractionState,
     MemoryItem,
     MemoryScope,
     MemorySubject,
+    MemoryTombstone,
+    memory_fingerprint,
 )
 
 metadata = MetaData()
@@ -58,6 +68,7 @@ memory_subjects = Table(
     Column("last_extracted_at", DateTime(timezone=True)),
     Column("extract_cursor", DateTime(timezone=True)),
     Column("extraction_state", _json_type),
+    Column("pending_sessions", _json_type),
     Column("extract_scheduled_at", DateTime(timezone=True)),
     Column("consolidated_at", DateTime(timezone=True)),
     Column("forced_consolidated_at", DateTime(timezone=True)),
@@ -94,6 +105,22 @@ memory_items = Table(
 Index("idx_memory_items_scope", memory_items.c.tenant_id, memory_items.c.subject_id, memory_items.c.status)
 Index("idx_memory_items_key", memory_items.c.tenant_id, memory_items.c.subject_id, memory_items.c.normalized_key)
 
+memory_tombstones = Table(
+    "memory_tombstones",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("subject_id", String(512), nullable=False),
+    Column("topic", String(255), nullable=False, default=""),
+    Column("fingerprint", String(64), nullable=False),
+    Column("source_message_id", String(36)),
+    Column("created_at", DateTime(timezone=True)),
+    UniqueConstraint(
+        "tenant_id", "subject_id", "fingerprint", name="idx_mem_tomb_fp"
+    ),
+)
+Index("idx_memory_tombstones_scope", memory_tombstones.c.tenant_id, memory_tombstones.c.subject_id)
+
 
 class MemoryGenerationChangedError(RuntimeError):
     """A clear or disable advanced the subject fence during a memory write."""
@@ -101,6 +128,14 @@ class MemoryGenerationChangedError(RuntimeError):
 
 class MemorySubjectNotFoundError(LookupError):
     """A fenced memory write targeted a subject that no longer exists."""
+
+
+class MemoryConflictError(RuntimeError):
+    """A requested replacement target is missing, stale, or no longer live."""
+
+
+class MemoryPreviouslyForgottenError(RuntimeError):
+    """A save was suppressed by a durable user rejection tombstone."""
 
 
 class MemoryRepository:
@@ -238,6 +273,338 @@ class MemoryRepository:
                     )
                 )
 
+    def save_item(
+        self,
+        scope: MemoryScope,
+        item: MemoryItem,
+        *,
+        replaces_id: str = "",
+        pending_limit: int = MEMORY_DEFAULT_MAX_ITEMS,
+    ) -> MemoryItem:
+        """Save or replay one item, atomically superseding its predecessor."""
+        self._require_scope(scope)
+        if pending_limit <= 0:
+            pending_limit = MEMORY_DEFAULT_MAX_ITEMS
+        pending_limit = min(pending_limit, 2000)
+        now = datetime.now(timezone.utc)
+        fingerprint = memory_fingerprint(item.content)
+
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+
+                if fingerprint and session.execute(
+                    select(memory_tombstones.c.id).where(
+                        memory_tombstones.c.tenant_id == scope.tenant_id,
+                        memory_tombstones.c.subject_id == scope.subject_id,
+                        memory_tombstones.c.fingerprint == fingerprint,
+                    )
+                ).first():
+                    raise MemoryPreviouslyForgottenError("memory was previously forgotten")
+                if (
+                    item.origin == MEMORY_ORIGIN_EXTRACTED
+                    and item.source_message_id
+                    and session.execute(
+                        select(memory_tombstones.c.id).where(
+                            memory_tombstones.c.tenant_id == scope.tenant_id,
+                            memory_tombstones.c.subject_id == scope.subject_id,
+                            memory_tombstones.c.source_message_id == item.source_message_id,
+                            memory_tombstones.c.created_at
+                            > now - timedelta(seconds=MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS),
+                        )
+                    ).first()
+                ):
+                    raise MemoryPreviouslyForgottenError("source message was recently rejected")
+
+                target = None
+                if replaces_id:
+                    target = session.execute(
+                        select(memory_items).where(
+                            memory_items.c.tenant_id == scope.tenant_id,
+                            memory_items.c.subject_id == scope.subject_id,
+                            memory_items.c.id == replaces_id,
+                        )
+                    ).mappings().first()
+                    if target is None:
+                        raise MemoryConflictError("replacement target not found")
+                    if target["status"] not in {MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING}:
+                        replacement = None
+                        if target["superseded_by"]:
+                            replacement = session.execute(
+                                select(memory_items).where(
+                                    memory_items.c.tenant_id == scope.tenant_id,
+                                    memory_items.c.subject_id == scope.subject_id,
+                                    memory_items.c.id == target["superseded_by"],
+                                )
+                            ).mappings().first()
+                        if (
+                            replacement is not None
+                            and replacement["status"] == item.status
+                            and replacement["content"] == item.content
+                        ):
+                            _assign_item(item, _item(replacement))
+                            self._trim_pending(session, scope, item, pending_limit, now)
+                            return item
+                        raise MemoryConflictError("replacement target is no longer live")
+
+                live_rows = session.execute(
+                    select(memory_items).where(
+                        memory_items.c.tenant_id == scope.tenant_id,
+                        memory_items.c.subject_id == scope.subject_id,
+                        memory_items.c.normalized_key == item.normalized_key,
+                        memory_items.c.status.in_((MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING)),
+                    )
+                ).mappings().all()
+                for row in live_rows:
+                    if row["content"] == item.content and row["status"] == item.status:
+                        _assign_item(item, _item(row))
+                        self._trim_pending(session, scope, item, pending_limit, now)
+                        return item
+
+                if item.status == MEMORY_STATUS_PENDING:
+                    if target is not None and target["status"] == MEMORY_STATUS_ACTIVE:
+                        item.replaces_id = str(target["id"])
+                    elif target is not None and target["status"] == MEMORY_STATUS_PENDING:
+                        item.replaces_id = str(target["replaces_id"] or "")
+                    elif not item.replaces_id:
+                        active = next(
+                            (row for row in live_rows if row["status"] == MEMORY_STATUS_ACTIVE),
+                            None,
+                        )
+                        if active is not None:
+                            item.replaces_id = str(active["id"])
+
+                if not item.id:
+                    item.id = str(uuid.uuid4())
+                item.tenant_id = scope.tenant_id
+                item.subject_id = scope.subject_id
+                item.valid_from = _utc_or_now(item.valid_from, now)
+                item.invalid_at = _utc(item.invalid_at)
+                item.expires_at = _utc(item.expires_at)
+                item.last_used_at = _utc(item.last_used_at)
+                item.created_at = _utc_or_now(item.created_at, now)
+                item.updated_at = _utc_or_now(item.updated_at, now)
+                session.execute(insert(memory_items).values(**_item_values(item)))
+
+                supersede_ids: set[str] = set()
+                supersede_rows = list(live_rows)
+                if target is not None:
+                    supersede_rows.append(target)
+                    if target["replaces_id"] and item.status == MEMORY_STATUS_ACTIVE:
+                        supersede_ids.add(str(target["replaces_id"]))
+                for row in supersede_rows:
+                    if item.status == MEMORY_STATUS_PENDING and row["status"] == MEMORY_STATUS_ACTIVE:
+                        continue
+                    supersede_ids.add(str(row["id"]))
+                if supersede_ids:
+                    session.execute(
+                        update(memory_items)
+                        .where(
+                            memory_items.c.tenant_id == scope.tenant_id,
+                            memory_items.c.subject_id == scope.subject_id,
+                            memory_items.c.id != item.id,
+                            or_(
+                                memory_items.c.id.in_(supersede_ids),
+                                memory_items.c.replaces_id.in_(supersede_ids),
+                            ),
+                            memory_items.c.status.in_((MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING)),
+                        )
+                        .values(
+                            status=MEMORY_STATUS_SUPERSEDED,
+                            invalid_at=now,
+                            superseded_by=item.id,
+                            updated_at=now,
+                        )
+                    )
+                self._trim_pending(session, scope, item, pending_limit, now)
+        return item
+
+    def add_tombstone(
+        self,
+        scope: MemoryScope,
+        *,
+        topic: str,
+        fingerprint: str,
+        source_message_id: str = "",
+    ) -> None:
+        """Persist a content-free rejection marker under the subject lock."""
+        self._require_scope(scope)
+        if not fingerprint:
+            return
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                dialect = session.get_bind().dialect.name
+                values = {
+                    "id": str(uuid.uuid4()),
+                    "tenant_id": scope.tenant_id,
+                    "subject_id": scope.subject_id,
+                    "topic": topic,
+                    "fingerprint": fingerprint,
+                    "source_message_id": source_message_id or None,
+                    "created_at": now,
+                }
+                if dialect == "sqlite":
+                    statement = sqlite_insert(memory_tombstones).values(**values).on_conflict_do_nothing(
+                        index_elements=[
+                            memory_tombstones.c.tenant_id,
+                            memory_tombstones.c.subject_id,
+                            memory_tombstones.c.fingerprint,
+                        ]
+                    )
+                elif dialect == "postgresql":
+                    statement = pg_insert(memory_tombstones).values(**values).on_conflict_do_nothing(
+                        index_elements=[
+                            memory_tombstones.c.tenant_id,
+                            memory_tombstones.c.subject_id,
+                            memory_tombstones.c.fingerprint,
+                        ]
+                    )
+                elif dialect in {"mysql", "mariadb"}:
+                    statement = mysql_insert(memory_tombstones).values(**values).on_duplicate_key_update(
+                        id=memory_tombstones.c.id
+                    )
+                else:
+                    statement = insert(memory_tombstones).values(**values)
+                session.execute(statement)
+                keep = session.execute(
+                    select(memory_tombstones.c.id)
+                    .where(
+                        memory_tombstones.c.tenant_id == scope.tenant_id,
+                        memory_tombstones.c.subject_id == scope.subject_id,
+                    )
+                    .order_by(memory_tombstones.c.created_at.desc())
+                    .limit(MEMORY_MAX_TOMBSTONES)
+                ).scalars().all()
+                if len(keep) == MEMORY_MAX_TOMBSTONES:
+                    session.execute(
+                        memory_tombstones.delete().where(
+                            memory_tombstones.c.tenant_id == scope.tenant_id,
+                            memory_tombstones.c.subject_id == scope.subject_id,
+                            memory_tombstones.c.id.not_in(keep),
+                        )
+                    )
+
+    def has_tombstone(self, scope: MemoryScope, fingerprint: str) -> bool:
+        self._require_scope(scope)
+        if not fingerprint:
+            return False
+        statement = select(memory_tombstones.c.id).where(
+            memory_tombstones.c.tenant_id == scope.tenant_id,
+            memory_tombstones.c.subject_id == scope.subject_id,
+            memory_tombstones.c.fingerprint == fingerprint,
+        )
+        with self._sessions() as session:
+            return session.execute(statement).first() is not None
+
+    def has_tombstone_for_message(
+        self, scope: MemoryScope, source_message_id: str, within: timedelta
+    ) -> bool:
+        self._require_scope(scope)
+        if not source_message_id:
+            return False
+        statement = select(memory_tombstones.c.id).where(
+            memory_tombstones.c.tenant_id == scope.tenant_id,
+            memory_tombstones.c.subject_id == scope.subject_id,
+            memory_tombstones.c.source_message_id == source_message_id,
+        )
+        if within.total_seconds() > 0:
+            statement = statement.where(
+                memory_tombstones.c.created_at
+                > datetime.now(timezone.utc) - within
+            )
+        with self._sessions() as session:
+            return session.execute(statement).first() is not None
+
+    def list_tombstones(self, scope: MemoryScope, limit: int = 0) -> list[MemoryTombstone]:
+        self._require_scope(scope)
+        statement = (
+            select(memory_tombstones)
+            .where(
+                memory_tombstones.c.tenant_id == scope.tenant_id,
+                memory_tombstones.c.subject_id == scope.subject_id,
+            )
+            .order_by(memory_tombstones.c.created_at.desc())
+        )
+        if limit > 0:
+            statement = statement.limit(limit)
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [
+            MemoryTombstone(
+                id=str(row["id"]),
+                tenant_id=int(row["tenant_id"]),
+                subject_id=str(row["subject_id"]),
+                topic=str(row["topic"] or ""),
+                fingerprint=str(row["fingerprint"]),
+                source_message_id=row["source_message_id"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def _locked_subject(session: Session, scope: MemoryScope):
+        row = session.execute(
+            select(memory_subjects)
+            .where(
+                memory_subjects.c.tenant_id == scope.tenant_id,
+                memory_subjects.c.subject_id == scope.subject_id,
+            )
+            .with_for_update()
+        ).mappings().first()
+        if row is None:
+            raise MemorySubjectNotFoundError("memory subject not found")
+        return row
+
+    @staticmethod
+    def _check_generation(scope: MemoryScope, subject: object) -> None:
+        if scope.generation is not None:
+            state = _extraction_state(subject["extraction_state"])
+            if state.generation != scope.generation:
+                raise MemoryGenerationChangedError("memory generation changed")
+
+    @staticmethod
+    def _trim_pending(
+        session: Session,
+        scope: MemoryScope,
+        item: MemoryItem,
+        pending_limit: int,
+        now: datetime,
+    ) -> None:
+        if item.status != MEMORY_STATUS_PENDING:
+            return
+        keep = session.execute(
+            select(memory_items.c.id)
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.status == MEMORY_STATUS_PENDING,
+            )
+            .order_by(memory_items.c.created_at.desc(), memory_items.c.id.desc())
+            .limit(pending_limit)
+        ).scalars().all()
+        statement = update(memory_items).where(
+            memory_items.c.tenant_id == scope.tenant_id,
+            memory_items.c.subject_id == scope.subject_id,
+            memory_items.c.status == MEMORY_STATUS_PENDING,
+        )
+        if keep:
+            statement = statement.where(memory_items.c.id.not_in(keep))
+        session.execute(statement.values(status=MEMORY_STATUS_ARCHIVED, updated_at=now))
+        row = session.execute(
+            select(memory_items).where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.id == item.id,
+            )
+        ).mappings().first()
+        if row is not None:
+            _assign_item(item, _item(row))
+
     def list_active_by_kinds(
         self, scope: MemoryScope, kinds: Sequence[str], limit: int = 0
     ) -> list[MemoryItem]:
@@ -324,14 +691,24 @@ def _subject(row: object) -> MemorySubject:
         subject_id=str(row["subject_id"]),
         enabled=bool(row["enabled"]),
         block_text=str(row["block_text"] or ""),
+        block_updated_at=row["block_updated_at"],
         item_count=int(row["item_count"] or 0),
+        last_extracted_at=row["last_extracted_at"],
         extract_cursor=row["extract_cursor"],
         extraction_state=_extraction_state(row["extraction_state"]),
+        pending_sessions=_pending_sessions(row["pending_sessions"]),
         extract_scheduled_at=row["extract_scheduled_at"],
+        consolidated_at=row["consolidated_at"],
+        forced_consolidated_at=row["forced_consolidated_at"],
     )
 
 
 def _extraction_state(value: object) -> MemoryExtractionState:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return MemoryExtractionState()
     if isinstance(value, dict):
         lease_until = value.get("lease_until")
         if isinstance(lease_until, str):
@@ -345,6 +722,17 @@ def _extraction_state(value: object) -> MemoryExtractionState:
             lease_until=lease_until if isinstance(lease_until, datetime) else None,
         )
     return MemoryExtractionState()
+
+
+def _pending_sessions(value: object) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return ()
+    if isinstance(value, list):
+        return tuple(session_id for session_id in value if isinstance(session_id, str))
+    return ()
 
 
 def _item(row: object) -> MemoryItem:
@@ -373,11 +761,57 @@ def _item(row: object) -> MemoryItem:
     )
 
 
+def _item_values(item: MemoryItem) -> dict[str, object]:
+    return {
+        "id": item.id,
+        "tenant_id": item.tenant_id,
+        "subject_id": item.subject_id,
+        "kind": item.kind,
+        "content": item.content,
+        "topic": item.topic,
+        "normalized_key": item.normalized_key,
+        "importance": item.importance,
+        "origin": item.origin,
+        "status": item.status,
+        "source_session_id": item.source_session_id,
+        "source_message_id": item.source_message_id,
+        "valid_from": item.valid_from,
+        "invalid_at": item.invalid_at,
+        "expires_at": item.expires_at,
+        "replaces_id": item.replaces_id,
+        "superseded_by": item.superseded_by,
+        "last_used_at": item.last_used_at,
+        "use_count": item.use_count,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }
+
+
+def _assign_item(target: MemoryItem, source: MemoryItem) -> None:
+    for name in MemoryItem.__dataclass_fields__:
+        setattr(target, name, getattr(source, name))
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _utc_or_now(value: datetime | None, now: datetime) -> datetime:
+    return _utc(value) or now
+
+
 __all__ = [
+    "MemoryConflictError",
     "MemoryGenerationChangedError",
     "MemoryRepository",
+    "MemoryPreviouslyForgottenError",
     "MemorySubjectNotFoundError",
     "memory_items",
     "memory_subjects",
+    "memory_tombstones",
     "metadata",
 ]
