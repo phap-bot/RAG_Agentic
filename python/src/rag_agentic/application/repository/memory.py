@@ -1264,21 +1264,63 @@ class MemoryRepository:
             if session.get_bind().dialect.name != "postgresql":
                 return None
             try:
-                has_halfvec = any(
-                    column["name"] == "embedding"
-                    for column in inspect(session.connection()).get_columns(
-                        "memory_item_embeddings"
+                with session.begin():
+                    has_halfvec = any(
+                        column["name"] == "embedding"
+                        for column in inspect(session.connection()).get_columns(
+                            "memory_item_embeddings"
+                        )
                     )
-                )
-            except Exception:
-                return None
-            if not has_halfvec:
-                return None
-            try:
-                rows = session.execute(statement, params).mappings().all()
+                    if not has_halfvec:
+                        return None
+                    self._sync_postgres_vector_column(session, scope, limit=5000)
+                    rows = session.execute(statement, params).mappings().all()
             except Exception:
                 return None
         return [_item(row) for row in rows]
+
+    @staticmethod
+    def _sync_postgres_vector_column(
+        session: Session, scope: MemoryScope, *, limit: int
+    ) -> int:
+        """Move pre-migration blobs into halfvec before database ranking."""
+        pending = session.execute(
+            text(
+                "SELECT item_id, vector FROM memory_item_embeddings "
+                "WHERE tenant_id = :tenant_id AND subject_id = :subject_id "
+                "AND embedding IS NULL AND vector IS NOT NULL LIMIT :limit"
+            ),
+            {
+                "tenant_id": scope.tenant_id,
+                "subject_id": scope.subject_id,
+                "limit": limit,
+            },
+        ).mappings().all()
+        moved = 0
+        for row in pending:
+            try:
+                vector = decode_embedding(row["vector"] or b"")
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not usable_embedding(vector):
+                continue
+            literal = "[" + ",".join(format(value, ".9g") for value in vector) + "]"
+            result = session.execute(
+                text(
+                    "UPDATE memory_item_embeddings "
+                    "SET embedding = CAST(:literal AS halfvec) "
+                    "WHERE item_id = :item_id AND tenant_id = :tenant_id "
+                    "AND subject_id = :subject_id AND embedding IS NULL"
+                ),
+                {
+                    "literal": literal,
+                    "item_id": row["item_id"],
+                    "tenant_id": scope.tenant_id,
+                    "subject_id": scope.subject_id,
+                },
+            )
+            moved += max(int(result.rowcount or 0), 0)
+        return moved
 
     def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None:
         self._require_scope(scope)

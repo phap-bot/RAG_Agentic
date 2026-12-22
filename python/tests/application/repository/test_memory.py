@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from contextlib import nullcontext
 
 import pytest
 from sqlalchemy import create_engine, insert, select, update
@@ -39,6 +40,7 @@ from rag_agentic.models.memory import (
     normalize_topic_key,
     normalize_memory_for_match,
 )
+from rag_agentic.application.memory_embeddings import encode_embedding
 
 
 @pytest.fixture
@@ -198,11 +200,15 @@ def test_postgres_halfvec_search_uses_database_order_and_returns_scoped_items(
     calls = []
 
     class _Result:
+        def __init__(self, rows=(), rowcount=0):
+            self.rows = rows
+            self.rowcount = rowcount
+
         def mappings(self):
             return self
 
         def all(self):
-            return [item]
+            return self.rows
 
     class _Connection:
         class _Dialect:
@@ -223,9 +229,19 @@ def test_postgres_halfvec_search_uses_database_order_and_returns_scoped_items(
         def connection(self):
             return self
 
+        def begin(self):
+            return nullcontext()
+
         def execute(self, statement, params):
             calls.append((str(statement), params))
-            return _Result()
+            query = str(statement)
+            if query.startswith("SELECT item_id, vector"):
+                return _Result(
+                    [{"item_id": "profile", "vector": encode_embedding((0.5, 0.5))}]
+                )
+            if query.startswith("UPDATE memory_item_embeddings"):
+                return _Result(rowcount=1)
+            return _Result([item])
 
     monkeypatch.setattr(
         "rag_agentic.application.repository.memory.inspect",
@@ -244,13 +260,15 @@ def test_postgres_halfvec_search_uses_database_order_and_returns_scoped_items(
     )
 
     assert [hit.id for hit in hits] == ["profile"]
-    query, params = calls[0]
+    query, params = next((statement, params) for statement, params in calls if "SELECT i.*" in statement)
     assert "CAST(e.embedding AS halfvec)" in query
     assert "ORDER BY CAST(e.embedding AS halfvec) <=>" in query
     assert params["tenant_id"] == 1
     assert params["subject_id"] == "alice"
     assert params["model_id"] == "memory-embed"
     assert params["limit"] == 7
+    assert any("embedding IS NULL" in statement for statement, _ in calls)
+    assert any("SET embedding = CAST(:literal AS halfvec)" in statement for statement, _ in calls)
 
 
 def test_active_recall_filters_status_expiry_and_orders_by_importance(repository):
