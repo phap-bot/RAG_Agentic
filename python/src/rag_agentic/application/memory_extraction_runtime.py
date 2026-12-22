@@ -30,6 +30,8 @@ from rag_agentic.application.repository.message import MessageRepository
 from rag_agentic.application.repository.model_usage import SQLModelUsageRepository
 from rag_agentic.models.memory import (
     MemoryItem,
+    MemoryDocAffinity,
+    MemoryDocView,
     MemoryScope,
     MemorySettings,
     MemoryTopicView,
@@ -113,6 +115,56 @@ class MemoryExtractionRuntime:
 
     def delete_topic(self, scope: MemoryScope, topic_id: str) -> None:
         self.item_manager.delete_topic(scope, topic_id)
+
+    def list_documents(
+        self, scope: MemoryScope, *, limit: int, offset: int
+    ) -> tuple[list[MemoryDocView], int]:
+        rows, total = self.repository.list_familiar_documents(
+            scope, limit=limit, offset=offset
+        )
+        return [
+            MemoryDocView(row.id, row.knowledge_id, row.knowledge_base_id, row.title, row.hits, row.last_used_at)
+            for row in rows
+        ], total
+
+    def delete_document(self, scope: MemoryScope, affinity_id: str) -> None:
+        if self.repository.document_affinity_by_id(scope, affinity_id) is None:
+            raise LookupError("memory not found")
+        self.repository.delete_document_affinity(scope, affinity_id)
+
+    def document_affinity(self, scope: MemoryScope, knowledge_ids: Sequence[str]) -> dict[str, int] | None:
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is None or not config.retrieval_conditioning_enabled or not knowledge_ids:
+            return None
+        subject = self.repository.get_subject(scope)
+        if subject is None or not subject.enabled:
+            return None
+        return self.repository.document_affinity(scope, knowledge_ids)
+
+    def record_answer_sources(self, scope: MemoryScope, documents: Sequence[MemoryDocAffinity]) -> None:
+        if not documents:
+            return
+        seen: set[str] = set()
+        unique_documents = []
+        for document in documents:
+            if not document.knowledge_id or document.knowledge_id in seen:
+                continue
+            seen.add(document.knowledge_id)
+            unique_documents.append(document)
+        if not unique_documents:
+            return
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is None or not config.retrieval_conditioning_enabled:
+            return
+        subject = self.repository.ensure_subject(scope)
+        if not subject.enabled:
+            return
+        try:
+            self.repository.bump_document_affinity(
+                scope.with_generation(subject.extraction_state.generation), unique_documents
+            )
+        except Exception:
+            _logger.warning("memory: record answer sources failed", exc_info=True)
 
 
 def register_sql_memory_extraction_runtime(

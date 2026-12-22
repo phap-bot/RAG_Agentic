@@ -11,7 +11,7 @@ from rag_agentic.application.repository.memory import metadata as memory_metadat
 from rag_agentic.application.repository.message import messages, metadata as message_metadata
 from rag_agentic.application.repository.model_usage import metadata as usage_metadata, tenants
 from rag_agentic.models.api import ChatResponse
-from rag_agentic.models.memory import MemoryItem, MemoryScope
+from rag_agentic.models.memory import MemoryDocAffinity, MemoryItem, MemoryScope
 from rag_agentic.transport.memory_extraction_task import memory_extraction_task
 from rag_agentic.transport.sync_task import TaskExecutionContext
 
@@ -206,6 +206,14 @@ def test_sql_runtime_wires_manual_create_and_update_effects():
     promoted = runtime.promote_topic(scope, topic.id)
     assert promoted.kind == "interest"
     assert promoted.origin == "manual"
+    citation = MemoryDocAffinity("", 1, "alice", "doc-1", "kb-1", "Runbook")
+    runtime.record_answer_sources(scope, [citation, citation])
+    runtime.record_answer_sources(scope, [citation])
+    documents, total = runtime.list_documents(scope, limit=10, offset=0)
+    assert total == 1 and documents[0].title == "Runbook" and documents[0].hits == 2
+    assert runtime.document_affinity(scope, ["doc-1"]) == {"doc-1": 2}
+    runtime.delete_document(scope, documents[0].id)
+    assert runtime.document_affinity(scope, ["doc-1"]) == {}
     disabled = runtime.set_enabled(scope, False)
     assert disabled.user_enabled is False
     assert disabled.effective is False

@@ -11,6 +11,7 @@ from rag_agentic.models.memory import (
     MemoryScope,
     MemorySettings,
     MemoryTopicView,
+    MemoryDocView,
 )
 from rag_agentic.transport.memory import MemoryAPIPrincipal, create_memory_router
 
@@ -134,6 +135,15 @@ class _Runtime:
 
     def delete_topic(self, scope, topic_id):
         self.write_calls.append(("delete-topic", scope, topic_id))
+        if self.error is not None:
+            raise self.error
+
+    def list_documents(self, scope, *, limit, offset):
+        self.write_calls.append(("documents", scope, limit, offset))
+        return [MemoryDocView("aff-1", "doc-1", "kb-1", "Runbook", 2, datetime(2026, 1, 1, tzinfo=timezone.utc))], 1
+
+    def delete_document(self, scope, affinity_id):
+        self.write_calls.append(("delete-document", scope, affinity_id))
         if self.error is not None:
             raise self.error
 
@@ -360,6 +370,8 @@ def test_topic_routes_preserve_view_shape_and_principal_scope():
     topics = client.get("/memory/topics?limit=250&offset=-8&subject_id=other-user")
     promoted = client.post("/memory/topics/topic-1/promote")
     deleted = client.delete("/memory/topics/topic-1")
+    documents = client.get("/memory/documents?limit=500&offset=-4&subject_id=spoof")
+    deleted_document = client.delete("/memory/documents/aff-1")
 
     assert topics.status_code == 200
     assert topics.json() == {
@@ -379,8 +391,19 @@ def test_topic_routes_preserve_view_shape_and_principal_scope():
     assert promoted.status_code == 200
     assert promoted.json()["data"]["kind"] == "interest"
     assert deleted.json() == {"success": True}
+    assert documents.json() == {
+        "success": True,
+        "data": [{
+            "id": "aff-1", "knowledge_id": "doc-1", "knowledge_base_id": "kb-1",
+            "title": "Runbook", "hits": 2, "last_used_at": "2026-01-01T00:00:00Z",
+        }],
+        "total": 1,
+    }
+    assert deleted_document.json() == {"success": True}
     assert runtime.write_calls == [
         ("topics", MemoryScope(7, "user:alice"), 50, 0),
         ("promote-topic", MemoryScope(7, "user:alice"), "topic-1"),
         ("delete-topic", MemoryScope(7, "user:alice"), "topic-1"),
+        ("documents", MemoryScope(7, "user:alice"), 50, 0),
+        ("delete-document", MemoryScope(7, "user:alice"), "aff-1"),
     ]

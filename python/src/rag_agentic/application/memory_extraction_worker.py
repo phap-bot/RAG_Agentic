@@ -84,6 +84,7 @@ class MemoryExtractionConfig:
     extract_model_id: str = ""
     embedding_model_id: str = ""
     vector_recall: bool | None = None
+    retrieval_conditioning: bool | None = None
     extract_instructions: str = ""
     max_items: int = 200
     interest_threshold: int = 3
@@ -97,6 +98,7 @@ class MemoryExtractionConfig:
         extract_model_id = value.get("extract_model_id", "")
         embedding_model_id = value.get("embedding_model_id", "")
         vector_recall = value.get("vector_recall")
+        retrieval_conditioning = value.get("retrieval_conditioning")
         instructions = value.get("extract_instructions", "")
         if not isinstance(enabled, bool):
             raise ValueError("memory config enabled must be a boolean")
@@ -108,6 +110,8 @@ class MemoryExtractionConfig:
             raise ValueError("memory config embedding_model_id must be a string")
         if vector_recall is not None and not isinstance(vector_recall, bool):
             raise ValueError("memory config vector_recall must be a boolean or null")
+        if retrieval_conditioning is not None and not isinstance(retrieval_conditioning, bool):
+            raise ValueError("memory config retrieval_conditioning must be a boolean or null")
         if not isinstance(instructions, str):
             raise ValueError("memory config extract_instructions must be a string")
         return cls(
@@ -116,6 +120,7 @@ class MemoryExtractionConfig:
             extract_model_id=extract_model_id,
             embedding_model_id=embedding_model_id,
             vector_recall=vector_recall,
+            retrieval_conditioning=retrieval_conditioning,
             extract_instructions=instructions[:1000],
             max_items=_positive_integer(value.get("max_items"), 200, 2000),
             interest_threshold=_positive_integer(value.get("interest_threshold"), 3, 20),
@@ -132,6 +137,10 @@ class MemoryExtractionConfig:
     @property
     def auto_extract_enabled(self) -> bool:
         return self.enabled and self.write_mode == "auto"
+
+    @property
+    def retrieval_conditioning_enabled(self) -> bool:
+        return self.enabled and self.retrieval_conditioning is not False
 
     @property
     def effective_max_items(self) -> int:

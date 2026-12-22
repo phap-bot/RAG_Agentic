@@ -59,6 +59,7 @@ from rag_agentic.models.memory import (
     MemoryExtractionFailure,
     MemoryExtractionSession,
     MemoryItem,
+    MemoryDocAffinity,
     MemoryMessageCursor,
     MemoryScope,
     MemorySubject,
@@ -71,6 +72,7 @@ from rag_agentic.models.memory import (
 metadata = MetaData()
 _json_type = JSON().with_variant(JSONB(), "postgresql")
 MAX_MEMORY_PENDING_SESSIONS = 32
+MEMORY_DOC_AFFINITY_MIN_HITS = 2
 
 memory_subjects = Table(
     "memory_subjects",
@@ -390,6 +392,122 @@ class MemoryRepository:
 
     def delete_all_document_affinity(self, scope: MemoryScope) -> None:
         self._delete_all_scoped(scope, memory_doc_affinity)
+
+    def bump_document_affinity(
+        self, scope: MemoryScope, documents: Sequence[MemoryDocAffinity]
+    ) -> None:
+        """Count answer citations atomically within the subject generation."""
+        self._require_scope(scope)
+        valid = [doc for doc in documents if doc.knowledge_id.strip()]
+        if not valid:
+            return
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                for doc in valid:
+                    values = {
+                        "id": str(uuid.uuid4()),
+                        "tenant_id": scope.tenant_id,
+                        "subject_id": scope.subject_id,
+                        "knowledge_id": doc.knowledge_id,
+                        "knowledge_base_id": doc.knowledge_base_id,
+                        "title": doc.title[:512],
+                        "hits": 0,
+                        "last_used_at": now,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    dialect = session.get_bind().dialect.name
+                    if dialect == "sqlite":
+                        statement = sqlite_insert(memory_doc_affinity).values(**values).on_conflict_do_nothing(
+                            index_elements=[memory_doc_affinity.c.tenant_id, memory_doc_affinity.c.subject_id, memory_doc_affinity.c.knowledge_id]
+                        )
+                    elif dialect == "postgresql":
+                        statement = pg_insert(memory_doc_affinity).values(**values).on_conflict_do_nothing(
+                            index_elements=[memory_doc_affinity.c.tenant_id, memory_doc_affinity.c.subject_id, memory_doc_affinity.c.knowledge_id]
+                        )
+                    elif dialect in {"mysql", "mariadb"}:
+                        statement = mysql_insert(memory_doc_affinity).values(**values).on_duplicate_key_update(
+                            knowledge_id=memory_doc_affinity.c.knowledge_id
+                        )
+                    else:
+                        statement = insert(memory_doc_affinity).values(**values)
+                    session.execute(statement)
+                    session.execute(
+                        update(memory_doc_affinity)
+                        .where(
+                            memory_doc_affinity.c.tenant_id == scope.tenant_id,
+                            memory_doc_affinity.c.subject_id == scope.subject_id,
+                            memory_doc_affinity.c.knowledge_id == doc.knowledge_id,
+                        )
+                        .values(
+                            hits=memory_doc_affinity.c.hits + 1,
+                            last_used_at=now,
+                            updated_at=now,
+                            **({"knowledge_base_id": doc.knowledge_base_id} if doc.knowledge_base_id else {}),
+                            **({"title": doc.title[:512]} if doc.title else {}),
+                        )
+                    )
+
+    def document_affinity(self, scope: MemoryScope, knowledge_ids: Sequence[str]) -> dict[str, int]:
+        self._require_scope(scope)
+        ids = list(dict.fromkeys(value for value in knowledge_ids if value))
+        if not ids:
+            return {}
+        with self._sessions() as session:
+            rows = session.execute(
+                select(memory_doc_affinity.c.knowledge_id, memory_doc_affinity.c.hits).where(
+                    memory_doc_affinity.c.tenant_id == scope.tenant_id,
+                    memory_doc_affinity.c.subject_id == scope.subject_id,
+                    memory_doc_affinity.c.knowledge_id.in_(ids),
+                )
+            ).all()
+        return {str(row.knowledge_id): int(row.hits) for row in rows}
+
+    def list_familiar_documents(
+        self, scope: MemoryScope, *, limit: int = 50, offset: int = 0
+    ) -> tuple[list[MemoryDocAffinity], int]:
+        self._require_scope(scope)
+        predicate = and_(
+            memory_doc_affinity.c.tenant_id == scope.tenant_id,
+            memory_doc_affinity.c.subject_id == scope.subject_id,
+            memory_doc_affinity.c.hits >= MEMORY_DOC_AFFINITY_MIN_HITS,
+        )
+        statement = (
+            select(memory_doc_affinity).where(predicate)
+            .order_by(memory_doc_affinity.c.hits.desc(), memory_doc_affinity.c.last_used_at.desc())
+            .limit(limit if limit > 0 else 50).offset(max(0, offset))
+        )
+        with self._sessions() as session:
+            total = int(session.execute(select(func.count()).select_from(memory_doc_affinity).where(predicate)).scalar_one())
+            rows = session.execute(statement).mappings().all()
+        return [_doc_affinity(row) for row in rows], total
+
+    def document_affinity_by_id(self, scope: MemoryScope, affinity_id: str) -> MemoryDocAffinity | None:
+        self._require_scope(scope)
+        if not affinity_id:
+            return None
+        with self._sessions() as session:
+            row = session.execute(select(memory_doc_affinity).where(
+                memory_doc_affinity.c.tenant_id == scope.tenant_id,
+                memory_doc_affinity.c.subject_id == scope.subject_id,
+                memory_doc_affinity.c.id == affinity_id,
+            )).mappings().first()
+        return _doc_affinity(row) if row is not None else None
+
+    def delete_document_affinity(self, scope: MemoryScope, affinity_id: str) -> None:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                session.execute(memory_doc_affinity.delete().where(
+                    memory_doc_affinity.c.tenant_id == scope.tenant_id,
+                    memory_doc_affinity.c.subject_id == scope.subject_id,
+                    memory_doc_affinity.c.id == affinity_id,
+                ))
 
     def _delete_all_scoped(self, scope: MemoryScope, table: Table) -> None:
         self._require_scope(scope)
@@ -2156,6 +2274,19 @@ def _topic_stat(row: object, *, aliases: tuple[str, ...] | None = None) -> Memor
         promoted_at=row["promoted_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _doc_affinity(row: object) -> MemoryDocAffinity:
+    return MemoryDocAffinity(
+        id=str(row["id"]),
+        tenant_id=int(row["tenant_id"]),
+        subject_id=str(row["subject_id"]),
+        knowledge_id=str(row["knowledge_id"]),
+        knowledge_base_id=str(row["knowledge_base_id"] or ""),
+        title=str(row["title"] or ""),
+        hits=int(row["hits"] or 0),
+        last_used_at=row["last_used_at"],
     )
 
 

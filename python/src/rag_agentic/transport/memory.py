@@ -275,6 +275,41 @@ def create_memory_router(
             raise _internal_error("Failed to delete topic", error) from None
         return {"success": True}
 
+    @router.get("/memory/documents")
+    def list_documents(
+        limit: str = Query(default="50"),
+        offset: str = Query(default="0"),
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        page_limit = _parse_int(limit, 50)
+        if page_limit <= 0 or page_limit > 200:
+            page_limit = 50
+        page_offset = max(0, _parse_int(offset, 0))
+        try:
+            documents, total = runtime.list_documents(
+                scope, limit=page_limit, offset=page_offset
+            )
+        except Exception as error:
+            _logger.exception("memory document list failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to list documents", error) from None
+        return {"success": True, "data": [asdict(document) for document in documents], "total": total}
+
+    @router.delete("/memory/documents/{affinity_id}")
+    def delete_document(
+        affinity_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            runtime.delete_document(scope, affinity_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except Exception as error:
+            _logger.exception("memory document delete failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to delete document affinity", error) from None
+        return {"success": True}
+
     @router.post("/memory/items/{item_id}/confirm")
     def confirm_item(
         item_id: str,

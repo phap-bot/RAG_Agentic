@@ -229,6 +229,28 @@ class MemoryTopicView:
     last_seen_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryDocAffinity:
+    id: str
+    tenant_id: int
+    subject_id: str
+    knowledge_id: str
+    knowledge_base_id: str = ""
+    title: str = ""
+    hits: int = 0
+    last_used_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryDocView:
+    id: str
+    knowledge_id: str
+    knowledge_base_id: str
+    title: str
+    hits: int
+    last_used_at: datetime | None
+
+
 def _utc_cursor_time(value: datetime | None) -> datetime:
     if value is None:
         return datetime.min.replace(tzinfo=timezone.utc)
@@ -402,6 +424,8 @@ __all__ = [
     "MemoryTombstone",
     "MemoryTopicStat",
     "MemoryTopicView",
+    "MemoryDocAffinity",
+    "MemoryDocView",
     "memory_fingerprint",
     "memory_item_key",
     "normalize_memory_key",

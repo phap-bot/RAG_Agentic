@@ -33,6 +33,7 @@ from rag_agentic.models.memory import (
     MEMORY_STATUS_PENDING,
     MEMORY_STATUS_SUPERSEDED,
     MemoryItem,
+    MemoryDocAffinity,
     MemoryExtractionFailure,
     MemoryMessageCursor,
     MemoryScope,
@@ -41,6 +42,26 @@ from rag_agentic.models.memory import (
     normalize_memory_for_match,
 )
 from rag_agentic.application.memory_embeddings import encode_embedding
+
+
+def test_document_affinity_is_scoped_counted_and_deletable(repository):
+    scope = MemoryScope(1, "alice", generation="generation-old")
+    ref = MemoryDocAffinity("", 1, "alice", "doc-1", "kb-1", "Runbook")
+    repository.bump_document_affinity(scope, [ref])
+    familiar, total = repository.list_familiar_documents(scope)
+    assert total == 0
+    assert familiar == []
+
+    repository.bump_document_affinity(scope, [ref])
+    familiar, total = repository.list_familiar_documents(scope)
+    assert total == 1
+    assert familiar[0].title == "Runbook"
+    assert familiar[0].hits == 2
+    assert repository.document_affinity(scope, ["doc-1", "missing"]) == {"doc-1": 2}
+    assert repository.document_affinity(MemoryScope(2, "alice"), ["doc-1"]) == {}
+
+    repository.delete_document_affinity(scope, familiar[0].id)
+    assert repository.document_affinity(scope, ["doc-1"]) == {}
 
 
 @pytest.fixture
