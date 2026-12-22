@@ -1,5 +1,6 @@
 from concurrent.futures import CancelledError
 from threading import Event
+from types import SimpleNamespace
 
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_pipeline import (
@@ -163,6 +164,80 @@ def test_runner_resolves_request_then_runs_constructed_chat_state(monkeypatch):
         (MEMORY_RECALL, "resolved query"),
         (CHAT_COMPLETION_STREAM, "resolved query"),
     ]
+
+
+def test_run_request_holds_session_lease_around_setup_and_pipeline(monkeypatch):
+    timeline = []
+
+    class Coordinator:
+        def reject_send_if_rewinding(self, context, session_id):
+            timeline.append(("check-rewind", context, session_id))
+
+        def hold_sandbox_turn(self, context, session_id, config_id, *, tenant_id):
+            timeline.append(("hold", context, session_id, config_id, tenant_id))
+            return "leased-context", lambda: timeline.append(("release", session_id))
+
+    setup = KnowledgeQABuildResult(ChatManage(query="resolved"))
+    monkeypatch.setattr(
+        knowledge_qa_orchestration,
+        "build_knowledge_qa_chat_manage",
+        lambda *_: (timeline.append(("setup",)) or setup),
+    )
+    runner = KnowledgeQARunner(
+        EventManager(), turn_lease_coordinator=Coordinator()
+    )
+    request = SimpleNamespace(
+        turn_lease_held=False,
+        session_id="session-lease",
+        agent={"config": {"sandbox_config_id": "sandbox-1"}},
+        effective_tenant_id=0,
+        session_tenant_id=42,
+    )
+
+    result = runner.run_request("request-context", request, object(), object())
+
+    assert result.setup is setup
+    assert timeline == [
+        ("check-rewind", "request-context", "session-lease"),
+        ("hold", "request-context", "session-lease", "sandbox-1", 42),
+        ("setup",),
+        ("release", "session-lease"),
+    ]
+
+
+def test_run_request_releases_lease_when_setup_fails(monkeypatch):
+    released = []
+
+    class Coordinator:
+        def reject_send_if_rewinding(self, *_args):
+            return None
+
+        def hold_sandbox_turn(self, *_args, **_kwargs):
+            return "leased-context", lambda: released.append(True)
+
+    def fail_setup(*_args):
+        raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(
+        knowledge_qa_orchestration, "build_knowledge_qa_chat_manage", fail_setup
+    )
+    runner = KnowledgeQARunner(EventManager(), turn_lease_coordinator=Coordinator())
+    request = SimpleNamespace(
+        turn_lease_held=False,
+        session_id="session-lease",
+        agent=None,
+        effective_tenant_id=0,
+        session_tenant_id=42,
+    )
+
+    try:
+        runner.run_request("context", request, object(), object())
+    except RuntimeError as exc:
+        assert str(exc) == "setup failed"
+    else:
+        raise AssertionError("setup failure should propagate")
+
+    assert released == [True]
 
 
 def test_runner_routes_search_nothing_to_fallback_and_stops_before_answer_stage():

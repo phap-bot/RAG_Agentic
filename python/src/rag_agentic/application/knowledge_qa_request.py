@@ -88,6 +88,8 @@ class KnowledgeQASetupRequest:
     event_bus: Any = None
     api_key_scope: TenantAPIKeySearchScope | None = None
     agent: Mapping[str, Any] | None = None
+    # HTTP send may acquire the session sandbox lease before persisting turns.
+    turn_lease_held: bool = False
 
 
 @dataclass(frozen=True, slots=True)

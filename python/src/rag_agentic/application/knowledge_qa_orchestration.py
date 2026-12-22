@@ -41,6 +41,7 @@ from rag_agentic.application.chat_pipeline import (
 from rag_agentic.application.query_understanding import (
     build_conversation_attachment_prompt,
 )
+from rag_agentic.application.session_turn_lease import SessionTurnLeaseCoordinator
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,10 +129,12 @@ class KnowledgeQARunner:
         *,
         emit_references: Callable[[Any, ChatManage], None] | None = None,
         fallback_handler: Callable[[Any, ChatManage], None] | None = None,
+        turn_lease_coordinator: SessionTurnLeaseCoordinator | None = None,
     ) -> None:
         self._event_manager = event_manager
         self._emit_references = emit_references
         self._fallback_handler = fallback_handler
+        self._turn_lease_coordinator = turn_lease_coordinator
 
     def run(
         self,
@@ -173,13 +176,34 @@ class KnowledgeQARunner:
         on_search_nothing: Callable[[Any, ChatManage], None] | None = None,
     ) -> KnowledgeQARunResult:
         """Resolve request setup, then execute the same registered QA pipeline."""
-        setup = build_knowledge_qa_chat_manage(request, settings, dependencies)
-        plugin_error = self.run(
-            context,
-            setup.chat_manage,
-            on_search_nothing=on_search_nothing,
-        )
-        return KnowledgeQARunResult(setup, plugin_error)
+        release_turn: Callable[[], None] | None = None
+        run_context = context
+        coordinator = self._turn_lease_coordinator
+        if coordinator is not None and not request.turn_lease_held:
+            coordinator.reject_send_if_rewinding(context, request.session_id)
+            agent_config = request.agent.get("config", {}) if request.agent else {}
+            sandbox_config_id = (
+                str(agent_config.get("sandbox_config_id") or "")
+                if isinstance(agent_config, Mapping)
+                else ""
+            )
+            run_context, release_turn = coordinator.hold_sandbox_turn(
+                context,
+                request.session_id,
+                sandbox_config_id,
+                tenant_id=request.effective_tenant_id or request.session_tenant_id,
+            )
+        try:
+            setup = build_knowledge_qa_chat_manage(request, settings, dependencies)
+            plugin_error = self.run(
+                run_context,
+                setup.chat_manage,
+                on_search_nothing=on_search_nothing,
+            )
+            return KnowledgeQARunResult(setup, plugin_error)
+        finally:
+            if release_turn is not None:
+                release_turn()
 
 
 __all__ = [
