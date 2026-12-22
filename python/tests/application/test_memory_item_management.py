@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine
+from datetime import datetime, timezone
+
+from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
@@ -18,6 +20,7 @@ from rag_agentic.models.memory import (
     MemoryScope,
     memory_fingerprint,
 )
+from rag_agentic.application.repository.memory import memory_doc_affinity, memory_items
 
 
 class _EmbeddingStore:
@@ -212,5 +215,144 @@ def test_delete_tombstones_and_removes_item_without_cross_scope_access():
             pass
         else:
             raise AssertionError("a different tenant accessed the deleted item")
+    finally:
+        engine.dispose()
+
+
+def test_clear_tombstones_all_statuses_and_deletes_topics_and_doc_affinity():
+    engine, repository, manager, changes, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    now = datetime.now(timezone.utc)
+    try:
+        repository.ensure_subject(scope)
+        records = []
+        for status in (
+            MEMORY_STATUS_ACTIVE,
+            MEMORY_STATUS_PENDING,
+            MEMORY_STATUS_ARCHIVED,
+            "superseded",
+        ):
+            records.append(
+                repository.save_item(
+                    scope,
+                    MemoryItem(
+                        id="",
+                        tenant_id=1,
+                        subject_id="alice",
+                        kind="fact",
+                        content=f"Memory status {status}",
+                        topic="status",
+                        normalized_key=f"status-{status}",
+                        status=status,
+                        source_message_id=f"source-{status}",
+                        valid_from=now,
+                    ),
+                )
+            )
+        repository.bump_topic(scope, "Python", "python")
+        with repository._sessions.begin() as session:
+            session.execute(
+                insert(memory_doc_affinity).values(
+                    id="doc-affinity",
+                    tenant_id=1,
+                    subject_id="alice",
+                    knowledge_id="knowledge-1",
+                    knowledge_base_id="kb-1",
+                    title="Python guide",
+                    hits=3,
+                    last_used_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+        removed = manager.clear(scope)
+
+        assert removed == 4
+        assert repository.list_items(scope)[1] == 0
+        assert repository.list_tombstones(scope, limit=10)
+        assert repository.list_unpromoted_topics(scope) == ([], 0)
+        with repository._sessions() as session:
+            assert session.execute(
+                memory_doc_affinity.select().where(
+                    memory_doc_affinity.c.tenant_id == 1,
+                    memory_doc_affinity.c.subject_id == "alice",
+                )
+            ).first() is None
+        assert len(changes) == 1
+        assert {item.source_message_id for item in records}.issubset(
+            {tombstone.source_message_id for tombstone in repository.list_tombstones(scope)}
+        )
+    finally:
+        engine.dispose()
+
+
+def test_settings_merge_workspace_user_and_active_count():
+    engine, repository, manager, _, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        before = manager.get_settings(scope)
+        assert before.workspace_enabled is True
+        assert before.user_enabled is True
+        assert before.effective is True
+        assert before.write_mode == "explicit_only"
+        assert before.max_items == 2
+
+        manager.create_item(scope, "fact", "Uses Python", 3)
+        after = manager.get_settings(scope)
+        assert after.item_count == 1
+
+        manager.set_enabled(scope, False)
+        disabled = manager.get_settings(scope)
+        assert disabled.workspace_enabled is True
+        assert disabled.user_enabled is False
+        assert disabled.effective is False
+        assert repository.get_subject(scope).enabled is False
+    finally:
+        engine.dispose()
+
+
+def test_clear_spends_its_tombstone_budget_on_active_then_pending_items():
+    engine, repository, manager, _, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    now = datetime.now(timezone.utc)
+    try:
+        repository.ensure_subject(scope)
+        records = []
+        for index in range(501):
+            status = (
+                MEMORY_STATUS_ACTIVE
+                if index < 200
+                else MEMORY_STATUS_PENDING
+                if index < 500
+                else MEMORY_STATUS_ARCHIVED
+            )
+            records.append(
+                {
+                    "id": f"item-{index}",
+                    "tenant_id": 1,
+                    "subject_id": "alice",
+                    "kind": "fact",
+                    "content": f"Unique remembered statement number {index}",
+                    "topic": "",
+                    "normalized_key": f"item-{index}",
+                    "importance": 3,
+                    "origin": MEMORY_ORIGIN_MANUAL,
+                    "status": status,
+                    "source_message_id": f"source-{index}",
+                    "valid_from": now,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+        with repository._sessions.begin() as session:
+            session.execute(insert(memory_items), records)
+
+        assert manager.clear(scope) == 501
+        tombstones = repository.list_tombstones(scope, limit=1000)
+        assert len(tombstones) == 500
+        assert all(
+            tombstone.source_message_id != "source-500" for tombstone in tombstones
+        )
     finally:
         engine.dispose()

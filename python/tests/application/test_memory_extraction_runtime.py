@@ -196,4 +196,15 @@ def test_sql_runtime_wires_manual_create_and_update_effects():
     assert runtime.repository.item_embeddings(scope, [created.id], "memory-embed")
     subject = runtime.repository.get_subject(scope)
     assert subject is not None and "Python 3.13" in subject.block_text
+
+    settings = runtime.get_settings(scope)
+    assert settings.workspace_enabled is True
+    assert settings.user_enabled is True
+    assert settings.item_count == 1
+    disabled = runtime.set_enabled(scope, False)
+    assert disabled.user_enabled is False
+    assert disabled.effective is False
+    assert runtime.clear_memories(scope) == 1
+    subject = runtime.repository.get_subject(scope)
+    assert subject is not None and subject.block_text == ""
     engine.dispose()

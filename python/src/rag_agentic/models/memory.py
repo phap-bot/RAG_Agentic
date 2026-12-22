@@ -22,6 +22,7 @@ MEMORY_STATUS_ACTIVE = "active"
 MEMORY_STATUS_SUPERSEDED = "superseded"
 MEMORY_STATUS_ARCHIVED = "archived"
 MEMORY_STATUS_PENDING = "pending"
+MEMORY_WRITE_EXPLICIT_ONLY = "explicit_only"
 MEMORY_DEFAULT_MAX_ITEMS = 200
 MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS = 3600
 MEMORY_MAX_TOMBSTONES = 500
@@ -155,6 +156,16 @@ class MemorySubject:
     extract_scheduled_at: datetime | None = None
     consolidated_at: datetime | None = None
     forced_consolidated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemorySettings:
+    workspace_enabled: bool = False
+    user_enabled: bool = True
+    effective: bool = False
+    write_mode: str = MEMORY_WRITE_EXPLICIT_ONLY
+    item_count: int = 0
+    max_items: int = MEMORY_DEFAULT_MAX_ITEMS
 
 
 @dataclass(slots=True)
@@ -365,6 +376,7 @@ __all__ = [
     "MEMORY_STATUS_ARCHIVED",
     "MEMORY_STATUS_PENDING",
     "MEMORY_STATUS_SUPERSEDED",
+    "MEMORY_WRITE_EXPLICIT_ONLY",
     "MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS",
     "RESIDENT_MEMORY_KINDS",
     "MemoryItem",
@@ -376,6 +388,7 @@ __all__ = [
     "MemoryTranscriptMessage",
     "MemoryScope",
     "MemorySubject",
+    "MemorySettings",
     "MemoryTombstone",
     "MemoryTopicStat",
     "memory_fingerprint",

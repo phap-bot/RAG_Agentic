@@ -204,6 +204,32 @@ Index(
     memory_item_embeddings.c.subject_id,
 )
 
+memory_doc_affinity = Table(
+    "memory_doc_affinity",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("subject_id", String(512), nullable=False),
+    Column("knowledge_id", String(36), nullable=False),
+    Column("knowledge_base_id", String(36), nullable=False, default=""),
+    Column("title", String(512), nullable=False, default=""),
+    Column("hits", Integer, nullable=False, default=0),
+    Column("last_used_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+    UniqueConstraint(
+        "tenant_id",
+        "subject_id",
+        "knowledge_id",
+        name="idx_mem_affinity_scope",
+    ),
+)
+Index(
+    "idx_mem_affinity_subject",
+    memory_doc_affinity.c.tenant_id,
+    memory_doc_affinity.c.subject_id,
+)
+
 
 class MemoryGenerationChangedError(RuntimeError):
     """A clear or disable advanced the subject fence during a memory write."""
@@ -342,6 +368,40 @@ class MemoryRepository:
                         memory_subjects.c.subject_id == scope.subject_id,
                     )
                     .values(**values)
+                )
+
+    def delete_all_items(self, scope: MemoryScope) -> int:
+        """Delete every item under the subject lock and generation fence."""
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                result = session.execute(
+                    memory_items.delete().where(
+                        memory_items.c.tenant_id == scope.tenant_id,
+                        memory_items.c.subject_id == scope.subject_id,
+                    )
+                )
+                return int(result.rowcount or 0)
+
+    def delete_all_topics(self, scope: MemoryScope) -> None:
+        self._delete_all_scoped(scope, memory_topic_stats)
+
+    def delete_all_document_affinity(self, scope: MemoryScope) -> None:
+        self._delete_all_scoped(scope, memory_doc_affinity)
+
+    def _delete_all_scoped(self, scope: MemoryScope, table: Table) -> None:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                session.execute(
+                    table.delete().where(
+                        table.c.tenant_id == scope.tenant_id,
+                        table.c.subject_id == scope.subject_id,
+                    )
                 )
 
     def has_pending_extraction(self, scope: MemoryScope) -> bool:
@@ -2241,6 +2301,7 @@ __all__ = [
     "MemorySubjectNotFoundError",
     "memory_items",
     "memory_item_embeddings",
+    "memory_doc_affinity",
     "memory_subjects",
     "memory_tombstones",
     "memory_extraction_sessions",

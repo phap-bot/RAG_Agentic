@@ -28,7 +28,7 @@ from rag_agentic.application.memory_extraction_worker import (
 from rag_agentic.application.repository.memory import MemoryRepository
 from rag_agentic.application.repository.message import MessageRepository
 from rag_agentic.application.repository.model_usage import SQLModelUsageRepository
-from rag_agentic.models.memory import MemoryItem, MemoryScope
+from rag_agentic.models.memory import MemoryItem, MemoryScope, MemorySettings
 from rag_agentic.models.default_settings import pick_utility_model
 from rag_agentic.transport.memory_extraction_task import (
     memory_extraction_task,
@@ -87,6 +87,16 @@ class MemoryExtractionRuntime:
 
     def reject_item(self, scope: MemoryScope, item_id: str) -> None:
         self.item_manager.reject_item(scope, item_id)
+
+    def get_settings(self, scope: MemoryScope) -> MemorySettings:
+        return self.item_manager.get_settings(scope)
+
+    def set_enabled(self, scope: MemoryScope, enabled: bool) -> MemorySettings:
+        self.item_manager.set_enabled(scope, enabled)
+        return self.item_manager.get_settings(scope)
+
+    def clear_memories(self, scope: MemoryScope) -> int:
+        return self.item_manager.clear(scope)
 
 
 def register_sql_memory_extraction_runtime(

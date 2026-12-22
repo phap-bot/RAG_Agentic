@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from rag_agentic.application.memory_consolidation import MemoryConsolidationResult
 from rag_agentic.application.memory_extraction_runtime import MemoryConsolidationDisabledError
 from rag_agentic.application.memory_item_management import MemoryItemSensitiveContentError
-from rag_agentic.models.memory import MemoryItem, MemoryScope
+from rag_agentic.models.memory import MemoryItem, MemoryScope, MemorySettings
 from rag_agentic.transport.memory import MemoryAPIPrincipal, create_memory_router
 
 
@@ -15,6 +15,14 @@ class _Runtime:
         self.scopes = []
         self.write_calls = []
         self.repository = _Repository()
+        self.settings = MemorySettings(
+            workspace_enabled=True,
+            user_enabled=True,
+            effective=True,
+            write_mode="auto",
+            item_count=3,
+            max_items=80,
+        )
 
     def consolidate_now(self, scope):
         self.scopes.append(scope)
@@ -72,6 +80,23 @@ class _Runtime:
         self.write_calls.append(("reject", scope, item_id))
         if self.error is not None:
             raise self.error
+
+    def get_settings(self, _scope):
+        return self.settings
+
+    def set_enabled(self, _scope, enabled):
+        self.settings = MemorySettings(
+            workspace_enabled=True,
+            user_enabled=enabled,
+            effective=enabled,
+            write_mode="auto",
+            item_count=3,
+            max_items=80,
+        )
+        return self.settings
+
+    def clear_memories(self, _scope):
+        return 4
 
 
 class _Repository:
@@ -236,6 +261,8 @@ def test_manual_item_routes_match_go_json_binding_failures():
     assert wrong_field_type.status_code == 400
     assert wrong_integer_type.status_code == 400
     assert malformed.status_code == 400
+    assert wrong_field_type.json()["error"]["code"] == 1010
+    assert malformed.json()["error"]["code"] == 1010
 
 
 def test_manual_item_lifecycle_routes_use_principal_scope_and_go_responses():
@@ -255,3 +282,33 @@ def test_manual_item_lifecycle_routes_use_principal_scope_and_go_responses():
         ("reject", MemoryScope(7, "user:alice"), "pending-item"),
         ("delete", MemoryScope(7, "user:alice"), "manual-item"),
     ]
+
+
+def test_memory_settings_and_clear_routes_match_go_response_shapes():
+    runtime = _Runtime()
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+
+    settings = client.get("/memory/settings")
+    updated = client.put("/memory/settings", json={"enabled": False})
+    missing_enabled = client.put("/memory/settings", json={})
+    null_enabled = client.put("/memory/settings", json={"enabled": None})
+    cleared = client.delete("/memory/items")
+
+    assert settings.status_code == 200
+    assert settings.json()["data"] == {
+        "workspace_enabled": True,
+        "user_enabled": True,
+        "effective": True,
+        "write_mode": "auto",
+        "item_count": 3,
+        "max_items": 80,
+    }
+    assert updated.status_code == 200
+    assert updated.json()["data"]["effective"] is False
+    assert missing_enabled.status_code == 400
+    assert missing_enabled.json()["error"] == {
+        "code": 1000,
+        "message": "enabled is required",
+    }
+    assert null_enabled.json() == missing_enabled.json()
+    assert cleared.json() == {"success": True, "removed": 4}

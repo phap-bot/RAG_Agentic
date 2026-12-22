@@ -53,13 +53,15 @@ class _MemoryRoute(APIRoute):
                 if isinstance(detail, dict):
                     message = str(detail.get("message", "Request failed"))
                     details = detail.get("details")
+                    code = detail.get("code", _error_code(error.status_code))
                 else:
                     message = detail if isinstance(detail, str) else "Request failed"
                     details = None
+                    code = _error_code(error.status_code)
                 content: dict[str, object] = {
                     "success": False,
                     "error": {
-                        "code": _error_code(error.status_code),
+                        "code": code,
                         "message": message,
                     },
                 }
@@ -120,6 +122,32 @@ def create_memory_router(
             "total": total,
         }
 
+    @router.get("/memory/settings")
+    def get_settings(
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            return {"success": True, "data": asdict(runtime.get_settings(scope))}
+        except Exception as error:
+            _logger.exception("memory settings read failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to load memory settings", error) from None
+
+    @router.put("/memory/settings")
+    async def update_settings(
+        request: Request,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        enabled = await _read_enabled_request(request)
+        if enabled is None:
+            raise HTTPException(status_code=400, detail="enabled is required")
+        try:
+            return {"success": True, "data": asdict(runtime.set_enabled(scope, enabled))}
+        except Exception as error:
+            _logger.exception("memory settings update failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to update memory settings", error) from None
+
     @router.post("/memory/items")
     async def create_item(
         request: Request,
@@ -175,6 +203,18 @@ def create_memory_router(
             _logger.exception("memory delete failed tenant_id=%s", scope.tenant_id)
             raise _internal_error("Failed to delete memory", error) from None
         return {"success": True}
+
+    @router.delete("/memory/items")
+    def clear_items(
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            removed = runtime.clear_memories(scope)
+        except Exception as error:
+            _logger.exception("memory clear failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to clear memories", error) from None
+        return {"success": True, "removed": removed}
 
     @router.post("/memory/items/{item_id}/confirm")
     def confirm_item(
@@ -270,10 +310,10 @@ async def _read_item_request(
 ) -> tuple[str, str, int]:
     try:
         value = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid request data") from None
+    except Exception as error:
+        raise _validation_error(error) from None
     if not isinstance(value, dict):
-        raise HTTPException(status_code=400, detail="Invalid request data")
+        raise _validation_error()
     kind = value.get("kind", "")
     content = value.get("content", "")
     importance = value.get("importance", 0)
@@ -282,8 +322,30 @@ async def _read_item_request(
         or not isinstance(content, str)
         or type(importance) is not int
     ):
-        raise HTTPException(status_code=400, detail="Invalid request data")
+        raise _validation_error()
     return (kind if include_kind else ""), content, importance
+
+
+async def _read_enabled_request(request: Request) -> bool | None:
+    try:
+        value = await request.json()
+    except Exception as error:
+        raise _validation_error(error) from None
+    if not isinstance(value, dict):
+        raise _validation_error()
+    if "enabled" not in value or value["enabled"] is None:
+        return None
+    enabled = value["enabled"]
+    if not isinstance(enabled, bool):
+        raise _validation_error()
+    return enabled
+
+
+def _validation_error(error: Exception | None = None) -> HTTPException:
+    detail: dict[str, object] = {"code": 1010, "message": "Invalid request data"}
+    if error is not None:
+        detail["details"] = str(error)
+    return HTTPException(status_code=400, detail=detail)
 
 
 def _memory_item_json(item: MemoryItem) -> dict[str, object]:

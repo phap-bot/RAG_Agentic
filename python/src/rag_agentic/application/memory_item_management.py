@@ -18,8 +18,12 @@ from rag_agentic.models.memory import (
     MEMORY_ORIGIN_MANUAL,
     MEMORY_STATUS_ACTIVE,
     MEMORY_STATUS_PENDING,
+    MEMORY_STATUS_ARCHIVED,
+    MEMORY_STATUS_SUPERSEDED,
     MemoryItem,
+    MemorySettings,
     MemoryScope,
+    MEMORY_WRITE_EXPLICIT_ONLY,
     is_mostly_redacted_memory,
     memory_fingerprint,
     memory_item_key,
@@ -186,6 +190,38 @@ class MemoryItemManager:
         self._repository.reject_pending_item(scope, item_id)
         self._rebuild_block_best_effort(scope)
 
+    def get_settings(self, scope: MemoryScope) -> MemorySettings:
+        config = self._config_for_tenant(scope.tenant_id)
+        subject = self._repository.get_subject(scope)
+        workspace_enabled = config.enabled if config is not None else False
+        user_enabled = subject.enabled if subject is not None else True
+        item_count = subject.item_count if subject is not None else 0
+        try:
+            item_count = self._repository.count_active(scope)
+        except Exception:
+            _logger.warning("memory settings count failed", exc_info=True)
+        write_mode = config.write_mode if config is not None else ""
+        return MemorySettings(
+            workspace_enabled=workspace_enabled,
+            user_enabled=user_enabled,
+            effective=workspace_enabled and user_enabled,
+            write_mode=write_mode or MEMORY_WRITE_EXPLICIT_ONLY,
+            item_count=item_count,
+            max_items=config.effective_max_items if config is not None else 200,
+        )
+
+    def set_enabled(self, scope: MemoryScope, enabled: bool) -> None:
+        self._repository.update_subject_enabled(scope, enabled)
+
+    def clear(self, scope: MemoryScope) -> int:
+        scope = self._current_scope(scope)
+        self._tombstone_everything(scope)
+        removed = self._repository.delete_all_items(scope)
+        self._repository.delete_all_topics(scope)
+        self._repository.delete_all_document_affinity(scope)
+        self._rebuild_block_best_effort(scope)
+        return removed
+
     def _enabled_config(self, scope: MemoryScope) -> MemoryExtractionConfig:
         config = self._config_for_tenant(scope.tenant_id)
         if config is None or not config.enabled:
@@ -243,6 +279,35 @@ class MemoryItemManager:
             self._after_change(scope)
         except Exception:
             _logger.warning("memory block rebuild failed", exc_info=True)
+
+    def _tombstone_everything(self, scope: MemoryScope) -> None:
+        budget = 500
+        for status in (
+            MEMORY_STATUS_ACTIVE,
+            MEMORY_STATUS_PENDING,
+            MEMORY_STATUS_ARCHIVED,
+            MEMORY_STATUS_SUPERSEDED,
+        ):
+            if budget <= 0:
+                return
+            try:
+                items, _ = self._repository.list_items(scope, status=status, limit=budget)
+            except Exception:
+                _logger.warning(
+                    "memory clear could not list status=%s for tombstones", status, exc_info=True
+                )
+                continue
+            for item in items:
+                try:
+                    self._repository.add_tombstone(
+                        scope,
+                        topic=item.topic,
+                        fingerprint=memory_fingerprint(item.content),
+                        source_message_id=item.source_message_id or "",
+                    )
+                except Exception:
+                    _logger.warning("memory clear tombstone failed", exc_info=True)
+                budget -= 1
 
 
 def _clamp_importance(importance: int) -> int:
