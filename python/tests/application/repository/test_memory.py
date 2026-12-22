@@ -19,6 +19,12 @@ from rag_agentic.application.repository.memory import (
     memory_tombstones,
     metadata,
 )
+from rag_agentic.application.memory_extraction import (
+    MemoryExtractionDecision,
+    TranscriptLine,
+    TranscriptSegment,
+    apply_extraction_decisions,
+)
 from rag_agentic.models.memory import (
     MEMORY_STATUS_ACTIVE,
     MEMORY_STATUS_ARCHIVED,
@@ -712,3 +718,140 @@ def test_extraction_failure_budget_and_lease_lifecycle(repository):
     repository.finish_extraction(scope, "worker")
     with pytest.raises(MemoryExtractionLeaseLostError):
         repository.checkpoint_extraction(scope, "worker", extraction, extraction.cursor, True)
+
+
+def test_apply_extraction_decisions_adds_safe_notes_and_queues_inferences(repository):
+    scope = MemoryScope(1, "alice")
+    at = datetime.now(timezone.utc)
+    segment = TranscriptSegment(
+        "chat",
+        (
+            TranscriptLine("chat", "message-1", at, "works in medical imaging"),
+            TranscriptLine("chat", "message-2", at, "asked about shift approvals"),
+        ),
+        (),
+        at,
+        "message-2",
+    )
+    changed = []
+
+    applied = apply_extraction_decisions(
+        repository,
+        scope,
+        segment,
+        [],
+        [
+            MemoryExtractionDecision(action="none"),
+            MemoryExtractionDecision(action="update", target=99, topic="missing", content="skip"),
+            MemoryExtractionDecision(
+                action="add",
+                kind="profile",
+                topic="role",
+                content="works in medical imaging",
+                importance=8,
+                source=1,
+            ),
+            MemoryExtractionDecision(
+                action="add",
+                kind="profile",
+                topic="possible role",
+                content="may organize shift approvals",
+                importance=0,
+                source=2,
+                inferred=True,
+            ),
+            MemoryExtractionDecision(
+                action="add",
+                kind="fact",
+                topic="secret",
+                content="sk-abcdefghijklmnop0123456789ABCDEF",
+            ),
+        ],
+        after_change=lambda changed_scope: changed.append(changed_scope.subject_id),
+    )
+
+    rows, _ = repository.list_items(scope)
+    by_topic = {item.topic: item for item in rows}
+    assert applied == 2
+    assert by_topic["role"].content == "works in medical imaging"
+    assert by_topic["role"].importance == 5
+    assert by_topic["role"].source_message_id == "message-1"
+    assert by_topic["possible role"].status == MEMORY_STATUS_PENDING
+    assert by_topic["possible role"].importance == 1
+    assert "secret" not in by_topic
+    assert changed == ["alice", "alice"]
+
+
+def test_apply_extraction_decisions_updates_and_deletes_by_scoped_target(repository):
+    scope = MemoryScope(1, "alice")
+    original = repository.save_item(
+        scope,
+        MemoryItem("", 1, "alice", "fact", "uses MySQL", topic="database", normalized_key="database"),
+    )
+    another = repository.save_item(
+        scope,
+        MemoryItem("", 1, "alice", "fact", "works in Europe", topic="location", normalized_key="location"),
+    )
+    segment = TranscriptSegment(
+        "chat",
+        (TranscriptLine("chat", "message-update", datetime.now(timezone.utc), "uses PostgreSQL"),),
+        (),
+        None,
+        "",
+    )
+    existing = [original, another]
+
+    applied = apply_extraction_decisions(
+        repository,
+        scope,
+        segment,
+        existing,
+        [
+            MemoryExtractionDecision(
+                action="update", target=0, kind="fact", topic="wrong model label",
+                content="uses PostgreSQL", source=1,
+            ),
+            MemoryExtractionDecision(
+                action="delete", target=1, kind="fact", topic="location", content="",
+            ),
+        ],
+        after_change=lambda _scope: None,
+    )
+
+    rows, _ = repository.list_items(scope)
+    assert applied == 2
+    assert next(item for item in rows if item.id == original.id).status == MEMORY_STATUS_SUPERSEDED
+    assert next(item for item in rows if item.id == another.id).status == MEMORY_STATUS_SUPERSEDED
+    replacement = next(item for item in rows if item.id != original.id)
+    assert replacement.topic == "database"
+    assert replacement.content == "uses PostgreSQL"
+    assert replacement.source_message_id == "message-update"
+
+
+def test_apply_extraction_decisions_does_not_restore_a_forgotten_statement(repository):
+    scope = MemoryScope(1, "alice")
+    content = "never store the private access phrase"
+    repository.add_tombstone(
+        scope,
+        topic="private phrase",
+        fingerprint=memory_fingerprint(content),
+    )
+    segment = TranscriptSegment(
+        "chat",
+        (TranscriptLine("chat", "message-forgotten", datetime.now(timezone.utc), content),),
+        (),
+        None,
+        "",
+    )
+
+    applied = apply_extraction_decisions(
+        repository,
+        scope,
+        segment,
+        [],
+        [MemoryExtractionDecision(action="add", kind="fact", topic="private phrase", content=content)],
+        after_change=lambda _scope: None,
+    )
+
+    assert applied == 0
+    assert not any(item.content == content for item in repository.list_items(scope)[0])

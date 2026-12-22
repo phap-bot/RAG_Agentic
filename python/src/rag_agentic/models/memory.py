@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import re
 import unicodedata
 
 MEMORY_KIND_PROFILE = "profile"
@@ -24,6 +25,29 @@ MEMORY_STATUS_PENDING = "pending"
 MEMORY_DEFAULT_MAX_ITEMS = 200
 MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS = 3600
 MEMORY_MAX_TOMBSTONES = 500
+MEMORY_REDACTED_PLACEHOLDER = "【已隐藏】"
+_TOPIC_NOISE_RUNES = frozenset("的了地得之与和及在是有个等对于")
+_TOPIC_NOISE_SUFFIXES = ("相关问题", "相关", "问题", "方面", "情况", "事宜", "工作", "方向")
+_SENSITIVE_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}", re.ASCII),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}", re.ASCII),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", re.ASCII),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}", re.ASCII),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}", re.ASCII),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}", re.ASCII),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}", re.ASCII),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", re.ASCII),
+    re.compile(
+        r"\b(password|passwd|pwd|secret|token|api[_\- ]?key|access[_\- ]?key)\b"
+        r"\s*[:=＝：]\s*[^\s，。、；：！？,;]+",
+        re.ASCII | re.IGNORECASE,
+    ),
+    re.compile(r"(密码|口令|密钥|秘钥)\s*[:=＝：是为]?\s*[^\s，。、；：！？,;]+"),
+    re.compile(r"\b[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b", re.ASCII),
+    re.compile(r"\b\d{4}[ \-]?\d{4}[ \-]?\d{4}[ \-]?\d{2,7}\b", re.ASCII),
+    re.compile(r"\b1[3-9]\d{9}\b", re.ASCII),
+    re.compile(r"\b[A-Za-z0-9_\-]{40,}\b", re.ASCII),
+)
 
 MEMORY_KINDS = (
     MEMORY_KIND_PROFILE,
@@ -179,17 +203,87 @@ def _utc_cursor_time(value: datetime | None) -> datetime:
 
 def normalize_memory_for_match(content: str) -> str:
     """Remove case, whitespace, and punctuation like Go's memory normalizer."""
-    sanitized = "".join(
-        " " if character in "\n\r\t" else "" if unicodedata.category(character) == "Cc" else character
-        for character in content
-    )
-    sanitized = " ".join(sanitized.split())[:300].strip()
+    sanitized = sanitize_memory_content(content)
     sanitized = "".join(_simple_lower_character(character) for character in sanitized)
     return "".join(
         character
         for character in sanitized
         if unicodedata.category(character)[0] == "L" or unicodedata.category(character) == "Nd"
     )
+
+
+def sanitize_memory_content(content: str) -> str:
+    """Collapse controls and whitespace, then cap content at 300 code points."""
+    sanitized = "".join(
+        " " if character in "\n\r\t" else "" if unicodedata.category(character) == "Cc" else character
+        for character in content
+    )
+    return " ".join(sanitized.split())[:300].strip()
+
+
+def sanitize_memory_topic(topic: str) -> str:
+    """Return a single-line topic label capped at 80 Unicode code points."""
+    return sanitize_memory_content(topic)[:80].strip()
+
+
+def normalize_topic_key(topic: str) -> str:
+    """Preserve topic order while dropping noise characters and suffixes."""
+    topic = "".join(_simple_lower_character(char) for char in topic.strip())
+    key = "".join(
+        character
+        for character in topic
+        if character not in _TOPIC_NOISE_RUNES
+        and (unicodedata.category(character)[0] == "L" or unicodedata.category(character) == "Nd")
+    )
+    for suffix in _TOPIC_NOISE_SUFFIXES:
+        trimmed = key.removesuffix(suffix)
+        if trimmed and trimmed != key:
+            key = trimmed
+            break
+    return key[:120]
+
+
+def normalize_memory_key(key: str, content: str) -> str:
+    """Build a stable order-independent key when a topic label is unavailable."""
+    candidate = "".join(_simple_lower_character(char) for char in (key.strip() or content))
+    words: list[str] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        if current:
+            words.append("".join(current))
+            current.clear()
+
+    for character in candidate:
+        name = unicodedata.name(character, "")
+        if name.startswith(("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH")):
+            flush()
+            words.append(character)
+        elif unicodedata.category(character)[0] == "L" or unicodedata.category(character) == "Nd":
+            current.append(character)
+        else:
+            flush()
+    flush()
+    result = "-".join(sorted(set(words)))
+    return result[:200]
+
+
+def memory_item_key(topic: str, content: str) -> str:
+    """Use the readable topic as identity, falling back to content tokens."""
+    return normalize_topic_key(topic) or normalize_memory_key(topic, content)
+
+
+def redact_sensitive_memory(content: str) -> tuple[str, bool]:
+    """Redact credentials and high-confidence identity numbers before storage."""
+    redacted = content
+    for pattern in _SENSITIVE_PATTERNS:
+        redacted = pattern.sub(MEMORY_REDACTED_PLACEHOLDER, redacted)
+    return redacted, redacted != content
+
+
+def is_mostly_redacted_memory(content: str) -> bool:
+    remaining = content.replace(MEMORY_REDACTED_PLACEHOLDER, "").strip()
+    return len(remaining) < 6
 
 
 def memory_fingerprint(content: str) -> str:
@@ -214,6 +308,7 @@ __all__ = [
     "MEMORY_KINDS",
     "MEMORY_DEFAULT_MAX_ITEMS",
     "MEMORY_MAX_TOMBSTONES",
+    "MEMORY_REDACTED_PLACEHOLDER",
     "MEMORY_ORIGIN_EXPLICIT",
     "MEMORY_ORIGIN_EXTRACTED",
     "MEMORY_ORIGIN_MANUAL",
@@ -234,5 +329,12 @@ __all__ = [
     "MemorySubject",
     "MemoryTombstone",
     "memory_fingerprint",
+    "memory_item_key",
+    "normalize_memory_key",
     "normalize_memory_for_match",
+    "normalize_topic_key",
+    "sanitize_memory_content",
+    "sanitize_memory_topic",
+    "redact_sensitive_memory",
+    "is_mostly_redacted_memory",
 ]

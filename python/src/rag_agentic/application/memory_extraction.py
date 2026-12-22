@@ -10,10 +10,27 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from copy import deepcopy
 import json
-from typing import Any, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
+from rag_agentic.application.repository.memory import (
+    MemoryConflictError,
+    MemoryPreviouslyForgottenError,
+)
 from rag_agentic.models.api import ChatResponse, Message, Options
-from rag_agentic.models.memory import MemoryItem, MemoryTombstone
+from rag_agentic.models.memory import (
+    MEMORY_KINDS,
+    MEMORY_ORIGIN_EXTRACTED,
+    MEMORY_STATUS_ACTIVE,
+    MEMORY_STATUS_PENDING,
+    MemoryItem,
+    MemoryScope,
+    MemoryTombstone,
+    is_mostly_redacted_memory,
+    memory_item_key,
+    redact_sensitive_memory,
+    sanitize_memory_content,
+    sanitize_memory_topic,
+)
 
 EXTRACT_MAX_MESSAGES_PER_RUN = 40
 EXTRACT_MAX_LINE_RUNES = 1000
@@ -219,6 +236,18 @@ class ExtractionChatModel(Protocol):
     def chat(self, messages: Sequence[Message], options: Options) -> ChatResponse: ...
 
 
+class MemoryDecisionRepository(Protocol):
+    """Persistence operations needed to apply one model extraction result."""
+
+    def find_active_by_key(self, scope: MemoryScope, normalized_key: str) -> MemoryItem | None: ...
+
+    def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None: ...
+
+    def save_item(
+        self, scope: MemoryScope, item: MemoryItem, *, replaces_id: str = ""
+    ) -> MemoryItem: ...
+
+
 class InvalidMemoryExtractionOutput(ValueError):
     """The model returned no usable or schema-shaped extraction result."""
 
@@ -396,6 +425,103 @@ def call_extraction_model(model: ExtractionChatModel, prompt: str) -> MemoryExtr
         raise InvalidMemoryExtractionOutput(str(error)) from error
 
 
+def apply_extraction_decisions(
+    repository: MemoryDecisionRepository,
+    scope: MemoryScope,
+    segment: TranscriptSegment,
+    existing: Sequence[MemoryItem | None],
+    decisions: Sequence[MemoryExtractionDecision],
+    *,
+    after_change: Callable[[MemoryScope], None],
+) -> int:
+    """Apply bounded decisions, delegating capacity/block/vector work to caller."""
+    applied = 0
+    seen_keys: set[str] = set()
+    for decision in decisions:
+        if applied >= EXTRACT_MAX_ITEMS_PER_RUN:
+            break
+        action = decision.action.strip().lower()
+        if action in {"", "none", "noop"}:
+            continue
+
+        topic = sanitize_memory_topic(decision.topic)
+        target: MemoryItem | None = None
+        if action in {"update", "delete"}:
+            if decision.target is not None:
+                if (
+                    decision.target < 0
+                    or decision.target >= len(existing)
+                    or existing[decision.target] is None
+                ):
+                    continue
+                target = existing[decision.target]
+            else:
+                target = repository.find_active_by_key(
+                    scope, memory_item_key(topic, decision.content)
+                )
+                if target is None:
+                    continue
+            topic = target.topic
+
+        key = memory_item_key(topic, decision.content)
+        if key and key in seen_keys:
+            continue
+
+        if action == "delete":
+            if target is None:
+                continue
+            repository.supersede_item(scope, target.id, "")
+            seen_keys.add(key)
+            applied += 1
+            after_change(scope)
+            continue
+        if action not in {"add", "update"}:
+            continue
+
+        content = sanitize_memory_content(decision.content)
+        if not content:
+            continue
+        content, changed = redact_sensitive_memory(content)
+        if changed and is_mostly_redacted_memory(content):
+            continue
+        content = sanitize_memory_content(content)
+        if not content:
+            continue
+
+        source_index = decision.source - 1 if decision.source is not None else -1
+        if source_index < 0 or source_index >= len(segment.lines):
+            source_index = 0
+        source = segment.lines[source_index] if segment.lines else None
+        kind = decision.kind if decision.kind in MEMORY_KINDS else "fact"
+        item = MemoryItem(
+            id="",
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind=kind,
+            content=content,
+            topic=topic,
+            normalized_key=memory_item_key(topic, content),
+            importance=min(5, max(1, decision.importance)),
+            origin=MEMORY_ORIGIN_EXTRACTED,
+            status=MEMORY_STATUS_PENDING if decision.inferred else MEMORY_STATUS_ACTIVE,
+            source_session_id=source.session_id if source is not None else None,
+            source_message_id=source.message_id if source is not None else None,
+            expires_at=parse_memory_expiry(decision.expires_at),
+        )
+        try:
+            repository.save_item(
+                scope,
+                item,
+                replaces_id=target.id if action == "update" and target is not None else "",
+            )
+        except (MemoryPreviouslyForgottenError, MemoryConflictError):
+            continue
+        seen_keys.add(key)
+        applied += 1
+        after_change(scope)
+    return applied
+
+
 def _complete_extraction(
     model: ExtractionChatModel, prompt: str, budget: int
 ) -> ChatResponse:
@@ -548,6 +674,7 @@ __all__ = [
     "TranscriptLine",
     "TranscriptMessage",
     "TranscriptSegment",
+    "apply_extraction_decisions",
     "build_extraction_prompt",
     "call_extraction_model",
     "is_truncated_response",

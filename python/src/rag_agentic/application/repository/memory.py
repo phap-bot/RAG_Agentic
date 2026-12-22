@@ -1226,6 +1226,26 @@ class MemoryRepository:
             rows = session.execute(statement).mappings().all()
         return [_item(row) for row in rows]
 
+    def find_active_by_key(self, scope: MemoryScope, normalized_key: str) -> MemoryItem | None:
+        """Find one live note by the normalized subject key within its scope."""
+        self._require_scope(scope)
+        if not normalized_key:
+            return None
+        statement = (
+            select(memory_items)
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.normalized_key == normalized_key,
+                memory_items.c.status == MEMORY_STATUS_ACTIVE,
+            )
+            .order_by(memory_items.c.valid_from.desc(), memory_items.c.id.desc())
+            .limit(1)
+        )
+        with self._sessions() as session:
+            row = session.execute(statement).mappings().first()
+        return _item(row) if row is not None else None
+
     def list_items(
         self, scope: MemoryScope, *, status: str = "", limit: int = 50, offset: int = 0
     ) -> tuple[list[MemoryItem], int]:

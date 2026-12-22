@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import re
-import unicodedata
 from typing import Iterable
+
+from rag_agentic.models.memory import sanitize_memory_content
 
 MEMORY_BLOCK_RUNE_BUDGET = 900
 MEMORY_RECALL_RUNE_BUDGET = 600
@@ -18,24 +18,11 @@ MEMORY_KIND_LABELS = {
     "task": "Ongoing tasks",
     "interest": "Long-term focus",
 }
-_WHITESPACE = re.compile(r"\s+")
-
-
 @dataclass(frozen=True, slots=True)
 class MemoryPromptItem:
     id: str
     kind: str
     content: str
-
-
-def sanitize_memory_content(content: str) -> str:
-    """Collapse controls/whitespace and cap one memory at 300 Unicode runes."""
-    content = "".join(
-        " " if char in "\n\r\t" else "" if unicodedata.category(char) == "Cc" else char
-        for char in content
-    )
-    content = _WHITESPACE.sub(" ", content).strip()
-    return content[:MEMORY_CONTENT_MAX_RUNES].strip()
 
 
 def render_memory_block(items: Iterable[MemoryPromptItem | None]) -> str:
