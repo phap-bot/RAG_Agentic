@@ -7,9 +7,14 @@ Prompt construction, model calls, and persistence remain separate service concer
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
+
+EXTRACT_MAX_MESSAGES_PER_RUN = 40
+EXTRACT_MAX_LINE_RUNES = 1000
+EXTRACT_CONTEXT_LINES = 4
+EXTRACT_SEGMENT_GAP = timedelta(hours=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +34,121 @@ class MemoryExtractionDecision:
 class MemoryExtractionResponse:
     memories: tuple[MemoryExtractionDecision, ...] = ()
     topics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptMessage:
+    id: str
+    role: str
+    content: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptLine:
+    session_id: str
+    message_id: str
+    at: datetime
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptSegment:
+    session_id: str
+    lines: tuple[TranscriptLine, ...]
+    context: tuple[str, ...]
+    end: datetime | None
+    end_id: str
+
+
+def segment_transcript_page(
+    session_id: str,
+    messages: tuple[TranscriptMessage | None, ...] | list[TranscriptMessage | None],
+    *,
+    cutoff: datetime | None = None,
+    prior_context: tuple[str, ...] | list[str] = (),
+    max_messages: int = EXTRACT_MAX_MESSAGES_PER_RUN,
+    max_line_runes: int = EXTRACT_MAX_LINE_RUNES,
+    context_lines: int = EXTRACT_CONTEXT_LINES,
+    segment_gap: timedelta = EXTRACT_SEGMENT_GAP,
+) -> tuple[tuple[TranscriptSegment, ...], bool]:
+    """Group a bounded message page into user transcript segments.
+
+    Every non-null row advances the segment checkpoint, even if it is an
+    assistant row or older than the clear cutoff. Only non-empty user messages
+    become model input. ``prior_context`` is fetched by the caller and shown
+    read-only for the first segment.
+    """
+    if max_messages < 0:
+        raise ValueError("max_messages must be non-negative")
+    has_more = len(messages) > max_messages
+    page = messages[:max_messages]
+
+    raw_segments: list[tuple[list[TranscriptLine], datetime | None, str]] = []
+    lines: list[TranscriptLine] = []
+    end: datetime | None = None
+    end_id = ""
+    has_rows = False
+    last_user_at: datetime | None = None
+
+    def flush() -> None:
+        nonlocal lines, end, end_id, has_rows
+        if has_rows:
+            raw_segments.append((lines, end, end_id))
+        lines = []
+        end = None
+        end_id = ""
+        has_rows = False
+
+    for message in page:
+        if message is None:
+            continue
+        content = message.content.strip()
+        is_user = message.role == "user" and bool(content)
+        if (
+            is_user
+            and last_user_at is not None
+            and message.created_at - last_user_at > segment_gap
+        ):
+            flush()
+
+        end, end_id = message.created_at, message.id
+        has_rows = True
+        if cutoff is not None and message.created_at <= cutoff:
+            continue
+        if not is_user:
+            continue
+
+        last_user_at = message.created_at
+        lines.append(
+            TranscriptLine(
+                session_id=session_id,
+                message_id=message.id,
+                at=message.created_at,
+                content=content[:max_line_runes],
+            )
+        )
+    flush()
+
+    segments: list[TranscriptSegment] = []
+    for index, (segment_lines, segment_end, segment_end_id) in enumerate(raw_segments):
+        if not segment_lines:
+            context: tuple[str, ...] = ()
+        elif index == 0:
+            context = tuple(prior_context[-context_lines:]) if context_lines > 0 else ()
+        else:
+            previous_lines = raw_segments[index - 1][0]
+            context = tuple(line.content for line in previous_lines[-context_lines:])
+        segments.append(
+            TranscriptSegment(
+                session_id=session_id,
+                lines=tuple(segment_lines),
+                context=context,
+                end=segment_end,
+                end_id=segment_end_id,
+            )
+        )
+    return tuple(segments), has_more
 
 
 def is_truncated_response(response: Any | None) -> bool:
@@ -147,9 +267,17 @@ def _field(value: Any, snake_name: str, pascal_name: str, *, default: Any) -> An
 
 
 __all__ = [
+    "EXTRACT_CONTEXT_LINES",
+    "EXTRACT_MAX_LINE_RUNES",
+    "EXTRACT_MAX_MESSAGES_PER_RUN",
+    "EXTRACT_SEGMENT_GAP",
     "MemoryExtractionDecision",
     "MemoryExtractionResponse",
+    "TranscriptLine",
+    "TranscriptMessage",
+    "TranscriptSegment",
     "is_truncated_response",
     "parse_extraction_response",
     "parse_memory_expiry",
+    "segment_transcript_page",
 ]
