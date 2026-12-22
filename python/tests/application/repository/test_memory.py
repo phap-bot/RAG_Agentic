@@ -187,6 +187,9 @@ def test_vector_search_ranks_full_active_scope_and_filters_model_and_threshold(r
     )
 
     assert [item.id for item in hits] == ["low-importance-match"]
+    assert {
+        item.id for item in repository.items_missing_embeddings(scope, "memory-embed")
+    } == {"pref", "explicit", "expired"}
 
 
 def test_postgres_halfvec_search_uses_database_order_and_returns_scoped_items(

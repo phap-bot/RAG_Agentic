@@ -6,11 +6,12 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.image_task_lifecycle import RetryMetadata
 from rag_agentic.application.memory_extraction_runtime import register_sql_memory_extraction_runtime
+from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
 from rag_agentic.application.repository.memory import metadata as memory_metadata
 from rag_agentic.application.repository.message import messages, metadata as message_metadata
 from rag_agentic.application.repository.model_usage import metadata as usage_metadata, tenants
 from rag_agentic.models.api import ChatResponse
-from rag_agentic.models.memory import MemoryScope
+from rag_agentic.models.memory import MemoryItem, MemoryScope
 from rag_agentic.transport.memory_extraction_task import memory_extraction_task
 from rag_agentic.transport.sync_task import TaskExecutionContext
 
@@ -134,4 +135,29 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
         kinds=("fact", "interest"),
     )
     assert {item.id for item in vector_hits} == {item.id for item in rows}
+    older_item = runtime.repository.save_item(
+        scope,
+        MemoryItem(
+            id="",
+            tenant_id=1,
+            subject_id="alice",
+            kind="fact",
+            topic="legacy fact",
+            content="Written before vector recall was configured",
+            normalized_key="legacy-fact",
+        ),
+    )
+    config = MemoryExtractionConfig(
+        enabled=True,
+        embedding_model_id="memory-embed",
+    )
+    assert runtime.embedding_store.backfill(scope, config, limit=1) == 1
+    assert runtime.embedding_store.backfill(scope, config, limit=1) == 0
+    backfilled_hits = runtime.repository.search_items_by_vector(
+        scope,
+        (1.0, 0.0),
+        model_id="memory-embed",
+        kinds=("fact",),
+    )
+    assert older_item.id in {item.id for item in backfilled_hits}
     engine.dispose()

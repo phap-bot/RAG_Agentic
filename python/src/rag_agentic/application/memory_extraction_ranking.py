@@ -112,15 +112,14 @@ class MemoryExtractionEmbeddingStore:
         scope: MemoryScope,
         config: MemoryExtractionConfig,
         item: MemoryItem,
-    ) -> None:
+    ) -> bool:
         if (
             not config.enabled
             or config.vector_recall is False
             or not config.embedding_model_id
             or self._model_service is None
-            or item.status != "active"
         ):
-            return
+            return False
         aliases: tuple[str, ...] = ()
         if item.kind == "interest":
             topic = self._repository.topic_by_key(scope, item.normalized_key)
@@ -128,7 +127,7 @@ class MemoryExtractionEmbeddingStore:
                 aliases = topic.aliases
         text = embeddable_text(item.content, item.topic, aliases)
         if not text:
-            return
+            return False
         cancelled = Event()
         timeout = Timer(_EMBED_WRITE_TIMEOUT_SECONDS, cancelled.set)
         timeout.daemon = True
@@ -139,10 +138,11 @@ class MemoryExtractionEmbeddingStore:
             )
             vector = model.embed(text, cancellation_event=cancelled)
             if cancelled.is_set() or not usable_embedding(vector):
-                return
+                return False
             self._repository.upsert_item_embedding(
                 scope, item.id, config.embedding_model_id, vector
             )
+            return True
         except Exception:
             _logger.warning(
                 "memory extraction vector write failed tenant_id=%s item_id=%s",
@@ -150,8 +150,34 @@ class MemoryExtractionEmbeddingStore:
                 item.id,
                 exc_info=True,
             )
+            return False
         finally:
             timeout.cancel()
+
+    def backfill(
+        self,
+        scope: MemoryScope,
+        config: MemoryExtractionConfig,
+        *,
+        limit: int = 200,
+    ) -> int:
+        """Fill a bounded batch of active/pending memories missing this model."""
+        if (
+            not config.enabled
+            or config.vector_recall is False
+            or not config.embedding_model_id
+            or self._model_service is None
+        ):
+            return 0
+        items = self._repository.items_missing_embeddings(
+            scope, config.embedding_model_id, limit
+        )
+        stored = 0
+        for item in items:
+            if not self.store(scope, config, item):
+                break
+            stored += 1
+        return stored
 
 
 __all__ = [

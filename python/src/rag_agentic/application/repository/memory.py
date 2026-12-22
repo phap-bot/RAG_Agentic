@@ -22,6 +22,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     and_,
+    exists,
     func,
     insert,
     inspect,
@@ -1220,6 +1221,38 @@ class MemoryRepository:
                 ranked.append((score, index, _item(row)))
         ranked.sort(key=lambda hit: (-hit[0], hit[1]))
         return [item for _, _, item in ranked[:limit]]
+
+    def items_missing_embeddings(
+        self, scope: MemoryScope, model_id: str, limit: int = 200
+    ) -> list[MemoryItem]:
+        """Return active and pending memories without a vector in this model space."""
+        self._require_scope(scope)
+        if not model_id:
+            return []
+        if limit <= 0:
+            limit = 20
+        embedding_exists = exists(
+            select(1).where(
+                memory_item_embeddings.c.item_id == memory_items.c.id,
+                memory_item_embeddings.c.tenant_id == scope.tenant_id,
+                memory_item_embeddings.c.subject_id == scope.subject_id,
+                memory_item_embeddings.c.model_id == model_id,
+            )
+        )
+        statement = (
+            select(memory_items)
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.status.in_((MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING)),
+                ~embedding_exists,
+            )
+            .order_by(memory_items.c.valid_from.desc())
+            .limit(limit)
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [_item(row) for row in rows]
 
     def _search_items_by_postgres_vector(
         self,

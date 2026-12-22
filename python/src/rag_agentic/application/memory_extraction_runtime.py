@@ -44,6 +44,7 @@ class MemoryExtractionRuntime:
     worker: MemoryExtractionWorker
     repository: MemoryRepository
     message_repository: MessageRepository
+    embedding_store: MemoryExtractionEmbeddingStore
 
 
 def register_sql_memory_extraction_runtime(
@@ -120,7 +121,7 @@ def register_sql_memory_extraction_runtime(
         ),
     )
     register_memory_extraction_task(executor, worker)
-    return MemoryExtractionRuntime(worker, repository, message_repository)
+    return MemoryExtractionRuntime(worker, repository, message_repository, embedding_store)
 
 
 __all__ = [
