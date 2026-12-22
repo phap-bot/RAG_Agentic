@@ -162,3 +162,38 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
     )
     assert older_item.id in {item.id for item in backfilled_hits}
     engine.dispose()
+
+
+def test_sql_runtime_wires_manual_create_and_update_effects():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    memory_metadata.create_all(engine)
+    usage_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(tenants).values(
+                id=1,
+                memory_config={
+                    "enabled": True,
+                    "embedding_model_id": "memory-embed",
+                    "max_items": 2,
+                },
+            )
+        )
+
+    runtime = register_sql_memory_extraction_runtime(
+        _Executor(), sessions, _ModelService()
+    )
+    scope = MemoryScope(1, "alice")
+    created = runtime.create_item(scope, "profile", "Uses Python", 0)
+    assert created.importance == 3
+    subject = runtime.repository.get_subject(scope)
+    assert subject is not None and "Uses Python" in subject.block_text
+    assert runtime.repository.item_embeddings(scope, [created.id], "memory-embed")
+
+    updated = runtime.update_item(scope, created.id, "Uses Python 3.13", 5)
+    assert updated.content == "Uses Python 3.13"
+    assert runtime.repository.item_embeddings(scope, [created.id], "memory-embed")
+    subject = runtime.repository.get_subject(scope)
+    assert subject is not None and "Python 3.13" in subject.block_text
+    engine.dispose()

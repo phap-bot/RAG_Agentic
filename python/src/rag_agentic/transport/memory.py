@@ -7,11 +7,17 @@ import logging
 from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from rag_agentic.application.memory_extraction_runtime import (
     MemoryConsolidationDisabledError,
     MemoryExtractionRuntime,
 )
+from rag_agentic.application.memory_item_management import (
+    MemoryItemDisabledError,
+    MemoryItemSensitiveContentError,
+)
+from rag_agentic.application.repository.memory import MemoryConflictError
 from rag_agentic.models.memory import (
     MEMORY_STATUS_ACTIVE,
     MEMORY_STATUS_ARCHIVED,
@@ -30,6 +36,17 @@ class MemoryAPIPrincipal:
 
     tenant_id: int
     subject_id: str
+
+
+class _CreateMemoryItemRequest(BaseModel):
+    kind: str = ""
+    content: str
+    importance: int = 0
+
+
+class _UpdateMemoryItemRequest(BaseModel):
+    content: str
+    importance: int = 0
 
 
 def create_memory_router(
@@ -72,6 +89,47 @@ def create_memory_router(
             "data": [_memory_item_json(item) for item in items],
             "total": total,
         }
+
+    @router.post("/memory/items")
+    def create_item(
+        request: _CreateMemoryItemRequest,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            item = runtime.create_item(
+                scope, request.kind, request.content, request.importance
+            )
+        except (MemoryItemDisabledError, MemoryItemSensitiveContentError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception:
+            _logger.exception("memory create failed tenant_id=%s", scope.tenant_id)
+            raise HTTPException(status_code=500, detail="failed to create memory") from None
+        return {"success": True, "data": _memory_item_json(item)}
+
+    @router.put("/memory/items/{item_id}")
+    def update_item(
+        item_id: str,
+        request: _UpdateMemoryItemRequest,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            item = runtime.update_item(
+                scope, item_id, request.content, request.importance
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except MemoryItemSensitiveContentError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception:
+            _logger.exception("memory update failed tenant_id=%s", scope.tenant_id)
+            raise HTTPException(status_code=500, detail="failed to update memory") from None
+        return {"success": True, "data": _memory_item_json(item)}
 
     @router.post("/memory/consolidate")
     def consolidate(

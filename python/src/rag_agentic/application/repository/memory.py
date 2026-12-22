@@ -297,6 +297,20 @@ class MemoryRepository:
                 result = _subject(row)
         return result
 
+    def get_item(self, scope: MemoryScope, item_id: str) -> MemoryItem | None:
+        """Read one item only inside its tenant and principal scope."""
+        self._require_scope(scope)
+        if not item_id:
+            return None
+        statement = select(memory_items).where(
+            memory_items.c.tenant_id == scope.tenant_id,
+            memory_items.c.subject_id == scope.subject_id,
+            memory_items.c.id == item_id,
+        )
+        with self._sessions() as session:
+            row = session.execute(statement).mappings().first()
+        return _item(row) if row is not None else None
+
     def update_subject_enabled(self, scope: MemoryScope, enabled: bool) -> None:
         """Opt out by advancing the generation and clearing a stale lease."""
         self.ensure_subject(scope)
@@ -1635,7 +1649,7 @@ class MemoryRepository:
         return [_item(row) for row in rows]
 
     def find_active_by_key(self, scope: MemoryScope, normalized_key: str) -> MemoryItem | None:
-        """Find one live note by the normalized subject key within its scope."""
+        """Find the newest active or proposed note by normalized key."""
         self._require_scope(scope)
         if not normalized_key:
             return None
@@ -1645,14 +1659,81 @@ class MemoryRepository:
                 memory_items.c.tenant_id == scope.tenant_id,
                 memory_items.c.subject_id == scope.subject_id,
                 memory_items.c.normalized_key == normalized_key,
-                memory_items.c.status == MEMORY_STATUS_ACTIVE,
+                memory_items.c.status.in_((MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING)),
             )
-            .order_by(memory_items.c.valid_from.desc(), memory_items.c.id.desc())
+            .order_by(memory_items.c.valid_from.desc())
             .limit(1)
         )
         with self._sessions() as session:
             row = session.execute(statement).mappings().first()
         return _item(row) if row is not None else None
+
+    def list_live(self, scope: MemoryScope, kind: str, limit: int = 0) -> list[MemoryItem]:
+        """List non-expired active and pending items of one kind."""
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        statement = (
+            select(memory_items)
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.status.in_((MEMORY_STATUS_ACTIVE, MEMORY_STATUS_PENDING)),
+                memory_items.c.kind == kind,
+                or_(memory_items.c.expires_at.is_(None), memory_items.c.expires_at > now),
+            )
+            .order_by(memory_items.c.importance.desc(), memory_items.c.valid_from.desc())
+        )
+        if limit > 0:
+            statement = statement.limit(limit)
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [_item(row) for row in rows]
+
+    def count_active(self, scope: MemoryScope) -> int:
+        self._require_scope(scope)
+        statement = select(func.count()).select_from(memory_items).where(
+            memory_items.c.tenant_id == scope.tenant_id,
+            memory_items.c.subject_id == scope.subject_id,
+            memory_items.c.status == MEMORY_STATUS_ACTIVE,
+        )
+        with self._sessions() as session:
+            return int(session.execute(statement).scalar_one())
+
+    def archive_lowest_ranked(self, scope: MemoryScope, keep: int) -> int:
+        """Keep active items by importance, use recency, then creation recency."""
+        self._require_scope(scope)
+        if keep <= 0:
+            return 0
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                survivors = session.execute(
+                    select(memory_items.c.id)
+                    .where(
+                        memory_items.c.tenant_id == scope.tenant_id,
+                        memory_items.c.subject_id == scope.subject_id,
+                        memory_items.c.status == MEMORY_STATUS_ACTIVE,
+                    )
+                    .order_by(
+                        memory_items.c.importance.desc(),
+                        func.coalesce(memory_items.c.last_used_at, memory_items.c.valid_from).desc(),
+                        memory_items.c.valid_from.desc(),
+                    )
+                    .limit(keep)
+                ).scalars().all()
+                query = update(memory_items).where(
+                    memory_items.c.tenant_id == scope.tenant_id,
+                    memory_items.c.subject_id == scope.subject_id,
+                    memory_items.c.status == MEMORY_STATUS_ACTIVE,
+                )
+                if survivors:
+                    query = query.where(memory_items.c.id.not_in(survivors))
+                result = session.execute(
+                    query.values(status=MEMORY_STATUS_ARCHIVED, updated_at=now)
+                )
+                return int(result.rowcount or 0)
 
     def bump_topic(
         self, scope: MemoryScope, topic: str, normalized_key: str, alias: str = ""

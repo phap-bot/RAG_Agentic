@@ -1,0 +1,210 @@
+"""Manual memory item writes shared by the user memory API."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import logging
+from typing import Callable
+
+from rag_agentic.application.memory_extraction_ranking import MemoryExtractionEmbeddingStore
+from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
+from rag_agentic.application.repository.memory import MemoryRepository
+from rag_agentic.models.memory import (
+    MEMORY_KINDS,
+    MEMORY_ORIGIN_MANUAL,
+    MEMORY_STATUS_ACTIVE,
+    MemoryItem,
+    MemoryScope,
+    is_mostly_redacted_memory,
+    memory_fingerprint,
+    memory_item_key,
+    normalize_memory_for_match,
+    redact_sensitive_memory,
+    sanitize_memory_content,
+    sanitize_memory_topic,
+)
+
+_logger = logging.getLogger(__name__)
+_MANUAL_IMPORTANCE_DEFAULT = 3
+_DUPLICATE_SCAN_LIMIT = 200
+
+
+class MemoryItemWriteError(ValueError):
+    """A user supplied memory cannot be written as requested."""
+
+
+class MemoryItemDisabledError(MemoryItemWriteError):
+    """Workspace or user memory is disabled for a create operation."""
+
+
+class MemoryItemSensitiveContentError(MemoryItemWriteError):
+    """Sensitive input was mostly redacted and cannot be retained."""
+
+
+class MemoryItemManager:
+    """Apply memory domain rules before and after scoped repository writes."""
+
+    def __init__(
+        self,
+        repository: MemoryRepository,
+        config_for_tenant: Callable[[int], MemoryExtractionConfig | None],
+        *,
+        after_change: Callable[[MemoryScope], None],
+        embedding_store: MemoryExtractionEmbeddingStore,
+    ) -> None:
+        self._repository = repository
+        self._config_for_tenant = config_for_tenant
+        self._after_change = after_change
+        self._embedding_store = embedding_store
+
+    def create_item(
+        self, scope: MemoryScope, kind: str, content: str, importance: int
+    ) -> MemoryItem:
+        config = self._enabled_config(scope)
+        scope = self._current_scope(scope)
+        content = self._safe_content(content)
+        if kind not in MEMORY_KINDS:
+            kind = "fact"
+        if importance <= 0:
+            importance = _MANUAL_IMPORTANCE_DEFAULT
+        importance = _clamp_importance(importance)
+
+        if self._repository.has_tombstone(scope, memory_fingerprint(content)):
+            raise MemoryItemWriteError("memory was previously forgotten")
+        topic = ""
+        normalized_key = memory_item_key(topic, content)
+        existing = self._repository.find_active_by_key(scope, normalized_key)
+        if (
+            existing is not None
+            and existing.status == MEMORY_STATUS_ACTIVE
+            and sanitize_memory_content(existing.content) == content
+        ):
+            return existing
+
+        replacement = existing
+        if replacement is None:
+            duplicate, incoming_is_longer = self._find_contained_duplicate(scope, kind, content)
+            if duplicate is not None and not incoming_is_longer and duplicate.status == MEMORY_STATUS_ACTIVE:
+                return duplicate
+            replacement = duplicate
+
+        item = MemoryItem(
+            id="",
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind=kind,
+            content=content,
+            topic=topic,
+            normalized_key=normalized_key,
+            importance=importance,
+            origin=MEMORY_ORIGIN_MANUAL,
+            status=MEMORY_STATUS_ACTIVE,
+            valid_from=datetime.now(timezone.utc),
+        )
+        saved = self._repository.save_item(
+            scope,
+            item,
+            replaces_id=replacement.id if replacement is not None else "",
+            pending_limit=config.effective_max_items,
+        )
+        self._enforce_capacity(scope, config)
+        self._after_item_change(scope, config, saved)
+        return saved
+
+    def update_item(
+        self, scope: MemoryScope, item_id: str, content: str, importance: int
+    ) -> MemoryItem:
+        scope = self._current_scope(scope)
+        existing = self._repository.get_item(scope, item_id)
+        if existing is None:
+            raise LookupError("memory item not found")
+        content = self._safe_content(content)
+        normalized_key = memory_item_key(sanitize_memory_topic(existing.topic), content)
+        importance = _clamp_importance(importance)
+        self._repository.update_item_content(
+            scope,
+            item_id,
+            content=content,
+            normalized_key=normalized_key,
+            importance=importance,
+            origin=MEMORY_ORIGIN_MANUAL,
+        )
+        updated = self._repository.get_item(scope, item_id)
+        if updated is None:
+            raise LookupError("memory item not found")
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is not None:
+            self._after_item_change(scope, config, updated)
+        else:
+            self._rebuild_block_best_effort(scope)
+        return updated
+
+    def _enabled_config(self, scope: MemoryScope) -> MemoryExtractionConfig:
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is None or not config.enabled:
+            raise MemoryItemDisabledError("memory is disabled")
+        subject = self._repository.ensure_subject(scope)
+        if not subject.enabled:
+            raise MemoryItemDisabledError("memory is disabled")
+        return config
+
+    def _current_scope(self, scope: MemoryScope) -> MemoryScope:
+        subject = self._repository.ensure_subject(scope)
+        return scope.with_generation(subject.extraction_state.generation)
+
+    @staticmethod
+    def _safe_content(content: str) -> str:
+        sanitized = sanitize_memory_content(content)
+        if not sanitized:
+            raise MemoryItemWriteError("memory: empty content")
+        redacted, changed = redact_sensitive_memory(sanitized)
+        if changed and is_mostly_redacted_memory(redacted):
+            raise MemoryItemSensitiveContentError("memory contains mostly sensitive material")
+        return sanitize_memory_content(redacted) if changed else sanitized
+
+    def _find_contained_duplicate(
+        self, scope: MemoryScope, kind: str, content: str
+    ) -> tuple[MemoryItem | None, bool]:
+        normalized = normalize_memory_for_match(content)
+        if not normalized:
+            return None, False
+        for candidate in self._repository.list_live(scope, kind, _DUPLICATE_SCAN_LIMIT):
+            existing = normalize_memory_for_match(candidate.content)
+            if not existing:
+                continue
+            if normalized in existing:
+                return candidate, False
+            if existing in normalized:
+                return candidate, True
+        return None, False
+
+    def _enforce_capacity(self, scope: MemoryScope, config: MemoryExtractionConfig) -> None:
+        try:
+            if self._repository.count_active(scope) > config.effective_max_items:
+                self._repository.archive_lowest_ranked(scope, config.effective_max_items)
+        except Exception:
+            _logger.warning("memory capacity enforcement failed", exc_info=True)
+
+    def _after_item_change(
+        self, scope: MemoryScope, config: MemoryExtractionConfig, item: MemoryItem
+    ) -> None:
+        self._rebuild_block_best_effort(scope)
+        self._embedding_store.store(scope, config, item)
+
+    def _rebuild_block_best_effort(self, scope: MemoryScope) -> None:
+        try:
+            self._after_change(scope)
+        except Exception:
+            _logger.warning("memory block rebuild failed", exc_info=True)
+
+
+def _clamp_importance(importance: int) -> int:
+    return min(max(importance, 1), 5)
+
+
+__all__ = [
+    "MemoryItemDisabledError",
+    "MemoryItemManager",
+    "MemoryItemSensitiveContentError",
+    "MemoryItemWriteError",
+]

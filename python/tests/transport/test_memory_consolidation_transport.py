@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from rag_agentic.application.memory_consolidation import MemoryConsolidationResult
 from rag_agentic.application.memory_extraction_runtime import MemoryConsolidationDisabledError
+from rag_agentic.application.memory_item_management import MemoryItemSensitiveContentError
 from rag_agentic.models.memory import MemoryItem, MemoryScope
 from rag_agentic.transport.memory import MemoryAPIPrincipal, create_memory_router
 
@@ -12,6 +13,7 @@ class _Runtime:
         self.result = result or MemoryConsolidationResult(merged=1, reviewed=8)
         self.error = error
         self.scopes = []
+        self.write_calls = []
         self.repository = _Repository()
 
     def consolidate_now(self, scope):
@@ -19,6 +21,34 @@ class _Runtime:
         if self.error is not None:
             raise self.error
         return self.result
+
+    def create_item(self, scope, kind, content, importance):
+        self.write_calls.append(("create", scope, kind, content, importance))
+        if self.error is not None:
+            raise self.error
+        return MemoryItem(
+            id="memory-created",
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind=kind or "fact",
+            content=content,
+            origin="manual",
+            status="active",
+        )
+
+    def update_item(self, scope, item_id, content, importance):
+        self.write_calls.append(("update", scope, item_id, content, importance))
+        if self.error is not None:
+            raise self.error
+        return MemoryItem(
+            id=item_id,
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind="fact",
+            content=content,
+            origin="manual",
+            status="active",
+        )
 
 
 class _Repository:
@@ -115,3 +145,44 @@ def test_memory_list_items_rejects_unsupported_status_and_uses_go_parse_defaults
     response = client.get("/memory/items?limit=invalid&offset=invalid")
     assert response.status_code == 200
     assert runtime.repository.calls == [(MemoryScope(7, "user:alice"), "", 50, 0)]
+
+
+def test_manual_item_routes_use_only_trusted_principal_scope():
+    runtime = _Runtime()
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+
+    created = client.post(
+        "/memory/items",
+        json={
+            "kind": "fact",
+            "content": "Uses Python",
+            "importance": 4,
+            "tenant_id": 99,
+            "subject_id": "other-user",
+        },
+    )
+    updated = client.put(
+        "/memory/items/memory-created",
+        json={"content": "Uses Python 3.13", "importance": 5},
+    )
+
+    assert created.status_code == 200
+    assert created.json()["data"]["subject_id"] == "user:alice"
+    assert updated.status_code == 200
+    assert runtime.write_calls == [
+        ("create", MemoryScope(7, "user:alice"), "fact", "Uses Python", 4),
+        ("update", MemoryScope(7, "user:alice"), "memory-created", "Uses Python 3.13", 5),
+    ]
+
+
+def test_manual_item_routes_map_sensitive_input_and_missing_items():
+    runtime = _Runtime(error=MemoryItemSensitiveContentError("mostly sensitive"))
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+    rejected = client.post("/memory/items", json={"content": "token", "importance": 3})
+    assert rejected.status_code == 400
+
+    runtime.error = LookupError("memory item not found")
+    missing = client.put(
+        "/memory/items/missing", json={"content": "new content", "importance": 3}
+    )
+    assert missing.status_code == 404

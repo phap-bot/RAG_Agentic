@@ -162,6 +162,32 @@ def test_get_subject_and_list_items_are_tenant_subject_scoped(repository):
     )
 
 
+def test_item_management_repository_reads_and_capacity_are_scope_bound(repository):
+    scope = MemoryScope(1, "alice")
+    assert repository.get_item(scope, "profile").content == "works on RAG"
+    assert repository.get_item(scope, "other-tenant") is None
+
+    pending = repository.save_item(
+        scope,
+        MemoryItem(
+            id="pending-fact",
+            tenant_id=1,
+            subject_id="alice",
+            kind="fact",
+            content="Uses PostgreSQL",
+            normalized_key="database",
+            status=MEMORY_STATUS_PENDING,
+        ),
+    )
+    assert repository.find_active_by_key(scope, "database").id == pending.id
+    assert pending in repository.list_live(scope, "fact")
+    assert repository.count_active(scope) == 4
+
+    assert repository.archive_lowest_ranked(scope, 2) == 2
+    assert repository.count_active(scope) == 2
+    assert repository.get_item(scope, pending.id).status == MEMORY_STATUS_PENDING
+
+
 def test_vector_search_ranks_full_active_scope_and_filters_model_and_threshold(repository):
     scope = MemoryScope(1, "alice")
     now = datetime.now(timezone.utc)

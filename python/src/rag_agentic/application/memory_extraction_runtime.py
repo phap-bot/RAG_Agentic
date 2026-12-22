@@ -14,6 +14,7 @@ from rag_agentic.application.memory_consolidation import (
     MemoryConsolidator,
 )
 from rag_agentic.application.memory_extraction_effects import MemoryExtractionEffects
+from rag_agentic.application.memory_item_management import MemoryItemManager
 from rag_agentic.application.memory_extraction_ranking import (
     MemoryEmbeddingModelService,
     MemoryExtractionEmbeddingStore,
@@ -55,6 +56,7 @@ class MemoryExtractionRuntime:
     message_repository: MessageRepository
     embedding_store: MemoryExtractionEmbeddingStore
     consolidator: MemoryConsolidator
+    item_manager: MemoryItemManager
     _config_for_tenant: Callable[[int], MemoryExtractionConfig | None]
     _workspace_model_id: Callable[[int], str]
 
@@ -68,6 +70,14 @@ class MemoryExtractionRuntime:
         scoped = scope.with_generation(subject.extraction_state.generation)
         model_id = config.extract_model_id or self._workspace_model_id(scope.tenant_id)
         return self.consolidator.review(scoped, config, model_id, force=True)
+
+    def create_item(self, scope: MemoryScope, kind: str, content: str, importance: int) -> MemoryItem:
+        return self.item_manager.create_item(scope, kind, content, importance)
+
+    def update_item(
+        self, scope: MemoryScope, item_id: str, content: str, importance: int
+    ) -> MemoryItem:
+        return self.item_manager.update_item(scope, item_id, content, importance)
 
 
 def register_sql_memory_extraction_runtime(
@@ -120,6 +130,12 @@ def register_sql_memory_extraction_runtime(
     )
     effects = MemoryExtractionEffects(repository, embedding_store)
     change_callback = after_change or effects.after_change
+    item_manager = MemoryItemManager(
+        repository,
+        config_for_tenant,
+        after_change=change_callback,
+        embedding_store=embedding_store,
+    )
     consolidator = MemoryConsolidator(
         repository,
         model_service.get_chat_model,
@@ -171,6 +187,7 @@ def register_sql_memory_extraction_runtime(
         message_repository,
         embedding_store,
         consolidator,
+        item_manager,
         config_for_tenant,
         workspace_model_id or default_model_id,
     )
