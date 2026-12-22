@@ -49,4 +49,6 @@ def test_session_message_cursor_keeps_timestamp_ties_and_excludes_deleted_rows()
         "s1", MemoryMessageCursor(start, "c"), 1
     )] == ["d"]
     assert repository.list_session_messages_after_cursor("missing", MemoryMessageCursor(), 10) == []
+    before = repository.list_session_messages_before_time("s1", start + timedelta(seconds=1), 2)
+    assert [message.id for message in before] == ["b", "c"]
     engine.dispose()

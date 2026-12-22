@@ -65,6 +65,34 @@ class MessageRepository:
             for row in rows
         ]
 
+    def list_session_messages_before_time(
+        self, session_id: str, before: datetime, limit: int
+    ) -> list[MemoryTranscriptMessage]:
+        """Return the latest messages before a time in chronological order."""
+        if not session_id or limit <= 0:
+            return []
+        statement = (
+            select(messages.c.id, messages.c.role, messages.c.content, messages.c.created_at)
+            .where(
+                messages.c.session_id == session_id,
+                messages.c.created_at < _cursor_time(before),
+                messages.c.deleted_at.is_(None),
+            )
+            .order_by(messages.c.created_at.desc(), messages.c.id.desc())
+            .limit(limit)
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [
+            MemoryTranscriptMessage(
+                id=str(row["id"]),
+                role=str(row["role"]),
+                content=str(row["content"]),
+                created_at=_cursor_time(row["created_at"]),
+            )
+            for row in reversed(rows)
+        ]
+
 
 def _cursor_time(value: datetime | None) -> datetime:
     if value is None:
