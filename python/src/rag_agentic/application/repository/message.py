@@ -25,6 +25,7 @@ messages = Table(
     Column("request_id", String(36), nullable=False, default=""),
     Column("knowledge_references", _json_type, nullable=False, default=list),
     Column("is_completed", Boolean, nullable=False, default=False),
+    Column("is_fallback", Boolean, nullable=False, default=False),
     Column("run_state", String(32), nullable=False, default=""),
     Column("model_id", String(64), nullable=False, default=""),
     Column("created_at", DateTime(timezone=True)),
@@ -48,6 +49,7 @@ class ConversationMessage:
     model_id: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    is_fallback: bool = False
 
 
 class MessageRepository:
@@ -67,6 +69,7 @@ class MessageRepository:
             request_id=message.request_id,
             knowledge_references=tuple(message.knowledge_references),
             is_completed=message.is_completed,
+            is_fallback=message.is_fallback,
             run_state=message.run_state,
             model_id=message.model_id,
             created_at=created_at,
@@ -194,6 +197,7 @@ def _message_values(message: ConversationMessage) -> dict[str, object]:
         "request_id": message.request_id,
         "knowledge_references": [dict(reference) for reference in message.knowledge_references],
         "is_completed": message.is_completed,
+        "is_fallback": message.is_fallback,
         "run_state": message.run_state,
         "model_id": message.model_id,
         "created_at": _cursor_time(message.created_at),
@@ -213,6 +217,7 @@ def _conversation_message(row: object) -> ConversationMessage:
             dict(reference) for reference in references if isinstance(reference, Mapping)
         ),
         is_completed=bool(row["is_completed"]),
+        is_fallback=bool(row["is_fallback"]),
         run_state=str(row["run_state"] or ""),
         model_id=str(row["model_id"] or ""),
         created_at=_cursor_time(row["created_at"]),

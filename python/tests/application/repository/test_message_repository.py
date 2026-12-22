@@ -40,6 +40,7 @@ def test_message_repository_create_read_update_persists_answer_references():
                 {"knowledge_id": "doc-1", "knowledge_base_id": "kb-1", "knowledge_title": "Runbook"},
             ),
             is_completed=True,
+            is_fallback=True,
             model_id="chat-model",
             created_at=created_at,
         )
@@ -49,6 +50,7 @@ def test_message_repository_create_read_update_persists_answer_references():
     assert stored is not None
     assert stored.content == "Answer"
     assert stored.is_completed
+    assert stored.is_fallback
     assert stored.knowledge_references == (
         {"knowledge_id": "doc-1", "knowledge_base_id": "kb-1", "knowledge_title": "Runbook"},
     )

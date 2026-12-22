@@ -54,6 +54,7 @@ class KnowledgeQATurnFinalizer:
             request_id=current.request_id,
             knowledge_references=references,
             is_completed=True,
+            is_fallback=event.data.get("is_fallback") is True,
             run_state="",
             model_id=chat.chat_model_id,
             created_at=current.created_at,
@@ -61,7 +62,12 @@ class KnowledgeQATurnFinalizer:
         )
         self._messages.update_message(completed)
         persisted = self._messages.get_message(chat.session_id, chat.message_id)
-        if persisted is None or not persisted.is_completed or persisted.content != event.content:
+        if (
+            persisted is None
+            or not persisted.is_completed
+            or persisted.content != event.content
+            or persisted.is_fallback != (event.data.get("is_fallback") is True)
+        ):
             raise RuntimeError("assistant message completion was not persisted")
 
         if self._memory_effects is not None and chat.memory_scope is not None:

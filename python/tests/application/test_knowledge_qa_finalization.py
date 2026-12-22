@@ -198,4 +198,5 @@ def test_fallback_answer_is_persisted_before_fallback_terminal_event():
     assert emitted[0][1] is event
     assert emitted[0][2].content == event.content
     assert emitted[0][2].is_completed
+    assert emitted[0][2].is_fallback
     engine.dispose()
