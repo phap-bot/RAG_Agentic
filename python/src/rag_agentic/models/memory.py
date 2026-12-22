@@ -193,6 +193,21 @@ class MemoryTombstone:
     created_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryTopicStat:
+    id: str
+    tenant_id: int
+    subject_id: str
+    normalized_key: str
+    topic: str
+    aliases: tuple[str, ...] = ()
+    hits: int = 0
+    last_seen_at: datetime | None = None
+    promoted_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 def _utc_cursor_time(value: datetime | None) -> datetime:
     if value is None:
         return datetime.min.replace(tzinfo=timezone.utc)
@@ -328,6 +343,7 @@ __all__ = [
     "MemoryScope",
     "MemorySubject",
     "MemoryTombstone",
+    "MemoryTopicStat",
     "memory_fingerprint",
     "memory_item_key",
     "normalize_memory_key",

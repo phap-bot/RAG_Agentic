@@ -54,7 +54,9 @@ from rag_agentic.models.memory import (
     MemoryScope,
     MemorySubject,
     MemoryTombstone,
+    MemoryTopicStat,
     memory_fingerprint,
+    normalize_topic_key,
 )
 
 metadata = MetaData()
@@ -126,6 +128,26 @@ memory_tombstones = Table(
     ),
 )
 Index("idx_memory_tombstones_scope", memory_tombstones.c.tenant_id, memory_tombstones.c.subject_id)
+
+memory_topic_stats = Table(
+    "memory_topic_stats",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("subject_id", String(512), nullable=False),
+    Column("normalized_key", String(255), nullable=False),
+    Column("topic", String(255), nullable=False, default=""),
+    Column("aliases", _json_type, nullable=False, default=list),
+    Column("hits", Integer, nullable=False, default=0),
+    Column("last_seen_at", DateTime(timezone=True)),
+    Column("promoted_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+    UniqueConstraint(
+        "tenant_id", "subject_id", "normalized_key", name="idx_mem_topic_scope"
+    ),
+)
+Index("idx_memory_topics_scope", memory_topic_stats.c.tenant_id, memory_topic_stats.c.subject_id)
 
 memory_extraction_sessions = Table(
     "memory_extraction_sessions",
@@ -1246,6 +1268,243 @@ class MemoryRepository:
             row = session.execute(statement).mappings().first()
         return _item(row) if row is not None else None
 
+    def bump_topic(
+        self, scope: MemoryScope, topic: str, normalized_key: str, alias: str = ""
+    ) -> MemoryTopicStat | None:
+        """Atomically count one topic sighting and retain its surface alias."""
+        self._require_scope(scope)
+        if not normalized_key:
+            return None
+        now = datetime.now(timezone.utc)
+        values = {
+            "id": str(uuid.uuid4()),
+            "tenant_id": scope.tenant_id,
+            "subject_id": scope.subject_id,
+            "normalized_key": normalized_key,
+            "topic": topic,
+            "aliases": [],
+            "hits": 0,
+            "last_seen_at": now,
+            "promoted_at": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                dialect = session.get_bind().dialect.name
+                if dialect == "sqlite":
+                    statement = sqlite_insert(memory_topic_stats).values(**values).on_conflict_do_nothing(
+                        index_elements=[
+                            memory_topic_stats.c.tenant_id,
+                            memory_topic_stats.c.subject_id,
+                            memory_topic_stats.c.normalized_key,
+                        ]
+                    )
+                elif dialect == "postgresql":
+                    statement = pg_insert(memory_topic_stats).values(**values).on_conflict_do_nothing(
+                        index_elements=[
+                            memory_topic_stats.c.tenant_id,
+                            memory_topic_stats.c.subject_id,
+                            memory_topic_stats.c.normalized_key,
+                        ]
+                    )
+                elif dialect in {"mysql", "mariadb"}:
+                    statement = mysql_insert(memory_topic_stats).values(**values).on_duplicate_key_update(
+                        normalized_key=memory_topic_stats.c.normalized_key
+                    )
+                else:
+                    statement = insert(memory_topic_stats).values(**values)
+                session.execute(statement)
+                session.execute(
+                    update(memory_topic_stats)
+                    .where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == normalized_key,
+                    )
+                    .values(
+                        hits=memory_topic_stats.c.hits + 1,
+                        last_seen_at=now,
+                        updated_at=now,
+                    )
+                )
+                row = session.execute(
+                    select(memory_topic_stats).where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == normalized_key,
+                    )
+                ).mappings().one()
+                current_aliases = _topic_aliases(row["aliases"])
+                if alias and normalize_topic_key(alias) != normalized_key and not any(
+                    normalize_topic_key(existing) == normalize_topic_key(alias)
+                    for existing in current_aliases
+                ):
+                    current_aliases = (*current_aliases, alias)[-12:]
+                    session.execute(
+                        update(memory_topic_stats)
+                        .where(
+                            memory_topic_stats.c.tenant_id == scope.tenant_id,
+                            memory_topic_stats.c.subject_id == scope.subject_id,
+                            memory_topic_stats.c.normalized_key == normalized_key,
+                        )
+                        .values(aliases=list(current_aliases), updated_at=now)
+                    )
+                return _topic_stat(row, aliases=current_aliases)
+
+    def topic_by_key(self, scope: MemoryScope, normalized_key: str) -> MemoryTopicStat | None:
+        self._require_scope(scope)
+        if not normalized_key:
+            return None
+        with self._sessions() as session:
+            row = session.execute(
+                select(memory_topic_stats).where(
+                    memory_topic_stats.c.tenant_id == scope.tenant_id,
+                    memory_topic_stats.c.subject_id == scope.subject_id,
+                    memory_topic_stats.c.normalized_key == normalized_key,
+                )
+            ).mappings().first()
+        return _topic_stat(row) if row is not None else None
+
+    def topic_by_id(self, scope: MemoryScope, topic_id: str) -> MemoryTopicStat | None:
+        self._require_scope(scope)
+        if not topic_id:
+            return None
+        with self._sessions() as session:
+            row = session.execute(
+                select(memory_topic_stats).where(
+                    memory_topic_stats.c.tenant_id == scope.tenant_id,
+                    memory_topic_stats.c.subject_id == scope.subject_id,
+                    memory_topic_stats.c.id == topic_id,
+                )
+            ).mappings().first()
+        return _topic_stat(row) if row is not None else None
+
+    def top_topics(self, scope: MemoryScope, limit: int = 0) -> list[MemoryTopicStat]:
+        self._require_scope(scope)
+        statement = (
+            select(memory_topic_stats)
+            .where(
+                memory_topic_stats.c.tenant_id == scope.tenant_id,
+                memory_topic_stats.c.subject_id == scope.subject_id,
+            )
+            .order_by(memory_topic_stats.c.hits.desc(), memory_topic_stats.c.last_seen_at.desc())
+        )
+        if limit > 0:
+            statement = statement.limit(limit)
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [_topic_stat(row) for row in rows]
+
+    def list_unpromoted_topics(
+        self, scope: MemoryScope, *, limit: int = 50, offset: int = 0
+    ) -> tuple[list[MemoryTopicStat], int]:
+        self._require_scope(scope)
+        predicate = and_(
+            memory_topic_stats.c.tenant_id == scope.tenant_id,
+            memory_topic_stats.c.subject_id == scope.subject_id,
+            memory_topic_stats.c.promoted_at.is_(None),
+        )
+        statement = (
+            select(memory_topic_stats)
+            .where(predicate)
+            .order_by(memory_topic_stats.c.hits.desc(), memory_topic_stats.c.last_seen_at.desc())
+            .limit(limit if limit > 0 else 50)
+            .offset(max(0, offset))
+        )
+        with self._sessions() as session:
+            total = int(session.execute(select(func.count()).select_from(memory_topic_stats).where(predicate)).scalar_one())
+            rows = session.execute(statement).mappings().all()
+        return [_topic_stat(row) for row in rows], total
+
+    def mark_topic_promoted(self, scope: MemoryScope, normalized_key: str) -> None:
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                session.execute(
+                    update(memory_topic_stats)
+                    .where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == normalized_key,
+                    )
+                    .values(promoted_at=now, updated_at=now)
+                )
+
+    def rename_topic(
+        self, scope: MemoryScope, old_key: str, new_key: str, new_label: str
+    ) -> bool:
+        self._require_scope(scope)
+        if not old_key or not new_key or old_key == new_key:
+            return False
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                clash = session.execute(
+                    select(memory_topic_stats.c.id).where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == new_key,
+                    )
+                ).first()
+                if clash is not None:
+                    return False
+                row = session.execute(
+                    select(memory_topic_stats).where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == old_key,
+                    )
+                ).mappings().first()
+                if row is None:
+                    return False
+                aliases = [
+                    alias
+                    for alias in _topic_aliases(row["aliases"])
+                    if normalize_topic_key(alias) != new_key
+                ]
+                if row["topic"] and not any(
+                    normalize_topic_key(alias) == normalize_topic_key(str(row["topic"]))
+                    for alias in aliases
+                ):
+                    aliases.append(str(row["topic"]))
+                session.execute(
+                    update(memory_topic_stats)
+                    .where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.normalized_key == old_key,
+                    )
+                    .values(
+                        topic=new_label,
+                        normalized_key=new_key,
+                        aliases=aliases[-12:],
+                        updated_at=now,
+                    )
+                )
+                return True
+
+    def delete_topic(self, scope: MemoryScope, topic_id: str) -> None:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                session.execute(
+                    memory_topic_stats.delete().where(
+                        memory_topic_stats.c.tenant_id == scope.tenant_id,
+                        memory_topic_stats.c.subject_id == scope.subject_id,
+                        memory_topic_stats.c.id == topic_id,
+                    )
+                )
+
     def list_items(
         self, scope: MemoryScope, *, status: str = "", limit: int = 50, offset: int = 0
     ) -> tuple[list[MemoryItem], int]:
@@ -1342,6 +1601,33 @@ def _extraction_session(row: object) -> MemoryExtractionSession:
         failed_from=MemoryMessageCursor(row["failed_from_at"], str(row["failed_from_id"] or "")),
         failed_to=MemoryMessageCursor(row["failed_to_at"], str(row["failed_to_id"] or "")),
         failed_at=row["failed_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _topic_aliases(value: object) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return ()
+    if isinstance(value, list):
+        return tuple(alias for alias in value if isinstance(alias, str))
+    return ()
+
+
+def _topic_stat(row: object, *, aliases: tuple[str, ...] | None = None) -> MemoryTopicStat:
+    return MemoryTopicStat(
+        id=str(row["id"]),
+        tenant_id=int(row["tenant_id"]),
+        subject_id=str(row["subject_id"]),
+        normalized_key=str(row["normalized_key"]),
+        topic=str(row["topic"] or ""),
+        aliases=_topic_aliases(row["aliases"]) if aliases is None else aliases,
+        hits=int(row["hits"] or 0),
+        last_seen_at=row["last_seen_at"],
+        promoted_at=row["promoted_at"],
+        created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
 
@@ -1491,5 +1777,6 @@ __all__ = [
     "memory_subjects",
     "memory_tombstones",
     "memory_extraction_sessions",
+    "memory_topic_stats",
     "metadata",
 ]

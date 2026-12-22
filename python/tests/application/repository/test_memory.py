@@ -15,6 +15,7 @@ from rag_agentic.application.repository.memory import (
     memory_items,
     memory_item_embeddings,
     memory_extraction_sessions,
+    memory_topic_stats,
     memory_subjects,
     memory_tombstones,
     metadata,
@@ -35,6 +36,7 @@ from rag_agentic.models.memory import (
     MemoryMessageCursor,
     MemoryScope,
     memory_fingerprint,
+    normalize_topic_key,
     normalize_memory_for_match,
 )
 
@@ -855,3 +857,48 @@ def test_apply_extraction_decisions_does_not_restore_a_forgotten_statement(repos
 
     assert applied == 0
     assert not any(item.content == content for item in repository.list_items(scope)[0])
+
+
+def test_topic_stats_count_aliases_and_stay_inside_tenant_scope(repository):
+    scope = MemoryScope(1, "alice")
+    key = normalize_topic_key("门店排班管理")
+    first = repository.bump_topic(scope, "门店排班管理", key, "")
+    second = repository.bump_topic(scope, "门店排班管理", key, "店员班次安排")
+
+    assert first is not None and first.hits == 1
+    assert second is not None and second.hits == 2
+    assert second.topic == "门店排班管理"
+    assert second.aliases == ("店员班次安排",)
+    assert repository.topic_by_key(scope, key).id == first.id
+    assert repository.top_topics(MemoryScope(2, "alice")) == []
+
+
+def test_topic_stats_rename_preserves_aliases_and_promotion_listing(repository):
+    scope = MemoryScope(1, "alice")
+    original_key = normalize_topic_key("PostgreSQL 连接池问题")
+    stat = repository.bump_topic(scope, "PostgreSQL 连接池问题", original_key, "连接池调优")
+    assert stat is not None
+
+    new_key = normalize_topic_key("PostgreSQL 连接池配置")
+    assert repository.rename_topic(scope, original_key, new_key, "PostgreSQL 连接池配置")
+    renamed = repository.topic_by_id(scope, stat.id)
+    assert renamed is not None
+    assert renamed.normalized_key == new_key
+    assert renamed.topic == "PostgreSQL 连接池配置"
+    assert renamed.aliases == ("连接池调优", "PostgreSQL 连接池问题")
+
+    other = repository.bump_topic(scope, "数据库迁移", "数据库迁移")
+    assert other is not None
+    assert not repository.rename_topic(scope, renamed.normalized_key, other.normalized_key, "collision")
+    before, total = repository.list_unpromoted_topics(scope)
+    assert total == 2
+    repository.mark_topic_promoted(scope, renamed.normalized_key)
+    remaining, total = repository.list_unpromoted_topics(scope)
+    assert total == 1
+    assert [item.id for item in remaining] == [other.id]
+    repository.delete_topic(scope, other.id)
+    assert repository.topic_by_id(scope, other.id) is None
+    with repository._sessions() as session:
+        assert session.execute(
+            select(memory_topic_stats.c.id).where(memory_topic_stats.c.id == other.id)
+        ).first() is None
