@@ -7,12 +7,14 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.memory import (
     MemoryConflictError,
+    MemoryExtractionLeaseLostError,
     MemoryGenerationChangedError,
     MemoryItemNotFoundError,
     MemoryPreviouslyForgottenError,
     MemoryRepository,
     memory_items,
     memory_item_embeddings,
+    memory_extraction_sessions,
     memory_subjects,
     memory_tombstones,
     metadata,
@@ -23,6 +25,8 @@ from rag_agentic.models.memory import (
     MEMORY_STATUS_PENDING,
     MEMORY_STATUS_SUPERSEDED,
     MemoryItem,
+    MemoryExtractionFailure,
+    MemoryMessageCursor,
     MemoryScope,
     memory_fingerprint,
     normalize_memory_for_match,
@@ -634,3 +638,77 @@ def test_tombstone_store_keeps_only_the_newest_bounded_set(repository):
     fingerprints = {row.fingerprint for row in rows}
     assert "newest-fingerprint" in fingerprints
     assert "fingerprint-0" not in fingerprints
+
+
+def test_extraction_enqueue_claim_revision_and_checkpoint_are_durable(repository):
+    scope = MemoryScope(1, "alice")
+    with repository._sessions.begin() as session:
+        session.execute(
+            update(memory_subjects)
+            .where(memory_subjects.c.tenant_id == 1, memory_subjects.c.subject_id == "alice")
+            .values(
+                extraction_state={"generation": "g1", "lease_id": "", "lease_until": None},
+                pending_sessions=["legacy-session"],
+                extract_scheduled_at=None,
+            )
+        )
+
+    before, scheduled = repository.enqueue_pending_session(scope, "chat-1", timedelta(minutes=1))
+    assert before.pending_sessions == ("legacy-session",)
+    assert scheduled is True
+    _, scheduled_again = repository.enqueue_pending_session(scope, "chat-1", timedelta(minutes=1))
+    assert scheduled_again is False
+
+    batch = repository.claim_pending_sessions(scope, "", "worker-1", timedelta(minutes=1))
+    assert batch is not None
+    assert {item.session_id for item in batch.sessions} == {"chat-1", "legacy-session"}
+    chat = next(item for item in batch.sessions if item.session_id == "chat-1")
+    assert chat.revision == 2
+    assert repository.claim_pending_sessions(scope, "", "worker-2", timedelta(minutes=1)).retry_at
+
+    repository.checkpoint_extraction(
+        scope,
+        "worker-1",
+        chat,
+        MemoryMessageCursor(datetime.now(timezone.utc), "message-z"),
+        drained=True,
+    )
+    with repository._sessions() as session:
+        progress = session.execute(
+            select(memory_extraction_sessions).where(
+                memory_extraction_sessions.c.tenant_id == 1,
+                memory_extraction_sessions.c.subject_id == "alice",
+                memory_extraction_sessions.c.session_id == "chat-1",
+            )
+        ).mappings().one()
+    assert progress["pending"] is False
+    assert progress["cursor_id"] == "message-z"
+
+
+def test_extraction_failure_budget_and_lease_lifecycle(repository):
+    scope = MemoryScope(1, "alice")
+    with repository._sessions.begin() as session:
+        session.execute(
+            update(memory_subjects)
+            .where(memory_subjects.c.tenant_id == 1, memory_subjects.c.subject_id == "alice")
+            .values(
+                extraction_state={"generation": "g1", "lease_id": "", "lease_until": None},
+                pending_sessions=[],
+                extract_scheduled_at=None,
+            )
+        )
+    repository.enqueue_pending_session(scope, "chat-2", timedelta(minutes=1))
+    batch = repository.claim_pending_sessions(scope, "", "worker", timedelta(minutes=1))
+    assert batch is not None
+    extraction = batch.sessions[0]
+    failure = MemoryExtractionFailure(
+        extraction,
+        MemoryMessageCursor(datetime.now(timezone.utc), "message-end"),
+        "invalid_json",
+    )
+    assert repository.record_extraction_failure(scope, "worker", failure) is False
+    assert repository.record_extraction_failure(scope, "worker", failure) is False
+    assert repository.record_extraction_failure(scope, "worker", failure) is True
+    repository.finish_extraction(scope, "worker")
+    with pytest.raises(MemoryExtractionLeaseLostError):
+        repository.checkpoint_extraction(scope, "worker", extraction, extraction.cursor, True)

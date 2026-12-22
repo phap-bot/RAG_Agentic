@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import unicodedata
 
@@ -65,6 +65,47 @@ class MemoryExtractionState:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryMessageCursor:
+    """Stable message boundary; the ID breaks ties at equal timestamps."""
+
+    at: datetime | None = None
+    id: str = ""
+
+    def after(self, other: MemoryMessageCursor) -> bool:
+        left_at, right_at = _utc_cursor_time(self.at), _utc_cursor_time(other.at)
+        return left_at > right_at or (left_at == right_at and self.id > other.id)
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryExtractionSession:
+    tenant_id: int
+    subject_id: str
+    session_id: str
+    revision: int = 0
+    cursor: MemoryMessageCursor = MemoryMessageCursor()
+    pending: bool = False
+    failure_count: int = 0
+    failure_code: str = ""
+    failed_from: MemoryMessageCursor = MemoryMessageCursor()
+    failed_to: MemoryMessageCursor = MemoryMessageCursor()
+    failed_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryExtractionFailure:
+    session: MemoryExtractionSession
+    end: MemoryMessageCursor
+    code: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryExtractionBatch:
+    retry_at: datetime | None = None
+    sessions: tuple[MemoryExtractionSession, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MemorySubject:
     id: str
     tenant_id: int
@@ -118,6 +159,14 @@ class MemoryTombstone:
     created_at: datetime | None = None
 
 
+def _utc_cursor_time(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def normalize_memory_for_match(content: str) -> str:
     """Remove case, whitespace, and punctuation like Go's memory normalizer."""
     sanitized = "".join(
@@ -166,6 +215,10 @@ __all__ = [
     "RESIDENT_MEMORY_KINDS",
     "MemoryItem",
     "MemoryExtractionState",
+    "MemoryMessageCursor",
+    "MemoryExtractionSession",
+    "MemoryExtractionFailure",
+    "MemoryExtractionBatch",
     "MemoryScope",
     "MemorySubject",
     "MemoryTombstone",

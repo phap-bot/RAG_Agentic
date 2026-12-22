@@ -46,7 +46,11 @@ from rag_agentic.models.memory import (
     MEMORY_REJECTED_MESSAGE_WINDOW_SECONDS,
     RESIDENT_MEMORY_KINDS,
     MemoryExtractionState,
+    MemoryExtractionBatch,
+    MemoryExtractionFailure,
+    MemoryExtractionSession,
     MemoryItem,
+    MemoryMessageCursor,
     MemoryScope,
     MemorySubject,
     MemoryTombstone,
@@ -55,6 +59,7 @@ from rag_agentic.models.memory import (
 
 metadata = MetaData()
 _json_type = JSON().with_variant(JSONB(), "postgresql")
+MAX_MEMORY_PENDING_SESSIONS = 32
 
 memory_subjects = Table(
     "memory_subjects",
@@ -122,6 +127,34 @@ memory_tombstones = Table(
 )
 Index("idx_memory_tombstones_scope", memory_tombstones.c.tenant_id, memory_tombstones.c.subject_id)
 
+memory_extraction_sessions = Table(
+    "memory_extraction_sessions",
+    metadata,
+    Column("tenant_id", BigInteger, primary_key=True),
+    Column("subject_id", String(512), primary_key=True),
+    Column("session_id", String(36), primary_key=True),
+    Column("revision", BigInteger, nullable=False, default=0),
+    Column("cursor_at", DateTime(timezone=True)),
+    Column("cursor_id", String(36), nullable=False, default=""),
+    Column("pending", Boolean, nullable=False, default=False),
+    Column("failure_count", Integer, nullable=False, default=0),
+    Column("failure_code", String(64), nullable=False, default=""),
+    Column("failed_from_at", DateTime(timezone=True)),
+    Column("failed_from_id", String(36), nullable=False, default=""),
+    Column("failed_to_at", DateTime(timezone=True)),
+    Column("failed_to_id", String(36), nullable=False, default=""),
+    Column("failed_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+Index(
+    "idx_memory_extraction_pending",
+    memory_extraction_sessions.c.tenant_id,
+    memory_extraction_sessions.c.subject_id,
+    memory_extraction_sessions.c.pending,
+    memory_extraction_sessions.c.updated_at,
+    memory_extraction_sessions.c.session_id,
+)
+
 memory_item_embeddings = Table(
     "memory_item_embeddings",
     metadata,
@@ -159,6 +192,10 @@ class MemoryPreviouslyForgottenError(RuntimeError):
 
 class MemoryItemNotFoundError(LookupError):
     """A scoped item lookup did not find the requested row."""
+
+
+class MemoryExtractionLeaseLostError(RuntimeError):
+    """An extraction worker no longer owns a live subject lease."""
 
 
 class MemoryRepository:
@@ -261,6 +298,354 @@ class MemoryRepository:
                     )
                     .values(**values)
                 )
+
+    def has_pending_extraction(self, scope: MemoryScope) -> bool:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            return session.execute(
+                select(memory_extraction_sessions.c.session_id)
+                .where(
+                    memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                    memory_extraction_sessions.c.subject_id == scope.subject_id,
+                    memory_extraction_sessions.c.pending.is_(True),
+                )
+                .limit(1)
+            ).first() is not None
+
+    def enqueue_pending_session(
+        self, scope: MemoryScope, session_id: str, timeout: timedelta
+    ) -> tuple[MemorySubject, bool]:
+        """Durably enqueue one session and schedule a single extraction task."""
+        self._require_scope(scope)
+        should_send = False
+        with self._sessions() as session:
+            with session.begin():
+                row = self._locked_subject(session, scope)
+                self._check_generation(scope, row)
+                snapshot = _subject(row)
+                now = datetime.now(timezone.utc)
+                self._import_legacy_sessions(session, row, now)
+                self._enqueue_extraction_session(session, row, session_id, bump=True, now=now)
+                state = _extraction_state(row["extraction_state"])
+                running = bool(state.lease_id and state.lease_until and _utc(state.lease_until) > now)
+                scheduled = _utc(row["extract_scheduled_at"])
+                queued = scheduled is not None and now - scheduled < timeout
+                values: dict[str, object] = {}
+                if not running and not queued and self._has_pending_extraction(session, scope):
+                    values["extract_scheduled_at"] = now
+                    should_send = True
+                values["pending_sessions"] = []
+                values["updated_at"] = now
+                if values:
+                    session.execute(
+                        update(memory_subjects)
+                        .where(
+                            memory_subjects.c.tenant_id == scope.tenant_id,
+                            memory_subjects.c.subject_id == scope.subject_id,
+                        )
+                        .values(**values)
+                    )
+        return snapshot, should_send
+
+    def claim_pending_sessions(
+        self,
+        scope: MemoryScope,
+        fallback_session: str,
+        lease_id: str,
+        ttl: timedelta,
+    ) -> MemoryExtractionBatch | None:
+        """Claim an ordered snapshot, preserving queued rows until checkpoint."""
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                now = datetime.now(timezone.utc)
+                state = _extraction_state(subject["extraction_state"])
+                if state.lease_id and state.lease_until and _utc(state.lease_until) > now:
+                    return MemoryExtractionBatch(retry_at=state.lease_until)
+                self._import_legacy_sessions(session, subject, now)
+                self._enqueue_extraction_session(
+                    session, subject, fallback_session, bump=False, now=now
+                )
+                rows = session.execute(
+                    select(memory_extraction_sessions)
+                    .where(
+                        memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                        memory_extraction_sessions.c.subject_id == scope.subject_id,
+                        memory_extraction_sessions.c.pending.is_(True),
+                    )
+                    .order_by(
+                        memory_extraction_sessions.c.updated_at,
+                        memory_extraction_sessions.c.session_id,
+                    )
+                    .limit(MAX_MEMORY_PENDING_SESSIONS)
+                ).mappings().all()
+                if not rows:
+                    session.execute(
+                        update(memory_subjects)
+                        .where(
+                            memory_subjects.c.tenant_id == scope.tenant_id,
+                            memory_subjects.c.subject_id == scope.subject_id,
+                        )
+                        .values(pending_sessions=[], updated_at=now)
+                    )
+                    return None
+                lease_until = now + ttl
+                session.execute(
+                    update(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .values(
+                        extraction_state={
+                            "generation": state.generation,
+                            "lease_id": lease_id,
+                            "lease_until": lease_until.isoformat(),
+                        },
+                        pending_sessions=[],
+                        updated_at=now,
+                    )
+                )
+                return MemoryExtractionBatch(
+                    sessions=tuple(_extraction_session(row) for row in rows)
+                )
+
+    def checkpoint_extraction(
+        self,
+        scope: MemoryScope,
+        lease_id: str,
+        extraction: MemoryExtractionSession,
+        cursor: MemoryMessageCursor,
+        drained: bool,
+    ) -> None:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                self._require_extraction_lease(subject, lease_id)
+                row = session.execute(
+                    select(memory_extraction_sessions)
+                    .where(
+                        memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                        memory_extraction_sessions.c.subject_id == scope.subject_id,
+                        memory_extraction_sessions.c.session_id == extraction.session_id,
+                    )
+                ).mappings().first()
+                if row is None:
+                    raise LookupError("memory extraction session not found")
+                progress = _extraction_session(row)
+                current = progress.cursor
+                if cursor.after(current):
+                    current = cursor
+                values: dict[str, object] = {
+                    "cursor_at": _utc(current.at),
+                    "cursor_id": current.id,
+                    "pending": not drained or progress.revision != extraction.revision,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+                if progress.failed_at is None:
+                    values.update(failure_count=0, failure_code="")
+                session.execute(
+                    update(memory_extraction_sessions)
+                    .where(
+                        memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                        memory_extraction_sessions.c.subject_id == scope.subject_id,
+                        memory_extraction_sessions.c.session_id == extraction.session_id,
+                    )
+                    .values(**values)
+                )
+
+    def record_extraction_failure(
+        self, scope: MemoryScope, lease_id: str, failure: MemoryExtractionFailure
+    ) -> bool:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                self._require_extraction_lease(subject, lease_id)
+                row = session.execute(
+                    select(memory_extraction_sessions).where(
+                        memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                        memory_extraction_sessions.c.subject_id == scope.subject_id,
+                        memory_extraction_sessions.c.session_id == failure.session.session_id,
+                    )
+                ).mappings().first()
+                if row is None:
+                    raise LookupError("memory extraction session not found")
+                progress = _extraction_session(row)
+                same_cursor = (
+                    _utc(progress.failed_from.at) == _utc(progress.cursor.at)
+                    and progress.failed_from.id == progress.cursor.id
+                )
+                attempts = progress.failure_count + 1 if same_cursor else 1
+                skip = attempts >= 3
+                now = datetime.now(timezone.utc)
+                session.execute(
+                    update(memory_extraction_sessions)
+                    .where(
+                        memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                        memory_extraction_sessions.c.subject_id == scope.subject_id,
+                        memory_extraction_sessions.c.session_id == failure.session.session_id,
+                    )
+                    .values(
+                        failure_count=attempts,
+                        failure_code=failure.code,
+                        updated_at=now,
+                        failed_at=now if skip else None,
+                        failed_from_at=_utc(progress.cursor.at),
+                        failed_from_id=progress.cursor.id,
+                        failed_to_at=_utc(failure.end.at),
+                        failed_to_id=failure.end.id,
+                    )
+                )
+        return skip
+
+    def finish_extraction(self, scope: MemoryScope, lease_id: str) -> None:
+        self._finish_extraction(scope, lease_id, release=False)
+
+    def release_extraction_slot(self, scope: MemoryScope, lease_id: str) -> None:
+        self._finish_extraction(scope, lease_id, release=True)
+
+    def _finish_extraction(self, scope: MemoryScope, lease_id: str, *, release: bool) -> None:
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                subject = self._locked_subject(session, scope)
+                self._check_generation(scope, subject)
+                state = _extraction_state(subject["extraction_state"])
+                if state.lease_id != lease_id:
+                    if release:
+                        return
+                    raise MemoryExtractionLeaseLostError("memory extraction lease lost")
+                now = datetime.now(timezone.utc)
+                session.execute(
+                    update(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .values(
+                        extraction_state={
+                            "generation": state.generation,
+                            "lease_id": "",
+                            "lease_until": None,
+                        },
+                        extract_scheduled_at=None,
+                        last_extracted_at=now if not release else subject["last_extracted_at"],
+                        updated_at=now,
+                    )
+                )
+
+    @staticmethod
+    def _require_extraction_lease(subject: object, lease_id: str) -> None:
+        state = _extraction_state(subject["extraction_state"])
+        if (
+            state.lease_id != lease_id
+            or state.lease_until is None
+            or _utc(state.lease_until) <= datetime.now(timezone.utc)
+        ):
+            raise MemoryExtractionLeaseLostError("memory extraction lease lost")
+
+    @staticmethod
+    def _has_pending_extraction(session: Session, scope: MemoryScope) -> bool:
+        return session.execute(
+            select(memory_extraction_sessions.c.session_id)
+            .where(
+                memory_extraction_sessions.c.tenant_id == scope.tenant_id,
+                memory_extraction_sessions.c.subject_id == scope.subject_id,
+                memory_extraction_sessions.c.pending.is_(True),
+            )
+            .limit(1)
+        ).first() is not None
+
+    @staticmethod
+    def _import_legacy_sessions(session: Session, subject: object, now: datetime) -> None:
+        for session_id in _pending_sessions(subject["pending_sessions"]):
+            MemoryRepository._enqueue_extraction_session(session, subject, session_id, bump=False, now=now)
+
+    @staticmethod
+    def _enqueue_extraction_session(
+        session: Session, subject: object, session_id: str, *, bump: bool, now: datetime
+    ) -> None:
+        if not session_id:
+            return
+        values = {
+            "tenant_id": subject["tenant_id"],
+            "subject_id": subject["subject_id"],
+            "session_id": session_id,
+            "revision": 1,
+            "cursor_at": _utc(subject["extract_cursor"]),
+            "cursor_id": "",
+            "pending": True,
+            "failure_count": 0,
+            "failure_code": "",
+            "failed_from_at": None,
+            "failed_from_id": "",
+            "failed_to_at": None,
+            "failed_to_id": "",
+            "failed_at": None,
+            "updated_at": now,
+        }
+        dialect = session.get_bind().dialect.name
+        insert_statement = {
+            "sqlite": sqlite_insert,
+            "postgresql": pg_insert,
+            "mysql": mysql_insert,
+            "mariadb": mysql_insert,
+        }.get(dialect)
+        if insert_statement is None:
+            exists = session.execute(
+                select(memory_extraction_sessions.c.session_id).where(
+                    memory_extraction_sessions.c.tenant_id == values["tenant_id"],
+                    memory_extraction_sessions.c.subject_id == values["subject_id"],
+                    memory_extraction_sessions.c.session_id == session_id,
+                )
+            ).first()
+            if exists:
+                if bump:
+                    session.execute(
+                        update(memory_extraction_sessions)
+                        .where(
+                            memory_extraction_sessions.c.tenant_id == values["tenant_id"],
+                            memory_extraction_sessions.c.subject_id == values["subject_id"],
+                            memory_extraction_sessions.c.session_id == session_id,
+                        )
+                        .values(revision=memory_extraction_sessions.c.revision + 1, pending=True, updated_at=now)
+                    )
+                return
+            session.execute(insert(memory_extraction_sessions).values(**values))
+            return
+        statement = insert_statement(memory_extraction_sessions).values(**values)
+        if dialect in {"mysql", "mariadb"}:
+            statement = statement.on_duplicate_key_update(
+                revision=memory_extraction_sessions.c.revision + 1,
+                pending=True,
+                updated_at=now,
+            ) if bump else statement.on_duplicate_key_update(session_id=memory_extraction_sessions.c.session_id)
+        else:
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    memory_extraction_sessions.c.tenant_id,
+                    memory_extraction_sessions.c.subject_id,
+                    memory_extraction_sessions.c.session_id,
+                ],
+                set_={
+                    "revision": memory_extraction_sessions.c.revision + 1,
+                    "pending": True,
+                    "updated_at": now,
+                } if bump else {},
+            ) if bump else statement.on_conflict_do_nothing(
+                index_elements=[
+                    memory_extraction_sessions.c.tenant_id,
+                    memory_extraction_sessions.c.subject_id,
+                    memory_extraction_sessions.c.session_id,
+                ]
+            )
+        session.execute(statement)
 
     def update_subject_block(self, scope: MemoryScope, block: str, item_count: int) -> None:
         """Store rendered resident context, enforcing a supplied clear fence."""
@@ -924,6 +1309,23 @@ def _pending_sessions(value: object) -> tuple[str, ...]:
     return ()
 
 
+def _extraction_session(row: object) -> MemoryExtractionSession:
+    return MemoryExtractionSession(
+        tenant_id=int(row["tenant_id"]),
+        subject_id=str(row["subject_id"]),
+        session_id=str(row["session_id"]),
+        revision=int(row["revision"] or 0),
+        cursor=MemoryMessageCursor(row["cursor_at"], str(row["cursor_id"] or "")),
+        pending=bool(row["pending"]),
+        failure_count=int(row["failure_count"] or 0),
+        failure_code=str(row["failure_code"] or ""),
+        failed_from=MemoryMessageCursor(row["failed_from_at"], str(row["failed_from_id"] or "")),
+        failed_to=MemoryMessageCursor(row["failed_to_at"], str(row["failed_to_id"] or "")),
+        failed_at=row["failed_at"],
+        updated_at=row["updated_at"],
+    )
+
+
 def _item(row: object) -> MemoryItem:
     return MemoryItem(
         id=str(row["id"]),
@@ -1058,6 +1460,7 @@ def _utc_or_now(value: datetime | None, now: datetime) -> datetime:
 
 __all__ = [
     "MemoryConflictError",
+    "MemoryExtractionLeaseLostError",
     "MemoryGenerationChangedError",
     "MemoryItemNotFoundError",
     "MemoryRepository",
@@ -1067,5 +1470,6 @@ __all__ = [
     "memory_item_embeddings",
     "memory_subjects",
     "memory_tombstones",
+    "memory_extraction_sessions",
     "metadata",
 ]
