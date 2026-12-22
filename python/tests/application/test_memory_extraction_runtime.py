@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from threading import Event
 
 from sqlalchemy import create_engine, insert
@@ -14,6 +15,49 @@ from rag_agentic.models.api import ChatResponse
 from rag_agentic.models.memory import MemoryDocAffinity, MemoryItem, MemoryScope
 from rag_agentic.transport.memory_extraction_task import memory_extraction_task
 from rag_agentic.transport.sync_task import TaskExecutionContext
+
+
+def test_sql_runtime_schedules_every_auto_turn_once_and_persists_follow_up_sessions():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    memory_metadata.create_all(engine)
+    usage_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(tenants).values(
+                id=1,
+                memory_config={
+                    "enabled": True,
+                    "write_mode": "auto",
+                    "extract_delay_seconds": 30,
+                    "extract_min_interval_seconds": 60,
+                },
+            )
+        )
+
+    executor = _Executor()
+    runtime = register_sql_memory_extraction_runtime(executor, sessions, _ModelService())
+    scope = MemoryScope(1, "alice")
+    assert runtime.schedule_extraction(
+        scope, "session-1", "assistant-1", "chat-model", language="English"
+    )
+    assert not runtime.schedule_extraction(
+        scope, "session-2", "assistant-2", "chat-model", language="English"
+    )
+    assert len(executor.enqueued) == 1
+    task = executor.enqueued[0]
+    payload = json.loads(task.payload)
+    assert payload == {
+        "tenant_id": 1,
+        "subject_id": "alice",
+        "session_id": "session-1",
+        "message_id": "assistant-1",
+        "chat_model_id": "chat-model",
+        "language": "English",
+    }
+    assert task.options.process_in_seconds == 30
+    assert runtime.repository.has_pending_extraction(scope)
+    engine.dispose()
 
 
 class _Executor:

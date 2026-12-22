@@ -260,6 +260,66 @@ class MemoryExtractionWorker:
         self._after_run = after_run
         self._schedule_task = schedule_task
 
+    def schedule_extraction(
+        self,
+        scope: MemoryScope,
+        session_id: str,
+        message_id: str,
+        chat_model_id: str,
+        *,
+        language: str = "",
+    ) -> bool:
+        """Durably enqueue a finished turn for automatic memory extraction."""
+        config = self._config_for_tenant(scope.tenant_id)
+        if (
+            not scope.valid
+            or config is None
+            or not config.auto_extract_enabled
+            or not session_id
+            or not message_id
+        ):
+            return False
+        if self._schedule_task is None:
+            _logger.warning("memory: no task enqueuer configured, skipping extraction")
+            return False
+        try:
+            subject = self._repository.ensure_subject(scope)
+            if not subject.enabled:
+                return False
+            current_scope = scope.with_generation(subject.extraction_state.generation)
+            delay = config.extract_delay
+            previous, should_enqueue = self._repository.enqueue_pending_session(
+                current_scope,
+                session_id,
+                config.extract_min_interval + delay + EXTRACTION_LEASE_TTL,
+            )
+        except Exception:
+            _logger.warning("memory: record pending session failed", exc_info=True)
+            return False
+        if not should_enqueue:
+            return False
+        if previous.last_extracted_at is not None:
+            remaining = config.extract_min_interval - (
+                datetime.now(timezone.utc) - _utc(previous.last_extracted_at)
+            )
+            if remaining > delay:
+                delay = remaining
+        payload = MemoryExtractionPayload(
+            tenant_id=current_scope.tenant_id,
+            subject_id=current_scope.subject_id,
+            session_id=session_id,
+            message_id=message_id,
+            chat_model_id=chat_model_id,
+            language=language,
+        )
+        try:
+            self._schedule_task(payload, delay)
+        except Exception:
+            self._release_safely(current_scope, "")
+            _logger.warning("memory: enqueue extraction failed", exc_info=True)
+            return False
+        return True
+
     def handle(
         self,
         payload: MemoryExtractionPayload | Mapping[str, object],

@@ -109,6 +109,23 @@ class MemoryExtractionRuntime:
     def clear_memories(self, scope: MemoryScope) -> int:
         return self.item_manager.clear(scope)
 
+    def schedule_extraction(
+        self,
+        scope: MemoryScope,
+        session_id: str,
+        message_id: str,
+        chat_model_id: str,
+        *,
+        language: str = "",
+    ) -> bool:
+        return self.worker.schedule_extraction(
+            scope,
+            session_id,
+            message_id,
+            chat_model_id,
+            language=language,
+        )
+
     def list_topics(
         self, scope: MemoryScope, *, limit: int, offset: int
     ) -> tuple[list[MemoryTopicView], int]:
