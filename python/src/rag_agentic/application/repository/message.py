@@ -114,6 +114,24 @@ class MessageRepository:
                     .values(**values)
                 )
 
+    def delete_message(self, session_id: str, message_id: str) -> bool:
+        """Soft-delete one message inside its owning session boundary."""
+        if not session_id or not message_id:
+            return False
+        now = datetime.now(timezone.utc)
+        with self._sessions() as session:
+            with session.begin():
+                result = session.execute(
+                    update(messages)
+                    .where(
+                        messages.c.id == message_id,
+                        messages.c.session_id == session_id,
+                        messages.c.deleted_at.is_(None),
+                    )
+                    .values(deleted_at=now, updated_at=now)
+                )
+        return bool(result.rowcount)
+
     def list_session_messages_after_cursor(
         self, session_id: str, cursor: MemoryMessageCursor, limit: int
     ) -> list[MemoryTranscriptMessage]:

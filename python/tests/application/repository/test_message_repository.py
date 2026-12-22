@@ -73,3 +73,19 @@ def test_message_repository_update_is_fenced_by_session_id():
     stored = repository.get_message("session-1", "assistant-1")
     assert stored is not None and stored.content == "Original"
     assert repository.get_message("session-2", "assistant-1") is None
+
+
+def test_message_repository_soft_delete_is_fenced_by_session_id():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+    repository.create_message(
+        ConversationMessage("user-1", "session-1", "user", "Question")
+    )
+
+    assert not repository.delete_message("session-2", "user-1")
+    assert repository.get_message("session-1", "user-1") is not None
+    assert repository.delete_message("session-1", "user-1")
+    assert repository.get_message("session-1", "user-1") is None
+    assert not repository.delete_message("session-1", "user-1")
+    engine.dispose()
