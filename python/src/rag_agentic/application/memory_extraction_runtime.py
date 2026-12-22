@@ -9,7 +9,10 @@ from typing import Callable, Mapping, Protocol, Sequence
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.memory_extraction import ExtractionChatModel, TranscriptSegment
-from rag_agentic.application.memory_consolidation import MemoryConsolidator
+from rag_agentic.application.memory_consolidation import (
+    MemoryConsolidationResult,
+    MemoryConsolidator,
+)
 from rag_agentic.application.memory_extraction_effects import MemoryExtractionEffects
 from rag_agentic.application.memory_extraction_ranking import (
     MemoryEmbeddingModelService,
@@ -35,6 +38,10 @@ from rag_agentic.transport.sync_task import SyncTaskExecutor
 _logger = logging.getLogger(__name__)
 
 
+class MemoryConsolidationDisabledError(RuntimeError):
+    """Workspace or subject memory is disabled for manual consolidation."""
+
+
 class MemoryChatModelService(Protocol):
     def get_chat_model(self, tenant_id: int, model_id: str) -> ExtractionChatModel: ...
 
@@ -48,6 +55,19 @@ class MemoryExtractionRuntime:
     message_repository: MessageRepository
     embedding_store: MemoryExtractionEmbeddingStore
     consolidator: MemoryConsolidator
+    _config_for_tenant: Callable[[int], MemoryExtractionConfig | None]
+    _workspace_model_id: Callable[[int], str]
+
+    def consolidate_now(self, scope: MemoryScope) -> MemoryConsolidationResult:
+        config = self._config_for_tenant(scope.tenant_id)
+        if config is None or not config.enabled:
+            raise MemoryConsolidationDisabledError("memory is disabled")
+        subject = self.repository.ensure_subject(scope)
+        if not subject.enabled:
+            raise MemoryConsolidationDisabledError("memory is disabled for this subject")
+        scoped = scope.with_generation(subject.extraction_state.generation)
+        model_id = config.extract_model_id or self._workspace_model_id(scope.tenant_id)
+        return self.consolidator.review(scoped, config, model_id, force=True)
 
 
 def register_sql_memory_extraction_runtime(
@@ -146,12 +166,19 @@ def register_sql_memory_extraction_runtime(
     )
     register_memory_extraction_task(executor, worker)
     return MemoryExtractionRuntime(
-        worker, repository, message_repository, embedding_store, consolidator
+        worker,
+        repository,
+        message_repository,
+        embedding_store,
+        consolidator,
+        config_for_tenant,
+        workspace_model_id or default_model_id,
     )
 
 
 __all__ = [
     "MemoryChatModelService",
+    "MemoryConsolidationDisabledError",
     "MemoryExtractionRuntime",
     "register_sql_memory_extraction_runtime",
 ]
