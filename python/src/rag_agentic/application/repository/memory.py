@@ -24,8 +24,10 @@ from sqlalchemy import (
     and_,
     func,
     insert,
+    inspect,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -34,6 +36,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from rag_agentic.application.memory_embeddings import (
+    cosine_similarity,
+    decode_embedding,
+    encode_embedding,
+    usable_embedding,
+)
 from rag_agentic.models.memory import (
     MEMORY_ORIGIN_EXPLICIT,
     MEMORY_ORIGIN_EXTRACTED,
@@ -1046,6 +1054,160 @@ class MemoryRepository:
                         memory_item_embeddings.c.item_id == item_id,
                     )
                 )
+
+    def upsert_item_embedding(
+        self,
+        scope: MemoryScope,
+        item_id: str,
+        model_id: str,
+        vector: Sequence[float],
+    ) -> None:
+        """Persist one comparable float32 vector for a scoped memory item."""
+        self._require_scope(scope)
+        if not item_id or not model_id or not usable_embedding(vector):
+            raise ValueError("memory embedding requires an item, model, and usable vector")
+        now = datetime.now(timezone.utc)
+        values = {
+            "item_id": item_id,
+            "tenant_id": scope.tenant_id,
+            "subject_id": scope.subject_id,
+            "model_id": model_id,
+            "dims": len(vector),
+            "vector": encode_embedding(vector),
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._sessions() as session:
+            with session.begin():
+                dialect = session.get_bind().dialect.name
+                if dialect == "sqlite":
+                    statement = sqlite_insert(memory_item_embeddings).values(**values)
+                    statement = statement.on_conflict_do_update(
+                        index_elements=[memory_item_embeddings.c.item_id],
+                        set_={
+                            "tenant_id": scope.tenant_id,
+                            "subject_id": scope.subject_id,
+                            "model_id": model_id,
+                            "dims": len(vector),
+                            "vector": values["vector"],
+                            "updated_at": now,
+                        },
+                    )
+                elif dialect == "postgresql":
+                    statement = pg_insert(memory_item_embeddings).values(**values)
+                    statement = statement.on_conflict_do_update(
+                        index_elements=[memory_item_embeddings.c.item_id],
+                        set_={
+                            "tenant_id": scope.tenant_id,
+                            "subject_id": scope.subject_id,
+                            "model_id": model_id,
+                            "dims": len(vector),
+                            "vector": values["vector"],
+                            "updated_at": now,
+                        },
+                    )
+                elif dialect in {"mysql", "mariadb"}:
+                    statement = mysql_insert(memory_item_embeddings).values(**values)
+                    statement = statement.on_duplicate_key_update(
+                        tenant_id=scope.tenant_id,
+                        subject_id=scope.subject_id,
+                        model_id=model_id,
+                        dims=len(vector),
+                        vector=values["vector"],
+                        updated_at=now,
+                    )
+                else:
+                    current = session.execute(
+                        select(memory_item_embeddings.c.item_id).where(
+                            memory_item_embeddings.c.item_id == item_id
+                        )
+                    ).first()
+                    if current is None:
+                        session.execute(insert(memory_item_embeddings).values(**values))
+                    else:
+                        session.execute(
+                            update(memory_item_embeddings)
+                            .where(memory_item_embeddings.c.item_id == item_id)
+                            .values(**{key: value for key, value in values.items() if key != "created_at"})
+                        )
+                    return
+                session.execute(statement)
+                if dialect == "postgresql" and any(
+                    column["name"] == "embedding"
+                    for column in inspect(session.connection()).get_columns(
+                        "memory_item_embeddings"
+                    )
+                ):
+                    stored_vector = decode_embedding(values["vector"])
+                    literal = "[" + ",".join(format(value, ".9g") for value in stored_vector) + "]"
+                    session.execute(
+                        text(
+                            "UPDATE memory_item_embeddings "
+                            "SET embedding = CAST(:literal AS halfvec) "
+                            "WHERE item_id = :item_id AND tenant_id = :tenant_id "
+                            "AND subject_id = :subject_id"
+                        ),
+                        {
+                            "literal": literal,
+                            "item_id": item_id,
+                            "tenant_id": scope.tenant_id,
+                            "subject_id": scope.subject_id,
+                        },
+                    )
+
+    def search_items_by_vector(
+        self,
+        scope: MemoryScope,
+        vector: Sequence[float],
+        *,
+        model_id: str,
+        kinds: Sequence[str],
+        limit: int = 15,
+        min_score: float = 0.5,
+    ) -> list[MemoryItem]:
+        """Rank every active scoped vector, independent of importance order."""
+        self._require_scope(scope)
+        if not model_id or not kinds or not usable_embedding(vector):
+            return []
+        now = datetime.now(timezone.utc)
+        statement = (
+            select(memory_items, memory_item_embeddings.c.vector.label("embedding_vector"))
+            .select_from(
+                memory_items.join(
+                    memory_item_embeddings,
+                    and_(
+                        memory_item_embeddings.c.item_id == memory_items.c.id,
+                        memory_item_embeddings.c.tenant_id == memory_items.c.tenant_id,
+                        memory_item_embeddings.c.subject_id == memory_items.c.subject_id,
+                    ),
+                )
+            )
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.status == MEMORY_STATUS_ACTIVE,
+                memory_items.c.kind.in_(tuple(kinds)),
+                or_(memory_items.c.expires_at.is_(None), memory_items.c.expires_at > now),
+                memory_item_embeddings.c.model_id == model_id,
+                memory_item_embeddings.c.dims == len(vector),
+            )
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+
+        ranked: list[tuple[float, int, MemoryItem]] = []
+        for index, row in enumerate(rows):
+            try:
+                candidate_vector = decode_embedding(row["embedding_vector"] or b"")
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if len(candidate_vector) != len(vector) or not usable_embedding(candidate_vector):
+                continue
+            score = cosine_similarity(vector, candidate_vector)
+            if score >= min_score:
+                ranked.append((score, index, _item(row)))
+        ranked.sort(key=lambda hit: (-hit[0], hit[1]))
+        return [item for _, _, item in ranked[: max(limit, 0)]]
 
     def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None:
         self._require_scope(scope)

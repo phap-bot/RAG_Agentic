@@ -82,6 +82,8 @@ class MemoryExtractionConfig:
     enabled: bool = False
     write_mode: str = ""
     extract_model_id: str = ""
+    embedding_model_id: str = ""
+    vector_recall: bool | None = None
     extract_instructions: str = ""
     max_items: int = 200
     interest_threshold: int = 3
@@ -93,6 +95,8 @@ class MemoryExtractionConfig:
         enabled = value.get("enabled", False)
         write_mode = value.get("write_mode", "")
         extract_model_id = value.get("extract_model_id", "")
+        embedding_model_id = value.get("embedding_model_id", "")
+        vector_recall = value.get("vector_recall")
         instructions = value.get("extract_instructions", "")
         if not isinstance(enabled, bool):
             raise ValueError("memory config enabled must be a boolean")
@@ -100,12 +104,18 @@ class MemoryExtractionConfig:
             raise ValueError("memory config write_mode must be a string")
         if not isinstance(extract_model_id, str):
             raise ValueError("memory config extract_model_id must be a string")
+        if not isinstance(embedding_model_id, str):
+            raise ValueError("memory config embedding_model_id must be a string")
+        if vector_recall is not None and not isinstance(vector_recall, bool):
+            raise ValueError("memory config vector_recall must be a boolean or null")
         if not isinstance(instructions, str):
             raise ValueError("memory config extract_instructions must be a string")
         return cls(
             enabled=enabled,
             write_mode=write_mode,
             extract_model_id=extract_model_id,
+            embedding_model_id=embedding_model_id,
+            vector_recall=vector_recall,
             extract_instructions=instructions[:1000],
             max_items=_positive_integer(value.get("max_items"), 200, 2000),
             interest_threshold=_positive_integer(value.get("interest_threshold"), 3, 20),
@@ -219,6 +229,10 @@ class MemoryExtractionWorker:
             [MemoryScope, TranscriptSegment, Sequence[MemoryItem]], Sequence[MemoryItem]
         ]
         | None = None,
+        on_item_saved: Callable[
+            [MemoryScope, MemoryExtractionConfig, MemoryItem], None
+        ]
+        | None = None,
         schedule_task: Callable[[MemoryExtractionPayload, timedelta], None] | None = None,
     ) -> None:
         self._repository = repository
@@ -229,6 +243,7 @@ class MemoryExtractionWorker:
         self._observe_topics = observe_topics
         self._workspace_model_id = workspace_model_id or (lambda _tenant_id: "")
         self._rank_existing = rank_existing
+        self._on_item_saved = on_item_saved
         self._schedule_task = schedule_task
 
     def handle(
@@ -409,6 +424,11 @@ class MemoryExtractionWorker:
             existing,
             response.memories,
             after_change=self._after_change,
+            on_saved=(
+                lambda item: self._on_item_saved(scope, config, item)
+                if self._on_item_saved is not None
+                else None
+            ),
             pending_limit=config.effective_max_items,
         )
         try:

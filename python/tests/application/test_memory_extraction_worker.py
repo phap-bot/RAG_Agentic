@@ -131,6 +131,8 @@ def test_memory_extraction_config_applies_go_defaults_and_bounds():
             "write_mode": "auto",
             "max_items": 5000,
             "interest_threshold": 50,
+            "embedding_model_id": "memory-embed",
+            "vector_recall": False,
             "extract_delay_seconds": 1,
             "extract_min_interval_seconds": 0,
             "extract_instructions": "x" * 1001,
@@ -140,6 +142,8 @@ def test_memory_extraction_config_applies_go_defaults_and_bounds():
     assert config.auto_extract_enabled
     assert config.effective_max_items == 2000
     assert config.effective_interest_threshold == 20
+    assert config.embedding_model_id == "memory-embed"
+    assert config.vector_recall is False
     assert config.extract_delay == timedelta(seconds=5)
     assert config.extract_min_interval == timedelta(minutes=5)
     assert len(config.extract_instructions) == 1000

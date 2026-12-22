@@ -10,6 +10,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.memory_extraction import ExtractionChatModel, TranscriptSegment
 from rag_agentic.application.memory_extraction_effects import MemoryExtractionEffects
+from rag_agentic.application.memory_extraction_ranking import (
+    MemoryEmbeddingModelService,
+    MemoryExtractionEmbeddingStore,
+    MemoryExtractionRanker,
+)
 from rag_agentic.application.memory_extraction_worker import (
     MemoryExtractionConfig,
     MemoryExtractionWorker,
@@ -51,6 +56,7 @@ def register_sql_memory_extraction_runtime(
         [MemoryScope, MemoryExtractionConfig, ExtractionChatModel, Sequence[str]], object
     ]
     | None = None,
+    embedding_model_service: MemoryEmbeddingModelService | None = None,
     workspace_model_id: Callable[[int], str] | None = None,
     rank_existing: Callable[
         [MemoryScope, TranscriptSegment, Sequence[MemoryItem]], Sequence[MemoryItem]
@@ -61,7 +67,6 @@ def register_sql_memory_extraction_runtime(
     repository = MemoryRepository(sessions)
     message_repository = MessageRepository(sessions)
     usage_repository = SQLModelUsageRepository(sessions)
-    effects = MemoryExtractionEffects(repository)
 
     def config_for_tenant(tenant_id: int) -> MemoryExtractionConfig | None:
         value = usage_repository.get_memory_config(tenant_id)
@@ -80,6 +85,26 @@ def register_sql_memory_extraction_runtime(
         value = model.get("id", "") if model is not None else ""
         return value if isinstance(value, str) else ""
 
+    configured_embedding_service = embedding_model_service
+    if configured_embedding_service is None and callable(
+        getattr(model_service, "get_embedding_model", None)
+    ):
+        configured_embedding_service = model_service  # type: ignore[assignment]
+    ranker = MemoryExtractionRanker(repository, configured_embedding_service)
+    embedding_store = MemoryExtractionEmbeddingStore(
+        repository, configured_embedding_service
+    )
+    effects = MemoryExtractionEffects(repository, embedding_store)
+
+    def rank_extraction_candidates(
+        scope: MemoryScope,
+        segment: TranscriptSegment,
+        candidates: Sequence[MemoryItem],
+    ) -> Sequence[MemoryItem]:
+        return ranker.rank(
+            scope, config_for_tenant(scope.tenant_id), segment, candidates
+        )
+
     worker = MemoryExtractionWorker(
         repository,
         message_repository,
@@ -88,7 +113,8 @@ def register_sql_memory_extraction_runtime(
         after_change=after_change or effects.after_change,
         observe_topics=observe_topics or effects.observe_topics,
         workspace_model_id=workspace_model_id or default_model_id,
-        rank_existing=rank_existing,
+        rank_existing=rank_existing or rank_extraction_candidates,
+        on_item_saved=embedding_store.store,
         schedule_task=lambda payload, delay: executor.enqueue(
             memory_extraction_task(payload, delay=delay)
         ),

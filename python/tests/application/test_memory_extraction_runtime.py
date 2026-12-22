@@ -53,6 +53,16 @@ class _ModelService:
             }
         ]
 
+    def get_embedding_model(self, tenant_id, model_id):
+        assert tenant_id == 1
+        assert model_id == "memory-embed"
+        return _EmbeddingModel()
+
+
+class _EmbeddingModel:
+    def embed(self, _text, *, cancellation_event=None):
+        return [1.0, 0.0]
+
 
 def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -68,6 +78,7 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
                     "enabled": True,
                     "write_mode": "auto",
                     "max_items": 80,
+                    "embedding_model_id": "memory-embed",
                 },
             )
         )
@@ -116,4 +127,11 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
     assert topic.topic == "PostgreSQL"
     assert topic.hits == 3
     assert topic.promoted_at is not None
+    vector_hits = runtime.repository.search_items_by_vector(
+        scope,
+        (1.0, 0.0),
+        model_id="memory-embed",
+        kinds=("fact", "interest"),
+    )
+    assert {item.id for item in vector_hits} == {item.id for item in rows}
     engine.dispose()

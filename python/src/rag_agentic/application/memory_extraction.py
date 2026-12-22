@@ -438,6 +438,7 @@ def apply_extraction_decisions(
     decisions: Sequence[MemoryExtractionDecision],
     *,
     after_change: Callable[[MemoryScope], None],
+    on_saved: Callable[[MemoryItem], None] | None = None,
     pending_limit: int = 200,
 ) -> int:
     """Apply bounded decisions, delegating capacity/block/vector work to caller."""
@@ -515,7 +516,7 @@ def apply_extraction_decisions(
             expires_at=parse_memory_expiry(decision.expires_at),
         )
         try:
-            repository.save_item(
+            saved_item = repository.save_item(
                 scope,
                 item,
                 replaces_id=target.id if action == "update" and target is not None else "",
@@ -523,6 +524,8 @@ def apply_extraction_decisions(
             )
         except (MemoryPreviouslyForgottenError, MemoryConflictError):
             continue
+        if on_saved is not None:
+            on_saved(saved_item)
         seen_keys.add(key)
         applied += 1
         after_change(scope)

@@ -6,6 +6,7 @@ import logging
 from typing import Sequence
 
 from rag_agentic.application.memory_extraction import ExtractionChatModel
+from rag_agentic.application.memory_extraction_ranking import MemoryExtractionEmbeddingStore
 from rag_agentic.application.memory_extraction_worker import MemoryExtractionConfig
 from rag_agentic.application.memory_prompt import MemoryPromptItem, render_memory_block
 from rag_agentic.application.memory_topic_resolution import observe_question_topics
@@ -25,8 +26,13 @@ _INTEREST_LIMIT = 100
 class MemoryExtractionEffects:
     """Keep the resident block and promoted interests in sync with SQL state."""
 
-    def __init__(self, repository: MemoryRepository):
+    def __init__(
+        self,
+        repository: MemoryRepository,
+        embedding_store: MemoryExtractionEmbeddingStore | None = None,
+    ):
         self._repository = repository
+        self._embedding_store = embedding_store
 
     def after_change(self, scope: MemoryScope) -> None:
         items = self._repository.list_active_resident(scope, _RESIDENT_BLOCK_LIMIT)
@@ -50,12 +56,16 @@ class MemoryExtractionEffects:
             model=model,
             interest_threshold=config.effective_interest_threshold,
             enabled=config.auto_extract_enabled,
-            write_interest=self.write_interest,
+            write_interest=lambda item_scope, topic: self.write_interest(
+                item_scope, topic, config
+            ),
             rename_interest=self.rename_interest,
             invalidate_interest=self.invalidate_interest,
         )
 
-    def write_interest(self, scope: MemoryScope, topic: str) -> None:
+    def write_interest(
+        self, scope: MemoryScope, topic: str, config: MemoryExtractionConfig
+    ) -> None:
         item = MemoryItem(
             id="",
             tenant_id=scope.tenant_id,
@@ -67,7 +77,9 @@ class MemoryExtractionEffects:
             importance=3,
             origin=MEMORY_ORIGIN_EXTRACTED,
         )
-        self._repository.save_item(scope, item)
+        saved = self._repository.save_item(scope, item)
+        if self._embedding_store is not None:
+            self._embedding_store.store(scope, config, saved)
         self.after_change(scope)
 
     def rename_interest(self, scope: MemoryScope, old: str, new: str) -> None:

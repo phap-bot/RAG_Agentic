@@ -160,6 +160,33 @@ def test_get_subject_and_list_items_are_tenant_subject_scoped(repository):
     )
 
 
+def test_vector_search_ranks_full_active_scope_and_filters_model_and_threshold(repository):
+    scope = MemoryScope(1, "alice")
+    now = datetime.now(timezone.utc)
+    with repository._sessions.begin() as session:
+        session.execute(
+            insert(memory_items).values(
+                _item("low-importance-match", "fact", "semantic match", "manual", 1, now)
+            )
+        )
+    repository.upsert_item_embedding(scope, "profile", "memory-embed", (0.0, 1.0))
+    repository.upsert_item_embedding(
+        scope, "low-importance-match", "memory-embed", (1.0, 0.0)
+    )
+    repository.upsert_item_embedding(scope, "pref", "other-model", (1.0, 0.0))
+
+    hits = repository.search_items_by_vector(
+        scope,
+        (1.0, 0.0),
+        model_id="memory-embed",
+        kinds=("fact", "profile", "preference"),
+        limit=15,
+        min_score=0.5,
+    )
+
+    assert [item.id for item in hits] == ["low-importance-match"]
+
+
 def test_active_recall_filters_status_expiry_and_orders_by_importance(repository):
     items = repository.list_active_by_kinds(
         MemoryScope(1, "alice"), ["fact", "preference"]
