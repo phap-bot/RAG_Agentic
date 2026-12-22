@@ -1,16 +1,20 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, insert
+from sqlalchemy import create_engine, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.memory import (
-    MemoryGenerationChangedError,
     MemoryConflictError,
+    MemoryGenerationChangedError,
+    MemoryItemNotFoundError,
     MemoryPreviouslyForgottenError,
     MemoryRepository,
     memory_items,
+    memory_item_embeddings,
     memory_subjects,
+    memory_tombstones,
     metadata,
 )
 from rag_agentic.models.memory import (
@@ -396,3 +400,237 @@ def test_save_rejects_stale_generation_and_missing_replacement_without_writes(re
             replaces_id="missing-item",
         )
     assert repository.list_items(scope)[1] == original_count
+
+
+def test_confirm_pending_supersedes_old_lineage_and_is_idempotent(repository):
+    scope = MemoryScope(1, "alice")
+    old = repository.save_item(
+        scope, MemoryItem("", 1, "alice", "fact", "uses MySQL", normalized_key="db")
+    )
+    pending = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "uses PostgreSQL", normalized_key="db",
+            status=MEMORY_STATUS_PENDING,
+        ),
+        replaces_id=old.id,
+    )
+
+    repository.confirm_pending_item(scope, pending.id)
+    repository.confirm_pending_item(scope, pending.id)
+    rows, _ = repository.list_items(scope)
+    statuses = {row.id: row.status for row in rows}
+    assert statuses[old.id] == MEMORY_STATUS_SUPERSEDED
+    assert statuses[pending.id] == MEMORY_STATUS_ACTIVE
+
+
+def test_confirm_pending_rejects_expired_and_non_pending_rows(repository):
+    scope = MemoryScope(1, "alice")
+    with pytest.raises(MemoryConflictError, match="no longer confirmable"):
+        repository.confirm_pending_item(scope, "old")
+
+    expired = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "expired proposal", normalized_key="expired-proposal",
+            status=MEMORY_STATUS_PENDING, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        ),
+    )
+    with pytest.raises(MemoryConflictError, match="no longer confirmable"):
+        repository.confirm_pending_item(scope, expired.id)
+
+
+def test_reject_pending_is_atomic_for_tombstone_embedding_and_dependents(repository):
+    scope = MemoryScope(1, "alice")
+    proposal = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "forget this proposal", topic="topic", normalized_key="reject",
+            status=MEMORY_STATUS_PENDING, source_message_id="source-rejected",
+        ),
+    )
+    dependent = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "dependent proposal", normalized_key="dependent",
+            status=MEMORY_STATUS_PENDING,
+        ),
+    )
+    dependent_values = _item(
+        dependent.id, "fact", "dependent proposal", "extracted", 3, datetime.now(timezone.utc),
+        status=MEMORY_STATUS_PENDING,
+    )
+    dependent_values["replaces_id"] = proposal.id
+    with repository._sessions.begin() as session:
+        session.execute(update(memory_items).where(memory_items.c.id == dependent.id).values(**dependent_values))
+    with repository._sessions.begin() as session:
+        session.execute(
+            insert(memory_item_embeddings).values(
+                item_id=proposal.id,
+                tenant_id=scope.tenant_id,
+                subject_id=scope.subject_id,
+                model_id="embed-v1",
+                dims=2,
+                vector=b"\x00\x00\x80?\x00\x00\x00@",
+            )
+        )
+        session.connection().exec_driver_sql(
+            "CREATE TRIGGER fail_rejection BEFORE DELETE ON memory_items "
+            "BEGIN SELECT RAISE(ABORT, 'rejection failure'); END"
+        )
+
+    with pytest.raises(IntegrityError, match="rejection failure"):
+        repository.reject_pending_item(scope, proposal.id)
+    assert repository.list_tombstones(scope) == []
+    rows, _ = repository.list_items(scope)
+    assert {item.id: item.status for item in rows}[dependent.id] == MEMORY_STATUS_PENDING
+    with repository._sessions() as session:
+        assert session.execute(
+            select(memory_item_embeddings.c.item_id).where(
+                memory_item_embeddings.c.item_id == proposal.id
+            )
+        ).first() is not None
+
+    with repository._sessions.begin() as session:
+        session.connection().exec_driver_sql("DROP TRIGGER fail_rejection")
+    repository.reject_pending_item(scope, proposal.id)
+    assert repository.get_subject(scope) is not None
+    assert repository.has_tombstone(scope, memory_fingerprint(proposal.content))
+    assert repository.has_tombstone_for_message(scope, "source-rejected", timedelta(hours=1))
+    assert {item.id: item.status for item in repository.list_items(scope)[0]}[dependent.id] == MEMORY_STATUS_SUPERSEDED
+    with repository._sessions() as session:
+        assert session.execute(
+            select(memory_item_embeddings.c.item_id).where(
+                memory_item_embeddings.c.item_id == proposal.id
+            )
+        ).first() is None
+
+
+def test_reject_rechecks_pending_status_and_scope_under_subject_lock(repository):
+    scope = MemoryScope(1, "alice")
+    active = repository.save_item(
+        scope, MemoryItem("", 1, "alice", "fact", "already accepted", normalized_key="accepted")
+    )
+    with pytest.raises(MemoryConflictError, match="only pending"):
+        repository.reject_pending_item(scope, active.id)
+    with pytest.raises(MemoryItemNotFoundError):
+        repository.reject_pending_item(MemoryScope(2, "alice"), active.id)
+
+
+def test_edit_invalidates_vector_and_dependent_proposal_and_delete_removes_vector(repository):
+    scope = MemoryScope(1, "alice")
+    active = repository.save_item(
+        scope, MemoryItem("", 1, "alice", "fact", "old wording", normalized_key="edit")
+    )
+    pending = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "proposal", normalized_key="edit-proposal",
+            status=MEMORY_STATUS_PENDING,
+        ),
+        replaces_id=active.id,
+    )
+    with repository._sessions.begin() as session:
+        session.execute(
+            insert(memory_item_embeddings).values(
+                item_id=active.id,
+                tenant_id=scope.tenant_id,
+                subject_id=scope.subject_id,
+                model_id="embed-v1",
+                dims=2,
+                vector=b"\x00\x00\x80?\x00\x00\x00@",
+            )
+        )
+    repository.update_item_content(
+        scope, active.id, content="new wording", normalized_key="edited", importance=5
+    )
+    rows, _ = repository.list_items(scope)
+    assert {item.id: item.status for item in rows}[pending.id] == MEMORY_STATUS_SUPERSEDED
+    assert next(item for item in rows if item.id == active.id).content == "new wording"
+    with repository._sessions() as session:
+        assert session.execute(
+            select(memory_item_embeddings.c.item_id).where(
+                memory_item_embeddings.c.item_id == active.id
+            )
+        ).first() is None
+
+    child = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "child proposal", normalized_key="child",
+            status=MEMORY_STATUS_PENDING,
+        ),
+        replaces_id=active.id,
+    )
+    with repository._sessions.begin() as session:
+        session.execute(
+            insert(memory_item_embeddings).values(
+                item_id=active.id,
+                tenant_id=scope.tenant_id,
+                subject_id=scope.subject_id,
+                model_id="embed-v2",
+                dims=2,
+                vector=b"\x00\x00\x80?\x00\x00\x00@",
+            )
+        )
+    repository.delete_item(scope, active.id)
+    remaining, _ = repository.list_items(scope)
+    assert active.id not in {item.id for item in remaining}
+    assert {item.id: item.status for item in remaining}[child.id] == MEMORY_STATUS_SUPERSEDED
+    with repository._sessions() as session:
+        assert session.execute(
+            select(memory_item_embeddings.c.item_id).where(
+                memory_item_embeddings.c.item_id == active.id
+            )
+        ).first() is None
+
+
+def test_supersede_item_marks_active_target_and_pending_dependents(repository):
+    scope = MemoryScope(1, "alice")
+    active = repository.save_item(
+        scope, MemoryItem("", 1, "alice", "fact", "old value", normalized_key="old")
+    )
+    dependent = repository.save_item(
+        scope,
+        MemoryItem(
+            "", 1, "alice", "fact", "proposal", normalized_key="proposal",
+            status=MEMORY_STATUS_PENDING,
+        ),
+        replaces_id=active.id,
+    )
+    repository.supersede_item(scope, active.id, "new-item-id")
+    rows, _ = repository.list_items(scope)
+    status = {item.id: item for item in rows}
+    assert status[active.id].status == MEMORY_STATUS_SUPERSEDED
+    assert status[active.id].superseded_by == "new-item-id"
+    assert status[dependent.id].status == MEMORY_STATUS_SUPERSEDED
+    assert status[dependent.id].superseded_by == "new-item-id"
+
+
+def test_tombstone_store_keeps_only_the_newest_bounded_set(repository):
+    scope = MemoryScope(1, "alice")
+    start = datetime.now(timezone.utc) - timedelta(days=2)
+    with repository._sessions.begin() as session:
+        session.execute(
+            insert(memory_tombstones),
+            [
+                {
+                    "id": f"tombstone-{index}",
+                    "tenant_id": scope.tenant_id,
+                    "subject_id": scope.subject_id,
+                    "topic": "",
+                    "fingerprint": f"fingerprint-{index}",
+                    "source_message_id": None,
+                    "created_at": start + timedelta(seconds=index),
+                }
+                for index in range(501)
+            ],
+        )
+    repository.add_tombstone(
+        scope, topic="", fingerprint="newest-fingerprint", source_message_id=""
+    )
+    rows = repository.list_tombstones(scope)
+    assert len(rows) == 500
+    fingerprints = {row.fingerprint for row in rows}
+    assert "newest-fingerprint" in fingerprints
+    assert "fingerprint-0" not in fingerprints
