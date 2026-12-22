@@ -96,7 +96,7 @@ def test_plugin_persists_terminal_answer_before_emitting_it():
     assert completed.wait(1)
     assert order == [
         ("emit", "part", "final_answer"),
-        ("persist", "done", "final_answer"),
+        ("persist", "partdone", "final_answer"),
         ("emit", "done", "final_answer"),
     ]
     plugin.close()

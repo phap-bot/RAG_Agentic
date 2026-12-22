@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Executor, ThreadPoolExecutor
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 import logging
 from typing import Any
 
@@ -68,15 +69,21 @@ class ChatCompletionStreamPlugin:
         session_id = chat_manage.session_id
 
         def consume() -> None:
+            answer_parts: list[str] = []
             try:
                 for event in stream:
+                    if event.type == "final_answer":
+                        answer_parts.append(event.content)
                     if (
                         self._finalize_turn is not None
                         and event.type == "final_answer"
                         and event.done
                     ):
                         try:
-                            self._finalize_turn(chat_manage, event)
+                            self._finalize_turn(
+                                chat_manage,
+                                replace(event, content="".join(answer_parts)),
+                            )
                         except Exception:
                             logger.exception(
                                 "chat assistant message persistence failed session_id=%s message_id=%s",
