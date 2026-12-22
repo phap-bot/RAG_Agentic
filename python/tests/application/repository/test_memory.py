@@ -187,6 +187,72 @@ def test_vector_search_ranks_full_active_scope_and_filters_model_and_threshold(r
     assert [item.id for item in hits] == ["low-importance-match"]
 
 
+def test_postgres_halfvec_search_uses_database_order_and_returns_scoped_items(
+    repository, monkeypatch
+):
+    scope = MemoryScope(1, "alice")
+    with repository._sessions() as session:
+        item = session.execute(
+            select(memory_items).where(memory_items.c.id == "profile")
+        ).mappings().one()
+    calls = []
+
+    class _Result:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return [item]
+
+    class _Connection:
+        class _Dialect:
+            name = "postgresql"
+
+        dialect = _Dialect()
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get_bind(self):
+            return _Connection()
+
+        def connection(self):
+            return self
+
+        def execute(self, statement, params):
+            calls.append((str(statement), params))
+            return _Result()
+
+    monkeypatch.setattr(
+        "rag_agentic.application.repository.memory.inspect",
+        lambda _connection: type(
+            "_Inspector", (), {"get_columns": lambda _self, _table: [{"name": "embedding"}]}
+        )(),
+    )
+    repository._sessions = _Session
+
+    hits = repository.search_items_by_vector(
+        scope,
+        (1.0, 0.0),
+        model_id="memory-embed",
+        kinds=("profile", "fact"),
+        limit=7,
+    )
+
+    assert [hit.id for hit in hits] == ["profile"]
+    query, params = calls[0]
+    assert "CAST(e.embedding AS halfvec)" in query
+    assert "ORDER BY CAST(e.embedding AS halfvec) <=>" in query
+    assert params["tenant_id"] == 1
+    assert params["subject_id"] == "alice"
+    assert params["model_id"] == "memory-embed"
+    assert params["limit"] == 7
+
+
 def test_active_recall_filters_status_expiry_and_orders_by_importance(repository):
     items = repository.list_active_by_kinds(
         MemoryScope(1, "alice"), ["fact", "preference"]

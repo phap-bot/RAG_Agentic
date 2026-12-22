@@ -1169,6 +1169,18 @@ class MemoryRepository:
         self._require_scope(scope)
         if not model_id or not kinds or not usable_embedding(vector):
             return []
+        if limit <= 0:
+            limit = 20
+        postgres_hits = self._search_items_by_postgres_vector(
+            scope,
+            vector,
+            model_id=model_id,
+            kinds=kinds,
+            limit=limit,
+            min_score=min_score,
+        )
+        if postgres_hits is not None:
+            return postgres_hits
         now = datetime.now(timezone.utc)
         statement = (
             select(memory_items, memory_item_embeddings.c.vector.label("embedding_vector"))
@@ -1207,7 +1219,66 @@ class MemoryRepository:
             if score >= min_score:
                 ranked.append((score, index, _item(row)))
         ranked.sort(key=lambda hit: (-hit[0], hit[1]))
-        return [item for _, _, item in ranked[: max(limit, 0)]]
+        return [item for _, _, item in ranked[:limit]]
+
+    def _search_items_by_postgres_vector(
+        self,
+        scope: MemoryScope,
+        vector: Sequence[float],
+        *,
+        model_id: str,
+        kinds: Sequence[str],
+        limit: int,
+        min_score: float,
+    ) -> list[MemoryItem] | None:
+        """Use pgvector halfvec when installed, otherwise request blob fallback."""
+        stored_query = decode_embedding(encode_embedding(vector))
+        vector_literal = "[" + ",".join(format(value, ".9g") for value in stored_query) + "]"
+        kind_params = {f"kind_{index}": kind for index, kind in enumerate(kinds)}
+        kind_clause = ", ".join(f":kind_{index}" for index in range(len(kinds)))
+        statement = text(
+            "SELECT i.* FROM memory_item_embeddings e "
+            "JOIN memory_items i ON i.id = e.item_id "
+            "AND i.tenant_id = e.tenant_id AND i.subject_id = e.subject_id "
+            "WHERE e.tenant_id = :tenant_id AND e.subject_id = :subject_id "
+            "AND e.model_id = :model_id AND e.dims = :dims "
+            "AND e.embedding IS NOT NULL AND i.status = :active "
+            "AND (i.expires_at IS NULL OR i.expires_at > :now) "
+            f"AND i.kind IN ({kind_clause}) "
+            "AND 1 - (CAST(e.embedding AS halfvec) <=> CAST(:query AS halfvec)) >= :min_score "
+            "ORDER BY CAST(e.embedding AS halfvec) <=> CAST(:query AS halfvec) LIMIT :limit"
+        )
+        params: dict[str, object] = {
+            "tenant_id": scope.tenant_id,
+            "subject_id": scope.subject_id,
+            "model_id": model_id,
+            "dims": len(vector),
+            "active": MEMORY_STATUS_ACTIVE,
+            "now": datetime.now(timezone.utc),
+            "query": vector_literal,
+            "min_score": min_score,
+            "limit": limit,
+            **kind_params,
+        }
+        with self._sessions() as session:
+            if session.get_bind().dialect.name != "postgresql":
+                return None
+            try:
+                has_halfvec = any(
+                    column["name"] == "embedding"
+                    for column in inspect(session.connection()).get_columns(
+                        "memory_item_embeddings"
+                    )
+                )
+            except Exception:
+                return None
+            if not has_halfvec:
+                return None
+            try:
+                rows = session.execute(statement, params).mappings().all()
+            except Exception:
+                return None
+        return [_item(row) for row in rows]
 
     def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None:
         self._require_scope(scope)
