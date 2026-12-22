@@ -217,6 +217,42 @@ def select_recall_items(
     return selected
 
 
+def select_resident_interests(
+    query: str,
+    interests: Iterable[LexicalMemoryItem | None],
+    *,
+    max_items: int,
+) -> tuple[list[LexicalMemoryItem], list[LexicalMemoryItem]]:
+    """Prioritize relevant interests, then fill from repository order.
+
+    The first returned list is injected into resident context. The second is
+    the subset actually relevant to the current query and suitable for UI
+    recall reporting.
+    """
+    candidates = tuple(interests)
+    if max_items <= 0:
+        return [], []
+
+    relevant_indexes = lexical_ranking(query, candidates)
+    selected_indexes: list[int] = []
+    for index in relevant_indexes:
+        if len(selected_indexes) >= max_items:
+            break
+        selected_indexes.append(index)
+    relevant = [candidates[index] for index in selected_indexes]
+    selected_set = set(selected_indexes)
+
+    for index, item in enumerate(candidates):
+        if len(selected_indexes) >= max_items:
+            break
+        if item is None or index in selected_set:
+            continue
+        selected_indexes.append(index)
+        selected_set.add(index)
+    selected = [candidates[index] for index in selected_indexes]
+    return selected, relevant
+
+
 __all__ = [
     "BIGRAM_HIT_WEIGHT",
     "LexicalMemoryItem",
@@ -224,5 +260,6 @@ __all__ = [
     "WORD_HIT_WEIGHT",
     "lexical_ranking",
     "select_recall_items",
+    "select_resident_interests",
     "tokenize_memory_text",
 ]

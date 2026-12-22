@@ -4,6 +4,7 @@ from rag_agentic.application.memory_lexical import (
     LexicalMemoryItem,
     lexical_ranking,
     select_recall_items,
+    select_resident_interests,
     tokenize_memory_text,
 )
 
@@ -47,3 +48,21 @@ def test_topic_and_content_features_do_not_join_across_field_boundary():
     item = LexicalMemoryItem(content="接池", topic="连")
     # No whole-word or adjacent-pair feature is synthesized across the fields.
     assert lexical_ranking("连接配置", [item]) == []
+
+
+def test_resident_interests_prioritize_relevant_then_fill_in_store_order():
+    first = LexicalMemoryItem("likes databases", topic="database")
+    second = LexicalMemoryItem("likes hiking", topic="outdoors")
+    relevant_later = LexicalMemoryItem("maintains PostgreSQL", topic="database")
+
+    selected, relevant = select_resident_interests(
+        "PostgreSQL database", [first, second, relevant_later], max_items=2
+    )
+    assert selected == [relevant_later, first]
+    assert relevant == [relevant_later, first]
+
+    selected, relevant = select_resident_interests(
+        "unmatched query", [first, second, relevant_later], max_items=2
+    )
+    assert selected == [first, second]
+    assert relevant == []
