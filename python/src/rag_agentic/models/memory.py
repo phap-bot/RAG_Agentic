@@ -258,6 +258,40 @@ def normalize_topic_key(topic: str) -> str:
     return key[:120]
 
 
+def topic_similarity(left: str, right: str) -> float:
+    """Dice score over normalized character bigrams, matching Go's topic tier."""
+    left_grams, right_grams = _topic_bigrams(left), _topic_bigrams(right)
+    if not left_grams or not right_grams:
+        return 0.0
+    shared = len(left_grams & right_grams)
+    return 2 * shared / (len(left_grams) + len(right_grams))
+
+
+def topic_is_specific_enough_to_match_loosely(topic: str) -> bool:
+    return len(normalize_topic_key(topic)) >= 4
+
+
+def topic_label_is_improvement(canonical: str, incoming: str, proposed: str) -> bool:
+    proposed_key = normalize_topic_key(proposed)
+    canonical_key = normalize_topic_key(canonical)
+    if not proposed_key or proposed_key == canonical_key or len(proposed) > 80:
+        return False
+    if proposed_key in canonical_key or len(proposed_key) < len(canonical_key):
+        return False
+    return topic_similarity(proposed, canonical) >= 0.30 and topic_similarity(proposed, incoming) >= 0.30
+
+
+def topic_looks_like_one_question(topic: str) -> bool:
+    return len(normalize_topic_key(topic)) > 24
+
+
+def _topic_bigrams(topic: str) -> set[str]:
+    characters = tuple(normalize_topic_key(topic))
+    if len(characters) == 1:
+        return {characters[0]}
+    return {"".join(characters[index : index + 2]) for index in range(len(characters) - 1)}
+
+
 def normalize_memory_key(key: str, content: str) -> str:
     """Build a stable order-independent key when a topic label is unavailable."""
     candidate = "".join(_simple_lower_character(char) for char in (key.strip() or content))
@@ -349,6 +383,10 @@ __all__ = [
     "normalize_memory_key",
     "normalize_memory_for_match",
     "normalize_topic_key",
+    "topic_similarity",
+    "topic_is_specific_enough_to_match_loosely",
+    "topic_label_is_improvement",
+    "topic_looks_like_one_question",
     "sanitize_memory_content",
     "sanitize_memory_topic",
     "redact_sensitive_memory",
