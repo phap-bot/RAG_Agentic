@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Executor, ThreadPoolExecutor
+from dataclasses import replace
+import logging
 from typing import Any, Protocol
+from uuid import uuid4
 
+from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_prompt import (
     SOURCE_DATA_BOUNDARY_PROMPT,
@@ -13,15 +18,151 @@ from rag_agentic.application.chat_prompt import (
     render_chat_prompt_placeholders,
 )
 from rag_agentic.models.api import Message
+from rag_agentic.application.knowledge_qa_finalization import publish_fallback_answer
 
 MAX_FALLBACK_KB_DOCUMENTS = 50
 MAX_FALLBACK_DESCRIPTION_LENGTH = 100
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeListingReader(Protocol):
     """Read documents visible in one already-authorized knowledge base."""
 
     def list_knowledge_by_knowledge_base_id(self, knowledge_base_id: str) -> Sequence[object]: ...
+
+
+class KnowledgeQAFallbackHandler:
+    """Run model or fixed fallback after retrieval reports no results.
+
+    The host supplies the model stream starter and event encoder so fallback
+    uses the same tenant authorization, governance, and transport policies as
+    ordinary QA. This callable can be passed directly as ``on_search_nothing``.
+    """
+
+    def __init__(
+        self,
+        list_knowledge: Callable[[str], Sequence[object]],
+        emit_event: Callable[[Any, ChatCompletionStreamEvent], None],
+        *,
+        start_model_stream: Callable[
+            [ChatManage, Sequence[Message]], Iterable[ChatCompletionStreamEvent] | None
+        ]
+        | None = None,
+        finalize_turn: Callable[[ChatManage, ChatCompletionStreamEvent], None] | None = None,
+        executor: Executor | None = None,
+    ) -> None:
+        self._list_knowledge = list_knowledge
+        self._emit_event = emit_event
+        self._start_model_stream = start_model_stream
+        self._finalize_turn = finalize_turn
+        self._executor = executor or ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="knowledge-qa-fallback"
+        )
+        self._owns_executor = executor is None
+
+    def __call__(self, _context: Any, chat: ChatManage) -> None:
+        strategy = getattr(chat.fallback_strategy, "value", chat.fallback_strategy)
+        if (
+            str(strategy).lower() != "model"
+            or not chat.fallback_prompt.strip()
+            or chat.event_bus is None
+            or self._start_model_stream is None
+        ):
+            self._publish_fixed(chat)
+            return
+        try:
+            prompt = render_model_fallback_prompt(chat, self._list_knowledge)
+            messages = build_model_fallback_messages(chat, prompt)
+        except Exception:
+            logger.exception("knowledge QA fallback prompt preparation failed")
+            self._publish_fixed(chat)
+            return
+        self._executor.submit(self._consume_model_stream, chat, messages)
+
+    def _consume_model_stream(self, chat: ChatManage, messages: Sequence[Message]) -> None:
+        try:
+            stream = self._start_model_stream(chat, messages)
+        except Exception:
+            logger.exception("knowledge QA fallback model stream could not start")
+            self._publish_fixed(chat)
+            return
+        if stream is None:
+            self._publish_fixed(chat)
+            return
+
+        answer_parts: list[str] = []
+        try:
+            for event in stream:
+                if chat.cancellation_event is not None and chat.cancellation_event.is_set():
+                    return
+                if event.type != "final_answer":
+                    # Go's fallback stream forwards answer chunks and ignores
+                    # provider thought/error frames before its fixed fallback.
+                    continue
+                if not event.done:
+                    answer_parts.append(event.content)
+                    self._emit_event(
+                        chat.event_bus,
+                        replace(event, data={**event.data, "is_fallback": True}),
+                    )
+                    continue
+
+                answer_parts.append(event.content)
+                terminal = replace(
+                    event,
+                    content="".join(answer_parts),
+                    data={**event.data, "is_fallback": True},
+                )
+                chat.chat_response = {"content": terminal.content}
+                if self._finalize_turn is not None:
+                    try:
+                        self._finalize_turn(chat, terminal)
+                    except Exception:
+                        logger.exception("knowledge QA fallback answer persistence failed")
+                        self._emit_terminal_error(chat, "Failed to save assistant message")
+                        return
+                self._emit_event(chat.event_bus, replace(event, data=terminal.data))
+                return
+        except Exception:
+            logger.exception("knowledge QA fallback model stream failed")
+            if chat.cancellation_event is not None and chat.cancellation_event.is_set():
+                return
+            self._publish_fixed(chat)
+            return
+
+        if chat.cancellation_event is None or not chat.cancellation_event.is_set():
+            logger.warning("knowledge QA fallback model stream ended without a terminal answer")
+            self._publish_fixed(chat)
+
+    def _publish_fixed(self, chat: ChatManage) -> None:
+        try:
+            publish_fallback_answer(
+                chat,
+                chat.fallback_response,
+                self._emit_event,
+                finalize_turn=self._finalize_turn,
+            )
+        except Exception:
+            logger.exception("knowledge QA fixed fallback persistence failed")
+            self._emit_terminal_error(chat, "Failed to save assistant message")
+
+    def _emit_terminal_error(self, chat: ChatManage, content: str) -> None:
+        if chat.event_bus is not None:
+            self._emit_event(
+                chat.event_bus,
+                ChatCompletionStreamEvent(
+                    id=f"fallback-error-{uuid4()}",
+                    type="error",
+                    session_id=chat.session_id,
+                    content=content,
+                    done=True,
+                ),
+            )
+
+    def close(self, wait: bool = True) -> None:
+        """Stop only the worker pool created by this handler."""
+        if self._owns_executor:
+            self._executor.shutdown(wait=wait)
 
 
 def render_model_fallback_prompt(
@@ -131,6 +272,7 @@ def _read(value: Any, name: str, default: Any = None) -> Any:
 
 __all__ = [
     "KnowledgeListingReader",
+    "KnowledgeQAFallbackHandler",
     "MAX_FALLBACK_DESCRIPTION_LENGTH",
     "MAX_FALLBACK_KB_DOCUMENTS",
     "build_fallback_kb_document_listing",

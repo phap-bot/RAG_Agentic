@@ -1,10 +1,17 @@
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_prompt import ChatHistoryTurn
+from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.knowledge_qa_fallback import (
+    KnowledgeQAFallbackHandler,
     build_fallback_kb_document_listing,
     build_model_fallback_messages,
     render_model_fallback_prompt,
 )
+
+
+class _DirectExecutor:
+    def submit(self, function, *args):
+        return function(*args)
 
 
 def test_fallback_listing_deduplicates_scopes_filters_and_caps_documents():
@@ -92,3 +99,69 @@ def test_model_fallback_messages_allow_empty_system_prompt():
     assert len(messages) == 1
     assert messages[0].role == "user"
     assert messages[0].content == "Question"
+
+
+def test_fallback_handler_persists_full_model_answer_before_terminal_event():
+    bus = object()
+    emitted = []
+    persisted = []
+
+    def start_stream(chat, messages):
+        assert messages[0].role == "system"
+        return iter(
+            [
+                ChatCompletionStreamEvent("model-1", "final_answer", chat.session_id, "first "),
+                ChatCompletionStreamEvent("model-1", "final_answer", chat.session_id, "part", done=True),
+            ]
+        )
+
+    handler = KnowledgeQAFallbackHandler(
+        lambda _kb_id: (),
+        lambda actual_bus, event: emitted.append((actual_bus, event)),
+        start_model_stream=start_stream,
+        finalize_turn=lambda _chat, event: persisted.append(event),
+        executor=_DirectExecutor(),
+    )
+    chat = ChatManage(
+        session_id="fallback-session",
+        event_bus=bus,
+        fallback_strategy="model",
+        fallback_prompt="Answer {{query}}",
+        query="Question",
+        fallback_response="Fixed response",
+    )
+
+    handler(None, chat)
+
+    assert chat.chat_response == {"content": "first part"}
+    assert [event.content for _, event in emitted] == ["first ", "part"]
+    assert all(actual_bus is bus for actual_bus, _ in emitted)
+    assert emitted[-1][1].done
+    assert emitted[-1][1].data["is_fallback"] is True
+    assert persisted[0].content == "first part"
+    assert persisted[0].data["is_fallback"] is True
+
+
+def test_fallback_handler_uses_fixed_response_when_model_start_fails():
+    emitted = []
+    handler = KnowledgeQAFallbackHandler(
+        lambda _kb_id: (),
+        lambda _bus, event: emitted.append(event),
+        start_model_stream=lambda *_: (_ for _ in ()).throw(OSError("offline")),
+        executor=_DirectExecutor(),
+    )
+    chat = ChatManage(
+        session_id="fallback-session",
+        event_bus=object(),
+        fallback_strategy="model",
+        fallback_prompt="Answer {{query}}",
+        fallback_response="Fixed response",
+    )
+
+    handler(None, chat)
+
+    assert chat.chat_response == {"content": "Fixed response"}
+    assert len(emitted) == 1
+    assert emitted[0].content == "Fixed response"
+    assert emitted[0].done
+    assert emitted[0].data["is_fallback"] is True
