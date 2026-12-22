@@ -201,10 +201,15 @@ def test_sql_runtime_wires_manual_create_and_update_effects():
     assert settings.workspace_enabled is True
     assert settings.user_enabled is True
     assert settings.item_count == 1
+    topic = runtime.repository.bump_topic(scope, "RAG quality", "ragquality")
+    assert topic is not None
+    promoted = runtime.promote_topic(scope, topic.id)
+    assert promoted.kind == "interest"
+    assert promoted.origin == "manual"
     disabled = runtime.set_enabled(scope, False)
     assert disabled.user_enabled is False
     assert disabled.effective is False
-    assert runtime.clear_memories(scope) == 1
+    assert runtime.clear_memories(scope) == 2
     subject = runtime.repository.get_subject(scope)
     assert subject is not None and subject.block_text == ""
     engine.dispose()

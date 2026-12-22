@@ -23,6 +23,7 @@ from rag_agentic.models.memory import (
     MemoryItem,
     MemorySettings,
     MemoryScope,
+    MemoryTopicView,
     MEMORY_WRITE_EXPLICIT_ONLY,
     is_mostly_redacted_memory,
     memory_fingerprint,
@@ -50,6 +51,10 @@ class MemoryItemSensitiveContentError(MemoryItemWriteError):
     """Sensitive input was mostly redacted and cannot be retained."""
 
 
+class MemoryTopicNotFoundError(LookupError):
+    """A topic is missing or has already been promoted."""
+
+
 class MemoryItemManager:
     """Apply memory domain rules before and after scoped repository writes."""
 
@@ -71,18 +76,105 @@ class MemoryItemManager:
     ) -> MemoryItem:
         config = self._enabled_config(scope)
         scope = self._current_scope(scope)
-        content = self._safe_content(content)
         if kind not in MEMORY_KINDS:
             kind = "fact"
         if importance <= 0:
             importance = _MANUAL_IMPORTANCE_DEFAULT
-        importance = _clamp_importance(importance)
+        return self._write_manual_item(
+            scope,
+            config,
+            MemoryItem(
+                id="",
+                tenant_id=scope.tenant_id,
+                subject_id=scope.subject_id,
+                kind=kind,
+                content=content,
+                importance=_clamp_importance(importance),
+                origin=MEMORY_ORIGIN_MANUAL,
+                status=MEMORY_STATUS_ACTIVE,
+                valid_from=datetime.now(timezone.utc),
+            ),
+        )
 
+    def promote_topic(self, scope: MemoryScope, topic_id: str) -> MemoryItem:
+        config = self._enabled_config(scope)
+        scope = self._current_scope(scope)
+        stat = self._repository.topic_by_id(scope, topic_id)
+        if stat is None or stat.promoted_at is not None:
+            raise MemoryTopicNotFoundError("memory topic not found")
+        item = self._write_manual_item(
+            scope,
+            config,
+            MemoryItem(
+                id="",
+                tenant_id=scope.tenant_id,
+                subject_id=scope.subject_id,
+                kind="interest",
+                content=stat.topic,
+                topic=stat.topic,
+                importance=3,
+                origin=MEMORY_ORIGIN_MANUAL,
+                status=MEMORY_STATUS_ACTIVE,
+                valid_from=datetime.now(timezone.utc),
+            ),
+        )
+        try:
+            self._repository.mark_topic_promoted(scope, stat.normalized_key)
+        except Exception:
+            _logger.warning("memory topic promotion marker failed", exc_info=True)
+        return item
+
+    def list_topics(
+        self, scope: MemoryScope, *, limit: int, offset: int
+    ) -> tuple[list[MemoryTopicView], int]:
+        stats, total = self._repository.list_unpromoted_topics(
+            scope, limit=limit, offset=offset
+        )
+        config = self._config_for_tenant(scope.tenant_id)
+        threshold = config.effective_interest_threshold if config is not None else 3
+        views = [
+            MemoryTopicView(
+                id=stat.id,
+                topic=stat.topic,
+                aliases=stat.aliases,
+                hits=stat.hits,
+                threshold=threshold,
+                last_seen_at=stat.last_seen_at,
+            )
+            for stat in stats
+        ]
+        return views, total
+
+    def delete_topic(self, scope: MemoryScope, topic_id: str) -> None:
+        scope = self._current_scope(scope)
+        stat = self._repository.topic_by_id(scope, topic_id)
+        if stat is None or stat.promoted_at is not None:
+            raise MemoryTopicNotFoundError("memory topic not found")
+        seen: set[str] = set()
+        labels = ((stat.topic,) if stat.topic else ()) + stat.aliases
+        for label in labels:
+            fingerprint = memory_fingerprint(sanitize_memory_content(label))
+            if not fingerprint or fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            try:
+                self._repository.add_tombstone(
+                    scope, topic=stat.topic, fingerprint=fingerprint
+                )
+            except Exception:
+                _logger.warning("memory topic rejection tombstone failed", exc_info=True)
+        self._repository.delete_topic(scope, topic_id)
+
+    def _write_manual_item(
+        self, scope: MemoryScope, config: MemoryExtractionConfig, item: MemoryItem
+    ) -> MemoryItem:
+        content = self._safe_content(item.content)
         if self._repository.has_tombstone(scope, memory_fingerprint(content)):
             raise MemoryItemWriteError("memory was previously forgotten")
-        topic = ""
-        normalized_key = memory_item_key(topic, content)
-        existing = self._repository.find_active_by_key(scope, normalized_key)
+        item.content = content
+        item.topic = sanitize_memory_topic(item.topic)
+        item.normalized_key = memory_item_key(item.topic, content)
+        existing = self._repository.find_active_by_key(scope, item.normalized_key)
         if (
             existing is not None
             and existing.status == MEMORY_STATUS_ACTIVE
@@ -92,24 +184,17 @@ class MemoryItemManager:
 
         replacement = existing
         if replacement is None:
-            duplicate, incoming_is_longer = self._find_contained_duplicate(scope, kind, content)
-            if duplicate is not None and not incoming_is_longer and duplicate.status == MEMORY_STATUS_ACTIVE:
+            duplicate, incoming_is_longer = self._find_contained_duplicate(
+                scope, item.kind, content
+            )
+            if (
+                duplicate is not None
+                and not incoming_is_longer
+                and duplicate.status == MEMORY_STATUS_ACTIVE
+            ):
                 return duplicate
             replacement = duplicate
 
-        item = MemoryItem(
-            id="",
-            tenant_id=scope.tenant_id,
-            subject_id=scope.subject_id,
-            kind=kind,
-            content=content,
-            topic=topic,
-            normalized_key=normalized_key,
-            importance=importance,
-            origin=MEMORY_ORIGIN_MANUAL,
-            status=MEMORY_STATUS_ACTIVE,
-            valid_from=datetime.now(timezone.utc),
-        )
         saved = self._repository.save_item(
             scope,
             item,
@@ -319,4 +404,5 @@ __all__ = [
     "MemoryItemManager",
     "MemoryItemSensitiveContentError",
     "MemoryItemWriteError",
+    "MemoryTopicNotFoundError",
 ]

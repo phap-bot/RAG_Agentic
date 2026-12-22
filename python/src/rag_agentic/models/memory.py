@@ -219,6 +219,16 @@ class MemoryTopicStat:
     updated_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryTopicView:
+    id: str
+    topic: str
+    aliases: tuple[str, ...] = ()
+    hits: int = 0
+    threshold: int = 3
+    last_seen_at: datetime | None = None
+
+
 def _utc_cursor_time(value: datetime | None) -> datetime:
     if value is None:
         return datetime.min.replace(tzinfo=timezone.utc)
@@ -391,6 +401,7 @@ __all__ = [
     "MemorySettings",
     "MemoryTombstone",
     "MemoryTopicStat",
+    "MemoryTopicView",
     "memory_fingerprint",
     "memory_item_key",
     "normalize_memory_key",

@@ -19,6 +19,7 @@ from rag_agentic.models.memory import (
     MemoryItem,
     MemoryScope,
     memory_fingerprint,
+    normalize_topic_key,
 )
 from rag_agentic.application.repository.memory import memory_doc_affinity, memory_items
 
@@ -354,5 +355,61 @@ def test_clear_spends_its_tombstone_budget_on_active_then_pending_items():
         assert all(
             tombstone.source_message_id != "source-500" for tombstone in tombstones
         )
+    finally:
+        engine.dispose()
+
+
+def test_topics_list_threshold_and_promote_only_once():
+    engine, repository, manager, changes, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        repository.ensure_subject(scope)
+        stat = repository.bump_topic(scope, "PostgreSQL", normalize_topic_key("PostgreSQL"), "Postgres")
+        repository.bump_topic(scope, "PostgreSQL", normalize_topic_key("PostgreSQL"), "Postgres")
+        assert stat is not None
+
+        topics, total = manager.list_topics(scope, limit=10, offset=0)
+        assert total == 1
+        assert topics[0].topic == "PostgreSQL"
+        assert topics[0].aliases == ("Postgres",)
+        assert topics[0].hits == 2
+        assert topics[0].threshold == 3
+
+        promoted = manager.promote_topic(scope, stat.id)
+        assert promoted.kind == "interest"
+        assert promoted.content == "PostgreSQL"
+        assert promoted.topic == "PostgreSQL"
+        assert promoted.origin == MEMORY_ORIGIN_MANUAL
+        assert manager.list_topics(scope, limit=10, offset=0) == ([], 0)
+        assert len(changes) == 1
+        try:
+            manager.promote_topic(scope, stat.id)
+        except LookupError:
+            pass
+        else:
+            raise AssertionError("a promoted topic was promoted twice")
+    finally:
+        engine.dispose()
+
+
+def test_delete_topic_tombstones_label_and_alias_before_removing_counter():
+    engine, repository, manager, _, _ = _manager()
+    scope = MemoryScope(1, "alice")
+    try:
+        repository.ensure_subject(scope)
+        stat = repository.bump_topic(scope, "PostgreSQL", "postgresql", "Postgres")
+        assert stat is not None
+
+        manager.delete_topic(scope, stat.id)
+
+        assert repository.topic_by_id(scope, stat.id) is None
+        assert repository.has_tombstone(scope, memory_fingerprint("PostgreSQL"))
+        assert repository.has_tombstone(scope, memory_fingerprint("Postgres"))
+        try:
+            manager.delete_topic(scope, stat.id)
+        except LookupError:
+            pass
+        else:
+            raise AssertionError("a deleted topic was deleted twice")
     finally:
         engine.dispose()

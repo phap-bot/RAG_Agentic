@@ -17,6 +17,7 @@ from rag_agentic.application.memory_extraction_runtime import (
 from rag_agentic.application.memory_item_management import (
     MemoryItemDisabledError,
     MemoryItemSensitiveContentError,
+    MemoryTopicNotFoundError,
 )
 from rag_agentic.application.repository.memory import MemoryConflictError
 from rag_agentic.models.memory import (
@@ -215,6 +216,64 @@ def create_memory_router(
             _logger.exception("memory clear failed tenant_id=%s", scope.tenant_id)
             raise _internal_error("Failed to clear memories", error) from None
         return {"success": True, "removed": removed}
+
+    @router.get("/memory/topics")
+    def list_topics(
+        limit: str = Query(default="50"),
+        offset: str = Query(default="0"),
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        page_limit = _parse_int(limit, 50)
+        if page_limit <= 0 or page_limit > 200:
+            page_limit = 50
+        page_offset = max(0, _parse_int(offset, 0))
+        try:
+            topics, total = runtime.list_topics(
+                scope, limit=page_limit, offset=page_offset
+            )
+        except Exception as error:
+            _logger.exception("memory topic list failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to list topics", error) from None
+        return {
+            "success": True,
+            "data": [asdict(topic) for topic in topics],
+            "total": total,
+        }
+
+    @router.post("/memory/topics/{topic_id}/promote")
+    def promote_topic(
+        topic_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            item = runtime.promote_topic(scope, topic_id)
+        except MemoryTopicNotFoundError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except (MemoryItemDisabledError, MemoryItemSensitiveContentError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        except MemoryConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception as error:
+            _logger.exception("memory topic promotion failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to promote topic", error) from None
+        return {"success": True, "data": _memory_item_json(item)}
+
+    @router.delete("/memory/topics/{topic_id}")
+    def delete_topic(
+        topic_id: str,
+        principal: MemoryAPIPrincipal = Depends(principal_dependency),
+    ) -> dict[str, object]:
+        scope = _principal_scope(principal)
+        try:
+            runtime.delete_topic(scope, topic_id)
+        except MemoryTopicNotFoundError:
+            raise HTTPException(status_code=404, detail="memory not found") from None
+        except Exception as error:
+            _logger.exception("memory topic delete failed tenant_id=%s", scope.tenant_id)
+            raise _internal_error("Failed to delete topic", error) from None
+        return {"success": True}
 
     @router.post("/memory/items/{item_id}/confirm")
     def confirm_item(

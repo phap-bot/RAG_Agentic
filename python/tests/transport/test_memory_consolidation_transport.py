@@ -1,10 +1,17 @@
+from datetime import datetime, timezone
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from rag_agentic.application.memory_consolidation import MemoryConsolidationResult
 from rag_agentic.application.memory_extraction_runtime import MemoryConsolidationDisabledError
 from rag_agentic.application.memory_item_management import MemoryItemSensitiveContentError
-from rag_agentic.models.memory import MemoryItem, MemoryScope, MemorySettings
+from rag_agentic.models.memory import (
+    MemoryItem,
+    MemoryScope,
+    MemorySettings,
+    MemoryTopicView,
+)
 from rag_agentic.transport.memory import MemoryAPIPrincipal, create_memory_router
 
 
@@ -97,6 +104,38 @@ class _Runtime:
 
     def clear_memories(self, _scope):
         return 4
+
+    def list_topics(self, scope, *, limit, offset):
+        self.write_calls.append(("topics", scope, limit, offset))
+        return [
+            MemoryTopicView(
+                id="topic-1",
+                topic="PostgreSQL",
+                aliases=("Postgres",),
+                hits=2,
+                threshold=3,
+                last_seen_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+        ], 1
+
+    def promote_topic(self, scope, topic_id):
+        self.write_calls.append(("promote-topic", scope, topic_id))
+        if self.error is not None:
+            raise self.error
+        return MemoryItem(
+            id="interest-1",
+            tenant_id=scope.tenant_id,
+            subject_id=scope.subject_id,
+            kind="interest",
+            content="PostgreSQL",
+            topic="PostgreSQL",
+            origin="manual",
+        )
+
+    def delete_topic(self, scope, topic_id):
+        self.write_calls.append(("delete-topic", scope, topic_id))
+        if self.error is not None:
+            raise self.error
 
 
 class _Repository:
@@ -312,3 +351,36 @@ def test_memory_settings_and_clear_routes_match_go_response_shapes():
     }
     assert null_enabled.json() == missing_enabled.json()
     assert cleared.json() == {"success": True, "removed": 4}
+
+
+def test_topic_routes_preserve_view_shape_and_principal_scope():
+    runtime = _Runtime()
+    client = _client(runtime, MemoryAPIPrincipal(tenant_id=7, subject_id="user:alice"))
+
+    topics = client.get("/memory/topics?limit=250&offset=-8&subject_id=other-user")
+    promoted = client.post("/memory/topics/topic-1/promote")
+    deleted = client.delete("/memory/topics/topic-1")
+
+    assert topics.status_code == 200
+    assert topics.json() == {
+        "success": True,
+        "data": [
+            {
+                "id": "topic-1",
+                "topic": "PostgreSQL",
+                "aliases": ["Postgres"],
+                "hits": 2,
+                "threshold": 3,
+                "last_seen_at": "2026-01-01T00:00:00Z",
+            }
+        ],
+        "total": 1,
+    }
+    assert promoted.status_code == 200
+    assert promoted.json()["data"]["kind"] == "interest"
+    assert deleted.json() == {"success": True}
+    assert runtime.write_calls == [
+        ("topics", MemoryScope(7, "user:alice"), 50, 0),
+        ("promote-topic", MemoryScope(7, "user:alice"), "topic-1"),
+        ("delete-topic", MemoryScope(7, "user:alice"), "topic-1"),
+    ]
