@@ -9,6 +9,7 @@ from typing import Callable, Mapping, Protocol, Sequence
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.memory_extraction import ExtractionChatModel, TranscriptSegment
+from rag_agentic.application.memory_extraction_effects import MemoryExtractionEffects
 from rag_agentic.application.memory_extraction_worker import (
     MemoryExtractionConfig,
     MemoryExtractionWorker,
@@ -45,10 +46,11 @@ def register_sql_memory_extraction_runtime(
     sessions: sessionmaker[Session],
     model_service: MemoryChatModelService,
     *,
-    after_change: Callable[[MemoryScope], None],
+    after_change: Callable[[MemoryScope], None] | None = None,
     observe_topics: Callable[
         [MemoryScope, MemoryExtractionConfig, ExtractionChatModel, Sequence[str]], object
-    ],
+    ]
+    | None = None,
     workspace_model_id: Callable[[int], str] | None = None,
     rank_existing: Callable[
         [MemoryScope, TranscriptSegment, Sequence[MemoryItem]], Sequence[MemoryItem]
@@ -59,6 +61,7 @@ def register_sql_memory_extraction_runtime(
     repository = MemoryRepository(sessions)
     message_repository = MessageRepository(sessions)
     usage_repository = SQLModelUsageRepository(sessions)
+    effects = MemoryExtractionEffects(repository)
 
     def config_for_tenant(tenant_id: int) -> MemoryExtractionConfig | None:
         value = usage_repository.get_memory_config(tenant_id)
@@ -82,8 +85,8 @@ def register_sql_memory_extraction_runtime(
         message_repository,
         config_for_tenant=config_for_tenant,
         model_for_id=model_service.get_chat_model,
-        after_change=after_change,
-        observe_topics=observe_topics,
+        after_change=after_change or effects.after_change,
+        observe_topics=observe_topics or effects.observe_topics,
         workspace_model_id=workspace_model_id or default_model_id,
         rank_existing=rank_existing,
         schedule_task=lambda payload, delay: executor.enqueue(

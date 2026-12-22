@@ -1034,6 +1034,19 @@ class MemoryRepository:
                     .values(**values)
                 )
 
+    def delete_item_embedding(self, scope: MemoryScope, item_id: str) -> None:
+        """Invalidate semantic recall after an item's text changes."""
+        self._require_scope(scope)
+        with self._sessions() as session:
+            with session.begin():
+                session.execute(
+                    memory_item_embeddings.delete().where(
+                        memory_item_embeddings.c.tenant_id == scope.tenant_id,
+                        memory_item_embeddings.c.subject_id == scope.subject_id,
+                        memory_item_embeddings.c.item_id == item_id,
+                    )
+                )
+
     def supersede_item(self, scope: MemoryScope, item_id: str, superseded_by: str) -> None:
         self._require_scope(scope)
         now = datetime.now(timezone.utc)

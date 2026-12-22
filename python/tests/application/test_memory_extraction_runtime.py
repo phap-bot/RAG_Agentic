@@ -31,7 +31,8 @@ class _Model:
     def chat(self, _messages, _options):
         return ChatResponse(
             content='{"memories":[{"action":"add","kind":"fact","topic":"database",'
-            '"content":"Uses PostgreSQL","source":1}],"topics":[]}'
+            '"content":"Uses PostgreSQL","source":1}],'
+            '"topics":["PostgreSQL","PostgreSQL","PostgreSQL"]}'
         )
 
 
@@ -81,13 +82,10 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
         )
 
     executor = _Executor()
-    topics = []
     runtime = register_sql_memory_extraction_runtime(
         executor,
         sessions,
         _ModelService(),
-        after_change=lambda _scope: None,
-        observe_topics=lambda _scope, _config, _model, labels: topics.extend(labels),
     )
     scope = MemoryScope(1, "alice")
     runtime.repository.ensure_subject(scope)
@@ -109,7 +107,13 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
     )
 
     rows, total = runtime.repository.list_items(scope, status="active")
-    assert total == 1
-    assert rows[0].content == "Uses PostgreSQL"
-    assert topics == []
+    assert total == 2
+    assert {row.content for row in rows} == {"Uses PostgreSQL", "PostgreSQL"}
+    subject = runtime.repository.get_subject(scope)
+    assert subject is not None
+    assert "PostgreSQL" in subject.block_text
+    topic = runtime.repository.top_topics(scope)[0]
+    assert topic.topic == "PostgreSQL"
+    assert topic.hits == 3
+    assert topic.promoted_at is not None
     engine.dispose()
