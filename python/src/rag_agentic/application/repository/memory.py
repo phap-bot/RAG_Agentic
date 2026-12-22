@@ -1254,6 +1254,50 @@ class MemoryRepository:
             rows = session.execute(statement).mappings().all()
         return [_item(row) for row in rows]
 
+    def item_embeddings(
+        self, scope: MemoryScope, item_ids: Sequence[str], model_id: str
+    ) -> dict[str, tuple[float, ...]]:
+        """Load only vectors written in the requested workspace model space."""
+        self._require_scope(scope)
+        if not item_ids or not model_id:
+            return {}
+        statement = select(
+            memory_item_embeddings.c.item_id,
+            memory_item_embeddings.c.vector,
+        ).where(
+            memory_item_embeddings.c.tenant_id == scope.tenant_id,
+            memory_item_embeddings.c.subject_id == scope.subject_id,
+            memory_item_embeddings.c.model_id == model_id,
+            memory_item_embeddings.c.item_id.in_(tuple(item_ids)),
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        vectors: dict[str, tuple[float, ...]] = {}
+        for row in rows:
+            try:
+                vector = decode_embedding(row["vector"] or b"")
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if usable_embedding(vector):
+                vectors[str(row["item_id"])] = vector
+        return vectors
+
+    def mark_consolidated(self, scope: MemoryScope, *, forced: bool = False) -> None:
+        """Record the daily or user-requested review clock independently."""
+        self._require_scope(scope)
+        now = datetime.now(timezone.utc)
+        field = "forced_consolidated_at" if forced else "consolidated_at"
+        with self._sessions() as session:
+            with session.begin():
+                session.execute(
+                    update(memory_subjects)
+                    .where(
+                        memory_subjects.c.tenant_id == scope.tenant_id,
+                        memory_subjects.c.subject_id == scope.subject_id,
+                    )
+                    .values(**{field: now, "updated_at": now})
+                )
+
     def _search_items_by_postgres_vector(
         self,
         scope: MemoryScope,

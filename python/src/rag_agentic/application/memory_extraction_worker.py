@@ -233,6 +233,10 @@ class MemoryExtractionWorker:
             [MemoryScope, MemoryExtractionConfig, MemoryItem], None
         ]
         | None = None,
+        after_run: Callable[
+            [MemoryScope, MemoryExtractionConfig, MemoryExtractionPayload], None
+        ]
+        | None = None,
         schedule_task: Callable[[MemoryExtractionPayload, timedelta], None] | None = None,
     ) -> None:
         self._repository = repository
@@ -244,6 +248,7 @@ class MemoryExtractionWorker:
         self._workspace_model_id = workspace_model_id or (lambda _tenant_id: "")
         self._rank_existing = rank_existing
         self._on_item_saved = on_item_saved
+        self._after_run = after_run
         self._schedule_task = schedule_task
 
     def handle(
@@ -335,6 +340,11 @@ class MemoryExtractionWorker:
             self._schedule_follow_up_if_needed(scope, payload, config)
             if retry_error is not None and self._schedule_task is None:
                 raise retry_error
+            if self._after_run is not None:
+                try:
+                    self._after_run(scope, config, payload)
+                except Exception:
+                    _logger.warning("post-extraction maintenance failed", exc_info=True)
         finally:
             self._release_safely(scope, lease_id)
 

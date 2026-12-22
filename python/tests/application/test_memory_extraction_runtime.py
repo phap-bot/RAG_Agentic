@@ -123,6 +123,7 @@ def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
     assert {row.content for row in rows} == {"Uses PostgreSQL", "PostgreSQL"}
     subject = runtime.repository.get_subject(scope)
     assert subject is not None
+    assert subject.consolidated_at is not None
     assert "PostgreSQL" in subject.block_text
     topic = runtime.repository.top_topics(scope)[0]
     assert topic.topic == "PostgreSQL"

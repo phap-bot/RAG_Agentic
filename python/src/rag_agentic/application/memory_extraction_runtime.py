@@ -9,6 +9,7 @@ from typing import Callable, Mapping, Protocol, Sequence
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.application.memory_extraction import ExtractionChatModel, TranscriptSegment
+from rag_agentic.application.memory_consolidation import MemoryConsolidator
 from rag_agentic.application.memory_extraction_effects import MemoryExtractionEffects
 from rag_agentic.application.memory_extraction_ranking import (
     MemoryEmbeddingModelService,
@@ -17,6 +18,7 @@ from rag_agentic.application.memory_extraction_ranking import (
 )
 from rag_agentic.application.memory_extraction_worker import (
     MemoryExtractionConfig,
+    MemoryExtractionPayload,
     MemoryExtractionWorker,
 )
 from rag_agentic.application.repository.memory import MemoryRepository
@@ -45,6 +47,7 @@ class MemoryExtractionRuntime:
     repository: MemoryRepository
     message_repository: MessageRepository
     embedding_store: MemoryExtractionEmbeddingStore
+    consolidator: MemoryConsolidator
 
 
 def register_sql_memory_extraction_runtime(
@@ -96,6 +99,16 @@ def register_sql_memory_extraction_runtime(
         repository, configured_embedding_service
     )
     effects = MemoryExtractionEffects(repository, embedding_store)
+    change_callback = after_change or effects.after_change
+    consolidator = MemoryConsolidator(
+        repository,
+        model_service.get_chat_model,
+        after_change=change_callback,
+        store_embedding=embedding_store.store,
+        backfill_embeddings=lambda scope, config, limit: embedding_store.backfill(
+            scope, config, limit=limit
+        ),
+    )
 
     def rank_extraction_candidates(
         scope: MemoryScope,
@@ -106,22 +119,35 @@ def register_sql_memory_extraction_runtime(
             scope, config_for_tenant(scope.tenant_id), segment, candidates
         )
 
+    def consolidate_after_run(
+        scope: MemoryScope,
+        config: MemoryExtractionConfig,
+        payload: MemoryExtractionPayload,
+    ) -> None:
+        model_id = config.extract_model_id or payload.chat_model_id or default_model_id(
+            scope.tenant_id
+        )
+        consolidator.review(scope, config, model_id)
+
     worker = MemoryExtractionWorker(
         repository,
         message_repository,
         config_for_tenant=config_for_tenant,
         model_for_id=model_service.get_chat_model,
-        after_change=after_change or effects.after_change,
+        after_change=change_callback,
         observe_topics=observe_topics or effects.observe_topics,
         workspace_model_id=workspace_model_id or default_model_id,
         rank_existing=rank_existing or rank_extraction_candidates,
         on_item_saved=embedding_store.store,
+        after_run=consolidate_after_run,
         schedule_task=lambda payload, delay: executor.enqueue(
             memory_extraction_task(payload, delay=delay)
         ),
     )
     register_memory_extraction_task(executor, worker)
-    return MemoryExtractionRuntime(worker, repository, message_repository, embedding_store)
+    return MemoryExtractionRuntime(
+        worker, repository, message_repository, embedding_store, consolidator
+    )
 
 
 __all__ = [
