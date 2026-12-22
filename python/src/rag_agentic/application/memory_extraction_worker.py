@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
+from threading import Event
 from typing import Callable, Mapping, Protocol, Sequence
 import uuid
 
@@ -53,6 +54,7 @@ class MemoryExtractionPayload:
     message_id: str = ""
     chat_model_id: str = ""
     language: str = ""
+    lf_traceparent: str = ""
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> MemoryExtractionPayload:
@@ -60,7 +62,14 @@ class MemoryExtractionPayload:
         if isinstance(tenant_id, bool) or not isinstance(tenant_id, int):
             raise ValueError("memory extraction tenant_id must be an integer")
         string_values: dict[str, str] = {}
-        for name in ("subject_id", "session_id", "message_id", "chat_model_id", "language"):
+        for name in (
+            "subject_id",
+            "session_id",
+            "message_id",
+            "chat_model_id",
+            "language",
+            "lf_traceparent",
+        ):
             item = value.get(name, "")
             if not isinstance(item, str):
                 raise ValueError(f"memory extraction {name} must be a string")
@@ -78,6 +87,37 @@ class MemoryExtractionConfig:
     interest_threshold: int = 3
     extract_delay: timedelta = DEFAULT_EXTRACT_DELAY
     extract_min_interval: timedelta = DEFAULT_EXTRACT_MIN_INTERVAL
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, object]) -> MemoryExtractionConfig:
+        enabled = value.get("enabled", False)
+        write_mode = value.get("write_mode", "")
+        extract_model_id = value.get("extract_model_id", "")
+        instructions = value.get("extract_instructions", "")
+        if not isinstance(enabled, bool):
+            raise ValueError("memory config enabled must be a boolean")
+        if not isinstance(write_mode, str):
+            raise ValueError("memory config write_mode must be a string")
+        if not isinstance(extract_model_id, str):
+            raise ValueError("memory config extract_model_id must be a string")
+        if not isinstance(instructions, str):
+            raise ValueError("memory config extract_instructions must be a string")
+        return cls(
+            enabled=enabled,
+            write_mode=write_mode,
+            extract_model_id=extract_model_id,
+            extract_instructions=instructions[:1000],
+            max_items=_positive_integer(value.get("max_items"), 200, 2000),
+            interest_threshold=_positive_integer(value.get("interest_threshold"), 3, 20),
+            extract_delay=timedelta(
+                seconds=_positive_integer(value.get("extract_delay_seconds"), 90, 3600, minimum=5)
+            ),
+            extract_min_interval=timedelta(
+                seconds=_positive_integer(
+                    value.get("extract_min_interval_seconds"), 300, 86400
+                )
+            ),
+        )
 
     @property
     def auto_extract_enabled(self) -> bool:
@@ -156,6 +196,10 @@ class TranscriptRepository(Protocol):
     ) -> list[MemoryTranscriptMessage]: ...
 
 
+class ExtractionCancelledError(RuntimeError):
+    """The task executor deadline fired before a segment could be committed."""
+
+
 class MemoryExtractionWorker:
     """Coordinate model calls with durable queue, lease, and cursor state."""
 
@@ -187,7 +231,12 @@ class MemoryExtractionWorker:
         self._rank_existing = rank_existing
         self._schedule_task = schedule_task
 
-    def handle(self, payload: MemoryExtractionPayload | Mapping[str, object]) -> None:
+    def handle(
+        self,
+        payload: MemoryExtractionPayload | Mapping[str, object],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> None:
         if isinstance(payload, Mapping):
             payload = MemoryExtractionPayload.from_mapping(payload)
         scope = MemoryScope(payload.tenant_id, payload.subject_id)
@@ -218,9 +267,11 @@ class MemoryExtractionWorker:
 
         retry_error: InvalidMemoryExtractionOutput | None = None
         try:
+            _ensure_running(cancellation_event)
             self._repository.expire_overdue(scope)
             processed = 0
             for extraction in batch.sessions:
+                _ensure_running(cancellation_event)
                 segments, more = self._collect_segments(extraction, subject.extract_cursor)
                 if not segments:
                     self._repository.checkpoint_extraction(
@@ -229,10 +280,13 @@ class MemoryExtractionWorker:
                     continue
 
                 for index, segment in enumerate(segments):
+                    _ensure_running(cancellation_event)
                     cursor = MemoryMessageCursor(segment.end, segment.end_id)
                     if segment.lines:
                         try:
-                            self._extract_segment(scope, config, payload, segment)
+                            self._extract_segment(
+                                scope, config, payload, segment, cancellation_event
+                            )
                         except InvalidMemoryExtractionOutput as error:
                             failure = MemoryExtractionFailure(
                                 session=extraction,
@@ -321,6 +375,7 @@ class MemoryExtractionWorker:
         config: MemoryExtractionConfig,
         payload: MemoryExtractionPayload,
         segment: TranscriptSegment,
+        cancellation_event: Event | None,
     ) -> MemoryExtractionResponse:
         existing = self._repository.list_active_by_kinds(
             scope, MEMORY_KINDS, EXTRACTION_RELEVANT_CANDIDATES + 1
@@ -346,6 +401,7 @@ class MemoryExtractionWorker:
                 config.extract_instructions,
             ),
         )
+        _ensure_running(cancellation_event)
         apply_extraction_decisions(
             self._repository,
             scope,
@@ -401,6 +457,19 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _ensure_running(cancellation_event: Event | None) -> None:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise ExtractionCancelledError("memory extraction task was cancelled or exceeded its deadline")
+
+
+def _positive_integer(
+    value: object, fallback: int, maximum: int, *, minimum: int = 1
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        value = fallback
+    return min(max(value, minimum), maximum)
+
+
 __all__ = [
     "DEFAULT_EXTRACT_DELAY",
     "DEFAULT_EXTRACT_MIN_INTERVAL",
@@ -409,6 +478,7 @@ __all__ = [
     "EXTRACTION_MAX_SEGMENTS_PER_RUN",
     "EXTRACTION_RELEVANT_CANDIDATES",
     "EXTRACTION_TOPIC_CANDIDATES",
+    "ExtractionCancelledError",
     "MemoryExtractionConfig",
     "MemoryExtractionPayload",
     "MemoryExtractionWorker",

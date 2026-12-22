@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from threading import Event
 
 import pytest
 from sqlalchemy import create_engine, insert, select
@@ -6,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.memory_extraction import InvalidMemoryExtractionOutput
 from rag_agentic.application.memory_extraction_worker import (
+    ExtractionCancelledError,
     MemoryExtractionConfig,
     MemoryExtractionPayload,
     MemoryExtractionWorker,
@@ -32,6 +34,17 @@ class _Model:
     def chat(self, _messages, _options):
         self.calls += 1
         return ChatResponse(content=self.content)
+
+
+class _CancellingModel(_Model):
+    def __init__(self, content, cancellation):
+        super().__init__(content)
+        self.cancellation = cancellation
+
+    def chat(self, messages, options):
+        response = super().chat(messages, options)
+        self.cancellation.set()
+        return response
 
 
 def _runtime(model, schedule_task=None):
@@ -109,6 +122,27 @@ def test_worker_extracts_and_checkpoints_user_turn_with_assistant_cursor():
     assert progress["cursor_id"] == "assistant-1"
     assert progress["pending"] is False
     engine.dispose()
+
+
+def test_memory_extraction_config_applies_go_defaults_and_bounds():
+    config = MemoryExtractionConfig.from_mapping(
+        {
+            "enabled": True,
+            "write_mode": "auto",
+            "max_items": 5000,
+            "interest_threshold": 50,
+            "extract_delay_seconds": 1,
+            "extract_min_interval_seconds": 0,
+            "extract_instructions": "x" * 1001,
+        }
+    )
+
+    assert config.auto_extract_enabled
+    assert config.effective_max_items == 2000
+    assert config.effective_interest_threshold == 20
+    assert config.extract_delay == timedelta(seconds=5)
+    assert config.extract_min_interval == timedelta(minutes=5)
+    assert len(config.extract_instructions) == 1000
 
 
 def test_worker_retries_invalid_output_and_skips_range_after_third_failure():
@@ -216,4 +250,28 @@ def test_worker_clears_scheduled_marker_when_follow_up_enqueue_fails():
     assert repository.has_pending_extraction(scope)
     assert subject is not None
     assert subject.extract_scheduled_at is None
+    engine.dispose()
+
+
+def test_worker_does_not_apply_or_checkpoint_after_executor_deadline():
+    cancellation = Event()
+    model = _CancellingModel(
+        '{"memories":[{"action":"add","kind":"profile","topic":"role",'
+        '"content":"Works on medical imaging","source":1}],"topics":[]}',
+        cancellation,
+    )
+    engine, sessions, repository, worker, _topics = _runtime(model)
+    scope = _queue_turn(repository, sessions)
+
+    with pytest.raises(ExtractionCancelledError):
+        worker.handle(
+            MemoryExtractionPayload(1, "alice", "chat-1", "assistant-1"),
+            cancellation_event=cancellation,
+        )
+
+    assert repository.list_items(scope)[1] == 0
+    assert repository.has_pending_extraction(scope)
+    subject = repository.get_subject(scope)
+    assert subject is not None
+    assert subject.extraction_state.lease_id == ""
     engine.dispose()

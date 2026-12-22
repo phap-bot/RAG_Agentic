@@ -1,0 +1,101 @@
+"""Compose SQL-backed memory extraction with model and Lite task runtimes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from typing import Callable, Mapping, Protocol, Sequence
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from rag_agentic.application.memory_extraction import ExtractionChatModel, TranscriptSegment
+from rag_agentic.application.memory_extraction_worker import (
+    MemoryExtractionConfig,
+    MemoryExtractionWorker,
+)
+from rag_agentic.application.repository.memory import MemoryRepository
+from rag_agentic.application.repository.message import MessageRepository
+from rag_agentic.application.repository.model_usage import SQLModelUsageRepository
+from rag_agentic.models.memory import MemoryItem, MemoryScope
+from rag_agentic.models.default_settings import pick_utility_model
+from rag_agentic.transport.memory_extraction_task import (
+    memory_extraction_task,
+    register_memory_extraction_task,
+)
+from rag_agentic.transport.sync_task import SyncTaskExecutor
+
+_logger = logging.getLogger(__name__)
+
+
+class MemoryChatModelService(Protocol):
+    def get_chat_model(self, tenant_id: int, model_id: str) -> ExtractionChatModel: ...
+
+    def list_models(self, tenant_id: int) -> Sequence[Mapping[str, object]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryExtractionRuntime:
+    worker: MemoryExtractionWorker
+    repository: MemoryRepository
+    message_repository: MessageRepository
+
+
+def register_sql_memory_extraction_runtime(
+    executor: SyncTaskExecutor,
+    sessions: sessionmaker[Session],
+    model_service: MemoryChatModelService,
+    *,
+    after_change: Callable[[MemoryScope], None],
+    observe_topics: Callable[
+        [MemoryScope, MemoryExtractionConfig, ExtractionChatModel, Sequence[str]], object
+    ],
+    workspace_model_id: Callable[[int], str] | None = None,
+    rank_existing: Callable[
+        [MemoryScope, TranscriptSegment, Sequence[MemoryItem]], Sequence[MemoryItem]
+    ]
+    | None = None,
+) -> MemoryExtractionRuntime:
+    """Register the SQL worker and bind its durable follow-up to the executor."""
+    repository = MemoryRepository(sessions)
+    message_repository = MessageRepository(sessions)
+    usage_repository = SQLModelUsageRepository(sessions)
+
+    def config_for_tenant(tenant_id: int) -> MemoryExtractionConfig | None:
+        value = usage_repository.get_memory_config(tenant_id)
+        return MemoryExtractionConfig.from_mapping(value) if value is not None else None
+
+    def default_model_id(tenant_id: int) -> str:
+        try:
+            model = pick_utility_model(model_service.list_models(tenant_id))
+        except Exception:
+            _logger.warning(
+                "failed to list workspace models for memory extraction tenant_id=%s",
+                tenant_id,
+                exc_info=True,
+            )
+            return ""
+        value = model.get("id", "") if model is not None else ""
+        return value if isinstance(value, str) else ""
+
+    worker = MemoryExtractionWorker(
+        repository,
+        message_repository,
+        config_for_tenant=config_for_tenant,
+        model_for_id=model_service.get_chat_model,
+        after_change=after_change,
+        observe_topics=observe_topics,
+        workspace_model_id=workspace_model_id or default_model_id,
+        rank_existing=rank_existing,
+        schedule_task=lambda payload, delay: executor.enqueue(
+            memory_extraction_task(payload, delay=delay)
+        ),
+    )
+    register_memory_extraction_task(executor, worker)
+    return MemoryExtractionRuntime(worker, repository, message_repository)
+
+
+__all__ = [
+    "MemoryChatModelService",
+    "MemoryExtractionRuntime",
+    "register_sql_memory_extraction_runtime",
+]

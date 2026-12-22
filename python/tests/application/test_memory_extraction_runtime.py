@@ -1,0 +1,115 @@
+from datetime import datetime, timedelta, timezone
+from threading import Event
+
+from sqlalchemy import create_engine, insert
+from sqlalchemy.orm import sessionmaker
+
+from rag_agentic.application.image_task_lifecycle import RetryMetadata
+from rag_agentic.application.memory_extraction_runtime import register_sql_memory_extraction_runtime
+from rag_agentic.application.repository.memory import metadata as memory_metadata
+from rag_agentic.application.repository.message import messages, metadata as message_metadata
+from rag_agentic.application.repository.model_usage import metadata as usage_metadata, tenants
+from rag_agentic.models.api import ChatResponse
+from rag_agentic.models.memory import MemoryScope
+from rag_agentic.transport.memory_extraction_task import memory_extraction_task
+from rag_agentic.transport.sync_task import TaskExecutionContext
+
+
+class _Executor:
+    def __init__(self):
+        self.handlers = {}
+        self.enqueued = []
+
+    def register_handler(self, task_type, handler):
+        self.handlers[task_type] = handler
+
+    def enqueue(self, task):
+        self.enqueued.append(task)
+
+
+class _Model:
+    def chat(self, _messages, _options):
+        return ChatResponse(
+            content='{"memories":[{"action":"add","kind":"fact","topic":"database",'
+            '"content":"Uses PostgreSQL","source":1}],"topics":[]}'
+        )
+
+
+class _ModelService:
+    def get_chat_model(self, tenant_id, model_id):
+        assert tenant_id == 1
+        assert model_id == "extract-model"
+        return _Model()
+
+    def list_models(self, tenant_id):
+        assert tenant_id == 1
+        return [
+            {
+                "id": "extract-model",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "default_for": ["Utility"],
+            }
+        ]
+
+
+def test_sql_runtime_registers_task_and_loads_tenant_config_and_model():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    memory_metadata.create_all(engine)
+    message_metadata.create_all(engine)
+    usage_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(tenants).values(
+                id=1,
+                memory_config={
+                    "enabled": True,
+                    "write_mode": "auto",
+                    "max_items": 80,
+                },
+            )
+        )
+        session.execute(
+            insert(messages).values(
+                id="user-1",
+                session_id="chat-1",
+                role="user",
+                content="We use PostgreSQL",
+                created_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            )
+        )
+
+    executor = _Executor()
+    topics = []
+    runtime = register_sql_memory_extraction_runtime(
+        executor,
+        sessions,
+        _ModelService(),
+        after_change=lambda _scope: None,
+        observe_topics=lambda _scope, _config, _model, labels: topics.extend(labels),
+    )
+    scope = MemoryScope(1, "alice")
+    runtime.repository.ensure_subject(scope)
+    _, scheduled = runtime.repository.enqueue_pending_session(
+        scope, "chat-1", timedelta(minutes=5)
+    )
+    assert scheduled
+
+    executor.handlers["memory:extract"](
+        TaskExecutionContext(Event(), RetryMetadata(0, 2), None),
+        memory_extraction_task(
+            {
+                "tenant_id": 1,
+                "subject_id": "alice",
+                "session_id": "chat-1",
+                "message_id": "assistant-1",
+            }
+        ),
+    )
+
+    rows, total = runtime.repository.list_items(scope, status="active")
+    assert total == 1
+    assert rows[0].content == "Uses PostgreSQL"
+    assert topics == []
+    engine.dispose()
