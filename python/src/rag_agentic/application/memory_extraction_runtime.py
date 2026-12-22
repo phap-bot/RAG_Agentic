@@ -126,6 +126,46 @@ class MemoryExtractionRuntime:
             language=language,
         )
 
+    def after_delegated_turn_saved(self, work: object, transcript: object, turn: object) -> None:
+        """Apply memory side effects after the delegated assistant row commits."""
+        collaboration_scope = getattr(work, "scope", None)
+        scope = MemoryScope(
+            int(getattr(collaboration_scope, "tenant_id", 0) or 0),
+            str(getattr(collaboration_scope, "user_id", "") or ""),
+        )
+        session_id = str(getattr(transcript, "session_id", "") or "")
+        message_id = str(getattr(transcript, "assistant_message_id", "") or "")
+        state = getattr(turn, "state", None)
+        references = getattr(state, "knowledge_refs", ()) if state is not None else ()
+        documents: list[MemoryDocAffinity] = []
+        seen: set[str] = set()
+        for reference in references or ():
+            if isinstance(reference, Mapping):
+                knowledge_id = str(reference.get("knowledge_id", reference.get("KnowledgeID", "")) or "")
+                knowledge_base_id = str(reference.get("knowledge_base_id", reference.get("KnowledgeBaseID", "")) or "")
+                title = str(reference.get("knowledge_title", reference.get("KnowledgeTitle", "")) or "")
+                filename = str(reference.get("knowledge_filename", reference.get("KnowledgeFilename", "")) or "")
+            else:
+                knowledge_id = str(getattr(reference, "knowledge_id", "") or "")
+                knowledge_base_id = str(getattr(reference, "knowledge_base_id", "") or "")
+                title = str(getattr(reference, "knowledge_title", "") or "")
+                filename = str(getattr(reference, "knowledge_filename", "") or "")
+            if not knowledge_id or knowledge_id in seen:
+                continue
+            seen.add(knowledge_id)
+            documents.append(
+                MemoryDocAffinity(
+                    id="",
+                    tenant_id=scope.tenant_id,
+                    subject_id=scope.subject_id,
+                    knowledge_id=knowledge_id,
+                    knowledge_base_id=knowledge_base_id,
+                    title=title or filename,
+                )
+            )
+        self.record_answer_sources(scope, documents)
+        self.schedule_extraction(scope, session_id, message_id, "")
+
     def list_topics(
         self, scope: MemoryScope, *, limit: int, offset: int
     ) -> tuple[list[MemoryTopicView], int]:

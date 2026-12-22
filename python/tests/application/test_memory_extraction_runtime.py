@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from threading import Event
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
@@ -57,6 +58,27 @@ def test_sql_runtime_schedules_every_auto_turn_once_and_persists_follow_up_sessi
     }
     assert task.options.process_in_seconds == 30
     assert runtime.repository.has_pending_extraction(scope)
+    runtime.after_delegated_turn_saved(
+        SimpleNamespace(scope=SimpleNamespace(tenant_id=1, user_id="alice")),
+        SimpleNamespace(session_id="session-3", assistant_message_id="assistant-3"),
+        SimpleNamespace(
+            state=SimpleNamespace(
+                knowledge_refs=[
+                    SimpleNamespace(
+                        knowledge_id="doc-1",
+                        knowledge_base_id="kb-1",
+                        knowledge_title="Runbook",
+                    ),
+                    SimpleNamespace(
+                        knowledge_id="doc-1",
+                        knowledge_base_id="kb-1",
+                        knowledge_title="Runbook",
+                    ),
+                ]
+            )
+        ),
+    )
+    assert runtime.document_affinity(scope, ["doc-1"]) == {"doc-1": 1}
     engine.dispose()
 
 

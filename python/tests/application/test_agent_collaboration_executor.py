@@ -206,6 +206,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         class Transcripts:
             def __init__(self):
                 self.calls = []
+                self.timeline = []
 
             def begin_turn(self, current_work):
                 self.calls.append(("begin", current_work.run.id))
@@ -216,6 +217,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
 
             def finish_turn(self, _work, transcript, turn, *, suspended, error="", duration_ms=0):
                 self.calls.append(("finish", transcript, turn, suspended, error))
+                self.timeline.append("persist")
                 return [{"url": "res://child/report.csv", "file_name": "report.csv"}]
 
         transcripts = Transcripts()
@@ -230,7 +232,11 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                 )
 
         engine = TurnEngine()
-        executor = AgentCollaborationExecutor(self.runtime, transcripts=transcripts)
+        executor = AgentCollaborationExecutor(
+            self.runtime,
+            transcripts=transcripts,
+            after_turn_persisted=lambda *_args: transcripts.timeline.append("effects"),
+        )
         result = executor.run_child_turn(
             engine, work, [Message(role="user", content="Find a source")],
             request_snapshot={"agent_id": "agent-1"},
@@ -249,6 +255,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         self.assertIsNotNone(transcripts.calls[-1][2])
         self.assertEqual("Child answer", transcripts.calls[-1][2].state.final_answer)
         self.assertFalse(transcripts.calls[-1][3])
+        self.assertEqual(["persist", "effects"], transcripts.timeline)
 
     def test_child_engine_error_is_saved_as_transcript_failure(self):
         parent = self.runtime.acquire_parent(self.scope)

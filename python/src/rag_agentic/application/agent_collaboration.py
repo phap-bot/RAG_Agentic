@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from threading import Event, Thread
 from time import monotonic
@@ -36,6 +37,9 @@ from rag_agentic.models.agent_prompt import (
     AgentPromptTransition,
     AgentRunSuspension,
 )
+
+_logger = logging.getLogger(__name__)
+AfterTurnPersisted = Callable[[CollaborationWork, DelegatedTranscript, AgentTurnResult | None], None]
 
 
 class _AgentTurnRunner(Protocol):
@@ -84,10 +88,12 @@ class AgentCollaborationExecutor:
         *,
         resolve_agent: Callable[[str], str] | None = None,
         transcripts: DelegatedTranscriptStore | None = None,
+        after_turn_persisted: AfterTurnPersisted | None = None,
     ) -> None:
         self.runtime = runtime
         self.resolve_agent = resolve_agent
         self.transcripts = transcripts
+        self.after_turn_persisted = after_turn_persisted
 
     def reconcile_child_prompts(
         self,
@@ -423,6 +429,16 @@ class AgentCollaborationExecutor:
             error=error,
             duration_ms=duration_ms,
         )
+        if not suspended and self.after_turn_persisted is not None:
+            try:
+                self.after_turn_persisted(binding.work, transcript, turn)
+            except Exception:
+                _logger.warning(
+                    "post-persistence turn effects failed session_id=%s message_id=%s",
+                    transcript.session_id,
+                    transcript.assistant_message_id,
+                    exc_info=True,
+                )
         if not isinstance(artifacts, Sequence) or isinstance(artifacts, (str, bytes)):
             raise TypeError("transcript store must return a sequence of live artifacts")
         if any(not isinstance(artifact, Mapping) for artifact in artifacts):
