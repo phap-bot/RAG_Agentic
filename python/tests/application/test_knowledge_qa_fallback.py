@@ -5,8 +5,11 @@ from rag_agentic.application.knowledge_qa_fallback import (
     KnowledgeQAFallbackHandler,
     build_fallback_kb_document_listing,
     build_model_fallback_messages,
+    make_model_fallback_stream_starter,
     render_model_fallback_prompt,
 )
+from rag_agentic.models.api import Message
+from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
 class _DirectExecutor:
@@ -165,3 +168,53 @@ def test_fallback_handler_uses_fixed_response_when_model_start_fails():
     assert emitted[0].content == "Fixed response"
     assert emitted[0].done
     assert emitted[0].data["is_fallback"] is True
+
+
+def test_fallback_stream_starter_reuses_governed_chat_stream_contract():
+    calls = []
+
+    class ChatModel:
+        def chat_stream(self, messages, options, *, cancellation_event=None):
+            calls.append((messages, options, cancellation_event))
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="Fallback answer",
+                        done=True,
+                    )
+                ]
+            )
+
+    class ModelService:
+        def get_chat_model(self, tenant_id, model_id):
+            calls.append((tenant_id, model_id))
+            return ChatModel()
+
+    chat = ChatManage(
+        session_id="session-llm",
+        chat_model_tenant_id=41,
+        tenant_id=29,
+        chat_model_id="chat-model",
+        summary_config={"temperature": 0.25, "max_completion_tokens": 128},
+        cancellation_event=None,
+    )
+    starter = make_model_fallback_stream_starter(ModelService())
+
+    events = list(
+        starter(
+            chat,
+            [Message(role="system", content="Fallback prompt"), Message(role="user", content="Question")],
+        )
+    )
+
+    assert calls[0] == (41, "chat-model")
+    sent_messages, options, cancellation_event = calls[1]
+    assert sent_messages[0].content.startswith("Fallback prompt")
+    assert options.temperature == 0.25
+    assert options.max_completion_tokens == 128
+    assert options.thinking is False
+    assert cancellation_event is None
+    assert events[-1].type == "final_answer"
+    assert events[-1].content == "Fallback answer"
+    assert events[-1].done

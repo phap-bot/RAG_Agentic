@@ -10,6 +10,14 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
+from rag_agentic.application.chat_completion import (
+    ChatCompletionConfig,
+    ModelGovernanceAttemptRepository,
+)
+from rag_agentic.application.chat_completion_stream import (
+    StreamingChatModelService,
+    start_knowledge_chat_stream,
+)
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_prompt import (
     SOURCE_DATA_BOUNDARY_PROMPT,
@@ -18,6 +26,7 @@ from rag_agentic.application.chat_prompt import (
     render_chat_prompt_placeholders,
 )
 from rag_agentic.models.api import Message
+from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.application.knowledge_qa_finalization import publish_fallback_answer
 
 MAX_FALLBACK_KB_DOCUMENTS = 50
@@ -165,6 +174,48 @@ class KnowledgeQAFallbackHandler:
             self._executor.shutdown(wait=wait)
 
 
+def make_model_fallback_stream_starter(
+    model_service: StreamingChatModelService,
+    *,
+    governance_repository: ModelGovernanceAttemptRepository | None = None,
+    shared_model: bool = False,
+    fixed_model: bool = False,
+) -> Callable[[ChatManage, Sequence[Message]], Iterable[ChatCompletionStreamEvent]]:
+    """Bind fallback to Python's normal governed and context-aware LLM stream."""
+
+    def start(chat: ChatManage, messages: Sequence[Message]) -> Iterable[ChatCompletionStreamEvent]:
+        config_values = chat.summary_config if isinstance(chat.summary_config, Mapping) else {}
+        try:
+            temperature = float(config_values.get("temperature", 0) or 0)
+        except (TypeError, ValueError):
+            temperature = 0.0
+        try:
+            max_completion_tokens = int(config_values.get("max_completion_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            max_completion_tokens = 0
+        registry = ModelContextRegistry(citations_enabled=chat.citations_enabled())
+        tenant_id = chat.chat_model_tenant_id or chat.tenant_id
+        return start_knowledge_chat_stream(
+            model_service,
+            tenant_id,
+            chat.chat_model_id,
+            chat.session_id,
+            ChatCompletionConfig(
+                temperature=temperature,
+                max_completion_tokens=max_completion_tokens,
+                thinking=False,
+            ),
+            messages,
+            model_context=registry,
+            cancellation_event=chat.cancellation_event,
+            governance_repository=governance_repository,
+            shared_model=shared_model,
+            fixed_model=fixed_model,
+        )
+
+    return start
+
+
 def render_model_fallback_prompt(
     chat: ChatManage,
     list_knowledge: Callable[[str], Sequence[object]],
@@ -277,5 +328,6 @@ __all__ = [
     "MAX_FALLBACK_KB_DOCUMENTS",
     "build_fallback_kb_document_listing",
     "build_model_fallback_messages",
+    "make_model_fallback_stream_starter",
     "render_model_fallback_prompt",
 ]
