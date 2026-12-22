@@ -106,6 +106,16 @@ class MemoryExtractionBatch:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryTranscriptMessage:
+    """Message fields consumed by the background extraction worker."""
+
+    id: str
+    role: str
+    content: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class MemorySubject:
     id: str
     tenant_id: int
@@ -219,6 +229,7 @@ __all__ = [
     "MemoryExtractionSession",
     "MemoryExtractionFailure",
     "MemoryExtractionBatch",
+    "MemoryTranscriptMessage",
     "MemoryScope",
     "MemorySubject",
     "MemoryTombstone",
