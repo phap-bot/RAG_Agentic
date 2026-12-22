@@ -10,7 +10,11 @@ from rag_agentic.application.knowledge_qa_request import (
     KnowledgeQASetupRequest,
 )
 from rag_agentic.application.knowledge_scope_resolution import KnowledgeScopeRequest
-from rag_agentic.application.repository.message import MessageRepository, metadata
+from rag_agentic.application.repository.message import (
+    ConversationMessage,
+    MessageRepository,
+    metadata,
+)
 from rag_agentic.application.session_knowledge_qa import KnowledgeQASessionService
 from rag_agentic.application.session_turn_lease import SessionTurnLeaseCoordinator
 from rag_agentic.application.session_turn_messages import SessionTurnMessageService
@@ -68,7 +72,27 @@ def test_session_service_orders_lease_persistence_and_qa_dispatch(monkeypatch):
     )
 
     result = service.run_request(
-        "request-context", request, object(), object(), user_content="typed question"
+        "request-context",
+        request,
+        object(),
+        object(),
+        user_content="typed question",
+        user_message=ConversationMessage(
+            "",
+            "session-qa",
+            "user",
+            "typed question",
+            images=({"url": "storage://image", "caption": "chart"},),
+            attachments=(
+                {
+                    "id": "doc-1",
+                    "file_name": "report.pdf",
+                    "url": "storage://private",
+                },
+            ),
+            channel="web",
+            execution_context={"web_search_enabled": True},
+        ),
     )
 
     assert result.setup.chat_manage is setup_chat
@@ -78,7 +102,12 @@ def test_session_service_orders_lease_persistence_and_qa_dispatch(monkeypatch):
     assert timeline[1][3] is True
     assert timeline[-1] == ("release", "session-qa")
     assert timeline.count(("hold", "session-qa")) == 1
-    assert repository.get_message("session-qa", setup_chat.user_message_id).content == "typed question"
+    user = repository.get_message("session-qa", setup_chat.user_message_id)
+    assert user is not None and user.content == "typed question"
+    assert user.images == ({"url": "storage://image", "caption": "chart"},)
+    assert user.attachments == ({"id": "doc-1", "file_name": "report.pdf"},)
+    assert user.channel == "web"
+    assert user.execution_context == {"web_search_enabled": True}
     assistant = repository.get_message("session-qa", setup_chat.message_id)
     assert assistant is not None and not assistant.is_completed
     engine.dispose()

@@ -24,6 +24,11 @@ messages = Table(
     Column("content", Text, nullable=False),
     Column("request_id", String(36), nullable=False, default=""),
     Column("knowledge_references", _json_type, nullable=False, default=list),
+    Column("mentioned_items", _json_type, nullable=False, default=list),
+    Column("images", _json_type, nullable=False, default=list),
+    Column("attachments", _json_type, nullable=False, default=list),
+    Column("channel", String(50), nullable=False, default=""),
+    Column("execution_context", _json_type, nullable=False, default=dict),
     Column("is_completed", Boolean, nullable=False, default=False),
     Column("is_fallback", Boolean, nullable=False, default=False),
     Column("run_state", String(32), nullable=False, default=""),
@@ -50,6 +55,11 @@ class ConversationMessage:
     created_at: datetime | None = None
     updated_at: datetime | None = None
     is_fallback: bool = False
+    mentioned_items: tuple[Mapping[str, object], ...] = ()
+    images: tuple[Mapping[str, object], ...] = ()
+    attachments: tuple[Mapping[str, object], ...] = ()
+    channel: str = ""
+    execution_context: Mapping[str, object] | None = None
 
 
 class MessageRepository:
@@ -68,6 +78,11 @@ class MessageRepository:
             content=message.content,
             request_id=message.request_id,
             knowledge_references=tuple(message.knowledge_references),
+            mentioned_items=tuple(message.mentioned_items),
+            images=tuple(message.images),
+            attachments=tuple(message.attachments),
+            channel=message.channel,
+            execution_context=dict(message.execution_context or {}),
             is_completed=message.is_completed,
             is_fallback=message.is_fallback,
             run_state=message.run_state,
@@ -214,6 +229,18 @@ def _message_values(message: ConversationMessage) -> dict[str, object]:
         "content": message.content,
         "request_id": message.request_id,
         "knowledge_references": [dict(reference) for reference in message.knowledge_references],
+        "mentioned_items": [
+            _safe_record(item, _MENTION_FIELDS) for item in message.mentioned_items
+        ],
+        "images": [_safe_record(image, _IMAGE_FIELDS) for image in message.images],
+        "attachments": [
+            _safe_record(attachment, _ATTACHMENT_FIELDS)
+            for attachment in message.attachments
+        ],
+        "channel": message.channel,
+        "execution_context": _safe_record(
+            message.execution_context or {}, _EXECUTION_CONTEXT_FIELDS
+        ),
         "is_completed": message.is_completed,
         "is_fallback": message.is_fallback,
         "run_state": message.run_state,
@@ -234,6 +261,23 @@ def _conversation_message(row: object) -> ConversationMessage:
         knowledge_references=tuple(
             dict(reference) for reference in references if isinstance(reference, Mapping)
         ),
+        mentioned_items=tuple(
+            dict(item) for item in (row["mentioned_items"] or []) if isinstance(item, Mapping)
+        ),
+        images=tuple(
+            dict(image) for image in (row["images"] or []) if isinstance(image, Mapping)
+        ),
+        attachments=tuple(
+            dict(attachment)
+            for attachment in (row["attachments"] or [])
+            if isinstance(attachment, Mapping)
+        ),
+        channel=str(row["channel"] or ""),
+        execution_context=(
+            dict(row["execution_context"])
+            if isinstance(row["execution_context"], Mapping)
+            else {}
+        ),
         is_completed=bool(row["is_completed"]),
         is_fallback=bool(row["is_fallback"]),
         run_state=str(row["run_state"] or ""),
@@ -241,6 +285,49 @@ def _conversation_message(row: object) -> ConversationMessage:
         created_at=_cursor_time(row["created_at"]),
         updated_at=_cursor_time(row["updated_at"]),
     )
+
+
+_MENTION_FIELDS = frozenset(
+    {"id", "name", "type", "kb_type", "kb_id", "kb_name", "service_id", "skill_name"}
+)
+_IMAGE_FIELDS = frozenset({"url", "caption"})
+_EXECUTION_CONTEXT_FIELDS = frozenset(
+    {
+        "agent_config_hash",
+        "question_suggestions",
+        "knowledge_base_ids",
+        "knowledge_ids",
+        "tag_ids",
+        "tag_scopes",
+        "mcp_service_ids",
+        "skill_names",
+        "local_browser_enabled",
+        "web_search_enabled",
+        "locale",
+        "suggestion_attribution",
+        "langfuse_traceparent",
+    }
+)
+_ATTACHMENT_FIELDS = frozenset(
+    {
+        "id",
+        "file_name",
+        "file_type",
+        "file_size",
+        "content",
+        "is_truncated",
+        "line_count",
+        "content_mode",
+        "token_count",
+        "selected_chunks",
+        "total_chunks",
+    }
+)
+
+
+def _safe_record(value: Mapping[str, object], allowed_fields: frozenset[str]) -> dict[str, object]:
+    """Keep the persisted wire contract and strip private/transient fields."""
+    return {key: item for key, item in value.items() if key in allowed_fields}
 
 
 __all__ = ["ConversationMessage", "MessageRepository", "messages", "metadata"]

@@ -42,6 +42,7 @@ class SessionTurnMessageService:
         request_id: str,
         *,
         user_message_id: str = "",
+        user_message: ConversationMessage | None = None,
         assistant_message: ConversationMessage | None = None,
         now: datetime | None = None,
     ) -> PersistedTurnMessages:
@@ -50,18 +51,29 @@ class SessionTurnMessageService:
         created_user = False
         created_assistant = False
         created_user_id = user_message_id
+        turn_created_at = now or datetime.now(timezone.utc)
 
         if not created_user_id:
+            user = user_message or ConversationMessage(
+                id="",
+                session_id=session_id,
+                role="user",
+                content=user_content,
+                request_id=request_id,
+                is_completed=True,
+            )
+            if user.session_id != session_id or user.role != "user":
+                raise ValueError("user message must belong to the turn session")
+            user = replace(
+                user,
+                id="",
+                content=user_content,
+                request_id=request_id,
+                is_completed=True,
+                created_at=turn_created_at,
+            )
             user = self._messages.create_message(
-                ConversationMessage(
-                    id="",
-                    session_id=session_id,
-                    role="user",
-                    content=user_content,
-                    request_id=request_id,
-                    is_completed=True,
-                    created_at=now or datetime.now(timezone.utc),
-                )
+                user
             )
             created_user_id = user.id
             created_user = True
@@ -73,7 +85,7 @@ class SessionTurnMessageService:
             content="",
             request_id=request_id,
             is_completed=False,
-            created_at=now or datetime.now(timezone.utc),
+            created_at=turn_created_at,
         )
         if assistant.session_id != session_id or assistant.role != "assistant":
             if created_user:
@@ -84,7 +96,7 @@ class SessionTurnMessageService:
             try:
                 assistant = replace(
                     assistant,
-                    created_at=now or datetime.now(timezone.utc),
+                    created_at=turn_created_at,
                 )
                 assistant = self._messages.create_message(assistant)
                 created_assistant = True

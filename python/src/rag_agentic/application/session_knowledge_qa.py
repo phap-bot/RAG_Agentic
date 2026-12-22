@@ -42,6 +42,7 @@ class KnowledgeQASessionService:
         dependencies: KnowledgeQASetupDependencies,
         *,
         user_content: str | None = None,
+        user_message: ConversationMessage | None = None,
     ) -> KnowledgeQARunResult:
         """Persist the turn shell before dispatch and release leases reliably."""
         run_context = context
@@ -77,6 +78,7 @@ class KnowledgeQASessionService:
                 request.query if user_content is None else user_content,
                 request.request_id,
                 user_message_id=request.user_message_id,
+                user_message=user_message,
                 assistant_message=assistant,
             )
             prepared_request = replace(
