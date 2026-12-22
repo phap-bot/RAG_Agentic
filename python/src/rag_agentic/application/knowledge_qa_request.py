@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Any, Protocol
 
 from rag_agentic.application.chat_manage import ChatManage
@@ -91,6 +92,7 @@ class KnowledgeQASetupRequest:
     agent: Mapping[str, Any] | None = None
     # HTTP send may acquire the session sandbox lease before persisting turns.
     turn_lease_held: bool = False
+    cancellation_event: Event | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +378,7 @@ def build_knowledge_qa_chat_manage(
         event_bus=request.event_bus,
         message_id=request.assistant_message_id,
         user_message_id=request.user_message_id,
+        cancellation_event=request.cancellation_event,
     )
     _apply_agent_overrides(
         chat,
