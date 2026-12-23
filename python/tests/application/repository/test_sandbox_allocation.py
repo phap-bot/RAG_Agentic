@@ -13,6 +13,7 @@ from rag_agentic.application.repository.sandbox_allocation import (
     PlacementPin,
     SandboxAllocationRepository,
     SessionRetiredError,
+    RetiredSession,
     assignments,
     machines,
     messages,
@@ -209,4 +210,85 @@ def test_checkpoint_presence_is_non_null_not_truthiness(repo):
             id="m-1", session_id="s-1", sandbox_checkpoint={}
         ))
     assert allocation_repo.has_sandbox_checkpoint("s-1")
+
+
+def test_retire_sessions_releases_in_input_order_and_marks_machine_empty(repo):
+    allocation_repo, factory = repo
+    retired_at = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
+    machine = UserMachine(7, "owner", 9, "cfg-a")
+    digest = machine.digest("deployment")
+    with factory.begin() as db:
+        db.execute(insert(sessions).values(
+            id="s-2", user_id="owner", sandbox_config_id=None,
+            sandbox_config_tenant_id=0, deleted_at=None,
+        ))
+        db.execute(insert(sessions).values(
+            id="s-3", user_id="owner", sandbox_config_id=None,
+            sandbox_config_tenant_id=0, deleted_at=None,
+        ))
+        db.execute(insert(machines).values(
+            machine_digest=digest, owner_tenant_id=7, owner_id="owner",
+            config_tenant_id=9, config_id="cfg-a", empty_since=None,
+        ))
+        db.execute(insert(assignments), [
+            {"session_id": "s-1", "config_tenant_id": 9, "config_id": "cfg-a",
+             "machine_digest": digest, "released_at": None, "cleanup_due_at": None},
+            {"session_id": "s-2", "config_tenant_id": 9, "config_id": "cfg-a",
+             "machine_digest": digest, "released_at": None, "cleanup_due_at": None},
+        ])
+
+    retired = allocation_repo.retire_sessions(
+        ["s-2", "s-1", "s-2", "s-3", "missing"], retired_at
+    )
+
+    assert [item.session_id for item in retired] == ["s-2", "s-1", "s-3", "missing"]
+    assert all(item.machine_empty for item in retired[:2])
+    assert retired[2:] == [RetiredSession("s-3"), RetiredSession("missing")]
+    assert retired[0].assignment.released_at == retired_at
+    assert retired[0].assignment.cleanup_due_at == retired_at
+    assert allocation_repo.get_assignment("s-3").is_tombstone
+    assert allocation_repo.get_assignment("missing") is None
+    with factory() as db:
+        empty_since = db.execute(
+            select(machines.c.empty_since).where(machines.c.machine_digest == digest)
+        ).scalar_one()
+    assert empty_since.replace(tzinfo=timezone.utc) == retired_at
+
+
+def test_retire_sessions_is_idempotent_for_already_released_assignments(repo):
+    allocation_repo, factory = repo
+    first = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    second = datetime(2026, 1, 3, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(insert(assignments).values(
+            session_id="s-1", config_tenant_id=7, config_id="cfg-a",
+            machine_digest="", released_at=first, cleanup_due_at=None,
+        ))
+
+    retired = allocation_repo.retire_sessions(["s-1", "s-1"], second)
+
+    assert len(retired) == 1
+    assert retired[0].assignment.released_at == first
+    assert not retired[0].machine_empty
+
+
+def test_retire_sessions_releases_assignment_for_soft_deleted_session(repo):
+    allocation_repo, factory = repo
+    retired_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(
+            update(sessions)
+            .where(sessions.c.id == "s-1")
+            .values(deleted_at=retired_at)
+        )
+        db.execute(insert(assignments).values(
+            session_id="s-1", config_tenant_id=7, config_id="cfg-a",
+            machine_digest="", released_at=None, cleanup_due_at=None,
+        ))
+
+    retired = allocation_repo.retire_sessions(["s-1"], retired_at)
+
+    assert len(retired) == 1
+    assert retired[0].assignment.released_at == retired_at
+    assert retired[0].assignment.cleanup_due_at is None
 

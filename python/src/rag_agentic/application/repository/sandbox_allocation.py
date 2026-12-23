@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
@@ -99,6 +99,13 @@ class AssignmentIntegrityError(RuntimeError):
     """Assignment and shared-machine identities do not agree."""
 
 
+@dataclass(frozen=True, slots=True)
+class RetiredSession:
+    session_id: str
+    assignment: PersistedAssignment | None = None
+    machine_empty: bool = False
+
+
 class SandboxAllocationRepository:
     """Persist immutable session assignments using one DB transaction."""
 
@@ -138,6 +145,124 @@ class SandboxAllocationRepository:
                     .limit(1)
                 ).first()
             )
+
+    def retire_sessions(
+        self, session_ids: list[str], at: datetime
+    ) -> list[RetiredSession]:
+        """Release placements and tombstone unplaced sessions atomically."""
+        retired_at = _utc_microsecond(at)
+        ordered = list(dict.fromkeys(session_id for session_id in session_ids if session_id))
+        if not ordered:
+            return []
+
+        output: list[RetiredSession] = []
+        with self._session_factory.begin() as db:
+            existing_sessions: set[str] = set()
+            for session_id in sorted(ordered):
+                found = db.execute(
+                    select(sessions.c.id)
+                    .where(sessions.c.id == session_id)
+                    .with_for_update()
+                ).first()
+                if found is not None:
+                    existing_sessions.add(session_id)
+
+            by_id: dict[str, PersistedAssignment] = {}
+            digests: set[str] = set()
+            for session_id in ordered:
+                row = db.execute(
+                    select(assignments)
+                    .where(assignments.c.session_id == session_id)
+                    .with_for_update()
+                ).mappings().first()
+                assignment = _assignment(row)
+                if assignment is None:
+                    if session_id in existing_sessions:
+                        _insert_tombstone(db, session_id, retired_at)
+                    continue
+                if assignment.is_tombstone:
+                    continue
+                by_id[session_id] = assignment
+                if not assignment.released and assignment.machine_digest:
+                    digests.add(assignment.machine_digest)
+
+            for digest in sorted(digests):
+                db.execute(
+                    select(machines.c.machine_digest)
+                    .where(machines.c.machine_digest == digest)
+                    .with_for_update()
+                ).first()
+
+            released_ids: set[str] = set()
+            for session_id in ordered:
+                assignment = by_id.get(session_id)
+                if assignment is None or assignment.released:
+                    output.append(RetiredSession(session_id, assignment))
+                    continue
+                values: dict[str, Any] = {"released_at": retired_at}
+                cleanup_due_at = assignment.cleanup_due_at
+                if assignment.machine_digest:
+                    values["cleanup_due_at"] = retired_at
+                    cleanup_due_at = retired_at
+                db.execute(
+                    update(assignments)
+                    .where(
+                        assignments.c.session_id == session_id,
+                        assignments.c.released_at.is_(None),
+                    )
+                    .values(**values)
+                )
+                released_assignment = PersistedAssignment(
+                    session_id=assignment.session_id,
+                    config_tenant_id=assignment.config_tenant_id,
+                    config_id=assignment.config_id,
+                    machine_digest=assignment.machine_digest,
+                    released_at=retired_at,
+                    cleanup_due_at=cleanup_due_at,
+                )
+                by_id[session_id] = released_assignment
+                released_ids.add(session_id)
+                output.append(RetiredSession(session_id, released_assignment))
+
+            machine_empty: set[str] = set()
+            for session_id in released_ids:
+                assignment = by_id[session_id]
+                digest = assignment.machine_digest
+                if not digest:
+                    continue
+                live_count = db.execute(
+                    select(assignments.c.session_id)
+                    .where(
+                        assignments.c.machine_digest == digest,
+                        assignments.c.released_at.is_(None),
+                    )
+                    .limit(1)
+                ).first()
+                if live_count is not None:
+                    continue
+                db.execute(
+                    update(machines)
+                    .where(
+                        machines.c.machine_digest == digest,
+                        machines.c.empty_since.is_(None),
+                    )
+                    .values(empty_since=retired_at)
+                )
+                machine_empty.add(digest)
+
+            output = [
+                RetiredSession(
+                    item.session_id,
+                    item.assignment,
+                    bool(
+                        item.session_id in released_ids
+                        and item.assignment is not None
+                        and item.assignment.machine_digest in machine_empty
+                    ),
+                )
+                for item in output
+            ]
+        return output
 
     def claim_placement(
         self,
@@ -303,9 +428,46 @@ def _assignment(row: Any) -> PersistedAssignment | None:
         config_tenant_id=int(row["config_tenant_id"] or 0),
         config_id=str(row["config_id"] or ""),
         machine_digest=machine_digest,
-        released_at=row["released_at"],
-        cleanup_due_at=row["cleanup_due_at"],
+        released_at=_as_utc(row["released_at"]),
+        cleanup_due_at=_as_utc(row["cleanup_due_at"]),
     )
+
+
+def _insert_tombstone(db: Session, session_id: str, retired_at: datetime) -> None:
+    dialect = db.get_bind().dialect.name
+    insert_fn = {
+        "postgresql": postgres_insert,
+        "sqlite": sqlite_insert,
+        "mysql": mysql_insert,
+    }.get(dialect)
+    values = {
+        "session_id": session_id,
+        "config_tenant_id": 0,
+        "config_id": "",
+        "machine_digest": "",
+        "released_at": retired_at,
+        "cleanup_due_at": None,
+    }
+    if insert_fn is None:
+        db.execute(insert(assignments).values(**values))
+    elif dialect == "mysql":
+        db.execute(insert_fn(assignments).values(**values).prefix_with("IGNORE"))
+    else:
+        db.execute(
+            insert_fn(assignments)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=[assignments.c.session_id])
+        )
+
+
+def _utc_microsecond(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    return None if value is None else _utc_microsecond(value)
 
 
 __all__ = [
@@ -313,6 +475,7 @@ __all__ = [
     "PlacementConflictError",
     "PlacementPin",
     "PersistedAssignment",
+    "RetiredSession",
     "SandboxAllocationRepository",
     "SessionRetiredError",
     "messages",
