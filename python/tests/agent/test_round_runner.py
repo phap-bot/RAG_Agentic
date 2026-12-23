@@ -138,6 +138,58 @@ def llm_call(call_id="call_a", name="search", args='{"query":"rag"}'):
 
 
 class RoundRunnerTests(unittest.TestCase):
+    def test_tool_base_exception_is_contained_as_sanitized_failure(self):
+        class ToolPanic(BaseException):
+            pass
+
+        def panic(_arguments):
+            raise ToolPanic("private adapter state")
+
+        runner = AgentRoundRunner(
+            FakeChat([[answer(calls=[llm_call()])]]),
+            {"search": panic},
+        )
+
+        outcome = runner.run_round([], AgentState())
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        result = outcome.step.tool_calls[0].result
+        self.assertIsNotNone(result)
+        self.assertFalse(result.success)
+        self.assertEqual("tool search failed with an internal error", result.error)
+        self.assertNotIn("private adapter state", result.error)
+
+    def test_parallel_tool_panic_does_not_escape_executor_future(self):
+        class ToolPanic(BaseException):
+            pass
+
+        def read_file(arguments):
+            if arguments["path"] == "panic":
+                raise ToolPanic("private worker state")
+            return ToolResult(success=True, output=arguments["path"])
+
+        chat = FakeChat(
+            [[answer(calls=[
+                llm_call("read_1", "read_file", '{"path":"panic"}'),
+                llm_call("read_2", "read_file", '{"path":"healthy"}'),
+            ])]]
+        )
+        state = AgentState()
+
+        outcome = AgentRoundRunner(
+            chat,
+            {"read_file": read_file},
+            parallel_tool_calls=True,
+            max_parallel_tool_calls=2,
+        ).run_round([], state)
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        self.assertEqual(2, len(outcome.step.tool_calls))
+        self.assertFalse(outcome.step.tool_calls[0].result.success)
+        self.assertEqual("tool read_file failed with an internal error", outcome.step.tool_calls[0].result.error)
+        self.assertTrue(outcome.step.tool_calls[1].result.success)
+        self.assertEqual("healthy", outcome.step.tool_calls[1].result.output)
+
     def test_tool_schema_casts_arguments_before_handler_execution(self):
         received = []
         runner = AgentRoundRunner(

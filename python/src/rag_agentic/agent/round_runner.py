@@ -19,6 +19,7 @@ from decimal import Decimal
 from enum import Enum
 import hashlib
 import json
+import logging
 from queue import Empty, Full, Queue
 import re
 from threading import Event, Thread
@@ -85,6 +86,7 @@ from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, Stre
 
 
 MAX_TOOL_CALL_ID_LENGTH = 64
+logger = logging.getLogger(__name__)
 PAGE_BUTTON_TOOL_NAMES = frozenset({"open_page"})
 TRUNCATED_ARGUMENTS_ERROR = (
     "Tool call was not executed: the model output was cut off before the arguments "
@@ -1486,6 +1488,19 @@ class AgentRoundRunner:
                     )
                 else:
                     result = ToolResult(success=False, error=str(exc))
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                # Preserve process and interpreter control signals. Ordinary
+                # tool failures above remain detailed model-visible evidence.
+                raise
+            except BaseException:
+                # Python has no recover() equivalent for arbitrary tool code.
+                # Contain non-Exception panics at the same boundary as Go's
+                # executeRecovered; the panic value is private diagnostic data.
+                logger.exception("Agent tool %s panicked", name)
+                result = ToolResult(
+                    success=False,
+                    error=f"tool {name} failed with an internal error",
+                )
 
         return AgentToolCall(
             id=call_id,
