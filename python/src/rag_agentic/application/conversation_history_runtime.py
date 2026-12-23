@@ -10,6 +10,7 @@ from rag_agentic.application.conversation_history_indexing import (
     DocumentProcessTaskEnqueuer,
     QueuedConversationPassageWriter,
 )
+from rag_agentic.application.conversation_search import ConversationSearchApplicationService
 from rag_agentic.application.conversation_vector_search import (
     ConversationHistoryVectorSearch,
     RepositoryConversationHistoryConfigProvider,
@@ -43,6 +44,18 @@ class ConversationHistoryRuntime:
             self.messages,
             self.config_provider,
             authorization_context,
+        )
+
+    def conversation_search_service(
+        self,
+        tenant_id: int,
+        knowledge_search: KnowledgeSearchService,
+        authorization_context: KnowledgeSearchAuthorizationContext,
+    ) -> ConversationSearchApplicationService:
+        """Compose keyword search, owner checks, and configured KB vector search."""
+        return ConversationSearchApplicationService(
+            self.messages,
+            self.vector_search(tenant_id, knowledge_search, authorization_context),
         )
 
 

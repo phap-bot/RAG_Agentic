@@ -1,5 +1,11 @@
 from datetime import datetime, timezone
 
+from sqlalchemy import create_engine, insert
+from sqlalchemy.orm import sessionmaker
+
+from rag_agentic.application.conversation_history_runtime import (
+    register_sql_conversation_history_runtime,
+)
 from rag_agentic.application.conversation_vector_search import (
     ConversationHistoryConfig,
     ConversationHistoryVectorSearch,
@@ -11,6 +17,16 @@ from rag_agentic.application.knowledge_search_access import (
     SearchCaller,
 )
 from rag_agentic.application.knowledge_search_service import KnowledgeSearchResult, SearchHit
+from rag_agentic.application.repository.conversation_history import (
+    knowledge_bases,
+    metadata as history_metadata,
+    tenants as history_tenants,
+)
+from rag_agentic.application.repository.message import (
+    ConversationMessage,
+    metadata as message_metadata,
+    sessions as message_sessions,
+)
 from rag_agentic.models.conversation_search import ConversationSearchMessage
 from rag_agentic.models.rerank_passage import PassageSource
 
@@ -136,3 +152,75 @@ def test_conversation_vector_search_skips_disabled_or_incomplete_configuration()
     assert service.search_messages("query", 5) == ()
     assert not knowledge_search.calls
     assert not messages.knowledge_ids
+
+
+def test_sql_runtime_composes_vector_hits_with_owned_conversation_qa_pairs():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    message_metadata.create_all(engine)
+    history_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(message_sessions).values(
+                id="session-1",
+                tenant_id=7,
+                title="Design review",
+                kind="",
+                user_id="alice",
+                deleted_at=None,
+            )
+        )
+        session.execute(
+            insert(knowledge_bases).values(
+                id="history-kb", tenant_id=7, embedding_model_id="embedding-1", deleted_at=None
+            )
+        )
+        session.execute(
+            insert(history_tenants).values(
+                id=7,
+                chat_history_config={
+                    "enabled": True,
+                    "knowledge_base_id": "history-kb",
+                    "embedding_model_id": "embedding-1",
+                },
+                retrieval_config={"embedding_top_k": 20},
+            )
+        )
+    auth = KnowledgeSearchAuthorizationContext(SearchCaller(tenant_id=7, user_id="alice"))
+    search = KnowledgeSearch([_hit("doc-1", 0.9)])
+    runtime = register_sql_conversation_history_runtime(sessions, object())
+    runtime.messages.create_message(
+        ConversationMessage(
+            "question-1", "session-1", "user", "We discussed some earlier topic", "request-1"
+        )
+    )
+    runtime.messages.create_message(
+        ConversationMessage(
+            "answer-1", "session-1", "assistant", "The design uses Python", "request-1"
+        )
+    )
+    runtime.messages.update_message_knowledge_id("answer-1", "doc-1")
+    service = runtime.conversation_search_service(7, search, auth)
+
+    assert runtime.config_provider.get_chat_history_config(7).is_configured
+    assert search.hits[0].knowledge_id == "doc-1"
+    assert [item.id for item in runtime.messages.get_messages_by_knowledge_ids(["doc-1"])] == [
+        "answer-1"
+    ]
+    assert [
+        item.id
+        for item in runtime.vector_search(7, search, auth).search_messages(
+            "How should that system be structured?", 5
+        )
+    ] == ["answer-1"]
+    results = service.search_messages(
+        "How should that system be structured?", tenant_id=7, owner_id="alice", limit=5
+    )
+
+    assert len(results) == 1
+    assert results[0].session_title == "Design review"
+    assert results[0].query_content == "We discussed some earlier topic"
+    assert results[0].answer_content == "The design uses Python"
+    assert results[0].match_type == "vector"
+    assert search.calls[0][1] == "history-kb"
+    engine.dispose()
