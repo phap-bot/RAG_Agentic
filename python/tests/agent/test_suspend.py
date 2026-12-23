@@ -1,11 +1,30 @@
 import json
 import unittest
 
-from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot, decode_run_snapshot
+from rag_agentic.agent.suspend import (
+    PendingCall,
+    PendingRound,
+    RunSnapshot,
+    decode_run_snapshot,
+    encode_run_snapshot,
+)
 from rag_agentic.models.agent import AgentStep, AgentToolCall, ToolResult
 
 
 class RunSnapshotTests(unittest.TestCase):
+    def test_snapshot_encoding_strips_json_nul_without_changing_escaped_literal(self):
+        snapshot = RunSnapshot(
+            query="before\x00after",
+            user_messages={"literal": r"\u0000"},
+        )
+
+        encoded = encode_run_snapshot(snapshot)
+        decoded = decode_run_snapshot(encoded)
+
+        self.assertIn(b'"query":"beforeafter"', encoded)
+        self.assertEqual("beforeafter", decoded.query)
+        self.assertEqual(r"\u0000", decoded.user_messages["literal"])
+
     def test_snapshot_wire_round_trip_keeps_resume_data(self):
         snapshot = RunSnapshot(
             query="What happened?",

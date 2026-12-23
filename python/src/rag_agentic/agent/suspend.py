@@ -15,6 +15,35 @@ from rag_agentic.models.agent import AgentStep, AgentToolCall, TokenUsage, ToolR
 
 
 RUN_SNAPSHOT_VERSION = 1
+_JSON_NUL_ESCAPE = b"\\u0000"
+
+
+def strip_json_nul(data: bytes) -> bytes:
+    """Remove escaped NULs rejected by PostgreSQL jsonb without changing literals.
+
+    Copy escaped byte pairs as a unit so a literal backslash followed by the
+    characters ``u0000`` remains intact, matching Go's snapshot encoder.
+    """
+    if _JSON_NUL_ESCAPE not in data:
+        return data
+    result = bytearray()
+    index = 0
+    while index < len(data):
+        if data[index] != ord("\\") or index + 1 >= len(data):
+            result.append(data[index])
+            index += 1
+        elif data.startswith(_JSON_NUL_ESCAPE, index):
+            index += len(_JSON_NUL_ESCAPE)
+        else:
+            result.extend(data[index : index + 2])
+            index += 2
+    return bytes(result)
+
+
+def encode_run_snapshot(snapshot: RunSnapshot) -> bytes:
+    """Encode durable snapshot JSON after removing PostgreSQL-invalid NULs."""
+    encoded = json.dumps(snapshot.to_wire(), ensure_ascii=False, separators=(",", ":"))
+    return strip_json_nul(encoded.encode("utf-8"))
 
 
 def _mapping_items(value: Any) -> list[Mapping[str, Any]]:

@@ -58,7 +58,7 @@ from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.token_calibration import MIN_CALIBRATION_TOKENS, TokenCalibration
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.agent.tool_timeouts import DEFAULT_TOOL_EXECUTION_TIMEOUT, tool_execution_timeout
-from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
+from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot, encode_run_snapshot
 from rag_agentic.models.tool_images import ToolImageDescriber, describe_tool_result_images
 from rag_agentic.models.agent import (
     AgentState,
@@ -1507,7 +1507,7 @@ class AgentRoundRunner:
             user_messages=dict(state.user_messages),
             knowledge_refs=list(state.knowledge_refs),
         )
-        return json.dumps(snapshot.to_wire(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return encode_run_snapshot(snapshot)
 
     def _record_truncated_calls(self, response: ChatResponse, step: AgentStep) -> None:
         for index, call in enumerate(response.tool_calls):

@@ -40,6 +40,7 @@ from rag_agentic.agent.suspend import (
     PendingRound,
     RunSnapshot,
     decode_run_snapshot,
+    encode_run_snapshot,
 )
 from rag_agentic.agent.system_prompt import (
     BuildSystemPromptOptions,
@@ -639,7 +640,7 @@ class AgentLoop:
                             user_messages=dict(turn_state.user_messages),
                             knowledge_refs=list(turn_state.knowledge_refs),
                         )
-                        encoded = json.dumps(snapshot.to_wire(), ensure_ascii=False, separators=(",", ":"))
+                        encoded = encode_run_snapshot(snapshot).decode("utf-8")
                         collaboration.save_wait(
                             encoded.encode("utf-8"), datetime.now(timezone.utc) + timedelta(hours=1),
                         )
