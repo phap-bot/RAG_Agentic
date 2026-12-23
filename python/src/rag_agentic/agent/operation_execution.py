@@ -222,6 +222,7 @@ class _RunOperationHandler:
         except (TypeError, ValueError) as exc:
             return _failure(f"{operation.id} returned an unexpected response: {exc}")
         result = ToolResult(success=True, output=output)
+        result.poll_pending = _operation_poll_pending(operation.id, projected)
         if operation.risk in {"write", "destructive"}:
             result.data = {
                 "data_change": _operation_data_change(
@@ -1021,3 +1022,20 @@ def _operation_data_change(
     if ids:
         change["ids"] = ids
     return change
+
+
+def _operation_poll_pending(operation_id: str, result: Projected) -> bool:
+    """Mark only direct reads of one still-running operation as polls."""
+    if operation_id in {"knowledge_base.get_copy_progress", "knowledge.get_move_progress"}:
+        return result.label("status") in {"pending", "processing"}
+    if operation_id == "knowledge.get_parse_progress":
+        return result.label("parse_status") in {"pending", "processing", "finalizing"} and (
+            result.label("stall_state") != "stalled"
+        )
+    if operation_id == "data_source.get_sync_log":
+        return result.label("status") == "running"
+    if operation_id == "model.get":
+        return result.label("status") == "downloading"
+    if operation_id == "skill.get_installed":
+        return result.label("status") == "installing"
+    return False

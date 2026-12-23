@@ -60,6 +60,11 @@ class ToolResult:
     image_descriptions: list[str] = field(default_factory=list, repr=False)
     image_detail: str = field(default="", repr=False)
     image_focus: str = field(default="", repr=False)
+    # Runtime-only observations used by the tool-loop progress detector.
+    # Keep them out of snapshots and model-visible tool result JSON.
+    shell_output_digest: bytes | None = field(default=None, repr=False)
+    wait_pending: bool = field(default=False, repr=False)
+    poll_pending: bool = field(default=False, repr=False)
     suspend: Any = field(default=None, repr=False)
 
     def to_wire(self) -> dict[str, Any]:
@@ -419,6 +424,8 @@ class AgentState:
     suspended: Any = field(default=None, repr=False)
     suspended_step: AgentStep | None = field(default=None, repr=False)
     suspension_snapshot: Any = field(default=None, repr=False)
+    # Mirrors Go's json:"-" stop reason for final synthesis and telemetry.
+    tool_loop_stop: str = field(default="", repr=False)
 
     def to_wire(self) -> dict[str, Any]:
         """Serialize durable turn state, excluding in-flight runtime details."""

@@ -47,6 +47,10 @@ from rag_agentic.agent.response_policy import (
 )
 from rag_agentic.agent.think_stream import ThinkStreamSplitter, strip_think_blocks
 from rag_agentic.agent.tool_failure_guard import FailedToolCallGuard
+from rag_agentic.agent.tool_loop_guard import (
+    REPEATED_TOOL_ROUND_NOTICE,
+    ToolLoopGuard,
+)
 from rag_agentic.agent.tool_output import DEFAULT_MAX_TOOL_OUTPUT, truncate_tool_output
 from rag_agentic.agent.tool_parameters import (
     cast_parameters,
@@ -357,6 +361,7 @@ class AgentRoundRunner:
         )
         self.empty_retry = EmptyResponseRetryPolicy(max_retries=max_empty_response_retries)
         self.tool_failure_guard = FailedToolCallGuard(limit=max_consecutive_failed_tool_calls)
+        self.tool_loop_guard = ToolLoopGuard()
         self.context_controller = context_controller
         self.token_calibration = TokenCalibration(
             context_controller.estimator if context_controller is not None else Estimator()
@@ -387,6 +392,7 @@ class AgentRoundRunner:
         background_run: BackgroundRun | None = None,
         extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
         collaboration_snapshot: RunSnapshot | None = None,
+        waiting_for_child: bool = False,
         session_id: str = "",
         message_id: str = "",
     ) -> RoundOutcome:
@@ -653,14 +659,41 @@ class AgentRoundRunner:
             )
         if background_run is not None:
             step.background_seen_ids = list(background_run.take_seen())
+        observation_start = len(conversation)
         self._append_observation_messages(
             conversation, step, cancellation_event=cancellation_event
         )
         state.round_steps.append(step)
         self._apply_failed_tool_guidance(conversation, step)
+        tool_outputs = [
+            message.content for message in conversation[observation_start:] if message.role == "tool"
+        ]
+        loop_decision = self.tool_loop_guard.observe(
+            step.tool_calls,
+            tool_outputs,
+            waiting_for_child=waiting_for_child,
+        )
+        if loop_decision.stop:
+            state.tool_loop_stop = loop_decision.stop
+            state.current_round += 1
+            return RoundOutcome(
+                RoundAction.FINISH,
+                state,
+                conversation,
+                response,
+                step,
+                verdict,
+                guard_reason="tool_loop",
+            )
         state.current_round += 1
         return RoundOutcome(
-            RoundAction.CONTINUE, state, conversation, response, step, verdict
+            RoundAction.CONTINUE,
+            state,
+            conversation,
+            response,
+            step,
+            verdict,
+            runtime_notice=REPEATED_TOOL_ROUND_NOTICE if loop_decision.notify else "",
         )
 
     def collect_response(

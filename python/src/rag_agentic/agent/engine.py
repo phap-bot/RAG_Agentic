@@ -67,6 +67,10 @@ FINAL_SYNTHESIS_NOTICE = (
     "language and format. Do not claim that an unperformed action "
     'succeeded."}</runtime_event>'
 )
+REPEATED_TOOL_ROUNDS_STOPPED_ANSWER = (
+    "I stopped because repeated tool calls made no progress. "
+    "I could not produce a final answer from the available results."
+)
 MAX_ITERATIONS_FALLBACK = "Sorry, I was unable to generate a complete answer."
 DEFAULT_COMPLETION_BUDGET = 4096
 DEFAULT_AGENT_COMPLETION_BUDGET = 24576
@@ -308,6 +312,8 @@ class AgentLoop:
         options = replace(options or Options(), max_completion_tokens=completion_budget)
         self._configure_context_budget(completion_budget)
         turn_state = state if state is not None else AgentState()
+        turn_state.tool_loop_stop = ""
+        self.runner.tool_loop_guard.reset()
         conversation = history_as_sent(messages, retain_retrieval_history)
         is_child = isinstance(collaboration, CollaborationChildBinding)
         is_parent = collaboration is not None and not is_child
@@ -527,6 +533,9 @@ class AgentLoop:
                     background_run=background_run,
                     extra_tool_handlers=turn_tool_handlers or None,
                     collaboration_snapshot=collaboration_snapshot,
+                    waiting_for_child=is_parent and bool(
+                        getattr(collaboration, "pending_answer", collaboration.has_delegated_work)()
+                    ),
                     session_id=session_id,
                     message_id=message_id,
                 )
@@ -565,6 +574,8 @@ class AgentLoop:
                     last_round.runtime_notice or EMPTY_RESPONSE_RETRY_NOTICE
                 )
                 continue
+            if last_round.action is RoundAction.CONTINUE and last_round.runtime_notice:
+                pending_runtime_notice = last_round.runtime_notice
             if last_round.action is RoundAction.CANCELLED:
                 release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
@@ -572,6 +583,71 @@ class AgentLoop:
                 release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             if last_round.action is RoundAction.FINISH:
+                if last_round.guard_reason == "tool_loop":
+                    injected = 0
+                    if steer_sink is not None:
+                        injected += self._drain_steer_messages(
+                            steer_sink,
+                            turn_state,
+                            conversation,
+                            session_id=session_id,
+                            message_id=message_id,
+                            on_event=emit_turn_event,
+                            cancellation_event=cancellation_event,
+                        )
+                    if background_run is not None:
+                        injected += self._inject_background(
+                            background_run,
+                            turn_state,
+                            conversation,
+                            before_final=True,
+                            cancellation_event=cancellation_event,
+                        )
+
+                    collaboration_events = []
+                    collaboration_finished = True
+                    if is_parent:
+                        collaboration_events, input_ready, collaboration_finished = (
+                            collaboration.before_finish(cancellation_event)
+                        )
+                        if input_ready:
+                            injected += 1
+
+                    if injected or collaboration_events:
+                        next_round = turn_state.current_round
+                        if not self._within_iteration_budget(next_round):
+                            if (injected or collaboration_events) and steer_overruns < MAX_STEER_OVERRUNS:
+                                steer_overruns += 1
+                                allow_steer_overrun = True
+                            else:
+                                raise RuntimeError(
+                                    "agent iteration budget exhausted with unprocessed tool-loop input"
+                                )
+                        if collaboration_events:
+                            collaboration.clear_wait()
+                            self._deliver_collaboration_events(
+                                conversation,
+                                deliveries,
+                                collaboration_events,
+                                before_step=len(turn_state.round_steps),
+                                before_users=True,
+                            )
+                        turn_state.tool_loop_stop = ""
+                        turn_state.is_complete = False
+                        turn_state.final_answer = ""
+                        self.runner.tool_loop_guard.reset()
+                        continue
+                    if is_parent and not collaboration_finished:
+                        raise RuntimeError("collaboration finish wait returned without a result")
+                    self._synthesize_final(
+                        conversation,
+                        turn_state,
+                        options=options,
+                        on_event=emit_turn_event,
+                        cancellation_event=cancellation_event,
+                    )
+                    release_final_event()
+                    return self._turn_result(turn_state, conversation, last_round, background_run)
                 if (
                     (steer_sink is not None or background_run is not None)
                     and last_round.guard_reason == ""
@@ -718,6 +794,7 @@ class AgentLoop:
         into ``answered_result`` before calling this method.
         """
         saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
+        self.runner.tool_loop_guard.reset()
         if saved.version != RUN_SNAPSHOT_VERSION:
             raise ValueError(f"unsupported run snapshot version {saved.version}")
         if saved.between_rounds:
@@ -1308,9 +1385,15 @@ class AgentLoop:
         cancellation_event: Event | None,
     ) -> None:
         """Ask for a tool-free final answer after the ReAct round budget ends."""
+        synthesis_notice = FINAL_SYNTHESIS_NOTICE
+        if state.tool_loop_stop:
+            synthesis_notice = synthesis_notice.replace(
+                "Tool execution has ended for this run. ",
+                "Tool execution ended after repeated calls made no progress. Explain that limitation. ",
+            )
         final_options = replace(
             options or Options(),
-            runtime_notice=FINAL_SYNTHESIS_NOTICE,
+            runtime_notice=synthesis_notice,
             tools=[],
             tool_choice="none",
             thinking=False,
@@ -1326,7 +1409,7 @@ class AgentLoop:
                 )
                 prepared, completion_budget = controller.prepare_final_answer(
                     messages,
-                    FINAL_SYNTHESIS_NOTICE,
+                    synthesis_notice,
                     completion_budget=requested_budget,
                     cancellation_event=cancellation_event,
                     on_compaction=lambda result: emit_context_compaction(
@@ -1365,9 +1448,14 @@ class AgentLoop:
             state.final_answer = answer
             state.is_complete = True
         except Exception as exc:
-            state.final_answer = MAX_ITERATIONS_FALLBACK
+            state.final_answer = (
+                REPEATED_TOOL_ROUNDS_STOPPED_ANSWER
+                if state.tool_loop_stop
+                else MAX_ITERATIONS_FALLBACK
+            )
             state.is_complete = True
-            raise RuntimeError("failed to synthesize final answer after max iterations") from exc
+            reason = state.tool_loop_stop or "max iterations"
+            raise RuntimeError(f"failed to synthesize final answer after {reason}") from exc
 
 
 def _has_tool_results(state: AgentState) -> bool:

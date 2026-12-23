@@ -9,6 +9,7 @@ from rag_agentic.agent.operation_execution import (
     OperationsToolSet,
     OperationRunContext,
     _mutation_detail,
+    _operation_poll_pending,
     _resolve_labels,
     _parse_input,
 )
@@ -26,6 +27,7 @@ from rag_agentic.operations import (
     Result,
     Target,
 )
+from rag_agentic.operations.contracts import Projected
 
 
 @dataclass
@@ -498,3 +500,47 @@ def test_approval_details_summarize_sensitive_changes_and_resource_names():
     assert "Indexes: vector off, keyword on" in detail
     assert "Summary: (cleared)" in detail
     assert "Status: active" in detail
+
+
+def test_only_dedicated_reads_of_running_operations_are_marked_as_polls():
+    cases = [
+        ("knowledge_base.get_copy_progress", {"status": "pending"}, True),
+        ("knowledge_base.get_copy_progress", {"status": "completed"}, False),
+        ("knowledge.get_move_progress", {"status": "processing"}, True),
+        ("knowledge.get_parse_progress", {"parse_status": "finalizing"}, True),
+        (
+            "knowledge.get_parse_progress",
+            {"parse_status": "processing", "stall_state": "stalled"},
+            False,
+        ),
+        ("data_source.get_sync_log", {"status": "running"}, True),
+        ("model.get", {"status": "downloading"}, True),
+        ("skill.get_installed", {"status": "installing"}, True),
+        ("knowledge.get", {"status": "processing"}, False),
+    ]
+
+    for operation_id, data, expected in cases:
+        assert _operation_poll_pending(operation_id, Projected(data=data)) is expected
+
+
+def test_run_operation_returns_runtime_poll_marker_for_pending_job():
+    operation = Operation(
+        id="knowledge.get_parse_progress",
+        method="GET",
+        route="/api/v1/knowledge/:knowledge_id/parse-progress",
+        params=[Param("knowledge_id", "path", "string", required=True, description="Document id.")],
+        summary="Check parse progress",
+        result=Result(fields=[Field("parse_status"), Field("stall_state")]),
+    )
+    dispatcher = FakeDispatcher(
+        [DispatchResponse(200, b'{"parse_status":"processing","stall_state":"queued"}')]
+    )
+
+    result = execute(
+        tool_set(dispatcher, operation=operation),
+        {"operation": operation.id, "params": {"knowledge_id": "doc-1"}},
+    )
+
+    assert result.success
+    assert result.poll_pending is True
+    assert "poll_pending" not in result.to_wire()

@@ -7,6 +7,11 @@ from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.background import BackgroundDelivery
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
+from rag_agentic.agent.tool_loop_guard import (
+    MAX_REPEATED_TOOL_ROUNDS,
+    REPEATED_TOOL_ROUND_NOTICE,
+    TOOL_LOOP_NO_PROGRESS,
+)
 from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
 from rag_agentic.agent.steer import STEER_CONTINUATION_GUIDANCE, has_pending_input
 from rag_agentic.agent.system_prompt import BuildSystemPromptOptions, KnowledgeBasePromptInfo
@@ -151,6 +156,26 @@ def llm_call():
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_repeated_successful_tool_calls_warn_then_synthesize_without_tools(self):
+        tool_rounds = [[answer(calls=[llm_call()], finish="tool_calls")] for _ in range(MAX_REPEATED_TOOL_ROUNDS)]
+        chat = FakeChat([*tool_rounds, [answer("I found no matching evidence.")]])
+        state = AgentState()
+        loop = AgentLoop(
+            AgentRoundRunner(chat, {"search": lambda _: ToolResult(success=True, output="No matches.")}),
+            max_iterations=10,
+        )
+
+        result = loop.run_turn([Message(role="user", content="Find the record")], state=state)
+
+        self.assertEqual(MAX_REPEATED_TOOL_ROUNDS + 1, len(chat.calls))
+        self.assertEqual(REPEATED_TOOL_ROUND_NOTICE, chat.calls[3][1].runtime_notice)
+        self.assertEqual("none", chat.calls[-1][1].tool_choice)
+        self.assertEqual([], chat.calls[-1][1].tools)
+        self.assertTrue(all(options.tool_choice != "none" for _, options, _ in chat.calls[:-1]))
+        self.assertEqual(TOOL_LOOP_NO_PROGRESS, state.tool_loop_stop)
+        self.assertEqual("I found no matching evidence.", result.state.final_answer)
+        self.assertTrue(result.state.is_complete)
+
     def test_completion_budget_matches_go_defaults_sandbox_floor_and_model_cap(self):
         self.assertEqual(24_576, completion_budget_for())
         self.assertEqual(4_096, completion_budget_for(4_096))
