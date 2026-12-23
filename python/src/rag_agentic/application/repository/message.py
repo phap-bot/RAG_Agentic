@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Mapping
+from typing import Mapping, Sequence
 import uuid
 
-from sqlalchemy import Boolean, Column, DateTime, JSON, MetaData, String, Table, Text, insert, or_, select, update
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, JSON, MetaData, String, Table, Text, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_agentic.models.memory import MemoryMessageCursor, MemoryTranscriptMessage
+from rag_agentic.models.conversation_search import ConversationSearchMessage
 
 metadata = MetaData()
 _json_type = JSON().with_variant(JSONB(), "postgresql")
@@ -35,6 +36,16 @@ messages = Table(
     Column("model_id", String(64), nullable=False, default=""),
     Column("created_at", DateTime(timezone=True)),
     Column("updated_at", DateTime(timezone=True)),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+sessions = Table(
+    "sessions",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("title", String(255)),
+    Column("kind", String(32), nullable=False, default=""),
+    Column("user_id", String(512)),
     Column("deleted_at", DateTime(timezone=True)),
 )
 
@@ -212,6 +223,89 @@ class MessageRepository:
             for row in reversed(rows)
         ]
 
+    def search_messages_by_keyword(
+        self, tenant_id: int, owner_id: str, query: str, limit: int
+    ) -> list[ConversationSearchMessage]:
+        """Search literal message text only inside live personal sessions."""
+        if tenant_id <= 0 or not owner_id or not query.strip() or limit <= 0:
+            return []
+        escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        statement = (
+            select(
+                messages.c.id,
+                messages.c.session_id,
+                sessions.c.title.label("session_title"),
+                messages.c.request_id,
+                messages.c.role,
+                messages.c.content,
+                messages.c.created_at,
+            )
+            .select_from(messages.join(sessions, sessions.c.id == messages.c.session_id))
+            .where(
+                messages.c.deleted_at.is_(None),
+                sessions.c.deleted_at.is_(None),
+                sessions.c.tenant_id == tenant_id,
+                sessions.c.kind == "",
+                or_(sessions.c.user_id == owner_id, sessions.c.user_id.is_(None), sessions.c.user_id == ""),
+                messages.c.content.ilike(f"%{escaped}%", escape="\\"),
+            )
+            .order_by(messages.c.created_at.desc(), messages.c.id.desc())
+            .limit(limit)
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [
+            _conversation_search_message(row)
+            for row in rows
+        ]
+
+    def owned_session_ids(
+        self, tenant_id: int, owner_id: str, session_ids: Sequence[str]
+    ) -> set[str]:
+        """Re-check vector and keyword results against the caller's session scope."""
+        if tenant_id <= 0 or not owner_id or not session_ids:
+            return set()
+        statement = select(sessions.c.id).where(
+            sessions.c.tenant_id == tenant_id,
+            sessions.c.kind == "",
+            sessions.c.deleted_at.is_(None),
+            sessions.c.id.in_(tuple(dict.fromkeys(session_ids))),
+            or_(sessions.c.user_id == owner_id, sessions.c.user_id.is_(None), sessions.c.user_id == ""),
+        )
+        with self._sessions() as session:
+            return {str(row[0]) for row in session.execute(statement).all()}
+
+    def get_messages_by_request_ids(
+        self, session_id: str, request_ids: Sequence[str]
+    ) -> list[ConversationSearchMessage]:
+        """Load Q&A partners inside one already-authorized personal session."""
+        unique_ids = tuple(dict.fromkeys(request_id for request_id in request_ids if request_id))
+        if not session_id or not unique_ids:
+            return []
+        statement = (
+            select(
+                messages.c.id,
+                messages.c.session_id,
+                sessions.c.title.label("session_title"),
+                messages.c.request_id,
+                messages.c.role,
+                messages.c.content,
+                messages.c.created_at,
+            )
+            .select_from(messages.join(sessions, sessions.c.id == messages.c.session_id))
+            .where(
+                messages.c.session_id == session_id,
+                messages.c.request_id.in_(unique_ids),
+                messages.c.deleted_at.is_(None),
+                sessions.c.deleted_at.is_(None),
+                sessions.c.kind == "",
+            )
+            .order_by(messages.c.created_at.asc(), messages.c.id.asc())
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [_conversation_search_message(row) for row in rows]
+
 
 def _cursor_time(value: datetime | None) -> datetime:
     if value is None:
@@ -287,6 +381,19 @@ def _conversation_message(row: object) -> ConversationMessage:
     )
 
 
+def _conversation_search_message(row: object) -> ConversationSearchMessage:
+    created_at = row["created_at"]
+    return ConversationSearchMessage(
+        id=str(row["id"]),
+        session_id=str(row["session_id"]),
+        session_title=str(row["session_title"] or ""),
+        request_id=str(row["request_id"] or ""),
+        role=str(row["role"]),
+        content=str(row["content"] or ""),
+        created_at=_cursor_time(created_at),
+    )
+
+
 _MENTION_FIELDS = frozenset(
     {"id", "name", "type", "kb_type", "kb_id", "kb_name", "service_id", "skill_name"}
 )
@@ -330,4 +437,4 @@ def _safe_record(value: Mapping[str, object], allowed_fields: frozenset[str]) ->
     return {key: item for key, item in value.items() if key in allowed_fields}
 
 
-__all__ = ["ConversationMessage", "MessageRepository", "messages", "metadata"]
+__all__ = ["ConversationMessage", "MessageRepository", "messages", "metadata", "sessions"]

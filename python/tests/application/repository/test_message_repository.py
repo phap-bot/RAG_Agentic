@@ -1,12 +1,14 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.message import (
     ConversationMessage,
     MessageRepository,
     metadata,
+    messages,
+    sessions,
 )
 
 
@@ -139,4 +141,47 @@ def test_message_repository_persists_user_metadata_without_private_attachment_fi
     )
     assert stored.channel == "web"
     assert stored.execution_context == {"web_search_enabled": True, "locale": "vi-VN"}
+    engine.dispose()
+
+
+def test_conversation_search_is_tenant_owner_kind_and_deleted_row_scoped():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    session_factory = sessionmaker(engine)
+    created = datetime(2025, 8, 9, tzinfo=timezone.utc)
+    with session_factory.begin() as session:
+        session.execute(
+            insert(sessions),
+            [
+                {"id": "owned", "tenant_id": 1, "title": "My chat", "kind": "", "user_id": "alice", "deleted_at": None},
+                {"id": "legacy", "tenant_id": 1, "title": "Legacy chat", "kind": "", "user_id": None, "deleted_at": None},
+                {"id": "other-user", "tenant_id": 1, "title": "Private", "kind": "", "user_id": "bob", "deleted_at": None},
+                {"id": "other-tenant", "tenant_id": 2, "title": "Elsewhere", "kind": "", "user_id": "alice", "deleted_at": None},
+                {"id": "delegated", "tenant_id": 1, "title": "Delegated", "kind": "agent_delegated", "user_id": "alice", "deleted_at": None},
+                {"id": "deleted-session", "tenant_id": 1, "title": "Deleted", "kind": "", "user_id": "alice", "deleted_at": created},
+            ],
+        )
+        session.execute(
+            insert(messages),
+            [
+                {"id": "q1", "session_id": "owned", "role": "user", "content": "100% exact", "request_id": "r1", "created_at": created},
+                {"id": "a1", "session_id": "owned", "role": "assistant", "content": "The answer", "request_id": "r1", "created_at": created},
+                {"id": "legacy-hit", "session_id": "legacy", "role": "user", "content": "100% legacy", "request_id": "r2", "created_at": created},
+                {"id": "bob-hit", "session_id": "other-user", "role": "user", "content": "100% private", "request_id": "r3", "created_at": created},
+                {"id": "tenant-hit", "session_id": "other-tenant", "role": "user", "content": "100% tenant", "request_id": "r4", "created_at": created},
+                {"id": "delegated-hit", "session_id": "delegated", "role": "user", "content": "100% delegated", "request_id": "r5", "created_at": created},
+                {"id": "deleted-hit", "session_id": "deleted-session", "role": "user", "content": "100% deleted", "request_id": "r6", "created_at": created},
+            ],
+        )
+    repository = MessageRepository(session_factory)
+
+    found = repository.search_messages_by_keyword(1, "alice", "100%", 20)
+    owned = repository.owned_session_ids(1, "alice", ["owned", "legacy", "other-user", "other-tenant"])
+    partners = repository.get_messages_by_request_ids("owned", ["r1"])
+
+    assert {message.id for message in found} == {"q1", "legacy-hit"}
+    assert {message.session_id for message in found} == {"owned", "legacy"}
+    assert owned == {"owned", "legacy"}
+    assert {message.id for message in partners} == {"q1", "a1"}
+    assert all(message.session_title == "My chat" for message in partners)
     engine.dispose()

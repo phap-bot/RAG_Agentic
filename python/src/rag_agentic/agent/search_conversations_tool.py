@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Mapping
 import html
 import logging
-from typing import Protocol
 
 from rag_agentic.agent.round_runner import ToolCallContext
+from rag_agentic.application.conversation_search import (
+    ConversationSearchService,
+)
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
+from rag_agentic.models.conversation_search import ConversationSearchItem
 
 
 logger = logging.getLogger(__name__)
@@ -37,23 +38,6 @@ _TOOL_PARAMETERS = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class ConversationSearchItem:
-    session_id: str
-    session_title: str
-    created_at: datetime
-    query_content: str
-    answer_content: str
-
-
-class ConversationSearchService(Protocol):
-    """Search messages only inside the owner scope supplied by the runtime."""
-
-    def search_messages(
-        self, query: str, *, owner_id: str, limit: int
-    ) -> Sequence[ConversationSearchItem]: ...
-
-
 class SearchConversationsToolSet:
     """Bind search to a principal and omit the active session from results."""
 
@@ -61,13 +45,14 @@ class SearchConversationsToolSet:
         self,
         message_service: ConversationSearchService | None,
         *,
+        tenant_id: int,
         owner_id: str,
         current_session_id: str,
     ) -> None:
-        self._tool = SearchConversationsTool(message_service, owner_id, current_session_id)
+        self._tool = SearchConversationsTool(message_service, tenant_id, owner_id, current_session_id)
         self.definitions = (
             [Tool(type="function", function=FunctionDef(TOOL_SEARCH_CONVERSATIONS, _DESCRIPTION, _TOOL_PARAMETERS))]
-            if message_service is not None and owner_id
+            if message_service is not None and tenant_id > 0 and owner_id
             else []
         )
         self.handlers = (
@@ -81,10 +66,12 @@ class SearchConversationsTool:
     def __init__(
         self,
         message_service: ConversationSearchService | None,
+        tenant_id: int,
         owner_id: str,
         current_session_id: str,
     ) -> None:
         self._message_service = message_service
+        self._tenant_id = tenant_id
         self._owner_id = owner_id
         self._current_session_id = current_session_id
 
@@ -101,6 +88,7 @@ class SearchConversationsTool:
             # requested page when it is highly ranked by the search backend.
             items = self._message_service.search_messages(
                 query,
+                tenant_id=self._tenant_id,
                 owner_id=self._owner_id,
                 limit=limit + 2,
             )
