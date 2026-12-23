@@ -289,6 +289,40 @@ class SandboxAllocationRepository:
                 )
             )
 
+    def list_due_workspace_cleanups(
+        self, now: datetime, limit: int
+    ) -> list[PersistedAssignment]:
+        with self._session_factory() as db:
+            rows = db.execute(
+                select(assignments)
+                .where(
+                    assignments.c.cleanup_due_at.is_not(None),
+                    assignments.c.cleanup_due_at <= _utc_microsecond(now),
+                )
+                .order_by(assignments.c.cleanup_due_at, assignments.c.session_id)
+                .limit(limit)
+            ).mappings()
+            return [assignment for row in rows if (assignment := _assignment(row)) is not None]
+
+    def complete_workspace_cleanup(self, session_id: str) -> None:
+        with self._session_factory.begin() as db:
+            db.execute(
+                update(assignments)
+                .where(assignments.c.session_id == session_id)
+                .values(cleanup_due_at=None)
+            )
+
+    def retry_workspace_cleanup(self, session_id: str, next_attempt: datetime) -> None:
+        with self._session_factory.begin() as db:
+            db.execute(
+                update(assignments)
+                .where(
+                    assignments.c.session_id == session_id,
+                    assignments.c.cleanup_due_at.is_not(None),
+                )
+                .values(cleanup_due_at=_utc_microsecond(next_attempt))
+            )
+
 
     def has_sandbox_checkpoint(self, session_id: str) -> bool:
         with self._session_factory() as db:

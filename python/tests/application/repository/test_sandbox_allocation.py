@@ -549,3 +549,50 @@ def test_delete_user_machines_by_config_removes_only_matching_config(repo):
     assert allocation_repo.get_user_machine("d-b") is not None
     assert allocation_repo.get_user_machine("d-c") is not None
 
+
+def test_workspace_cleanup_due_rows_are_ordered_and_limited(repo):
+    allocation_repo, factory = repo
+    older = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    newer = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    future = datetime(2026, 1, 4, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(insert(assignments), [
+            {"session_id": "s-b", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-b", "released_at": older, "cleanup_due_at": older},
+            {"session_id": "s-a", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-a", "released_at": older, "cleanup_due_at": older},
+            {"session_id": "s-c", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-c", "released_at": newer, "cleanup_due_at": newer},
+            {"session_id": "s-future", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-future", "released_at": future, "cleanup_due_at": future},
+            {"session_id": "s-done", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-done", "released_at": older, "cleanup_due_at": None},
+        ])
+
+    due = allocation_repo.list_due_workspace_cleanups(newer, 2)
+
+    assert [assignment.session_id for assignment in due] == ["s-a", "s-b"]
+    assert all(assignment.machine_digest for assignment in due)
+
+
+def test_workspace_cleanup_retry_moves_only_pending_work(repo):
+    allocation_repo, factory = repo
+    due_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    retry_at = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(insert(assignments), [
+            {"session_id": "s-pending", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-a", "released_at": due_at, "cleanup_due_at": due_at},
+            {"session_id": "s-complete", "config_tenant_id": 7, "config_id": "cfg",
+             "machine_digest": "d-b", "released_at": due_at, "cleanup_due_at": due_at},
+        ])
+
+    allocation_repo.retry_workspace_cleanup("s-pending", retry_at)
+    allocation_repo.complete_workspace_cleanup("s-complete")
+    allocation_repo.retry_workspace_cleanup("s-complete", retry_at)
+    allocation_repo.retry_workspace_cleanup("missing", retry_at)
+
+    assert allocation_repo.list_due_workspace_cleanups(retry_at, 10)[0].session_id == "s-pending"
+    assert allocation_repo.get_assignment("s-pending").cleanup_due_at == retry_at
+    assert allocation_repo.get_assignment("s-complete").cleanup_due_at is None
+
