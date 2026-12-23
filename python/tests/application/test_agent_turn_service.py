@@ -1,0 +1,140 @@
+from rag_agentic.agent.runtime_context import RuntimeContextOptions
+from rag_agentic.application.agent_prompt_context import KnowledgeListingPage
+from rag_agentic.application.agent_turn_service import AgentTurnRequest, AgentTurnService
+from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
+from rag_agentic.models.api import Message
+
+
+class AgentEngine:
+    def __init__(self):
+        self.calls = []
+
+    def run_turn(self, messages, **kwargs):
+        self.calls.append((tuple(messages), kwargs))
+        return "turn-result"
+
+
+class KnowledgeBaseRepository:
+    def __init__(self, rows):
+        self.rows = {row["id"]: row for row in rows}
+        self.batch_calls = []
+        self.lookup_calls = []
+
+    def get_knowledge_bases_by_ids_only(self, knowledge_base_ids):
+        ids = tuple(knowledge_base_ids)
+        self.batch_calls.append(ids)
+        return tuple(self.rows[kb_id] for kb_id in ids if kb_id in self.rows)
+
+    def get_knowledge_base_by_id(self, knowledge_base_id):
+        self.lookup_calls.append(("tenant", knowledge_base_id))
+        return self.rows.get(knowledge_base_id)
+
+    def get_knowledge_base_by_id_only(self, knowledge_base_id):
+        self.lookup_calls.append(("id-only", knowledge_base_id))
+        return self.rows.get(knowledge_base_id)
+
+
+class PromptKnowledgeRepository:
+    def __init__(self):
+        self.calls = []
+
+    def list_faq_entries(self, tenant_id, knowledge_base_id, *, page, page_size):
+        self.calls.append(("faq", tenant_id, knowledge_base_id, page, page_size))
+        return None
+
+    def list_completed_knowledge(self, tenant_id, knowledge_base_id, *, page, page_size):
+        self.calls.append(("documents", tenant_id, knowledge_base_id, page, page_size))
+        return KnowledgeListingPage(1, [{"id": "kb-doc", "title": "KB document"}])
+
+
+class SelectedDocumentRepository:
+    def __init__(self, rows=(), error=None):
+        self.rows = tuple(rows)
+        self.error = error
+        self.calls = []
+
+    def get_knowledge_batch_with_shared_access(self, tenant_id, knowledge_ids):
+        self.calls.append((tenant_id, tuple(knowledge_ids)))
+        if self.error is not None:
+            raise self.error
+        return self.rows
+
+
+def test_turn_service_wires_scope_snapshot_prompt_and_selected_documents_into_loop():
+    engine = AgentEngine()
+    bases = KnowledgeBaseRepository(
+        [
+            {
+                "id": "shared-kb",
+                "tenant_id": 42,
+                "name": "Shared",
+                "indexing_strategy": {"vector_enabled": True},
+            },
+            {
+                "id": "extra-target-kb",
+                "tenant_id": 9,
+                "name": "Extra",
+                "indexing_strategy": {"wiki_enabled": True},
+            },
+        ]
+    )
+    prompt_knowledge = PromptKnowledgeRepository()
+    selected = SelectedDocumentRepository(
+        [{
+            "id": "selected-doc",
+            "knowledge_base_id": "shared-kb",
+            "title": "Mentioned document",
+            "file_name": "manual.pdf",
+            "file_type": "pdf",
+        }]
+    )
+    service = AgentTurnService(engine, bases, prompt_knowledge, selected)
+    request = AgentTurnRequest(
+        messages=(Message(role="user", content="Question"),),
+        caller_tenant_id=7,
+        knowledge_base_ids=("shared-kb",),
+        knowledge_ids=("selected-doc",),
+        search_targets=(
+            KnowledgeSearchTarget("shared-kb", 42),
+            KnowledgeSearchTarget("extra-target-kb", 9),
+        ),
+        runtime_context=RuntimeContextOptions(session_id="session-1", assistant_name="Mira"),
+        session_id="session-1",
+        message_id="message-1",
+    )
+
+    result = service.run_turn(request, on_event="event-sink")
+
+    assert result == "turn-result"
+    assert bases.batch_calls == [("shared-kb", "extra-target-kb")]
+    assert bases.lookup_calls == []
+    assert prompt_knowledge.calls == [("documents", 42, "shared-kb", 1, 10)]
+    assert selected.calls == [(7, ("selected-doc",))]
+    messages, kwargs = engine.calls[0]
+    assert messages == request.messages
+    assert kwargs["agent_knowledge_bases"][0].name == "Shared"
+    assert kwargs["agent_knowledge_bases"][0].recent_docs[0].title == "KB document"
+    assert kwargs["runtime_context"].session_id == "session-1"
+    assert kwargs["runtime_context"].assistant_name == "Mira"
+    assert kwargs["runtime_context"].knowledge_bases == kwargs["agent_knowledge_bases"]
+    assert kwargs["runtime_context"].pinned_documents[0].file_type == "pdf"
+    assert kwargs["session_id"] == "session-1"
+    assert kwargs["message_id"] == "message-1"
+    assert kwargs["on_event"] == "event-sink"
+
+
+def test_turn_service_treats_selected_document_lookup_failure_as_empty_context():
+    engine = AgentEngine()
+    bases = KnowledgeBaseRepository([])
+    selected = SelectedDocumentRepository(error=RuntimeError("storage unavailable"))
+    service = AgentTurnService(engine, bases, PromptKnowledgeRepository(), selected)
+
+    service.run_turn(
+        AgentTurnRequest(
+            messages=(Message(role="user", content="Question"),),
+            caller_tenant_id=7,
+            knowledge_ids=("doc-1",),
+        )
+    )
+
+    assert engine.calls[0][1]["runtime_context"].pinned_documents == ()
