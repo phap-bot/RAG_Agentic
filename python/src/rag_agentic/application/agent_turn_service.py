@@ -17,6 +17,10 @@ from rag_agentic.application.agent_knowledge_snapshot import (
     AgentKnowledgeBaseRepository,
     AgentKnowledgeBaseSnapshot,
 )
+from rag_agentic.application.agent_attachment_resolution import (
+    TemporaryDocumentLookup,
+    resolve_session_attachment_urls,
+)
 from rag_agentic.application.agent_prompt_context import (
     AgentPromptKnowledgeRepository,
     SelectedDocumentMetadataError,
@@ -86,12 +90,14 @@ class AgentTurnService:
         selected_documents: SelectedDocumentRepository,
         *,
         image_describer: Callable[[Sequence[str]], Sequence[str]] | None = None,
+        temporary_documents: TemporaryDocumentLookup | None = None,
     ) -> None:
         self._engine = engine
         self._knowledge_bases = knowledge_bases
         self._prompt_knowledge = prompt_knowledge
         self._selected_documents = selected_documents
         self._image_describer = image_describer
+        self._temporary_documents = temporary_documents
 
     def run_turn(self, request: AgentTurnRequest, **engine_options: Any) -> Any:
         """Build KB/document context and execute the configured agent loop."""
@@ -110,6 +116,13 @@ class AgentTurnService:
             knowledge=self._prompt_knowledge,
         )
         selected_documents = self._selected_documents_for_request(request)
+        attachments = request.attachments
+        if self._temporary_documents is not None:
+            attachments = resolve_session_attachment_urls(
+                request.caller_tenant_id,
+                attachments,
+                self._temporary_documents,
+            ).attachments
         agent_prompt_options = request.agent_prompt_options or BuildSystemPromptOptions()
         messages = _prepare_agent_messages(
             request.messages,
@@ -118,7 +131,7 @@ class AgentTurnService:
             request.model_supports_vision,
             self._image_describer,
             request.quoted_context,
-            request.attachments,
+            attachments,
             request.staged_attachments,
             agent_prompt_options.workspace_layout,
         )

@@ -85,6 +85,7 @@ class ConversationAttachment:
     is_truncated: bool = False
     line_count: int = 0
     id: str = ""
+    resource_ref: str = ""
     token_count: int = 0
     status: str = ""
     outline: str = ""

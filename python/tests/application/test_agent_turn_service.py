@@ -395,3 +395,29 @@ def test_turn_input_appends_staged_sandbox_manifest_after_regular_attachments():
     assert content.index("inline body") < content.index("<sandbox_attachments")
     assert "report.pdf" in content
     assert "attachment_path=" not in content
+
+
+def test_agent_turn_resolves_attachment_resource_before_building_prompt():
+    engine = AgentEngine()
+
+    class Documents:
+        def get_by_id(self, tenant_id, document_id):
+            assert tenant_id == 7
+            return None
+
+    service = AgentTurnService(
+        engine,
+        KnowledgeBaseRepository([]),
+        PromptKnowledgeRepository(),
+        SelectedDocumentRepository(),
+        temporary_documents=Documents(),
+    )
+    service.run_turn(
+        AgentTurnRequest(
+            messages=(Message(role="user", content="Review"),),
+            caller_tenant_id=7,
+            attachments=(ConversationAttachment(id="expired-doc", file_name="expired.pdf"),),
+        )
+    )
+
+    assert "expired.pdf" not in engine.calls[0][0][0].content
