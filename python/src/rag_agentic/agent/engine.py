@@ -538,6 +538,7 @@ class AgentLoop:
                     ),
                     session_id=session_id,
                     message_id=message_id,
+                    collaboration=collaboration,
                 )
                 if runtime_context_originals:
                     last_round.messages[:] = [

@@ -12,7 +12,7 @@ from rag_agentic.agent.mcp_catalog import (
 from rag_agentic.agent.mcp_risk import MCPToolAnnotations
 from rag_agentic.agent.policy import Verdict
 from rag_agentic.agent.round_runner import ToolCallContext
-from rag_agentic.models.agent_prompt import PromptSuspension
+from rag_agentic.models.agent_prompt import AgentPrompt, PromptSuspension, PROMPT_ANSWERED, PROMPT_KIND_TOOL_APPROVAL
 
 
 class _Gate:
@@ -112,3 +112,21 @@ def test_denied_and_suspended_approvals_never_authorize_execution():
     )
     assert not waiting.approved
     assert waiting.suspend is suspension
+
+
+def test_answered_parent_approval_is_recognized_for_its_original_resume_path():
+    prompt = AgentPrompt(
+        id="prompt-1", tenant_id=4, user_id="user-4", session_id="session-3",
+        assistant_message_id="message-4", tool_call_id="call-2",
+        kind=PROMPT_KIND_TOOL_APPROVAL, status=PROMPT_ANSWERED,
+    )
+    authorizer = ApprovalGateMCPAuthorizer(MCPApprovalContext(
+        gate=_Gate(Verdict.ASK), emit=None, answered_prompt=prompt,
+    ))
+    scope = MCPRequestScope(tenant_id=4, principal="user-4")
+    context = ToolCallContext("call-2", 1, session_id="session-3", message_id="message-4")
+
+    assert authorizer.is_resuming(scope, _target(), context)
+    assert not authorizer.is_resuming(scope, _target(), ToolCallContext(
+        "other-call", 1, session_id="session-3", message_id="message-4",
+    ))

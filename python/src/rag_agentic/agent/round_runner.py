@@ -166,6 +166,7 @@ class ToolCallContext:
     approval_cancellation_event: Event | None = None
     execution_timeout_seconds: float = DEFAULT_TOOL_EXECUTION_TIMEOUT
     output_budget: int = DEFAULT_MAX_TOOL_OUTPUT
+    collaboration: Any = None
 
     def fresh_execution_scope(self, *, after_approval: bool = False) -> ToolCallContext:
         """Give approved work a fresh window rooted at turn cancellation."""
@@ -397,6 +398,7 @@ class AgentRoundRunner:
         waiting_for_child: bool = False,
         session_id: str = "",
         message_id: str = "",
+        collaboration: Any = None,
     ) -> RoundOutcome:
         """Stream a model response, then finish, retry, or run its tools."""
         conversation = list(messages)
@@ -524,6 +526,7 @@ class AgentRoundRunner:
                 collaboration_snapshot=collaboration_snapshot,
                 session_id=session_id,
                 message_id=message_id,
+                collaboration=collaboration,
                 state=state,
                 messages=conversation,
                 cancellation_event=cancellation_event,
@@ -607,6 +610,7 @@ class AgentRoundRunner:
                 collaboration_snapshot=collaboration_snapshot,
                 session_id=session_id,
                 message_id=message_id,
+                collaboration=collaboration,
                 state=state,
                 messages=conversation,
                 cancellation_event=cancellation_event,
@@ -1262,6 +1266,7 @@ class AgentRoundRunner:
         collaboration_snapshot: RunSnapshot | None = None,
         session_id: str = "",
         message_id: str = "",
+        collaboration: Any = None,
         state: AgentState,
         messages: Sequence[Message],
         cancellation_event: Event | None,
@@ -1276,7 +1281,8 @@ class AgentRoundRunner:
             for index, call in enumerate(calls):
                 result = self._execute_one_tool_call(
                     call, index, iteration=step.iteration, session_id=session_id,
-                    message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    message_id=message_id, collaboration=collaboration,
+                    extra_tool_handlers=extra_tool_handlers,
                     tool_schemas=tool_schemas,
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
@@ -1295,7 +1301,8 @@ class AgentRoundRunner:
             if not can_run_concurrently(calls[index].function.name):
                 result = self._execute_one_tool_call(
                     calls[index], index, iteration=step.iteration, session_id=session_id,
-                    message_id=message_id, extra_tool_handlers=extra_tool_handlers,
+                    message_id=message_id, collaboration=collaboration,
+                    extra_tool_handlers=extra_tool_handlers,
                     tool_schemas=tool_schemas,
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
@@ -1322,6 +1329,7 @@ class AgentRoundRunner:
                         iteration=step.iteration,
                         session_id=session_id,
                         message_id=message_id,
+                        collaboration=collaboration,
                         extra_tool_handlers=extra_tool_handlers,
                         tool_schemas=tool_schemas,
                         snapshot_bytes=self._collaboration_wait_snapshot(
@@ -1344,6 +1352,7 @@ class AgentRoundRunner:
         iteration: int = 0,
         session_id: str = "",
         message_id: str = "",
+        collaboration: Any = None,
         extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
         tool_schemas: Mapping[str, Any] | None = None,
         snapshot_bytes: bytes | None = None,
@@ -1445,6 +1454,7 @@ class AgentRoundRunner:
                     iteration=iteration,
                     session_id=session_id,
                     message_id=message_id,
+                    collaboration=collaboration,
                     snapshot_bytes=snapshot_bytes,
                     cancellation_event=_DeadlineCancellationEvent(
                         cancellation_event, timeout_seconds

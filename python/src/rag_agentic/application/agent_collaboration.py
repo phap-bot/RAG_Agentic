@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from threading import Event, Thread
 from time import monotonic
 from typing import Any, Protocol
@@ -12,11 +13,13 @@ from typing import Any, Protocol
 from rag_agentic.agent.background import BackgroundRun
 from rag_agentic.agent.collaboration_runtime import (
     CollaborationChildBinding,
+    CollaborationParentBinding,
     CollaborationTaskRuntime,
     CollaborationWork,
 )
+from rag_agentic.agent.mcp_catalog import MCPDirectoryTool, MCPRequestScope
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
-from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction
+from rag_agentic.agent.round_runner import AgentStreamEvent, RoundAction, ToolCallContext
 from rag_agentic.agent.prompt_broker import PromptDelegation, prompt_delegation
 from rag_agentic.agent.prompt_broker import PromptStore, SuspensionStore
 from rag_agentic.agent.steer import SteerSink
@@ -33,6 +36,9 @@ from rag_agentic.models.agent_prompt import (
     PROMPT_CANCELED,
     PROMPT_PENDING,
     PROMPT_SUSPENDED,
+    PROMPT_DONE,
+    PROMPT_EXECUTING,
+    PROMPT_KIND_TOOL_APPROVAL,
     AgentPrompt,
     AgentPromptTransition,
     AgentRunSuspension,
@@ -40,6 +46,139 @@ from rag_agentic.models.agent_prompt import (
 
 _logger = logging.getLogger(__name__)
 AfterTurnPersisted = Callable[[CollaborationWork, DelegatedTranscript, AgentTurnResult | None], None]
+
+
+def _json_number(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
+
+
+def _same_json_value(left: Any, right: Any) -> bool:
+    left_number, right_number = _json_number(left), _json_number(right)
+    if left_number is not None or right_number is not None:
+        return left_number is not None and right_number is not None and left_number == right_number
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(
+            _same_json_value(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return type(left) is type(right) and left == right
+
+
+class DelegatedMCPCallGuard:
+    """Fence a parent's duplicate while a child owns the matching MCP approval."""
+
+    def __init__(self, runtime: CollaborationTaskRuntime, prompts: PromptStore) -> None:
+        self.runtime = runtime
+        self.prompts = prompts
+
+    def check(
+        self,
+        scope: MCPRequestScope,
+        target: MCPDirectoryTool,
+        arguments: Mapping[str, Any],
+        context: ToolCallContext,
+    ) -> ToolResult | None:
+        binding = context.collaboration
+        if not isinstance(binding, CollaborationParentBinding):
+            return None
+        parent_scope = binding.scope
+        if (
+            scope.tenant_id != parent_scope.tenant_id
+            or scope.principal != parent_scope.user_id
+            or context.session_id != parent_scope.session_id
+        ):
+            return None
+        binding.check()
+        group = self.runtime.store.read(parent_scope)
+        parent_message_id = group.parent_message_id or group.scope.id
+        if context.message_id != parent_message_id:
+            return None
+
+        for member in group.members or []:
+            if not member.runs:
+                continue
+            run = member.runs[-1]
+            if (
+                run.cancel_requested
+                or not run.prompt_id
+                or run.state not in {"queued", "running", "waiting"}
+            ):
+                continue
+            prompt = self.prompts.get(run.prompt_id)
+            if not self._matches(prompt, parent_scope, member.session_id, run, target, arguments):
+                continue
+
+            latest = self.runtime.store.read(parent_scope)
+            now = self.runtime._clock()
+            if latest.status != "active":
+                raise RuntimeError("collaboration is closed")
+            if (
+                latest.parent_owner != binding.owner
+                or latest.parent_message_id != group.parent_message_id
+                or now > latest.parent_lease
+            ):
+                raise RuntimeError("collaboration changed; refresh its state")
+            still_active = any(
+                candidate.id == member.id
+                and bool(candidate.runs)
+                and candidate.runs[-1].id == run.id
+                and candidate.runs[-1].prompt_id == prompt.id
+                and not candidate.runs[-1].cancel_requested
+                and candidate.runs[-1].state in {"queued", "running", "waiting"}
+                for candidate in (latest.members or [])
+            )
+            if not still_active:
+                continue
+            prompt = self.prompts.get(run.prompt_id)
+            if not self._matches(prompt, parent_scope, member.session_id, run, target, arguments):
+                continue
+            return ToolResult(
+                success=False,
+                error="A child task is already handling this call; wait for its result.",
+                data={
+                    "code": "delegated_call_in_progress",
+                    "task_name": member.name,
+                    "run_id": run.id,
+                    "status": run.state,
+                },
+            )
+        return None
+
+    @staticmethod
+    def _matches(prompt, scope, child_session_id, run, target, arguments) -> bool:
+        if (
+            prompt is None
+            or prompt.kind != PROMPT_KIND_TOOL_APPROVAL
+            or prompt.tenant_id != scope.tenant_id
+            or prompt.user_id != scope.user_id
+            or prompt.session_id != child_session_id
+            or prompt.assistant_message_id != run.message_id
+        ):
+            return False
+        request = prompt.request if isinstance(prompt.request, Mapping) else {}
+        if (
+            request.get("service_id") != target.service.id
+            or request.get("mcp_tool_name") != target.definition.name
+        ):
+            return False
+        response = prompt.response if isinstance(prompt.response, Mapping) else {}
+        if prompt.status not in {
+            PROMPT_PENDING, PROMPT_SUSPENDED, PROMPT_ANSWERED, PROMPT_EXECUTING,
+        } and not (prompt.status == PROMPT_DONE and response.get("approved") is True):
+            return False
+        effective_args = request.get("args")
+        modified = response.get("modified_args")
+        if response.get("approved") is True and modified:
+            effective_args = modified
+        return _same_json_value(arguments, effective_args)
 
 
 class _AgentTurnRunner(Protocol):

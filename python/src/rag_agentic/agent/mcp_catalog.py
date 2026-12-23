@@ -515,7 +515,12 @@ class MCPCatalog:
         if target_schema_error:
             return _failure("Parameter validation failed: " + target_schema_error, "error")
         call_arguments = cast
-        if self._call_guard is not None:
+        resuming_approval = getattr(self._call_authorizer, "is_resuming", None)
+        resumed_call = bool(
+            callable(resuming_approval)
+            and resuming_approval(scope, current, context)
+        )
+        if self._call_guard is not None and not resumed_call:
             try:
                 guarded = self._call_guard.check(scope, current, call_arguments, context)
             except Exception:

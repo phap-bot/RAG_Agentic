@@ -13,18 +13,26 @@ from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, Co
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.application.agent_collaboration import (
     AgentCollaborationExecutor,
+    DelegatedMCPCallGuard,
 )
+from rag_agentic.agent.mcp_catalog import MCPDirectoryTool, MCPRequestScope, MCPService, MCPToolDefinition
 from rag_agentic.application.repository.agent_collaboration import SQLAgentCollaborationStore
 from rag_agentic.application.repository.agent_prompt import metadata
-from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction
+from rag_agentic.agent.round_runner import AgentRoundRunner, RoundAction, ToolCallContext
 from rag_agentic.models.agent_collaboration import (
     CollaborationResult,
     CollaborationScope,
     DelegatedTranscript,
 )
 from rag_agentic.models.agent import AgentState, AgentStep, ToolResult
-from rag_agentic.models.agent_prompt import AgentPrompt, AgentRunSuspension, PROMPT_ANSWERED
-from rag_agentic.models.api import FunctionCall, LLMToolCall, Message
+from rag_agentic.models.agent_prompt import (
+    AgentPrompt,
+    AgentRunSuspension,
+    PROMPT_ANSWERED,
+    PROMPT_SUSPENDED,
+    PROMPT_KIND_TOOL_APPROVAL,
+)
+from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, Tool
 from rag_agentic.models.stream import ResponseType, StreamResponse
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot
 
@@ -150,6 +158,163 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         )
 
         self.assertTrue(engine.kwargs["cancellation_event"].is_set())
+
+    def test_delegated_mcp_guard_matches_owned_prompt_and_modified_arguments(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find order",
+            parent_owner=parent.owner,
+        )
+        group = self.store.read(self.scope)
+        member = group.members[0]
+        def activate(current):
+            current.members[0].runs[-1].state = "running"
+            current.members[0].runs[-1].prompt_id = "child-prompt"
+            current.members[0].runs[-1].message_id = "child-message"
+
+        self.store.change(
+            self.scope,
+            activate,
+            parent_owner=parent.owner,
+        )
+        prompt = AgentPrompt(
+            id="child-prompt",
+            tenant_id=self.scope.tenant_id,
+            user_id=self.scope.user_id,
+            session_id=member.session_id,
+            assistant_message_id="child-message",
+            kind=PROMPT_KIND_TOOL_APPROVAL,
+            status=PROMPT_SUSPENDED,
+            request={
+                "service_id": "orders",
+                "mcp_tool_name": "update_order",
+                "args": {"id": 1, "tags": ["a", "b"]},
+            },
+        )
+
+        class Prompts:
+            def get(self, prompt_id):
+                return prompt if prompt_id == prompt.id else None
+
+        guard = DelegatedMCPCallGuard(self.runtime, Prompts())
+        target = MCPDirectoryTool(
+            MCPService(id="orders", name="Orders"),
+            MCPToolDefinition(name="update_order"),
+        )
+        context = ToolCallContext(
+            "parent-call", 0, session_id=self.scope.session_id,
+            message_id=self.scope.id, collaboration=parent,
+        )
+        result = guard.check(
+            MCPRequestScope(self.scope.tenant_id, self.scope.user_id),
+            target,
+            {"tags": ["a", "b"], "id": 1.0},
+            context,
+        )
+        self.assertEqual("delegated_call_in_progress", result.data["code"])
+        self.assertEqual(member.name, result.data["task_name"])
+
+        prompt.status = "executing"
+        prompt.response = {"approved": True, "modified_args": {"id": 2}}
+        modified = guard.check(
+            MCPRequestScope(self.scope.tenant_id, self.scope.user_id),
+            target,
+            {"id": 2.0},
+            context,
+        )
+        self.assertEqual("delegated_call_in_progress", modified.data["code"])
+        self.assertIsNone(guard.check(
+            MCPRequestScope(self.scope.tenant_id, self.scope.user_id),
+            target,
+            {"id": 1},
+            context,
+        ))
+
+    def test_parent_binding_reaches_contextual_tool_execution(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        received = []
+
+        class ContextualTool:
+            def execute_with_context(self, _arguments, context):
+                received.append(context)
+                return ToolResult(success=True, output="done")
+
+        chat = FakeChat([[
+            answer(calls=[LLMToolCall(
+                id="mcp-call",
+                function=FunctionCall(name="call_mcp_tool", arguments="{}"),
+            )]),
+        ]])
+        runner = AgentRoundRunner(chat, {})
+        runner.run_round(
+            [Message(role="user", content="Run the tool")],
+            AgentState(),
+            options=Options(tools=[Tool(
+                type="function",
+                function=FunctionDef(
+                    name="call_mcp_tool", parameters={"type": "object", "properties": {}},
+                ),
+            )]),
+            extra_tool_handlers={"call_mcp_tool": ContextualTool()},
+            session_id=self.scope.session_id,
+            message_id=self.scope.id,
+            collaboration=parent,
+        )
+        self.assertEqual(1, len(received))
+        self.assertIs(parent, received[0].collaboration)
+        self.assertEqual(self.scope.session_id, received[0].session_id)
+        self.assertEqual(self.scope.id, received[0].message_id)
+
+    def test_delegated_mcp_guard_drops_match_when_child_finishes_during_lookup(self):
+        parent = self.runtime.acquire_parent(self.scope)
+        self.runtime.spawn(
+            self.scope, "spawn-child", "research", "agent-1", "{}", "Find order",
+            parent_owner=parent.owner,
+        )
+        group = self.store.read(self.scope)
+        member = group.members[0]
+        def activate(current):
+            current.members[0].runs[-1].state = "running"
+            current.members[0].runs[-1].prompt_id = "child-prompt"
+            current.members[0].runs[-1].message_id = "child-message"
+
+        self.store.change(self.scope, activate, parent_owner=parent.owner)
+        prompt = AgentPrompt(
+            id="child-prompt", tenant_id=self.scope.tenant_id,
+            user_id=self.scope.user_id, session_id=member.session_id,
+            assistant_message_id="child-message", kind=PROMPT_KIND_TOOL_APPROVAL,
+            status=PROMPT_SUSPENDED,
+            request={"service_id": "orders", "mcp_tool_name": "update_order", "args": {"id": 1}},
+        )
+
+        self_outer = self
+
+        class Prompts:
+            reads = 0
+
+            def get(self, prompt_id):
+                self.reads += 1
+                if self.reads == 1:
+                    self_outer.store.change(
+                        self_outer.scope,
+                        lambda current: setattr(current.members[0].runs[-1], "state", "succeeded"),
+                        parent_owner=parent.owner,
+                    )
+                return prompt if prompt_id == prompt.id else None
+
+        guard = DelegatedMCPCallGuard(self.runtime, Prompts())
+        result = guard.check(
+            MCPRequestScope(self.scope.tenant_id, self.scope.user_id),
+            MCPDirectoryTool(
+                MCPService(id="orders", name="Orders"), MCPToolDefinition(name="update_order")
+            ),
+            {"id": 1},
+            ToolCallContext(
+                "parent-call", 0, session_id=self.scope.session_id,
+                message_id=self.scope.id, collaboration=parent,
+            ),
+        )
+        self.assertIsNone(result)
 
     def test_child_turn_uses_agent_loop_and_returns_durable_result_metadata(self):
         parent = self.runtime.acquire_parent(self.scope)

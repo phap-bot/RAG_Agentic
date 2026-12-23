@@ -15,7 +15,11 @@ from rag_agentic.agent.mcp_risk import MCPTool
 from rag_agentic.agent.policy import Verdict
 from rag_agentic.agent.round_runner import ToolCallContext
 from rag_agentic.agent.suspend import RUN_SNAPSHOT_VERSION
-from rag_agentic.models.agent_prompt import AgentPrompt, PROMPT_KIND_TOOL_APPROVAL
+from rag_agentic.models.agent_prompt import (
+    AgentPrompt,
+    PROMPT_ANSWERED,
+    PROMPT_KIND_TOOL_APPROVAL,
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,25 @@ class ApprovalGateMCPAuthorizer:
 
     def __init__(self, context: MCPApprovalContext) -> None:
         self.context = context
+
+    def is_resuming(
+        self,
+        scope: MCPRequestScope,
+        _target: MCPDirectoryTool,
+        call_context: ToolCallContext,
+    ) -> bool:
+        """Keep an answered parent approval on its original consume/resume path."""
+        prompt = self.context.answered_prompt
+        return bool(
+            prompt is not None
+            and prompt.kind == PROMPT_KIND_TOOL_APPROVAL
+            and prompt.status == PROMPT_ANSWERED
+            and prompt.tenant_id == scope.tenant_id
+            and prompt.user_id == scope.principal
+            and prompt.session_id == call_context.session_id
+            and prompt.assistant_message_id == call_context.message_id
+            and prompt.tool_call_id == call_context.tool_call_id
+        )
 
     def authorize(
         self,

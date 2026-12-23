@@ -7,6 +7,7 @@ import json
 import unittest
 
 from rag_agentic.agent.mcp_catalog import (
+    MCPCallAuthorizationDecision,
     MCPDirectoryTool,
     MCPRequestScope,
     MCPCatalog,
@@ -255,6 +256,44 @@ class MCPCatalogTests(unittest.TestCase):
         )
         self.assertEqual(0, authorizer.calls)
         self.assertEqual([], self.adapter.calls)
+
+    def test_answered_parent_approval_resumes_without_running_child_call_guard(self):
+        class Authorizer:
+            def is_resuming(self, _scope, _target, _context):
+                return True
+
+            def authorize(self, *_args):
+                return MCPCallAuthorizationDecision(approved=True)
+
+            def mark_executed(self, _pending_id):
+                pass
+
+        class Guard:
+            calls = 0
+
+            def check(self, *_args):
+                self.calls += 1
+                return ToolResult(success=False, data={"code": "delegated_call_in_progress"})
+
+        guard = Guard()
+        catalog = MCPCatalog(
+            self.scope,
+            [self.service],
+            self.adapter,
+            scope_provider=lambda _context: self.current_scope,
+            policy=self.policy,
+            call_authorizer=Authorizer(),
+            call_guard=guard,
+        )
+        description = catalog.discover(
+            {"mode": "describe", "server_id": "orders-1", "tool_name": "delete_order"},
+            self.context,
+        )
+        ref = json.loads(description.output)["tool_ref"]
+        result = catalog.call({"tool_ref": ref, "arguments": {}}, self.context)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(0, guard.calls)
+        self.assertEqual(1, len(self.adapter.calls))
 
     def test_remote_schema_refs_do_not_trigger_network_or_file_resolution(self):
         tool = MCPToolDefinition(
