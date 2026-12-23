@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -8,6 +9,7 @@ from rag_agentic.application.chat_model_selection import ChatModelRequestPolicy
 from rag_agentic.application.knowledge_qa_request import KnowledgeQASetupRequest
 from rag_agentic.application.knowledge_scope_resolution import KnowledgeScopeRequest
 from rag_agentic.transport.knowledge_qa import (
+    KnowledgeQAEventChannel,
     KnowledgeQATransportTurn,
     create_knowledge_qa_router,
 )
@@ -157,3 +159,11 @@ def test_knowledge_qa_route_closes_when_service_emits_no_events():
         'id: request-1\nevent: message\ndata: '
         '{"id":"request-1","response_type":"complete","content":"","done":true}\n\n'
     )
+
+
+def test_event_channel_close_wakes_a_waiting_consumer():
+    channel = KnowledgeQAEventChannel()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiting = executor.submit(channel.next_event)
+        channel.close()
+        assert waiting.result(timeout=1) is None

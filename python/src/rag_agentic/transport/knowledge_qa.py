@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, is_dataclass, replace
 import inspect
 import json
 import logging
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 from threading import Event, Lock
 from typing import Any, Protocol
 
@@ -84,8 +84,13 @@ class KnowledgeQAEventChannel:
         )
 
     def next_event(self) -> ChatCompletionStreamEvent | Mapping[str, Any] | None:
-        item = self._events.get()
-        return None if item is _END else item  # type: ignore[return-value]
+        while not self.cancellation_event.is_set():
+            try:
+                item = self._events.get(timeout=0.1)
+            except Empty:
+                continue
+            return None if item is _END else item  # type: ignore[return-value]
+        return None
 
     def close(self) -> None:
         """Cancel producers when the client disconnects or stream finishes."""
