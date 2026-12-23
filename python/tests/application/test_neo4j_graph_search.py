@@ -71,8 +71,8 @@ def test_search_query_is_bounded_ranked_and_namespace_quoted():
     seeds, relations = graph_search_cypher("`ENTITY_kb``legacy`")
 
     assert "MATCH (n:`ENTITY_kb``legacy`)" in seeds
-    assert "n.name CONTAINS $query" in seeds
-    assert "CASE WHEN n.name = $query THEN 0 ELSE 1 END" in seeds
+    assert "any(query IN $queries WHERE n.name CONTAINS query)" in seeds
+    assert "CASE WHEN n.name IN $queries THEN 0 ELSE 1 END" in seeds
     assert "n.name, n.kg, elementId(n)" in seeds
     assert "LIMIT $probeLimit" in seeds
     assert "MATCH (n)-[r]- (m" not in relations
@@ -133,7 +133,7 @@ def test_search_graph_returns_ranked_seeds_and_one_hop_edges():
     assert result.graph.relations[0].target_id == "c"
     assert result.graph.relations[1].source_id == "d"
     assert result.graph.relations[1].target_id == "b"
-    assert transaction.calls[0][1] == {"query": "Acme", "probeLimit": 101}
+    assert transaction.calls[0][1] == {"queries": ["Acme"], "probeLimit": 101}
     assert transaction.calls[1][1] == {
         "seeds": ["a", "b"],
         "probeLimit": GRAPH_SEARCH_MAX_ROWS + 1,
@@ -183,6 +183,16 @@ def test_search_graph_handles_empty_candidates_and_disabled_storage():
     assert result == GraphSearchCandidates()
     assert len(tx.calls) == 1
     assert Neo4jGraphSearchRepository(None).search_graph("kb", "Acme") is None
+
+
+def test_search_graph_terms_uses_one_bounded_seed_query_for_all_terms():
+    tx = Transaction([Result([])])
+    repository = Neo4jGraphSearchRepository(Driver(Session(tx)))
+
+    result = repository.search_graph_terms("kb", ("Acme", "Boston", "Acme"))
+
+    assert result is not None and result.graph.nodes == ()
+    assert tx.calls[0][1] == {"queries": ["Acme", "Boston"], "probeLimit": 101}
 
 
 @pytest.mark.parametrize("namespace", ["", "`bad`"])

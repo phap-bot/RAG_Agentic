@@ -98,6 +98,15 @@ class Neo4jGraphSearchRepository:
         self, knowledge_base_id: str, query: str
     ) -> GraphSearchCandidates | None:
         """Return bounded candidate graph, or ``None`` if storage is disabled."""
+        return self.search_graph_terms(knowledge_base_id, (query,))
+
+    def search_graph_terms(
+        self, knowledge_base_id: str, queries: Sequence[str]
+    ) -> GraphSearchCandidates | None:
+        """Search all terms as one bounded seed set and one graph request."""
+        normalized_queries = tuple(dict.fromkeys(query.strip() for query in queries if query.strip()))
+        if not normalized_queries:
+            raise ValueError("graph search requires at least one query term")
         if self._driver is None:
             return None
         label = _quoted_label(self.labels(knowledge_base_id)[0])
@@ -109,7 +118,7 @@ class Neo4jGraphSearchRepository:
             return session.execute_read(
                 _with_transaction_timeout(self._read_candidates),
                 label,
-                query,
+                normalized_queries,
             )
         finally:
             try:
@@ -119,13 +128,13 @@ class Neo4jGraphSearchRepository:
 
     @staticmethod
     def _read_candidates(
-        transaction: Neo4jTransaction, label: str, query: str
+        transaction: Neo4jTransaction, label: str, queries: Sequence[str]
     ) -> GraphSearchCandidates:
         seeds_query, relations_query = graph_search_cypher(label)
         seed_result = transaction.run(
             seeds_query,
             {
-                "query": query,
+                "queries": list(queries),
                 "probeLimit": GRAPH_SEARCH_MAX_SEEDS + 1,
             },
         )
@@ -186,8 +195,8 @@ def graph_search_cypher(label: str) -> tuple[str, str]:
     projection_m = graph_search_projection("m")
     seeds = f"""
 MATCH (n:{label})
-WHERE n.name CONTAINS $query
-WITH n ORDER BY CASE WHEN n.name = $query THEN 0 ELSE 1 END,
+WHERE any(query IN $queries WHERE n.name CONTAINS query)
+WITH n ORDER BY CASE WHEN n.name IN $queries THEN 0 ELSE 1 END,
     size(n.name), n.name, n.kg, elementId(n)
 LIMIT $probeLimit
 RETURN {projection_n} AS n

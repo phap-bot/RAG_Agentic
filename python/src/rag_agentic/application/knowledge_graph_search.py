@@ -39,6 +39,10 @@ class GraphSearchRepository(Protocol):
         self, knowledge_base_id: str, query: str
     ) -> GraphSearchCandidates | None: ...
 
+    def search_graph_terms(
+        self, knowledge_base_id: str, queries: Sequence[str]
+    ) -> GraphSearchCandidates | None: ...
+
 
 class GraphSearchEvidenceRepository(Protocol):
     def get_graph_source_chunks(
@@ -76,6 +80,7 @@ class GraphSearchRequest:
     max_nodes: int = 0
     max_relations: int = 0
     max_source_chunks: int = 0
+    query_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +178,12 @@ class KnowledgeGraphSearchService:
                 "Knowledge graph is not enabled for this knowledge base"
             )
         try:
-            candidates = self._graph.search_graph(knowledge_base_id, normalized.query)
+            search_terms = normalized.query_terms or (normalized.query,)
+            search_terms_method = getattr(self._graph, "search_graph_terms", None)
+            if search_terms_method is None:
+                candidates = self._graph.search_graph(knowledge_base_id, normalized.query)
+            else:
+                candidates = search_terms_method(knowledge_base_id, search_terms)
         except Exception as exc:
             logger.warning(
                 "graph candidate search failed kb_id=%s",
@@ -397,6 +407,15 @@ def normalize_graph_search_request(request: GraphSearchRequest) -> GraphSearchRe
             f"query must contain 1 to {GRAPH_SEARCH_MAX_NAME_RUNES} characters"
         )
 
+    if not isinstance(request.query_terms, tuple) or len(request.query_terms) > 8:
+        raise GraphSearchBadRequestError("query_terms must contain at most 8 terms")
+    query_terms: list[str] = []
+    for term in request.query_terms:
+        if not isinstance(term, str) or not term.strip() or len(term) > GRAPH_SEARCH_MAX_NAME_RUNES:
+            raise GraphSearchBadRequestError("query_terms must contain valid bounded strings")
+        if term not in query_terms:
+            query_terms.append(term)
+
     limits: list[tuple[str, int, int, int]] = [
         ("max_nodes", request.max_nodes, 50, 100),
         ("max_relations", request.max_relations, 100, 200),
@@ -409,7 +428,7 @@ def normalize_graph_search_request(request: GraphSearchRequest) -> GraphSearchRe
                 f"{name} must be between 1 and {maximum}, or 0 for the default"
             )
         normalized[name] = default if value == 0 else value
-    return GraphSearchRequest(query=query, **normalized)
+    return GraphSearchRequest(query=query, query_terms=tuple(query_terms), **normalized)
 
 
 def graph_search_public_id(*parts: str) -> str:
