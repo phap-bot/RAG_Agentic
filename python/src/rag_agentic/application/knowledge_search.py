@@ -90,6 +90,16 @@ class KnowledgeSearchTarget:
     scope_tag_ids: tuple[str, ...] = ()
     disable_recall_thresholds: bool = False
 
+    @property
+    def has_retrieval_scope(self) -> bool:
+        """Whether this target grants an effective KB, document, or tag scope."""
+        return bool(self.knowledge_base_id) and (
+            self.target_type == "knowledge_base"
+            or bool(self.knowledge_ids)
+            or bool(self.tag_ids)
+            or bool(self.scope_tag_ids)
+        )
+
     def recall_thresholds(self, vector_threshold: float, keyword_threshold: float) -> tuple[float, float]:
         if self.disable_recall_thresholds:
             return 0.0, 0.0

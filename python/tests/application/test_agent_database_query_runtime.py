@@ -62,7 +62,7 @@ def test_database_query_runtime_fails_closed_on_lookup_errors_or_missing_targets
         KnowledgeBaseRepository(),
         tenant_id=4,
         allowed_tool_names=[TOOL_DATABASE_QUERY],
-        search_targets=[None],
+        search_targets=[None, KnowledgeSearchTarget("empty-doc", 4, target_type="knowledge")],
     )
 
     assert failed_lookup is None

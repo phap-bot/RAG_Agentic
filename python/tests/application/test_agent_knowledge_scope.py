@@ -55,11 +55,19 @@ def test_capabilities_match_go_defaults_and_enabled_configuration():
                 "vector_enabled": False,
                 "keyword_enabled": False,
                 "wiki_enabled": True,
+                "graph_enabled": True,
             },
             "extract_config": {"enabled": True},
             "type": "faq",
         }
     ) == KnowledgeBaseCapabilities(wiki=True, graph=True, faq=True)
+
+    assert not KnowledgeBaseCapabilities.from_knowledge_base(
+        {
+            "indexing_strategy": {"graph_enabled": False},
+            "extract_config": {"enabled": True},
+        }
+    ).graph
 
 
 def test_capability_defaults_handle_zero_and_malformed_indexing_strategy():

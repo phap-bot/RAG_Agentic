@@ -46,7 +46,7 @@ def bind_database_query_for_agent_turn(
     candidate_targets = tuple(
         target
         for target in search_targets
-        if target is not None and target.knowledge_base_id and target.tenant_id > 0
+        if target is not None and target.has_retrieval_scope and target.tenant_id > 0
     )
     if not candidate_targets:
         return None
