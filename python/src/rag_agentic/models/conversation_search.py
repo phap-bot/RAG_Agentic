@@ -17,6 +17,7 @@ class ConversationSearchMessage:
     created_at: datetime
     score: float = 0.0
     match_type: str = ""
+    knowledge_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

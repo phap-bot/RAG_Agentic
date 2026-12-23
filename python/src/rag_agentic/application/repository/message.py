@@ -24,6 +24,7 @@ messages = Table(
     Column("role", String(50), nullable=False),
     Column("content", Text, nullable=False),
     Column("request_id", String(36), nullable=False, default=""),
+    Column("knowledge_id", String(36), nullable=False, default=""),
     Column("knowledge_references", _json_type, nullable=False, default=list),
     Column("mentioned_items", _json_type, nullable=False, default=list),
     Column("images", _json_type, nullable=False, default=list),
@@ -71,6 +72,7 @@ class ConversationMessage:
     attachments: tuple[Mapping[str, object], ...] = ()
     channel: str = ""
     execution_context: Mapping[str, object] | None = None
+    knowledge_id: str = ""
 
 
 class MessageRepository:
@@ -98,6 +100,7 @@ class MessageRepository:
             is_fallback=message.is_fallback,
             run_state=message.run_state,
             model_id=message.model_id,
+            knowledge_id=message.knowledge_id,
             created_at=created_at,
             updated_at=_cursor_time(message.updated_at) if message.updated_at else created_at,
         )
@@ -157,6 +160,49 @@ class MessageRepository:
                     .values(deleted_at=now, updated_at=now)
                 )
         return bool(result.rowcount)
+
+    def update_message_knowledge_id(self, message_id: str, knowledge_id: str) -> bool:
+        """Link a persisted message to its chat-history KB document."""
+        if not message_id:
+            return False
+        with self._sessions() as session:
+            with session.begin():
+                result = session.execute(
+                    update(messages)
+                    .where(messages.c.id == message_id, messages.c.deleted_at.is_(None))
+                    .values(knowledge_id=knowledge_id or "")
+                )
+        return bool(result.rowcount)
+
+    def get_messages_by_knowledge_ids(
+        self, knowledge_ids: Sequence[str]
+    ) -> list[ConversationSearchMessage]:
+        """Resolve live indexed KB documents back to their source messages."""
+        unique_ids = tuple(dict.fromkeys(knowledge_id for knowledge_id in knowledge_ids if knowledge_id))
+        if not unique_ids:
+            return []
+        statement = (
+            select(
+                messages.c.id,
+                messages.c.session_id,
+                sessions.c.title.label("session_title"),
+                messages.c.request_id,
+                messages.c.role,
+                messages.c.content,
+                messages.c.created_at,
+                messages.c.knowledge_id,
+            )
+            .select_from(messages.join(sessions, sessions.c.id == messages.c.session_id))
+            .where(
+                messages.c.knowledge_id.in_(unique_ids),
+                messages.c.deleted_at.is_(None),
+                sessions.c.deleted_at.is_(None),
+            )
+            .order_by(messages.c.created_at.desc(), messages.c.id.desc())
+        )
+        with self._sessions() as session:
+            rows = session.execute(statement).mappings().all()
+        return [_conversation_search_message(row) for row in rows]
 
     def list_session_messages_after_cursor(
         self, session_id: str, cursor: MemoryMessageCursor, limit: int
@@ -239,6 +285,7 @@ class MessageRepository:
                 messages.c.role,
                 messages.c.content,
                 messages.c.created_at,
+                messages.c.knowledge_id,
             )
             .select_from(messages.join(sessions, sessions.c.id == messages.c.session_id))
             .where(
@@ -291,6 +338,7 @@ class MessageRepository:
                 messages.c.role,
                 messages.c.content,
                 messages.c.created_at,
+                messages.c.knowledge_id,
             )
             .select_from(messages.join(sessions, sessions.c.id == messages.c.session_id))
             .where(
@@ -322,6 +370,7 @@ def _message_values(message: ConversationMessage) -> dict[str, object]:
         "role": message.role,
         "content": message.content,
         "request_id": message.request_id,
+        "knowledge_id": message.knowledge_id,
         "knowledge_references": [dict(reference) for reference in message.knowledge_references],
         "mentioned_items": [
             _safe_record(item, _MENTION_FIELDS) for item in message.mentioned_items
@@ -372,6 +421,7 @@ def _conversation_message(row: object) -> ConversationMessage:
             if isinstance(row["execution_context"], Mapping)
             else {}
         ),
+        knowledge_id=str(row["knowledge_id"] or ""),
         is_completed=bool(row["is_completed"]),
         is_fallback=bool(row["is_fallback"]),
         run_state=str(row["run_state"] or ""),
@@ -391,6 +441,7 @@ def _conversation_search_message(row: object) -> ConversationSearchMessage:
         role=str(row["role"]),
         content=str(row["content"] or ""),
         created_at=_cursor_time(created_at),
+        knowledge_id=str(row["knowledge_id"] or ""),
     )
 
 

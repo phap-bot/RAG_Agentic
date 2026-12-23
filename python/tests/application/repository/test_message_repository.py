@@ -77,6 +77,42 @@ def test_message_repository_update_is_fenced_by_session_id():
     assert repository.get_message("session-2", "assistant-1") is None
 
 
+def test_message_repository_links_and_resolves_chat_history_knowledge_ids():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    session_factory = sessionmaker(engine)
+    with session_factory.begin() as session:
+        session.execute(
+            insert(sessions),
+            [
+                {"id": "live", "tenant_id": 1, "title": "Live chat", "kind": "", "user_id": "alice", "deleted_at": None},
+                {"id": "deleted", "tenant_id": 1, "title": "Deleted chat", "kind": "", "user_id": "alice", "deleted_at": datetime.now(timezone.utc)},
+            ],
+        )
+    repository = MessageRepository(session_factory)
+    repository.create_message(
+        ConversationMessage("assistant-live", "live", "assistant", "Answer", request_id="r1")
+    )
+    repository.create_message(
+        ConversationMessage("assistant-deleted", "deleted", "assistant", "Old answer", request_id="r2")
+    )
+
+    assert repository.update_message_knowledge_id("assistant-live", "knowledge-live")
+    assert repository.update_message_knowledge_id("assistant-deleted", "knowledge-deleted")
+    assert not repository.update_message_knowledge_id("missing", "knowledge-missing")
+
+    stored = repository.get_message("live", "assistant-live")
+    matches = repository.get_messages_by_knowledge_ids(
+        ["knowledge-live", "knowledge-deleted", "knowledge-live", ""]
+    )
+    assert stored is not None and stored.knowledge_id == "knowledge-live"
+    assert [(item.id, item.session_title, item.knowledge_id) for item in matches] == [
+        ("assistant-live", "Live chat", "knowledge-live")
+    ]
+    assert repository.get_messages_by_knowledge_ids([]) == []
+    engine.dispose()
+
+
 def test_message_repository_soft_delete_is_fenced_by_session_id():
     engine = create_engine("sqlite+pysqlite:///:memory:")
     metadata.create_all(engine)
