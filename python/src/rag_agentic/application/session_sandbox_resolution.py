@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
+import logging
 from typing import Any, Protocol
 
 from rag_agentic.application.repository.session_sandbox_pin import (
@@ -39,6 +41,32 @@ class SandboxResolveOptions:
     host_skill_installer: Any = None
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxPlacementRequest:
+    session_tenant_id: int
+    session_id: str
+    config_tenant_id: int
+    config_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxAssignment:
+    session_id: str
+    config_tenant_id: int
+    config_id: str
+    released_at: datetime | None = None
+
+
+class SessionSandboxPlacer(Protocol):
+    def place(self, context: Any, request: SandboxPlacementRequest) -> SandboxAssignment: ...
+
+    def lookup(self, context: Any, session_id: str) -> SandboxAssignment | None: ...
+
+
+class SandboxSessionDeletedError(RuntimeError):
+    """The assignment exists but has already been released for deletion."""
+
+
 class PinnedSessionSandboxResolver:
     """Implement the turn resolver protocol with persistent session pins."""
 
@@ -50,12 +78,16 @@ class PinnedSessionSandboxResolver:
         fallback_manager: Any = None,
         policy: WorkspaceSandboxPolicy | None = None,
         options: SandboxResolveOptions | None = None,
+        placer: SessionSandboxPlacer | None = None,
+        session_tenant_for_context: Callable[[Any, int], int] | None = None,
     ) -> None:
         self._tenant_config_resolver = tenant_config_resolver
         self._pinner = pinner
         self._fallback_manager = fallback_manager
         self._policy = policy
         self._options = options or SandboxResolveOptions()
+        self._placer = placer
+        self._session_tenant_for_context = session_tenant_for_context
 
     def resolve_for_session(
         self, context: Any, tenant_id: int, session_id: str, config_id: str
@@ -70,6 +102,10 @@ class PinnedSessionSandboxResolver:
             config_id,
             self._policy,
             self._options,
+            self._placer,
+            self._session_tenant_for_context(context, tenant_id)
+            if self._session_tenant_for_context is not None
+            else None,
         )
         return manager
 
@@ -156,11 +192,12 @@ def resolve_sandbox_for_execution(
     agent_config_id: str,
     policy: WorkspaceSandboxPolicy | None = None,
     options: SandboxResolveOptions | None = None,
+    placer: SessionSandboxPlacer | None = None,
+    session_tenant_id: int | None = None,
 ) -> tuple[Any, SandboxPin]:
     """Resolve the manager and sticky config pin used by one session.
 
-    This covers the legacy per-session pin path. Allocation placements are a
-    separate adapter and are not consulted here.
+    A placer, when configured, is authoritative before the legacy pin row.
     """
     options = options or SandboxResolveOptions()
     if options.lite_only:
@@ -169,6 +206,24 @@ def resolve_sandbox_for_execution(
         ), SandboxPin()
 
     normalized_session_id = session_id.strip()
+    if placer is not None and pinner is not None and normalized_session_id:
+        assignment = placer.lookup(context, normalized_session_id)
+        if assignment is not None:
+            if assignment.released_at is not None:
+                raise SandboxSessionDeletedError(
+                    f"sandbox: session {normalized_session_id} is being deleted"
+                )
+            pin = SandboxPin(assignment.config_id, assignment.config_tenant_id)
+            manager = resolve_tenant_sandbox_for_config(
+                context,
+                resolver,
+                fallback_manager,
+                pin.tenant_id,
+                pin.config_id,
+                policy,
+            )
+            return manager, pin
+
     if pinner is not None and normalized_session_id:
         pinned = pinner.read(normalized_session_id)
         if not pinned.is_zero:
@@ -188,6 +243,18 @@ def resolve_sandbox_for_execution(
                         exc_info=True,
                     )
                 pinned = SandboxPin(pinned.config_id, owner)
+            if proven and placer is not None:
+                return _place_and_resolve(
+                    context,
+                    resolver,
+                    fallback_manager,
+                    policy,
+                    placer,
+                    normalized_session_id,
+                    pinned,
+                    manager,
+                    session_tenant_id or 0,
+                )
             return manager, pinned
 
     config_id = agent_config_id.strip()
@@ -207,6 +274,19 @@ def resolve_sandbox_for_execution(
     if pinner is None or not normalized_session_id:
         return manager, candidate
 
+    if placer is not None:
+        return _place_and_resolve(
+            context,
+            resolver,
+            fallback_manager,
+            policy,
+            placer,
+            normalized_session_id,
+            candidate,
+            manager,
+            session_tenant_id or 0,
+        )
+
     winner = pinner.pin(normalized_session_id, candidate)
     if winner == candidate:
         return manager, winner
@@ -221,6 +301,45 @@ def resolve_sandbox_for_execution(
     return winner_manager, winner
 
 
+def _place_and_resolve(
+    context: Any,
+    resolver: TenantSandboxConfigResolver | None,
+    fallback_manager: Any,
+    policy: WorkspaceSandboxPolicy | None,
+    placer: SessionSandboxPlacer,
+    session_id: str,
+    candidate: SandboxPin,
+    candidate_manager: Any,
+    session_tenant_id: int,
+) -> tuple[Any, SandboxPin]:
+    if session_tenant_id <= 0:
+        raise ValueError(f"sandbox: placing session {session_id} needs its tenant")
+    assignment = placer.place(
+        context,
+        SandboxPlacementRequest(
+            session_tenant_id=session_tenant_id,
+            session_id=session_id,
+            config_tenant_id=candidate.tenant_id,
+            config_id=candidate.config_id,
+        ),
+    )
+    winner = SandboxPin(assignment.config_id, assignment.config_tenant_id)
+    if (
+        winner.config_id == candidate.config_id
+        and winner.tenant_or(session_tenant_id) == candidate.tenant_or(session_tenant_id)
+    ):
+        return candidate_manager, winner
+    manager = resolve_tenant_sandbox_for_config(
+        context,
+        resolver,
+        fallback_manager,
+        winner.tenant_or(session_tenant_id),
+        winner.config_id,
+        policy,
+    )
+    return manager, winner
+
+
 def has_named_sandbox_config(config_id: str) -> bool:
     normalized = config_id.strip()
     return bool(normalized) and normalized not in {
@@ -233,9 +352,8 @@ def _manager_type(manager: Any) -> str:
     if manager is None:
         return ""
     get_type = getattr(manager, "get_type", None)
-    if callable(get_type):
-        return str(get_type()).strip().lower()
-    return str(getattr(manager, "sandbox_type", "")).strip().lower()
+    raw_type = get_type() if callable(get_type) else getattr(manager, "sandbox_type", "")
+    return str(getattr(raw_type, "value", raw_type)).strip().lower()
 
 
 __all__ = [
@@ -245,6 +363,10 @@ __all__ = [
     "NAMED_BACKEND_TYPES",
     "PinnedSessionSandboxResolver",
     "SandboxResolveOptions",
+    "SandboxAssignment",
+    "SandboxPlacementRequest",
+    "SandboxSessionDeletedError",
+    "SessionSandboxPlacer",
     "TenantSandboxConfigResolver",
     "WorkspaceSandboxPolicy",
     "resolve_tenant_sandbox_for_config",

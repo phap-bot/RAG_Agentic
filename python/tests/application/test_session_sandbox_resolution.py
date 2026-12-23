@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
@@ -14,6 +16,9 @@ from rag_agentic.application.session_sandbox_resolution import (
     GLOBAL_DEFAULT_SANDBOX_CONFIG_ID,
     PinnedSessionSandboxResolver,
     SandboxResolveOptions,
+    SandboxAssignment,
+    SandboxPlacementRequest,
+    SandboxSessionDeletedError,
     resolve_sandbox_for_execution,
     resolve_tenant_sandbox_for_config,
     workspace_scripts_disabled,
@@ -44,6 +49,24 @@ class Policy:
         if self.error is not None:
             raise self.error
         return self.disabled
+
+
+class Placer:
+    def __init__(self, assignment=None, winner=None):
+        self.assignment = assignment
+        self.winner = winner
+        self.lookups = []
+        self.requests = []
+
+    def lookup(self, context, session_id):
+        self.lookups.append((context, session_id))
+        return self.assignment
+
+    def place(self, context, request):
+        self.requests.append((context, request))
+        return self.winner or SandboxAssignment(
+            request.session_id, request.config_tenant_id, request.config_id
+        )
 
 
 class Manager:
@@ -236,4 +259,73 @@ def test_pinned_resolver_exposes_session_manager_contract(session_pinner):
 
     assert manager is expected
     assert session_pinner.read("s-1") == SandboxPin("cfg-cube", 7)
+
+
+def test_placement_lookup_is_authoritative_and_does_not_place(session_pinner):
+    expected = Manager("e2b")
+    assignment = SandboxAssignment("s-1", 99, "cfg-assigned")
+    placer = Placer(assignment=assignment)
+    resolver = Resolver(expected)
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, resolver, None, session_pinner, 7, "s-1", "cfg-current",
+        placer=placer,
+    )
+
+    assert manager is expected
+    assert pin == SandboxPin("cfg-assigned", 99)
+    assert placer.lookups == [(None, "s-1")]
+    assert placer.requests == []
+    assert resolver.calls == [(None, 99, "cfg-assigned")]
+
+
+def test_released_placement_blocks_execution(session_pinner):
+    placer = Placer(
+        assignment=SandboxAssignment(
+            "s-1", 7, "cfg-a", datetime.now(timezone.utc)
+        )
+    )
+
+    with pytest.raises(SandboxSessionDeletedError, match="s-1 is being deleted"):
+        resolve_sandbox_for_execution(
+            None, Resolver(Manager("cube")), None, session_pinner,
+            7, "s-1", "cfg-a", placer=placer,
+        )
+    assert placer.requests == []
+
+
+def test_placement_uses_winning_config_after_concurrent_assignment(session_pinner):
+    candidate = Manager("cube")
+    winner_manager = Manager("e2b")
+    resolver = Resolver()
+    resolver.resolve = lambda context, tenant_id, config_id: (
+        resolver.calls.append((context, tenant_id, config_id))
+        or {"cfg-a": candidate, "cfg-b": winner_manager}[config_id]
+    )
+    placer = Placer(
+        winner=SandboxAssignment("s-1", 7, "cfg-b")
+    )
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, resolver, None, session_pinner, 99, "s-1", "cfg-a",
+        placer=placer, session_tenant_id=7,
+    )
+
+    assert manager is winner_manager
+    assert pin == SandboxPin("cfg-b", 7)
+    assert placer.requests == [
+        (None, SandboxPlacementRequest(7, "s-1", 99, "cfg-a"))
+    ]
+    assert resolver.calls == [(None, 99, "cfg-a"), (None, 7, "cfg-b")]
+
+
+def test_placement_requires_session_tenant_not_config_owner(session_pinner):
+    placer = Placer()
+
+    with pytest.raises(ValueError, match="needs its tenant"):
+        resolve_sandbox_for_execution(
+            None, Resolver(Manager("cube")), None, session_pinner,
+            99, "s-1", "cfg-shared", placer=placer,
+        )
+    assert placer.requests == []
 
