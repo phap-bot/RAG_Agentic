@@ -89,6 +89,7 @@ class _TargetResult:
     error: str = ""
     skipped: bool = False
     fallback_reason: str = ""
+    knowledge_base_type: str = ""
 
 
 class SearchKnowledgeToolSet:
@@ -195,6 +196,11 @@ class SearchKnowledgeTool:
             return ToolResult(success=False, output=message, error=message)
 
         hits: list[tuple[str, str, SearchHit]] = []
+        knowledge_base_types = {
+            item.knowledge_base_id: item.knowledge_base_type
+            for item in per_target
+            if item.knowledge_base_type
+        }
         fallbacks: list[dict[str, str]] = []
         for item in per_target:
             if item.error:
@@ -226,7 +232,14 @@ class SearchKnowledgeTool:
             hits = [hits[index] for index in picks]
             hits.sort(key=lambda row: (-row[2].score, row[0], row[2].id))
         return _format_within_budget(
-            query, mode, unique_targets, hits, failed, fallbacks, max(0, output_budget) * 4 // 5
+            query,
+            mode,
+            unique_targets,
+            hits,
+            failed,
+            fallbacks,
+            max(0, output_budget) * 4 // 5,
+            knowledge_base_types,
         )
 
     def _lookup_kb(self, knowledge_base_id: str) -> Mapping[str, Any] | None:
@@ -284,12 +297,14 @@ class SearchKnowledgeTool:
                 mode.value,
                 error=str(exc) or "search failed",
                 fallback_reason=mode.fallback_reason,
+                knowledge_base_type=_string(kb.get("type")) if isinstance(kb, Mapping) else "",
             )
         return _TargetResult(
             target.knowledge_base_id,
             mode.value,
             tuple(result.results),
             fallback_reason=mode.fallback_reason,
+            knowledge_base_type=_string(kb.get("type")) if isinstance(kb, Mapping) else "",
         )
 
 
@@ -357,6 +372,7 @@ def _format_result(
     hits: Sequence[tuple[str, str, SearchHit]],
     failed: Sequence[_TargetResult],
     fallbacks: Sequence[Mapping[str, str]],
+    knowledge_base_types: Mapping[str, str],
 ) -> ToolResult:
     data: dict[str, Any] = {
         "knowledge_base_ids": [target.knowledge_base_id for target in targets],
@@ -406,6 +422,7 @@ def _format_result(
             "knowledge_base_id": kb_id,
             "knowledge_title": hit.knowledge_title,
             "knowledge_metadata": hit.knowledge_custom_metadata,
+            "knowledge_base_type": knowledge_base_types.get(kb_id, ""),
             "match_type": hit.match_type,
             "match_snippet": snippet,
             "score": hit.score,
@@ -416,6 +433,8 @@ def _format_result(
             row["knowledge_filename"] = hit.knowledge_filename
         if hit.source_locators:
             row["source_locators"] = list(hit.source_locators)
+        if hit.matched_images:
+            row["images"] = [dict(image) for image in hit.matched_images]
         rows.append(row)
     output.append("</search_results>")
     data["results"] = rows
@@ -432,16 +451,17 @@ def _format_within_budget(
     failed: Sequence[_TargetResult],
     fallbacks: Sequence[Mapping[str, str]],
     budget: int,
+    knowledge_base_types: Mapping[str, str],
 ) -> ToolResult:
-    result = _format_result(query, mode, targets, hits, failed, fallbacks)
+    result = _format_result(query, mode, targets, hits, failed, fallbacks, knowledge_base_types)
     if len(hits) <= 1 or len(result.output) <= budget:
         return result
     best = 1
-    result = _format_result(query, mode, targets, hits[:best], failed, fallbacks)
+    result = _format_result(query, mode, targets, hits[:best], failed, fallbacks, knowledge_base_types)
     low, high = 2, len(hits) - 1
     while low <= high:
         middle = low + (high - low) // 2
-        candidate = _format_result(query, mode, targets, hits[:middle], failed, fallbacks)
+        candidate = _format_result(query, mode, targets, hits[:middle], failed, fallbacks, knowledge_base_types)
         if len(candidate.output) <= budget:
             best, result = middle, candidate
             low = middle + 1
@@ -486,6 +506,10 @@ def _integer(value: Any) -> int:
 
 def _number(value: Any) -> float:
     return float(value) if type(value) in (int, float) else 0.0
+
+
+def _string(value: Any) -> str:
+    return value if isinstance(value, str) else ""
 
 
 __all__ = ["TOOL_SEARCH_KNOWLEDGE", "SearchKnowledgeTool", "SearchKnowledgeToolSet"]

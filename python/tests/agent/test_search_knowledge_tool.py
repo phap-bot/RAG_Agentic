@@ -88,6 +88,31 @@ def test_search_knowledge_uses_hybrid_by_default_and_formats_agent_result():
     assert params.rerank.enabled is True
 
 
+def test_search_knowledge_preserves_source_metadata_and_matched_images():
+    target = KnowledgeSearchTarget("kb-1", 3)
+    hit = replace(
+        _hit("chunk-1", "kb-1", "Acme evidence here"),
+        source_locators=({"page": 4, "heading": "Design"},),
+        matched_images=({"url": "https://cdn.example/image.png", "caption": "Diagram"},),
+    )
+    tool_set, _, _ = _tool(
+        records={"kb-1": {"id": "kb-1", "type": "document"}},
+        results={"kb-1": [hit]},
+        targets=[target],
+    )
+
+    result = tool_set.handlers[TOOL_SEARCH_KNOWLEDGE].execute_with_context(
+        {"query": "Acme evidence"},
+        type("Context", (), {"cancellation_event": None})(),
+    )
+
+    row = result.data["results"][0]
+    assert row["knowledge_base_type"] == "document"
+    assert row["knowledge_filename"] == "kb-1.md"
+    assert row["source_locators"] == [{"page": 4, "heading": "Design"}]
+    assert row["images"] == [{"url": "https://cdn.example/image.png", "caption": "Diagram"}]
+
+
 def test_search_knowledge_falls_back_from_keyword_for_faq_kb():
     target = KnowledgeSearchTarget("faq-kb", 4)
     tool_set, _, search = _tool(
