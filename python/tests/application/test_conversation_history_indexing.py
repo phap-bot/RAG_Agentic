@@ -3,6 +3,9 @@ from rag_agentic.application.conversation_history_indexing import QueuedConversa
 from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.knowledge_qa_finalization import KnowledgeQATurnFinalizer
+from rag_agentic.application.conversation_history_runtime import (
+    register_sql_conversation_history_runtime,
+)
 from rag_agentic.application.repository.conversation_history import (
     SQLConversationHistoryKnowledgeStore,
     SQLConversationHistorySettingsRepository,
@@ -13,7 +16,6 @@ from rag_agentic.application.repository.conversation_history import (
 )
 from rag_agentic.application.repository.message import (
     ConversationMessage,
-    MessageRepository,
     metadata as message_metadata,
 )
 from rag_agentic.application.conversation_vector_search import ConversationHistoryConfig
@@ -222,13 +224,17 @@ def test_completed_chat_turn_indexes_and_links_history_document_end_to_end():
                 id="history-kb", tenant_id=7, embedding_model_id="embedding-1", deleted_at=None
             )
         )
-    messages = MessageRepository(sessions)
-    messages.create_message(
-        ConversationMessage("assistant-1", "session-1", "assistant", "", request_id="r1")
-    )
-    provider = ConfigProvider(
-        ConversationHistoryConfig(True, "history-kb", "embedding-1")
-    )
+        session.execute(
+            insert(history_tenants).values(
+                id=7,
+                chat_history_config={
+                    "enabled": True,
+                    "knowledge_base_id": "history-kb",
+                    "embedding_model_id": "embedding-1",
+                },
+                retrieval_config={"embedding_top_k": 20},
+            )
+        )
 
     class Enqueuer:
         def __init__(self):
@@ -238,10 +244,12 @@ def test_completed_chat_turn_indexes_and_links_history_document_end_to_end():
             self.tasks.append(task)
 
     enqueuer = Enqueuer()
-    store = SQLConversationHistoryKnowledgeStore(sessions)
-    writer = QueuedConversationPassageWriter(store, enqueuer)
-    indexer = ConversationHistoryIndexer(messages, provider, writer)
-    finalizer = KnowledgeQATurnFinalizer(messages, conversation_history=indexer)
+    runtime = register_sql_conversation_history_runtime(sessions, enqueuer)
+    messages = runtime.messages
+    messages.create_message(
+        ConversationMessage("assistant-1", "session-1", "assistant", "", request_id="r1")
+    )
+    finalizer = KnowledgeQATurnFinalizer(messages, conversation_history=runtime.indexer)
     chat = ChatManage(
         tenant_id=7,
         query="What did we decide?",
