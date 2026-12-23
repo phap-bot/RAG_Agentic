@@ -138,10 +138,16 @@ class AgentAttachmentStager:
             reader = self._file_service.get_file(attachment.resource_ref)
         except Exception as exc:
             raise RuntimeError(f"open attachment {attachment.file_name!r}") from exc
-        content = None
+        chunks: list[bytes] = []
+        total = 0
         read_error = None
         try:
-            content = reader.read(self._max_bytes + 1)
+            while total <= self._max_bytes:
+                chunk = reader.read(self._max_bytes + 1 - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
         except Exception as exc:
             read_error = exc
         try:
@@ -151,7 +157,7 @@ class AgentAttachmentStager:
                 raise RuntimeError(f"close attachment {attachment.file_name!r}") from close_error
         if read_error is not None:
             raise RuntimeError(f"read attachment {attachment.file_name!r}") from read_error
-        assert content is not None
+        content = b"".join(chunks)
         if len(content) > self._max_bytes:
             raise ValueError(
                 f"attachment {attachment.file_name!r} exceeds sandbox staging limit of {self._max_bytes} bytes"

@@ -129,6 +129,34 @@ def test_stage_enforces_file_size_limit_and_safe_filename():
         sandbox_attachment_path(attachment(name="../bad..pdf"), "/workspace/input")
 
 
+def test_stage_reads_short_binary_chunks_until_eof():
+    class ShortReader:
+        def __init__(self):
+            self.parts = iter((b"ab", b"cd", b"e", b""))
+
+        def read(self, size=-1):
+            part = next(self.parts)
+            assert len(part) <= size
+            return part
+
+        def close(self):
+            pass
+
+    class ShortReadFiles:
+        def get_file(self, resource_ref):
+            return ShortReader()
+
+    item = attachment(size=0)
+    store = Store()
+    stager = AgentAttachmentStager(lambda _: store, ShortReadFiles(), max_bytes=5)
+
+    staged = stager.stage("s1", "/workspace/input", [item])
+
+    assert len(staged) == 1
+    assert staged[0].size == 5
+    assert store.files[staged[0].path] == b"abcde"
+
+
 def test_stage_removes_files_when_attachment_inventory_is_empty():
     store = Store()
     store.files["/workspace/input/old/file.txt"] = b"old"
