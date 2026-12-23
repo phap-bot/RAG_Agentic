@@ -13,6 +13,7 @@ class KnowledgeBaseRepository:
         self.fail_batch = fail_batch
         self.batch_calls = []
         self.tenant_calls = []
+        self.tenant_scoped_calls = []
         self.by_id_only_calls = []
 
     def get_knowledge_bases_by_ids_only(self, knowledge_base_ids):
@@ -25,6 +26,11 @@ class KnowledgeBaseRepository:
     def get_knowledge_base_by_id(self, knowledge_base_id):
         self.tenant_calls.append(knowledge_base_id)
         return self.rows.get(knowledge_base_id)
+
+    def get_knowledge_base_by_id_for_tenant(self, knowledge_base_id, tenant_id):
+        self.tenant_scoped_calls.append((knowledge_base_id, tenant_id))
+        row = self.rows.get(knowledge_base_id)
+        return row if row is not None and row.get("tenant_id") == tenant_id else None
 
     def get_knowledge_base_by_id_only(self, knowledge_base_id):
         self.by_id_only_calls.append(knowledge_base_id)
@@ -95,6 +101,19 @@ def test_fallback_uses_id_only_for_pre_authorized_tool_scope():
     }
     assert repository.tenant_calls == []
     assert repository.by_id_only_calls == ["shared-kb"]
+
+
+def test_fallback_uses_resolved_source_tenant_for_shared_prompt_kb():
+    repository = KnowledgeBaseRepository(
+        [{"id": "shared-kb", "tenant_id": 42}], fail_batch=True
+    )
+    snapshot = AgentKnowledgeBaseSnapshot.load(repository, ["shared-kb"])
+
+    assert snapshot.resolve(
+        "shared-kb", tenant_scoped=True, tenant_id=42
+    ) == {"id": "shared-kb", "tenant_id": 42}
+    assert repository.tenant_scoped_calls == [("shared-kb", 42)]
+    assert repository.tenant_calls == []
 
 
 def test_empty_or_unavailable_repository_enables_fallback_without_batch_call():

@@ -20,6 +20,10 @@ class AgentKnowledgeBaseRepository(Protocol):
 
     def get_knowledge_base_by_id(self, knowledge_base_id: str) -> Mapping[str, Any] | None: ...
 
+    def get_knowledge_base_by_id_for_tenant(
+        self, knowledge_base_id: str, tenant_id: int
+    ) -> Mapping[str, Any] | None: ...
+
     def get_knowledge_base_by_id_only(self, knowledge_base_id: str) -> Mapping[str, Any] | None: ...
 
 
@@ -75,7 +79,11 @@ class AgentKnowledgeBaseSnapshot:
         return snapshot
 
     def resolve(
-        self, knowledge_base_id: str, *, tenant_scoped: bool
+        self,
+        knowledge_base_id: str,
+        *,
+        tenant_scoped: bool,
+        tenant_id: int | None = None,
     ) -> Mapping[str, Any] | None:
         """Resolve cached metadata or use the matching Go fallback path."""
         if knowledge_base_id in self._by_id:
@@ -88,6 +96,15 @@ class AgentKnowledgeBaseSnapshot:
             raise KnowledgeBaseSnapshotLookupError(
                 f"knowledge base repository is unavailable for {knowledge_base_id}"
             )
+
+        if tenant_scoped and tenant_id is not None:
+            scoped_lookup = getattr(self._repository, "get_knowledge_base_by_id_for_tenant", None)
+            if scoped_lookup is not None:
+                row = scoped_lookup(knowledge_base_id, tenant_id)
+                if isinstance(row, Mapping):
+                    self._by_id[knowledge_base_id] = row
+                    return row
+                return None
 
         method_name = "get_knowledge_base_by_id" if tenant_scoped else "get_knowledge_base_by_id_only"
         lookup = getattr(self._repository, method_name, None)

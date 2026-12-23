@@ -127,7 +127,18 @@ def test_sql_target_access_reads_tenant_scoped_docs_and_tag_matches():
     with sessions.begin() as session:
         session.execute(
             insert(knowledge_search.knowledge_bases),
-            [{"id": "docs", "tenant_id": 7, "type": "document", "deleted_at": None}],
+            [{
+                "id": "docs",
+                "tenant_id": 7,
+                "name": "Documents",
+                "description": "Runbooks",
+                "type": "document",
+                "is_temporary": False,
+                "indexing_strategy": {"vector_enabled": True},
+                "extract_config": {"enabled": False},
+                "generated_profile": {"gist": "Operational documentation"},
+                "deleted_at": None,
+            }],
         )
         session.execute(
             insert(knowledge_search.search_knowledges),
@@ -147,7 +158,15 @@ def test_sql_target_access_reads_tenant_scoped_docs_and_tag_matches():
 
     policy = KnowledgeSearchReadPolicy(SearchCaller(tenant_id=7, user_id="u"))
     access = SQLKnowledgeSearchTargetAccess(sessions, policy)
-    assert access.get_knowledge_bases_by_ids_only(("docs",))[0]["tenant_id"] == 7
+    kb = access.get_knowledge_bases_by_ids_only(("docs",))[0]
+    assert kb["tenant_id"] == 7
+    assert kb["name"] == "Documents"
+    assert kb["description"] == "Runbooks"
+    assert kb["indexing_strategy"] == {"vector_enabled": True}
+    assert kb["generated_profile"] == {"gist": "Operational documentation"}
+    assert access.get_knowledge_base_by_id_for_tenant("docs", 7) == kb
+    assert access.get_knowledge_base_by_id_for_tenant("docs", 8) is None
+    assert access.get_knowledge_base_by_id_only("docs") == kb
     selected = access.get_knowledge_batch_with_shared_access(7, ("doc-1", "foreign"))
     assert [row["id"] for row in selected] == ["doc-1"]
     assert selected[0] == {

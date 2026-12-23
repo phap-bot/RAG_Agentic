@@ -64,8 +64,13 @@ def build_agent_knowledge_base_prompt_info(
     """
     prompt_infos: list[KnowledgeBasePromptInfo] = []
     for knowledge_base_id in knowledge_base_ids:
+        tenant_id = knowledge_base_tenants.get(knowledge_base_id, 0) or caller_tenant_id
         try:
-            knowledge_base = snapshot.resolve(knowledge_base_id, tenant_scoped=True)
+            knowledge_base = snapshot.resolve(
+                knowledge_base_id,
+                tenant_scoped=True,
+                tenant_id=tenant_id,
+            )
         except Exception:
             logger.warning(
                 "failed to resolve agent prompt knowledge base %s",
@@ -80,7 +85,6 @@ def build_agent_knowledge_base_prompt_info(
         if knowledge_base.get("is_temporary") is True:
             continue
 
-        tenant_id = knowledge_base_tenants.get(knowledge_base_id, 0) or caller_tenant_id
         kb_type = str(knowledge_base.get("type") or "")
         doc_count = 0
         recent_documents: list[RecentDocumentInfo] = []
