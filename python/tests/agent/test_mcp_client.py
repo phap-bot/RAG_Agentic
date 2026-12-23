@@ -3,6 +3,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 
+import pytest
+
+from rag_agentic.application.agent_collaboration import DelegatedMCPCallGuard
 from rag_agentic.application.mcp_runtime import create_mcp_runtime_tools
 from rag_agentic.agent.mcp_catalog import (
     MCPCallAuthorizationDecision,
@@ -26,6 +29,40 @@ class _ConnectionProvider:
     def get_connection(self, scope, service_id):
         self.scopes.append((scope, service_id))
         return self.config if service_id == self.config.service_id else None
+
+
+def test_mcp_runtime_composes_delegated_guard_from_collaboration_dependencies():
+    scope = MCPRequestScope(tenant_id=17, principal="user-3")
+    runtime, prompts = object(), object()
+    catalog = create_mcp_runtime_tools(
+        scope,
+        [],
+        _ConnectionProvider(None),
+        collaboration_runtime=runtime,
+        prompt_store=prompts,
+    )
+    assert isinstance(catalog._call_guard, DelegatedMCPCallGuard)
+    assert catalog._call_guard.runtime is runtime
+    assert catalog._call_guard.prompts is prompts
+
+    custom = object()
+    overridden = create_mcp_runtime_tools(
+        scope,
+        [],
+        _ConnectionProvider(None),
+        call_guard=custom,
+        collaboration_runtime=runtime,
+        prompt_store=prompts,
+    )
+    assert overridden._call_guard is custom
+
+    with pytest.raises(ValueError, match="must be supplied together"):
+        create_mcp_runtime_tools(
+            scope,
+            [],
+            _ConnectionProvider(None),
+            collaboration_runtime=runtime,
+        )
 
 
 class _MCPHandler(BaseHTTPRequestHandler):
