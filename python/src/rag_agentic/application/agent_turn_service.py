@@ -25,6 +25,10 @@ from rag_agentic.application.agent_prompt_context import (
     resolve_selected_document_prompt_info,
 )
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
+from rag_agentic.application.query_understanding import (
+    ConversationAttachment,
+    build_agent_attachment_prompt,
+)
 from rag_agentic.models.agent import AgentState, SelectedDocumentInfo
 from rag_agentic.models.api import Message, Options
 
@@ -57,6 +61,8 @@ class AgentTurnRequest:
     image_urls: Sequence[str] = ()
     image_description: str = ""
     model_supports_vision: bool = False
+    quoted_context: str = ""
+    attachments: Sequence[ConversationAttachment] = ()
     session_id: str = ""
     message_id: str = ""
 
@@ -107,6 +113,8 @@ class AgentTurnService:
             request.image_description,
             request.model_supports_vision,
             self._image_describer,
+            request.quoted_context,
+            request.attachments,
         )
         runtime_context = replace(
             request.runtime_context or RuntimeContextOptions(),
@@ -152,6 +160,8 @@ def _prepare_agent_messages(
     image_description: str,
     model_supports_vision: bool,
     describe_images: Callable[[Sequence[str]], Sequence[str]] | None,
+    quoted_context: str = "",
+    attachments: Sequence[ConversationAttachment] = (),
 ) -> Sequence[Message]:
     """Match Go's agent input rule for vision and text-only chat models."""
     user_index = next(
@@ -179,6 +189,14 @@ def _prepare_agent_messages(
         if description:
             content += "\n\n[用户上传图片内容]\n" + description
         prepared = replace(user, content=content, images=[])
+
+    content = prepared.content
+    if quoted_context:
+        content += "\n\n" + quoted_context
+    if attachments:
+        content += build_agent_attachment_prompt(attachments)
+    if content != prepared.content:
+        prepared = replace(prepared, content=content)
 
     result = list(messages)
     result[user_index] = prepared
