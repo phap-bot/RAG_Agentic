@@ -105,6 +105,44 @@ def test_finalizer_persists_complete_answer_and_references_before_memory_effects
     engine.dispose()
 
 
+def test_finalizer_indexes_chat_history_after_assistant_answer_is_persisted():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+    repository.create_message(
+        ConversationMessage("assistant-history", "session-history", "assistant", "")
+    )
+
+    class HistoryIndex:
+        def __init__(self):
+            self.calls = []
+
+        def index_completed_turn(self, tenant_id, user_query, answer, message_id, session_id):
+            persisted = repository.get_message(session_id, message_id)
+            self.calls.append((tenant_id, user_query, answer, persisted.content, persisted.is_completed))
+            return True
+
+    history = HistoryIndex()
+    finalizer = KnowledgeQATurnFinalizer(repository, conversation_history=history)
+    chat = ChatManage(
+        tenant_id=7,
+        query="Original question",
+        session_id="session-history",
+        message_id="assistant-history",
+        chat_model_id="chat-model",
+    )
+
+    finalizer(
+        chat,
+        ChatCompletionStreamEvent(
+            "answer-history", "final_answer", "session-history", content="Completed answer", done=True
+        ),
+    )
+
+    assert history.calls == [(7, "Original question", "Completed answer", "Completed answer", True)]
+    engine.dispose()
+
+
 def test_finalizer_integrates_sql_message_affinity_and_extraction_queue():
     engine = create_engine("sqlite+pysqlite:///:memory:")
     metadata.create_all(engine)

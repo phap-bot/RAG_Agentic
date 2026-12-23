@@ -25,6 +25,17 @@ class CompletedTurnMemoryEffects(Protocol):
     ) -> None: ...
 
 
+class CompletedTurnConversationHistoryEffects(Protocol):
+    def index_completed_turn(
+        self,
+        tenant_id: int,
+        user_query: str,
+        assistant_answer: str,
+        message_id: str,
+        session_id: str,
+    ) -> bool: ...
+
+
 class KnowledgeQATurnFinalizer:
     """Update the assistant row and then run best-effort memory effects."""
 
@@ -32,9 +43,12 @@ class KnowledgeQATurnFinalizer:
         self,
         messages: MessageRepository,
         memory_effects: CompletedTurnMemoryEffects | None = None,
+        *,
+        conversation_history: CompletedTurnConversationHistoryEffects | None = None,
     ) -> None:
         self._messages = messages
         self._memory_effects = memory_effects
+        self._conversation_history = conversation_history
 
     def __call__(self, chat: ChatManage, event: ChatCompletionStreamEvent) -> None:
         if event.type != "final_answer" or not event.done:
@@ -69,6 +83,15 @@ class KnowledgeQATurnFinalizer:
             or persisted.is_fallback != (event.data.get("is_fallback") is True)
         ):
             raise RuntimeError("assistant message completion was not persisted")
+
+        if self._conversation_history is not None:
+            self._conversation_history.index_completed_turn(
+                chat.tenant_id,
+                chat.query,
+                event.content,
+                chat.message_id,
+                chat.session_id,
+            )
 
         if self._memory_effects is not None and chat.memory_scope is not None:
             self._memory_effects.after_assistant_message_saved(
