@@ -15,6 +15,7 @@ from rag_agentic.application.repository.sandbox_allocation import (
     SessionRetiredError,
     assignments,
     machines,
+    messages,
     metadata as allocation_metadata,
     users,
 )
@@ -198,4 +199,14 @@ def test_assignment_and_machine_must_share_the_same_config_address(repo):
             machine,
             PlacementPin(),
         )
+
+
+def test_checkpoint_presence_is_non_null_not_truthiness(repo):
+    allocation_repo, factory = repo
+    assert not allocation_repo.has_sandbox_checkpoint("s-1")
+    with factory.begin() as db:
+        db.execute(insert(messages).values(
+            id="m-1", session_id="s-1", sandbox_checkpoint={}
+        ))
+    assert allocation_repo.has_sandbox_checkpoint("s-1")
 

@@ -10,6 +10,7 @@ from sqlalchemy import (
     BigInteger,
     Column,
     DateTime,
+    JSON,
     MetaData,
     String,
     Table,
@@ -52,6 +53,13 @@ users = Table(
     metadata,
     Column("id", String(36), primary_key=True),
     Column("deleted_at", DateTime(timezone=True)),
+)
+messages = Table(
+    "messages",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("session_id", String(36), nullable=False),
+    Column("sandbox_checkpoint", JSON),
 )
 
 
@@ -118,6 +126,19 @@ class SandboxAllocationRepository:
             config_id=str(row["config_id"]),
         )
 
+    def has_sandbox_checkpoint(self, session_id: str) -> bool:
+        with self._session_factory() as db:
+            return bool(
+                db.execute(
+                    select(messages.c.id)
+                    .where(
+                        messages.c.session_id == session_id,
+                        messages.c.sandbox_checkpoint.is_not(None),
+                    )
+                    .limit(1)
+                ).first()
+            )
+
     def claim_placement(
         self,
         assignment: PersistedAssignment,
@@ -154,10 +175,10 @@ class SandboxAllocationRepository:
 
     @staticmethod
     def _lock_session_owner(db: Session, session_id: str) -> str:
+        # Match Go's lock order: read the owner, lock its user row, then lock the session pin.
         row = db.execute(
             select(sessions.c.user_id)
             .where(sessions.c.id == session_id, sessions.c.deleted_at.is_(None))
-            .with_for_update()
         ).first()
         if row is None:
             raise LookupError(f"session {session_id!r} not found")
@@ -294,4 +315,5 @@ __all__ = [
     "PersistedAssignment",
     "SandboxAllocationRepository",
     "SessionRetiredError",
+    "messages",
 ]
