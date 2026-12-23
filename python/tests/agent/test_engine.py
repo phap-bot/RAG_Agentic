@@ -285,7 +285,7 @@ class AgentLoopTests(unittest.TestCase):
         assert "Custom role: Enabled" in system_prompt
         assert "web_search is available" in system_prompt
         assert "wiki_search" in system_prompt
-        assert [tool.function.name for tool in chat.calls[0][1].tools] == ["web_search", "wiki_search"]
+        assert [tool.function.name for tool in chat.calls[0][1].tools] == ["web_search", "wiki_search", "thinking"]
 
     def test_parent_final_answer_waits_for_children_and_saves_recoverable_checkpoint(self):
         child_result = CollaborationEvent(
@@ -534,7 +534,7 @@ class AgentLoopTests(unittest.TestCase):
 
         self.assertEqual("Open settings", result.state.final_answer)
         self.assertEqual(1, len(chat.calls))
-        self.assertEqual(["open_page"], [tool.function.name for tool in chat.calls[0][1].tools])
+        self.assertEqual(["open_page", "thinking"], [tool.function.name for tool in chat.calls[0][1].tools])
         self.assertEqual({}, loop.runner.tool_handlers)
 
     def test_runtime_page_tools_respect_read_only_registration(self):
@@ -556,7 +556,7 @@ class AgentLoopTests(unittest.TestCase):
         )
 
         names = [tool.function.name for tool in chat.calls[0][1].tools]
-        self.assertEqual(["open_page", "view_page", "read_page", "select_tab"], names)
+        self.assertEqual(["open_page", "view_page", "read_page", "select_tab", "thinking"], names)
         self.assertNotIn("fill_page", current_page.handlers)
 
     def test_runtime_tool_collisions_fail_before_calling_the_model(self):

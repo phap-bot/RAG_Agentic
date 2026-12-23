@@ -56,6 +56,10 @@ from rag_agentic.agent.collaboration_runtime import (
     CollaborationParentBinding,
 )
 from rag_agentic.agent.collaboration_tools import CollaborationToolSet
+from rag_agentic.agent.sequential_thinking_tool import (
+    TOOL_THINKING,
+    SequentialThinkingToolSet,
+)
 
 
 FINAL_SYNTHESIS_NOTICE = (
@@ -100,6 +104,24 @@ class RuntimeToolSet(Protocol):
 
     definitions: Sequence[Tool]
     handlers: Mapping[str, Any]
+
+
+def _with_default_thinking_tool(
+    tool_sets: Sequence[RuntimeToolSet],
+    base_handlers: Mapping[str, Any],
+) -> tuple[Sequence[RuntimeToolSet], bool]:
+    """Expose Go's built-in thinking tool when a caller did not bind it."""
+    names = {name for tool_set in tool_sets for name in tool_set.handlers}
+    if TOOL_THINKING in names or TOOL_THINKING in base_handlers:
+        return tool_sets, False
+    return (*tool_sets, SequentialThinkingToolSet()), True
+
+
+def _without_thinking_definition(options: Options, added_default: bool) -> Options:
+    """Use the canonical built-in schema when the default handler was added."""
+    if not added_default or not any(tool.function.name == TOOL_THINKING for tool in options.tools):
+        return options
+    return replace(options, tools=[tool for tool in options.tools if tool.function.name != TOOL_THINKING])
 
 
 def format_collaboration_event(event: CollaborationEvent) -> str:
@@ -329,6 +351,10 @@ class AgentLoop:
             collisions = definition_names.intersection(self.runner.tool_handlers)
             if collisions:
                 raise ValueError("collaboration tool names are already registered: " + ", ".join(sorted(collisions)))
+        runtime_tool_sets, added_thinking_tool = _with_default_thinking_tool(
+            runtime_tool_sets, self.runner.tool_handlers
+        )
+        options = _without_thinking_definition(options, added_thinking_tool) if options is not None else options
         runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
             runtime_tool_sets,
             base_handlers=self.runner.tool_handlers,
@@ -857,6 +883,10 @@ class AgentLoop:
             if collaboration is not None
             else None
         )
+        runtime_tool_sets, added_thinking_tool = _with_default_thinking_tool(
+            runtime_tool_sets, self.runner.tool_handlers
+        )
+        options = _without_thinking_definition(options, added_thinking_tool) if options is not None else options
         runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
             runtime_tool_sets,
             base_handlers=self.runner.tool_handlers,
