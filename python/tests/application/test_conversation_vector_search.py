@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from rag_agentic.application.conversation_vector_search import (
     ConversationHistoryConfig,
     ConversationHistoryVectorSearch,
+    RepositoryConversationHistoryConfigProvider,
 )
 from rag_agentic.application.knowledge_search import RetrievalConfig
 from rag_agentic.application.knowledge_search_access import (
@@ -27,6 +28,28 @@ class ConfigProvider:
     def get_retrieval_config(self, tenant_id):
         self.calls.append(("retrieval", tenant_id))
         return self.retrieval
+
+
+def test_repository_config_provider_decodes_tenant_chat_history_and_retrieval_settings():
+    class Settings:
+        def get_conversation_history_settings(self, tenant_id):
+            assert tenant_id == 7
+            return (
+                {
+                    "enabled": True,
+                    "knowledge_base_id": "history-kb",
+                    "embedding_model_id": "embedding-1",
+                },
+                {"embedding_top_k": 40, "vector_threshold": 0.33, "rerank_model_id": "reranker"},
+            )
+
+    provider = RepositoryConversationHistoryConfigProvider(Settings())
+
+    assert provider.get_chat_history_config(7).is_configured
+    retrieval = provider.get_retrieval_config(7)
+    assert retrieval.embedding_top_k == 40
+    assert retrieval.vector_threshold == 0.33
+    assert retrieval.rerank_model_id == "reranker"
 
 
 class KnowledgeSearch:

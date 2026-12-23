@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from collections.abc import Mapping
 from typing import Protocol
 
 from rag_agentic.application.knowledge_search import RetrievalConfig, RerankOptions, SearchParams
@@ -29,6 +30,41 @@ class ConversationHistoryConfigProvider(Protocol):
     def get_chat_history_config(self, tenant_id: int) -> ConversationHistoryConfig: ...
 
     def get_retrieval_config(self, tenant_id: int) -> RetrievalConfig: ...
+
+
+class ConversationHistorySettingsRepository(Protocol):
+    def get_conversation_history_settings(
+        self, tenant_id: int
+    ) -> tuple[Mapping[str, object], Mapping[str, object]]: ...
+
+
+class RepositoryConversationHistoryConfigProvider:
+    """Translate the tenant JSON settings into retrieval policy objects."""
+
+    def __init__(self, repository: ConversationHistorySettingsRepository) -> None:
+        self._repository = repository
+
+    def get_chat_history_config(self, tenant_id: int) -> ConversationHistoryConfig:
+        history, _ = self._repository.get_conversation_history_settings(tenant_id)
+        return ConversationHistoryConfig(
+            enabled=history.get("enabled") is True,
+            knowledge_base_id=_setting_string(history, "knowledge_base_id"),
+            embedding_model_id=_setting_string(history, "embedding_model_id"),
+        )
+
+    def get_retrieval_config(self, tenant_id: int) -> RetrievalConfig:
+        _, config = self._repository.get_conversation_history_settings(tenant_id)
+        return RetrievalConfig(
+            embedding_top_k=_setting_integer(config, "embedding_top_k"),
+            vector_threshold=_setting_number(config, "vector_threshold"),
+            keyword_threshold=_setting_number(config, "keyword_threshold"),
+            rerank_top_k=_setting_integer(config, "rerank_top_k"),
+            rerank_threshold=_setting_number(config, "rerank_threshold"),
+            rerank_model_id=_setting_string(config, "rerank_model_id"),
+            rrf_k=_setting_integer(config, "rrf_k"),
+            rrf_vector_weight=_setting_number(config, "rrf_vector_weight"),
+            rrf_keyword_weight=_setting_number(config, "rrf_keyword_weight"),
+        )
 
 
 class ConversationHistoryVectorSearch:
@@ -103,4 +139,25 @@ class ConversationHistoryVectorSearch:
         return tuple(ranked[:limit])
 
 
-__all__ = ["ConversationHistoryConfig", "ConversationHistoryConfigProvider", "ConversationHistoryVectorSearch"]
+__all__ = [
+    "ConversationHistoryConfig",
+    "ConversationHistoryConfigProvider",
+    "ConversationHistorySettingsRepository",
+    "ConversationHistoryVectorSearch",
+    "RepositoryConversationHistoryConfigProvider",
+]
+
+
+def _setting_string(settings: Mapping[str, object], key: str) -> str:
+    value = settings.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _setting_integer(settings: Mapping[str, object], key: str) -> int:
+    value = settings.get(key)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _setting_number(settings: Mapping[str, object], key: str) -> float:
+    value = settings.get(key)
+    return float(value) if type(value) in (int, float) else 0.0

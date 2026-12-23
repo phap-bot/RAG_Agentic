@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Column, DateTime, JSON, MetaData, String, Table, Text, insert, select, update
+from sqlalchemy import BigInteger, Column, DateTime, Integer, JSON, MetaData, String, Table, Text, insert, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,6 +37,35 @@ knowledges = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
+tenants = Table(
+    "tenants",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("chat_history_config", _json_type),
+    Column("retrieval_config", _json_type),
+)
+
+
+class SQLConversationHistorySettingsRepository:
+    """Read only the tenant settings required by history indexing and search."""
+
+    def __init__(self, sessions: sessionmaker[Session]) -> None:
+        self._sessions = sessions
+
+    def get_conversation_history_settings(
+        self, tenant_id: int
+    ) -> tuple[Mapping[str, object], Mapping[str, object]]:
+        if tenant_id <= 0:
+            return {}, {}
+        with self._sessions() as session:
+            row = session.execute(
+                select(tenants.c.chat_history_config, tenants.c.retrieval_config).where(
+                    tenants.c.id == tenant_id
+                )
+            ).first()
+        if row is None:
+            return {}, {}
+        return _mapping(row[0]), _mapping(row[1])
 
 
 class SQLConversationHistoryKnowledgeStore:
@@ -90,4 +120,25 @@ class SQLConversationHistoryKnowledgeStore:
             )
 
 
-__all__ = ["SQLConversationHistoryKnowledgeStore", "knowledge_bases", "knowledges", "metadata"]
+def _mapping(value: object) -> Mapping[str, object]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str):
+        import json
+
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+    return {}
+
+
+__all__ = [
+    "SQLConversationHistoryKnowledgeStore",
+    "SQLConversationHistorySettingsRepository",
+    "knowledge_bases",
+    "knowledges",
+    "metadata",
+    "tenants",
+]

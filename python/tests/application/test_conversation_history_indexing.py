@@ -5,9 +5,11 @@ from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.knowledge_qa_finalization import KnowledgeQATurnFinalizer
 from rag_agentic.application.repository.conversation_history import (
     SQLConversationHistoryKnowledgeStore,
+    SQLConversationHistorySettingsRepository,
     knowledge_bases,
     knowledges,
     metadata as history_metadata,
+    tenants as history_tenants,
 )
 from rag_agentic.application.repository.message import (
     ConversationMessage,
@@ -180,6 +182,32 @@ def test_queued_passage_writer_rejects_wrong_tenant_and_marks_enqueue_failure():
             select(knowledges).where(knowledges.c.id == knowledge_id)
         ).mappings().one()
     assert row["parse_status"] == "failed"
+    engine.dispose()
+
+
+def test_sql_history_settings_repository_reads_tenant_scoped_config():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    history_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(history_tenants).values(
+                id=7,
+                chat_history_config={
+                    "enabled": True,
+                    "knowledge_base_id": "history-kb",
+                    "embedding_model_id": "embedding-1",
+                },
+                retrieval_config={"embedding_top_k": 32},
+            )
+        )
+    repository = SQLConversationHistorySettingsRepository(sessions)
+
+    history, retrieval = repository.get_conversation_history_settings(7)
+
+    assert history["knowledge_base_id"] == "history-kb"
+    assert retrieval["embedding_top_k"] == 32
+    assert repository.get_conversation_history_settings(8) == ({}, {})
     engine.dispose()
 
 
