@@ -631,6 +631,13 @@ class MCPCatalog:
             try:
                 current = self._adapter.lookup_service(scope, server_id)
             except Exception:
+                entry.service, entry.tools, entry.status = service, [], "unavailable"
+                return [], "unavailable", "MCP service is no longer available"
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                raise
+            except BaseException:
+                logger.exception("MCP service lookup panicked for %s", server_id)
+                entry.service, entry.tools, entry.status = service, [], "unavailable"
                 return [], "unavailable", "MCP service is no longer available"
             if current is None or current.id != server_id:
                 entry.service, entry.tools, entry.status = service, [], "unavailable"
@@ -657,6 +664,18 @@ class MCPCatalog:
                     status = "needs_auth" if getattr(exc, "authentication_required", False) else "error"
                     entry.service, entry.tools, entry.status = service, [], status
                     return [], status, f'MCP server "{service.name}" is {status}; retry discovery after resolving its connection or authentication'
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
+                except BaseException:
+                    logger.exception("MCP catalog load panicked for service %s", server_id)
+                    if refresh_only:
+                        entry.reload = True
+                        return entry.tools, entry.status, ""
+                    status = "error"
+                    entry.service, entry.tools, entry.status = service, [], status
+                    return [], status, (
+                        f'MCP server "{service.name}" is error; retry discovery after resolving its connection or authentication'
+                    )
                 loaded.sort(key=lambda item: item.definition.name)
                 status = "ready"
             entry.service, entry.tools, entry.status = service, loaded, status

@@ -323,6 +323,48 @@ class MCPCatalogTests(unittest.TestCase):
         saved = self.page(mode="list_tools", server_id="orders-1")
         self.assertEqual(1, saved["total"])
 
+    def test_adapter_panic_does_not_leave_service_stuck_loading_and_can_recover(self):
+        class AdapterPanic(BaseException):
+            pass
+
+        class PanickingDirectory(FakeMCPDirectory):
+            panic = True
+
+            def list_tools(self, *args, **kwargs):
+                if self.panic:
+                    raise AdapterPanic("private upstream details")
+                return super().list_tools(*args, **kwargs)
+
+        adapter = PanickingDirectory(self.service, self.adapter.tools)
+        catalog = MCPCatalog(self.scope, [self.service], adapter, scope_provider=lambda _: self.scope)
+        first = catalog.discover(
+            {"mode": "list_tools", "server_id": self.service.id}, self.context
+        )
+
+        self.assertFalse(first.success)
+        self.assertEqual("error", first.data["status"])
+        self.assertNotIn("private upstream details", first.error)
+        self.assertEqual("error", catalog._servers[self.service.id].status)
+
+        adapter.panic = False
+        recovered = catalog.discover(
+            {"mode": "list_tools", "server_id": self.service.id}, self.context
+        )
+        self.assertTrue(recovered.success, recovered.error)
+        self.assertEqual("ready", catalog._servers[self.service.id].status)
+
+    def test_failed_service_lookup_invalidates_ready_snapshot(self):
+        self.page(mode="list_tools", server_id=self.service.id)
+        self.adapter.lookup_service = lambda *_args: (_ for _ in ()).throw(RuntimeError("private lookup data"))
+
+        result = self.discover(mode="list_tools", server_id=self.service.id)
+
+        self.assertFalse(result.success)
+        self.assertEqual("unavailable", result.data["status"])
+        self.assertNotIn("private lookup data", result.error)
+        self.assertEqual("unavailable", self.catalog._servers[self.service.id].status)
+        self.assertEqual([], self.catalog._servers[self.service.id].tools)
+
 
 if __name__ == "__main__":
     unittest.main()
