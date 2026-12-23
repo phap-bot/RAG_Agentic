@@ -258,15 +258,30 @@ def _encode_sse(
             payload["usage"] = _jsonable(usage)
     else:
         event_id = request_id or str(event.get("id") or "")
-        if isinstance(event.get("data"), Mapping):
-            payload = dict(event["data"])
-        else:
-            payload = dict(event)
-        payload.pop("type", None)
-        payload.pop("id", None)
-        payload["id"] = event_id
-        if "response_type" not in payload:
-            payload["response_type"] = _response_type(str(event.get("type") or "message"))
+        event_type = str(event.get("response_type") or event.get("type") or "message")
+        payload = {
+            "id": event_id,
+            "response_type": _response_type(event_type),
+            "content": event.get("content", ""),
+            "done": bool(event.get("done", False)),
+        }
+        for key in (
+            "knowledge_references",
+            "session_id",
+            "assistant_message_id",
+            "tool_calls",
+            "usage",
+            "finish_reason",
+        ):
+            if event.get(key) is not None:
+                payload[key] = event[key]
+        event_data = event.get("data")
+        if isinstance(event_data, Mapping):
+            safe_data = {key: value for key, value in event_data.items() if key != "no_replay"}
+            if event.get("id"):
+                safe_data.setdefault("event_id", event["id"])
+            if safe_data:
+                payload["data"] = safe_data
     data = json.dumps(_jsonable(payload), ensure_ascii=False, separators=(",", ":"))
     identifier = f"id: {event_id}\n" if event_id else ""
     return f"{identifier}event: message\ndata: {data}\n\n".encode("utf-8")

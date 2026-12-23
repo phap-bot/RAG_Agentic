@@ -11,6 +11,7 @@ from rag_agentic.application.knowledge_scope_resolution import KnowledgeScopeReq
 from rag_agentic.transport.knowledge_qa import (
     KnowledgeQAEventChannel,
     KnowledgeQATransportTurn,
+    _encode_sse,
     create_knowledge_qa_router,
 )
 
@@ -167,3 +168,24 @@ def test_event_channel_close_wakes_a_waiting_consumer():
         waiting = executor.submit(channel.next_event)
         channel.close()
         assert waiting.result(timeout=1) is None
+
+
+def test_mapping_event_keeps_stream_response_fields_and_nested_data():
+    payload = _encode_sse(
+        {
+            "id": "answer-event",
+            "response_type": "answer",
+            "content": "partial",
+            "done": True,
+            "finish_reason": "length",
+            "data": {"truncated": True, "no_replay": True},
+        },
+        request_id="request-1",
+    )
+
+    assert payload == (
+        b'id: request-1\nevent: message\ndata: '
+        b'{"id":"request-1","response_type":"answer","content":"partial",'
+        b'"done":true,"finish_reason":"length","data":'
+        b'{"truncated":true,"event_id":"answer-event"}}\n\n'
+    )
