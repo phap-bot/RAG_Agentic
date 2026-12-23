@@ -1803,6 +1803,30 @@ class MemoryRepository:
             rows = session.execute(statement).mappings().all()
         return [_item(row) for row in rows]
 
+    def touch_used(self, scope: MemoryScope, item_ids: Sequence[str]) -> None:
+        """Record that scoped memories were read by the model."""
+        self._require_scope(scope)
+        ids = tuple(dict.fromkeys(item_id for item_id in item_ids if item_id))
+        if not ids:
+            return
+        now = datetime.now(timezone.utc)
+        statement = (
+            update(memory_items)
+            .where(
+                memory_items.c.tenant_id == scope.tenant_id,
+                memory_items.c.subject_id == scope.subject_id,
+                memory_items.c.id.in_(ids),
+            )
+            .values(
+                last_used_at=now,
+                use_count=memory_items.c.use_count + 1,
+                updated_at=now,
+            )
+        )
+        with self._sessions() as session:
+            with session.begin():
+                session.execute(statement)
+
     def list_active_resident(self, scope: MemoryScope, limit: int = 0) -> list[MemoryItem]:
         self._require_scope(scope)
         now = datetime.now(timezone.utc)

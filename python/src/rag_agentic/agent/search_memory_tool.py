@@ -8,16 +8,16 @@ different user's memory space through its arguments.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime
 import html
 import logging
-from typing import Any, Protocol
+from typing import Any
 
 from rag_agentic.agent.round_runner import ToolCallContext
+from rag_agentic.application.memory_search_service import BoundMemorySearchService, MemorySearchResult
 from rag_agentic.models.agent import ToolResult
 from rag_agentic.models.api import FunctionDef, Tool
-from rag_agentic.models.memory import MemoryItem, sanitize_memory_content
+from rag_agentic.models.memory import sanitize_memory_content
 
 
 logger = logging.getLogger(__name__)
@@ -55,23 +55,10 @@ _TOOL_PARAMETERS = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class MemorySearchResult:
-    available: bool
-    items: tuple[MemoryItem, ...] = ()
-    read_failed: bool = False
-
-
-class MemorySearchService(Protocol):
-    """Search the memory space bound to the current request principal."""
-
-    def search_memory(self, query: str, limit: int) -> MemorySearchResult: ...
-
-
 class SearchMemoryToolSet:
     """Bind one request-scoped memory service to the model tool registry."""
 
-    def __init__(self, memory_service: MemorySearchService | None) -> None:
+    def __init__(self, memory_service: BoundMemorySearchService | None) -> None:
         self._tool = SearchMemoryTool(memory_service)
         self.definitions = (
             [Tool(type="function", function=FunctionDef(TOOL_SEARCH_MEMORY, _DESCRIPTION, _TOOL_PARAMETERS))]
@@ -86,7 +73,7 @@ class SearchMemoryToolSet:
 
 
 class SearchMemoryTool:
-    def __init__(self, memory_service: MemorySearchService | None) -> None:
+    def __init__(self, memory_service: BoundMemorySearchService | None) -> None:
         self._memory_service = memory_service
 
     def execute(self, arguments: Mapping[str, Any]) -> ToolResult:
@@ -177,7 +164,6 @@ __all__ = [
     "MEMORY_SEARCH_MAX_ITEMS",
     "TOOL_SEARCH_MEMORY",
     "MemorySearchResult",
-    "MemorySearchService",
     "SearchMemoryTool",
     "SearchMemoryToolSet",
 ]

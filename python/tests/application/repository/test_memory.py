@@ -330,6 +330,20 @@ def test_active_recall_filters_status_expiry_and_orders_by_importance(repository
     assert len(repository.list_active_by_kinds(MemoryScope(1, "alice"), ["fact"], 1)) == 1
 
 
+def test_touch_used_updates_only_items_in_the_authenticated_memory_scope(repository):
+    scope = MemoryScope(1, "alice")
+    repository.touch_used(scope, ["profile", "pref", "profile", "missing"])
+
+    items, _ = repository.list_items(scope, limit=20)
+    by_id = {item.id: item for item in items}
+    other_tenant, _ = repository.list_items(MemoryScope(2, "alice"), limit=20)
+
+    assert by_id["profile"].use_count == 1
+    assert by_id["pref"].use_count == 1
+    assert by_id["profile"].last_used_at is not None
+    assert next(item for item in other_tenant if item.id == "other-tenant").use_count == 0
+
+
 def test_resident_query_includes_all_explicit_items_but_only_resident_kinds(repository):
     items = repository.list_active_resident(MemoryScope(1, "alice"))
     assert {item.id for item in items} == {"profile", "pref", "explicit"}
