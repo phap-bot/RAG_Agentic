@@ -1,5 +1,23 @@
 from rag_agentic.application.conversation_history_indexing import ConversationHistoryIndexer
+from rag_agentic.application.conversation_history_indexing import QueuedConversationPassageWriter
+from rag_agentic.application.chat_completion_stream import ChatCompletionStreamEvent
+from rag_agentic.application.chat_manage import ChatManage
+from rag_agentic.application.knowledge_qa_finalization import KnowledgeQATurnFinalizer
+from rag_agentic.application.repository.conversation_history import (
+    SQLConversationHistoryKnowledgeStore,
+    knowledge_bases,
+    knowledges,
+    metadata as history_metadata,
+)
+from rag_agentic.application.repository.message import (
+    ConversationMessage,
+    MessageRepository,
+    metadata as message_metadata,
+)
 from rag_agentic.application.conversation_vector_search import ConversationHistoryConfig
+from rag_agentic.models.document_process import DocumentProcessPayload
+from sqlalchemy import create_engine, insert, select
+from sqlalchemy.orm import sessionmaker
 
 
 class ConfigProvider:
@@ -86,3 +104,138 @@ def test_index_completed_turn_is_best_effort_when_writer_or_message_link_fails()
     assert not writer_failure.index_completed_turn(7, "q", "a", "assistant-1", "session-1")
     assert not link_failure.index_completed_turn(7, "q", "a", "assistant-1", "session-1")
     assert link_failure_messages.calls == [("assistant-1", "doc-1")]
+
+
+def test_queued_passage_writer_persists_record_and_enqueues_shared_document_worker():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    history_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(knowledge_bases).values(
+                id="history-kb", tenant_id=7, embedding_model_id="embedding-1", deleted_at=None
+            )
+        )
+
+    class Enqueuer:
+        def __init__(self):
+            self.tasks = []
+
+        def enqueue(self, task):
+            self.tasks.append(task)
+
+    enqueuer = Enqueuer()
+    store = SQLConversationHistoryKnowledgeStore(sessions)
+    writer = QueuedConversationPassageWriter(store, enqueuer)
+
+    knowledge_id = writer.create_passage_knowledge(
+        7, "history-kb", "embedding-1", " [Session: s]\nQ: q\nA: a "
+    )
+
+    with sessions() as session:
+        row = session.execute(
+            select(knowledges).where(knowledges.c.id == knowledge_id)
+        ).mappings().one()
+    payload = DocumentProcessPayload.from_json(enqueuer.tasks[0].payload)
+    assert row["type"] == "passage"
+    assert row["parse_status"] == "pending"
+    assert row["enable_status"] == "disabled"
+    assert payload.tenant_id == 7
+    assert payload.knowledge_id == knowledge_id
+    assert payload.knowledge_base_id == "history-kb"
+    assert payload.passages == ("[Session: s]\nQ: q\nA: a",)
+    assert enqueuer.tasks[0].type == "document:process"
+    engine.dispose()
+
+
+def test_queued_passage_writer_rejects_wrong_tenant_and_marks_enqueue_failure():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    history_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(knowledge_bases).values(
+                id="history-kb", tenant_id=7, embedding_model_id="embedding-1", deleted_at=None
+            )
+        )
+    store = SQLConversationHistoryKnowledgeStore(sessions)
+
+    class FailedEnqueuer:
+        def enqueue(self, _task):
+            raise RuntimeError("queue offline")
+
+    writer = QueuedConversationPassageWriter(store, FailedEnqueuer())
+    try:
+        writer.create_passage_knowledge(8, "history-kb", "embedding-1", "Q: q\nA: a")
+    except LookupError:
+        pass
+    else:
+        raise AssertionError("cross-tenant knowledge base should be rejected")
+
+    knowledge_id = writer.create_passage_knowledge(
+        7, "history-kb", "embedding-1", "Q: q\nA: a"
+    )
+    with sessions() as session:
+        row = session.execute(
+            select(knowledges).where(knowledges.c.id == knowledge_id)
+        ).mappings().one()
+    assert row["parse_status"] == "failed"
+    engine.dispose()
+
+
+def test_completed_chat_turn_indexes_and_links_history_document_end_to_end():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    message_metadata.create_all(engine)
+    history_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        session.execute(
+            insert(knowledge_bases).values(
+                id="history-kb", tenant_id=7, embedding_model_id="embedding-1", deleted_at=None
+            )
+        )
+    messages = MessageRepository(sessions)
+    messages.create_message(
+        ConversationMessage("assistant-1", "session-1", "assistant", "", request_id="r1")
+    )
+    provider = ConfigProvider(
+        ConversationHistoryConfig(True, "history-kb", "embedding-1")
+    )
+
+    class Enqueuer:
+        def __init__(self):
+            self.tasks = []
+
+        def enqueue(self, task):
+            self.tasks.append(task)
+
+    enqueuer = Enqueuer()
+    store = SQLConversationHistoryKnowledgeStore(sessions)
+    writer = QueuedConversationPassageWriter(store, enqueuer)
+    indexer = ConversationHistoryIndexer(messages, provider, writer)
+    finalizer = KnowledgeQATurnFinalizer(messages, conversation_history=indexer)
+    chat = ChatManage(
+        tenant_id=7,
+        query="What did we decide?",
+        session_id="session-1",
+        message_id="assistant-1",
+    )
+
+    finalizer(
+        chat,
+        ChatCompletionStreamEvent(
+            "answer-1",
+            "final_answer",
+            "session-1",
+            content="<think>secret</think>We chose Python.",
+            done=True,
+        ),
+    )
+
+    stored = messages.get_message("session-1", "assistant-1")
+    payload = DocumentProcessPayload.from_json(enqueuer.tasks[0].payload)
+    assert stored is not None and stored.is_completed
+    assert stored.knowledge_id == payload.knowledge_id
+    assert "secret" not in payload.passages[0]
+    assert "We chose Python." in payload.passages[0]
+    engine.dispose()
