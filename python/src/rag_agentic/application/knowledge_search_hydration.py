@@ -8,6 +8,7 @@ checks stay with the repository adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 import json
 import logging
 from typing import Iterable, Mapping, Protocol, Sequence
@@ -50,6 +51,9 @@ class KnowledgeRecord:
     source: str = ""
     channel: str = ""
     filename: str = ""
+    file_type: str = ""
+    file_size: int = 0
+    created_at: datetime | None = None
     metadata_json: str | bytes | Mapping[str, object] | None = None
     custom_metadata_json: str | bytes | Mapping[str, object] | None = None
     tenant_id: int = 0

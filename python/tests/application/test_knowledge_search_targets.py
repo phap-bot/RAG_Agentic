@@ -1,6 +1,7 @@
 import pytest
 from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
+from datetime import datetime, timezone
 
 from rag_agentic.application.knowledge_scope_resolution import TagKnowledgeScope
 from rag_agentic.application.knowledge_search_access import (
@@ -131,8 +132,8 @@ def test_sql_target_access_reads_tenant_scoped_docs_and_tag_matches():
         session.execute(
             insert(knowledge_search.search_knowledges),
             [
-                {"id": "doc-1", "tenant_id": 7, "knowledge_base_id": "docs", "parse_status": "done", "title": "", "description": "", "source": "", "channel": "", "file_name": "", "deleted_at": None},
-                {"id": "foreign", "tenant_id": 8, "knowledge_base_id": "docs", "parse_status": "done", "title": "", "description": "", "source": "", "channel": "", "file_name": "", "deleted_at": None},
+                {"id": "doc-1", "tenant_id": 7, "knowledge_base_id": "docs", "parse_status": "done", "title": "Document one", "description": "", "source": "", "channel": "", "file_name": "doc-one.pdf", "file_type": "pdf", "file_size": 512, "created_at": datetime(2026, 3, 4, tzinfo=timezone.utc), "deleted_at": None},
+                {"id": "foreign", "tenant_id": 8, "knowledge_base_id": "docs", "parse_status": "done", "title": "", "description": "", "source": "", "channel": "", "file_name": "", "file_type": "", "file_size": 0, "created_at": None, "deleted_at": None},
             ],
         )
         session.execute(
@@ -147,5 +148,16 @@ def test_sql_target_access_reads_tenant_scoped_docs_and_tag_matches():
     policy = KnowledgeSearchReadPolicy(SearchCaller(tenant_id=7, user_id="u"))
     access = SQLKnowledgeSearchTargetAccess(sessions, policy)
     assert access.get_knowledge_bases_by_ids_only(("docs",))[0]["tenant_id"] == 7
-    assert [row["id"] for row in access.get_knowledge_batch_with_shared_access(7, ("doc-1", "foreign"))] == ["doc-1"]
+    selected = access.get_knowledge_batch_with_shared_access(7, ("doc-1", "foreign"))
+    assert [row["id"] for row in selected] == ["doc-1"]
+    assert selected[0] == {
+        "id": "doc-1",
+        "tenant_id": 7,
+        "knowledge_base_id": "docs",
+        "title": "Document one",
+        "file_name": "doc-one.pdf",
+        "file_type": "pdf",
+        "file_size": 512,
+        "created_at": datetime(2026, 3, 4),
+    }
     assert access.list_knowledge_ids_by_tag_ids(7, "docs", ("tag-1",)) == ("doc-1",)

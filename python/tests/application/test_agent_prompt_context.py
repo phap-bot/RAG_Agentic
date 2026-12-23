@@ -1,9 +1,14 @@
 from datetime import datetime, timezone
 
+import pytest
+
+from rag_agentic.agent.runtime_context import RuntimeContextOptions, render_runtime_context
 from rag_agentic.application.agent_knowledge_snapshot import AgentKnowledgeBaseSnapshot
 from rag_agentic.application.agent_prompt_context import (
     KnowledgeListingPage,
+    SelectedDocumentMetadataError,
     build_agent_knowledge_base_prompt_info,
+    resolve_selected_document_prompt_info,
 )
 
 
@@ -25,11 +30,21 @@ class KnowledgeBaseRepository:
 
 
 class KnowledgeRepository:
-    def __init__(self, faq_pages=None, document_pages=None, faq_errors=(), document_errors=()):
+    def __init__(
+        self,
+        faq_pages=None,
+        document_pages=None,
+        faq_errors=(),
+        document_errors=(),
+        selected_documents=(),
+        selected_error=None,
+    ):
         self.faq_pages = faq_pages or {}
         self.document_pages = document_pages or {}
         self.faq_errors = set(faq_errors)
         self.document_errors = set(document_errors)
+        self.selected_documents = tuple(selected_documents)
+        self.selected_error = selected_error
         self.calls = []
 
     def list_faq_entries(self, tenant_id, knowledge_base_id, *, page, page_size):
@@ -43,6 +58,12 @@ class KnowledgeRepository:
         if knowledge_base_id in self.document_errors:
             raise RuntimeError("document listing failed")
         return self.document_pages.get(knowledge_base_id)
+
+    def get_knowledge_batch_with_shared_access(self, tenant_id, knowledge_ids):
+        self.calls.append(("selected", tenant_id, tuple(knowledge_ids)))
+        if self.selected_error is not None:
+            raise self.selected_error
+        return self.selected_documents
 
 
 def _snapshot(rows, *, error_ids=()):
@@ -165,3 +186,52 @@ def test_missing_knowledge_base_metadata_uses_id_placeholder_and_listing_failure
     assert infos[1].name == "KB"
     assert infos[1].doc_count == 0
     assert knowledge.calls == [("documents", 7, "kb-1", 1, 10)]
+
+
+def test_selected_documents_preserve_request_order_and_skip_missing_ids():
+    knowledge = KnowledgeRepository(
+        selected_documents=(
+            {
+                "id": "doc-2",
+                "knowledge_base_id": "shared-kb",
+                "title": "Second",
+                "file_name": "second.pdf",
+                "file_type": "pdf",
+            },
+            {
+                "id": "doc-1",
+                "knowledge_base_id": "own-kb",
+                "title": "First",
+                "file_name": "first.docx",
+                "file_type": "docx",
+            },
+        )
+    )
+
+    selected = resolve_selected_document_prompt_info(
+        ("doc-1", "missing", "doc-2", "doc-1"),
+        caller_tenant_id=7,
+        knowledge=knowledge,
+    )
+
+    assert [(doc.knowledge_id, doc.title, doc.file_type) for doc in selected] == [
+        ("doc-1", "First", "docx"),
+        ("doc-2", "Second", "pdf"),
+        ("doc-1", "First", "docx"),
+    ]
+    assert selected[1].knowledge_base_id == "shared-kb"
+    rendered = render_runtime_context(RuntimeContextOptions(pinned_documents=(selected[0],)))
+    assert '<document knowledge_id="doc-1" title="First" file_type="docx" />' in rendered
+    assert knowledge.calls == [("selected", 7, ("doc-1", "missing", "doc-2", "doc-1"))]
+
+
+def test_selected_document_batch_error_is_propagated_and_empty_input_skips_repository():
+    knowledge = KnowledgeRepository(selected_error=RuntimeError("repository unavailable"))
+
+    assert resolve_selected_document_prompt_info((), caller_tenant_id=7, knowledge=knowledge) == ()
+    with pytest.raises(SelectedDocumentMetadataError) as caught:
+        resolve_selected_document_prompt_info(
+            ("doc-1",), caller_tenant_id=7, knowledge=knowledge
+        )
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert knowledge.calls == [("selected", 7, ("doc-1",))]

@@ -67,6 +67,11 @@ class SQLKnowledgeSearchTargetAccess:
                 "id": row.id,
                 "tenant_id": row.tenant_id,
                 "knowledge_base_id": row.knowledge_base_id,
+                "title": row.title,
+                "file_name": row.filename,
+                "file_type": row.file_type,
+                "file_size": row.file_size,
+                "created_at": row.created_at,
             }
             for row in records
         )

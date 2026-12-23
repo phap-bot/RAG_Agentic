@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from rag_agentic.agent.system_prompt import KnowledgeBasePromptInfo, RecentDocumentInfo
 from rag_agentic.application.agent_knowledge_scope import KnowledgeBaseCapabilities
 from rag_agentic.application.agent_knowledge_snapshot import AgentKnowledgeBaseSnapshot
+from rag_agentic.models.agent import SelectedDocumentInfo
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,18 @@ class AgentPromptKnowledgeRepository(Protocol):
     def list_completed_knowledge(
         self, tenant_id: int, knowledge_base_id: str, *, page: int, page_size: int
     ) -> KnowledgeListingPage | None: ...
+
+
+class SelectedDocumentRepository(Protocol):
+    """Caller-bound shared access for explicit document mentions."""
+
+    def get_knowledge_batch_with_shared_access(
+        self, tenant_id: int, knowledge_ids: Sequence[str]
+    ) -> Sequence[Mapping[str, Any]]: ...
+
+
+class SelectedDocumentMetadataError(RuntimeError):
+    """The shared-access document metadata batch could not be loaded."""
 
 
 def build_agent_knowledge_base_prompt_info(
@@ -128,6 +141,43 @@ def build_agent_knowledge_base_prompt_info(
     return tuple(prompt_infos)
 
 
+def resolve_selected_document_prompt_info(
+    knowledge_ids: Sequence[str],
+    *,
+    caller_tenant_id: int,
+    knowledge: SelectedDocumentRepository,
+) -> tuple[SelectedDocumentInfo, ...]:
+    """Resolve selected document metadata through the caller's shared access."""
+    if not knowledge_ids:
+        return ()
+    try:
+        rows = knowledge.get_knowledge_batch_with_shared_access(caller_tenant_id, knowledge_ids)
+    except Exception as exc:
+        raise SelectedDocumentMetadataError("failed to get selected document metadata") from exc
+
+    by_id = {
+        str(row.get("id") or ""): row
+        for row in rows
+        if isinstance(row, Mapping) and row.get("id")
+    }
+    selected: list[SelectedDocumentInfo] = []
+    for knowledge_id in knowledge_ids:
+        row = by_id.get(knowledge_id)
+        if row is None:
+            logger.warning("selected knowledge %s was not found", knowledge_id)
+            continue
+        selected.append(
+            SelectedDocumentInfo(
+                knowledge_id=knowledge_id,
+                knowledge_base_id=str(row.get("knowledge_base_id") or ""),
+                title=str(row.get("title") or ""),
+                file_name=str(row.get("file_name") or ""),
+                file_type=str(row.get("file_type") or ""),
+            )
+        )
+    return tuple(selected)
+
+
 def _faq_prompt_document(entry: Mapping[str, Any]) -> RecentDocumentInfo:
     question = str(entry.get("standard_question") or "")
     return RecentDocumentInfo(
@@ -181,5 +231,8 @@ def _profile_has_text(profile: Any) -> bool:
 __all__ = [
     "AgentPromptKnowledgeRepository",
     "KnowledgeListingPage",
+    "SelectedDocumentRepository",
+    "SelectedDocumentMetadataError",
     "build_agent_knowledge_base_prompt_info",
+    "resolve_selected_document_prompt_info",
 ]

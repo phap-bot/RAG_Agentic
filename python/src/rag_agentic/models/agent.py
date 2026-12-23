@@ -160,6 +160,17 @@ class AgentToolCall:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedDocumentInfo:
+    """Prompt-safe metadata for a user-selected document mention."""
+
+    knowledge_id: str
+    knowledge_base_id: str = ""
+    title: str = ""
+    file_name: str = ""
+    file_type: str = ""
+
+
 @dataclass
 class BackgroundInjection:
     """Background-work message delivered before an agent response."""
