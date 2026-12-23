@@ -14,6 +14,7 @@ import os
 import posixpath
 from typing import Protocol
 
+from rag_agentic.application.session_sandbox_capability import session_sandbox_file_store
 from rag_agentic.agent.skills import SKILL_FILE_NAME
 
 
@@ -316,10 +317,7 @@ def _entry_type(entry) -> str:
 
 
 def _session_file_store(manager):
-    if manager is None:
-        return None
-    store = getattr(manager, "session_file_store", None)
-    return store() if callable(store) else store
+    return session_sandbox_file_store(manager)
 
 
 def _valid_skill_name(name: str) -> bool:

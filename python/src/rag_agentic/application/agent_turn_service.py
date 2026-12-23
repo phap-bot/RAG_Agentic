@@ -72,6 +72,7 @@ class AgentTurnRequest:
     attachments: Sequence[ConversationAttachment] = ()
     staged_attachments: Sequence[StagedAgentAttachment] = ()
     session_id: str = ""
+    sandbox_config_id: str = ""
     message_id: str = ""
 
 
@@ -138,6 +139,9 @@ class AgentTurnService:
                 layout.input_dir,
                 attachments,
                 parsed_text_by_resource_ref,
+                context=engine_options.get("context"),
+                tenant_id=request.caller_tenant_id,
+                sandbox_config_id=request.sandbox_config_id,
             )
         messages = _prepare_agent_messages(
             request.messages,

@@ -13,6 +13,7 @@ from rag_agentic.application.query_understanding import (
     ConversationAttachment,
     StagedAgentAttachment,
 )
+from rag_agentic.application.session_sandbox_capability import session_sandbox_file_store
 from rag_agentic.application.temporary_document_parse import max_file_size_bytes
 
 
@@ -48,14 +49,14 @@ class AgentAttachmentStager:
 
     def __init__(
         self,
-        store_for_session: Callable[[str], SessionAttachmentStore | None],
+        sandbox_for_session: Callable[[object, int, str, str], object | None],
         file_service: AttachmentFileService | None,
         *,
         max_bytes: int | None = None,
         is_remote_timeout: Callable[[Exception], bool] | None = None,
         retry_delay: float = STAGING_RETRY_DELAY_SECONDS,
     ) -> None:
-        self._store_for_session = store_for_session
+        self._sandbox_for_session = sandbox_for_session
         self._file_service = file_service
         self._max_bytes = max_file_size_bytes() if max_bytes is None else max_bytes
         self._is_remote_timeout = is_remote_timeout or (lambda exc: isinstance(exc, TimeoutError))
@@ -67,10 +68,17 @@ class AgentAttachmentStager:
         input_dir: str,
         attachments: Sequence[ConversationAttachment],
         parsed_text_by_resource_ref: Mapping[str, str] | None = None,
+        *,
+        context: object = None,
+        tenant_id: int = 0,
+        sandbox_config_id: str = "",
     ) -> tuple[StagedAgentAttachment, ...]:
         if not input_dir.strip():
             return ()
-        store = self._store_for_session(session_id)
+        manager_or_store = self._sandbox_for_session(
+            context, tenant_id, session_id, sandbox_config_id
+        )
+        store = session_sandbox_file_store(manager_or_store)
         if store is None:
             return ()
         if attachments and self._file_service is None:

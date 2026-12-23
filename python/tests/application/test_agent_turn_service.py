@@ -4,6 +4,7 @@ from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.agent.system_prompt import WorkspacePromptLayout
 from rag_agentic.application.agent_prompt_context import KnowledgeListingPage
 from rag_agentic.application.agent_attachment_staging import AgentAttachmentStager
+from rag_agentic.application.session_sandbox_capability import session_attachment_store_resolver
 from rag_agentic.application.agent_turn_service import (
     AgentTurnRequest,
     AgentTurnService,
@@ -448,18 +449,37 @@ def test_agent_turn_stages_resolved_attachments_before_prompt_creation():
 
     engine = AgentEngine()
     store = Store()
+
+    class Manager:
+        def session_file_store(self):
+            return store
+
+    class Resolver:
+        def __init__(self):
+            self.calls = []
+
+        def resolve_for_session(self, context, tenant_id, session_id, config_id):
+            self.calls.append((context, tenant_id, session_id, config_id))
+            return Manager()
+
+    resolver = Resolver()
+
     service = AgentTurnService(
         engine,
         KnowledgeBaseRepository([]),
         PromptKnowledgeRepository(),
         SelectedDocumentRepository(),
-        attachment_stager=AgentAttachmentStager(lambda _: store, Files()),
+        attachment_stager=AgentAttachmentStager(
+            session_attachment_store_resolver(resolver), Files()
+        ),
     )
+    turn_context = object()
     service.run_turn(
         AgentTurnRequest(
             messages=(Message(role="user", content="Review"),),
             caller_tenant_id=7,
             session_id="session-1",
+            sandbox_config_id="remote-cfg",
             attachments=(
                 ConversationAttachment(
                     id="doc-1",
@@ -469,10 +489,12 @@ def test_agent_turn_stages_resolved_attachments_before_prompt_creation():
                     resource_ref="local://tenant/report",
                 ),
             ),
-        )
+        ),
+        context=turn_context,
     )
 
     content = engine.calls[0][0][0].content
     assert "report.pdf" in content
     assert 'path="/workspace/input/' in content
     assert len(store.files) == 1
+    assert resolver.calls == [(turn_context, 7, "session-1", "remote-cfg")]

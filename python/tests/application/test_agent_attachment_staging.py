@@ -10,6 +10,10 @@ from rag_agentic.application.agent_attachment_staging import (
     sandbox_attachment_path,
 )
 from rag_agentic.application.query_understanding import ConversationAttachment
+from rag_agentic.application.session_sandbox_capability import (
+    resolve_session_sandbox_file_store,
+    session_sandbox_file_store,
+)
 
 
 @dataclass
@@ -71,7 +75,7 @@ def test_stage_deduplicates_reuses_sidecar_and_reconciles_private_input():
         path + ".assets/page.png": b"image",
     }
     files = Files({first.resource_ref: b"content"})
-    stager = AgentAttachmentStager(lambda _: store, files, retry_delay=0)
+    stager = AgentAttachmentStager(lambda *_: store, files, retry_delay=0)
 
     staged = stager.stage(
         "s1", "/workspace/input", [first, first], {first.resource_ref: "parsed text"}
@@ -99,7 +103,7 @@ def test_stage_reestablishes_prior_files_after_timeout_rebind():
     store = Store()
     store.timeout_once_path = sandbox_attachment_path(second, "/workspace/input")
     files = Files({first.resource_ref: b"one", second.resource_ref: b"two"})
-    stager = AgentAttachmentStager(lambda _: store, files, retry_delay=0)
+    stager = AgentAttachmentStager(lambda *_: store, files, retry_delay=0)
 
     staged = stager.stage("s1", "/workspace/input", [first, second])
 
@@ -112,8 +116,8 @@ def test_stage_reestablishes_prior_files_after_timeout_rebind():
 def test_stage_skips_missing_capability_and_empty_host_input_dir():
     attachment_value = attachment()
     files = Files({attachment_value.resource_ref: b"content"})
-    no_store = AgentAttachmentStager(lambda _: None, files)
-    empty_layout = AgentAttachmentStager(lambda _: Store(), files)
+    no_store = AgentAttachmentStager(lambda *_: None, files)
+    empty_layout = AgentAttachmentStager(lambda *_: Store(), files)
 
     assert no_store.stage("s1", "/workspace/input", [attachment_value]) == ()
     assert empty_layout.stage("s1", "", [attachment_value]) == ()
@@ -122,7 +126,7 @@ def test_stage_skips_missing_capability_and_empty_host_input_dir():
 
 def test_stage_enforces_file_size_limit_and_safe_filename():
     item = attachment(size=1)
-    stager = AgentAttachmentStager(lambda _: Store(), Files({item.resource_ref: b"too large"}), max_bytes=4)
+    stager = AgentAttachmentStager(lambda *_: Store(), Files({item.resource_ref: b"too large"}), max_bytes=4)
     with pytest.raises(ValueError, match="staging limit"):
         stager.stage("s1", "/workspace/input", [item])
     with pytest.raises(ValueError, match="unsafe attachment filename"):
@@ -148,7 +152,7 @@ def test_stage_reads_short_binary_chunks_until_eof():
 
     item = attachment(size=0)
     store = Store()
-    stager = AgentAttachmentStager(lambda _: store, ShortReadFiles(), max_bytes=5)
+    stager = AgentAttachmentStager(lambda *_: store, ShortReadFiles(), max_bytes=5)
 
     staged = stager.stage("s1", "/workspace/input", [item])
 
@@ -160,7 +164,43 @@ def test_stage_reads_short_binary_chunks_until_eof():
 def test_stage_removes_files_when_attachment_inventory_is_empty():
     store = Store()
     store.files["/workspace/input/old/file.txt"] = b"old"
-    staged = AgentAttachmentStager(lambda _: store, Files({})).stage("s1", "/workspace/input", [])
+    staged = AgentAttachmentStager(lambda *_: store, Files({})).stage("s1", "/workspace/input", [])
     assert staged == ()
     assert store.removes == ["/workspace/input/old/file.txt"]
+
+
+def test_session_store_is_extracted_from_resolved_session_manager():
+    store = Store()
+
+    class Manager:
+        def session_file_store(self):
+            return store
+
+    class Resolver:
+        def __init__(self):
+            self.calls = []
+
+        def resolve_for_session(self, context, tenant_id, session_id, config_id):
+            self.calls.append((context, tenant_id, session_id, config_id))
+            return Manager()
+
+    resolver = Resolver()
+    context = object()
+    resolved = resolve_session_sandbox_file_store(
+        resolver, context, 7, "s1", "remote-cfg"
+    )
+
+    assert resolved is store
+    assert resolver.calls == [(context, 7, "s1", "remote-cfg")]
+    assert session_sandbox_file_store(object()) is None
+
+
+def test_session_store_resolution_wraps_session_specific_errors():
+    class Resolver:
+        def resolve_for_session(self, context, tenant_id, session_id, config_id):
+            raise LookupError("config missing")
+
+    with pytest.raises(RuntimeError, match="session s1") as error:
+        resolve_session_sandbox_file_store(Resolver(), None, 7, "s1", "missing")
+    assert isinstance(error.value.__cause__, LookupError)
 
