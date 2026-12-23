@@ -50,6 +50,7 @@ def _turn(session_id="session-1"):
         scope=KnowledgeScopeRequest(session_tenant_id=17),
         model_policy=ChatModelRequestPolicy(request_model_id="model-1"),
         session_id=session_id,
+        request_id="request-1",
         session_tenant_id=17,
         session_owner_id="owner-1",
         query="question",
@@ -88,8 +89,9 @@ def test_knowledge_qa_route_streams_sse_and_passes_authorized_turn():
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.text == (
-        'id: event-1\nevent: final_answer\ndata: '
-        '{"session_id":"session-1","content":"Answer","done":true}\n\n'
+        'id: request-1\nevent: message\ndata: '
+        '{"id":"request-1","response_type":"answer",'
+        '"content":"Answer","done":true}\n\n'
     )
     assert seen == [(principal, "session-1", {"query": "question", "web_search": False})]
     assert len(service.calls) == 1

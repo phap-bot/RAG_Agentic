@@ -181,7 +181,7 @@ def create_knowledge_qa_router(
 
         asyncio.create_task(asyncio.to_thread(dispatch))
         return StreamingResponse(
-            _sse_body(channel),
+            _sse_body(channel, turn.request.request_id),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -209,23 +209,25 @@ async def _read_json_body(request: Request) -> Mapping[str, Any]:
     return body
 
 
-async def _sse_body(channel: KnowledgeQAEventChannel):
+async def _sse_body(channel: KnowledgeQAEventChannel, request_id: str):
     try:
         while True:
             event = await asyncio.to_thread(channel.next_event)
             if event is None:
                 break
-            yield _encode_sse(event)
+            yield _encode_sse(event, request_id=request_id)
     finally:
         channel.close()
 
 
-def _encode_sse(event: ChatCompletionStreamEvent | Mapping[str, Any]) -> bytes:
+def _encode_sse(
+    event: ChatCompletionStreamEvent | Mapping[str, Any], *, request_id: str = ""
+) -> bytes:
     if isinstance(event, ChatCompletionStreamEvent):
-        event_type = event.type
-        event_id = event.id
+        event_id = request_id or event.id
         payload: dict[str, Any] = {
-            "session_id": event.session_id,
+            "id": event_id,
+            "response_type": _response_type(event.type),
             "content": event.content,
             "done": event.done,
         }
@@ -236,14 +238,19 @@ def _encode_sse(event: ChatCompletionStreamEvent | Mapping[str, Any]) -> bytes:
             payload["usage"] = _jsonable(usage)
         payload.update(event.data)
     else:
-        event_type = str(event.get("type") or "message")
-        event_id = str(event.get("id") or "")
-        payload = dict(event.get("data")) if isinstance(event.get("data"), Mapping) else {
-            key: value for key, value in event.items() if key not in {"id", "type"}
-        }
+        event_id = request_id or str(event.get("id") or "")
+        if isinstance(event.get("data"), Mapping):
+            payload = dict(event["data"])
+        else:
+            payload = dict(event)
+        payload.pop("type", None)
+        payload.pop("id", None)
+        payload["id"] = event_id
+        if "response_type" not in payload:
+            payload["response_type"] = _response_type(str(event.get("type") or "message"))
     data = json.dumps(_jsonable(payload), ensure_ascii=False, separators=(",", ":"))
     identifier = f"id: {event_id}\n" if event_id else ""
-    return f"{identifier}event: {event_type}\ndata: {data}\n\n".encode("utf-8")
+    return f"{identifier}event: message\ndata: {data}\n\n".encode("utf-8")
 
 
 def _is_terminal(event: ChatCompletionStreamEvent | Mapping[str, Any]) -> bool:
@@ -251,6 +258,14 @@ def _is_terminal(event: ChatCompletionStreamEvent | Mapping[str, Any]) -> bool:
         return event.done and event.type in {"final_answer", "error", "complete"}
     data = event.get("data")
     return bool(event.get("done")) or (isinstance(data, Mapping) and bool(data.get("done")))
+
+
+def _response_type(event_type: str) -> str:
+    """Map application event names to the Go StreamResponse wire enum."""
+    return {
+        "thought": "thinking",
+        "final_answer": "answer",
+    }.get(event_type, event_type)
 
 
 def _jsonable(value: Any) -> Any:
