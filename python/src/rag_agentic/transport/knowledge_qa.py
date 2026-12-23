@@ -99,6 +99,14 @@ class KnowledgeQAEventChannel:
             if self._ended:
                 return
             self._ended = True
+        self._put(
+            ChatCompletionStreamEvent(
+                id="",
+                type="complete",
+                session_id="",
+                done=True,
+            )
+        )
         self._put(_END)
 
     def _put(self, item: object) -> bool:
@@ -234,7 +242,8 @@ def _encode_sse(
         event_data = {
             key: value for key, value in event.data.items() if key != "no_replay"
         }
-        event_data["event_id"] = event.id
+        if event.id:
+            event_data["event_id"] = event.id
         if event.truncated:
             event_data["truncated"] = True
         if event_data:
@@ -260,9 +269,9 @@ def _encode_sse(
 
 def _is_terminal(event: ChatCompletionStreamEvent | Mapping[str, Any]) -> bool:
     if isinstance(event, ChatCompletionStreamEvent):
-        return event.done and event.type in {"final_answer", "error", "complete"}
-    data = event.get("data")
-    return bool(event.get("done")) or (isinstance(data, Mapping) and bool(data.get("done")))
+        return event.done and event.type == "complete"
+    event_type = event.get("response_type") or event.get("type")
+    return event_type == "complete" and bool(event.get("done"))
 
 
 def _response_type(event_type: str) -> str:

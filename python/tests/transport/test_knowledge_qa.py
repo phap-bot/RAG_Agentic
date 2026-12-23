@@ -95,6 +95,8 @@ def test_knowledge_qa_route_streams_sse_and_passes_authorized_turn():
         '{"id":"request-1","response_type":"answer",'
         '"content":"Answer","done":true,"data":'
         '{"event_id":"event-1","truncated":true}}\n\n'
+        'id: request-1\nevent: message\ndata: '
+        '{"id":"request-1","response_type":"complete","content":"","done":true}\n\n'
     )
     assert seen == [(principal, "session-1", {"query": "question", "web_search": False})]
     assert len(service.calls) == 1
@@ -151,4 +153,7 @@ def test_knowledge_qa_route_closes_when_service_emits_no_events():
     response = TestClient(app).post("/knowledge-chat/session-1", json={})
 
     assert response.status_code == 200
-    assert response.text == ""
+    assert response.text == (
+        'id: request-1\nevent: message\ndata: '
+        '{"id":"request-1","response_type":"complete","content":"","done":true}\n\n'
+    )
