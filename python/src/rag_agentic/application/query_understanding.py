@@ -92,6 +92,18 @@ class ConversationAttachment:
 
 
 @dataclass(frozen=True, slots=True)
+class StagedAgentAttachment:
+    """A file already staged into the current sandbox session workspace."""
+
+    name: str = ""
+    file_type: str = ""
+    size: int = 0
+    path: str = ""
+    parsed_path: str = ""
+    attachment_path: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationImage:
     caption: str = ""
 
@@ -400,6 +412,89 @@ def build_agent_attachment_prompt(
         parts.append("</attachment>\n")
     parts.extend(["</attachments>\n\n"])
     return output + "".join(parts)
+
+
+def build_sandbox_attachments_prompt(
+    attachments: Sequence[StagedAgentAttachment], layout: Any
+) -> str:
+    """Render staged workspace files without exposing unescaped host paths."""
+    input_dir = str(getattr(layout, "input_dir", "") or "").strip()
+    if not attachments or not input_dir:
+        return ""
+    output_dir = str(getattr(layout, "output_dir", "") or "").strip()
+    workspace = str(getattr(layout, "root", "") or "").strip()
+    parts = [f'\n\n<sandbox_attachments root="{_escape_attachment_xml(input_dir)}">\n']
+    has_parsed = False
+    has_stored = False
+    for attachment in attachments:
+        parsed_attrs = ""
+        if attachment.parsed_path:
+            has_parsed = True
+            parsed_attrs += f' parsed_text_path="{_escape_attachment_xml(attachment.parsed_path)}"'
+        if attachment.attachment_path:
+            has_stored = True
+            parsed_attrs += f' attachment_path="{_escape_attachment_xml(attachment.attachment_path)}"'
+        parts.append(
+            f'  <file name="{_escape_attachment_xml(attachment.name)}" '
+            f'type="{_escape_attachment_xml(attachment.file_type)}" '
+            f'size_bytes="{attachment.size}" path="{_escape_attachment_xml(attachment.path)}"'
+            f"{parsed_attrs} />\n"
+        )
+
+    instruction = [
+        "  <instruction>These are the user's files at the absolute paths above; do not write into ",
+        _escape_attachment_xml(input_dir),
+        ".",
+    ]
+    if has_stored:
+        instruction.append(
+            " Use read_file at attachment_path for parsed text and images. "
+            "Use path when a program needs the original bytes."
+        )
+    if has_parsed:
+        instruction.append(
+            " parsed_text_path is the same parsed text as a sandbox file for shell programs."
+        )
+    instruction.append(
+        " Inspect other files with read_file, or with shell_exec (ls/find) when a shell is available. "
+        "Create generated files with write_sandbox_file and patch existing ones with edit_sandbox_file."
+    )
+    if bool(getattr(layout, "is_host", False)):
+        if workspace:
+            instruction.extend(
+                [
+                    " Edit files under ",
+                    _escape_attachment_xml(workspace),
+                    ", or under a directory the user has already approved for this session. "
+                    "shell_exec may try a path outside that; it is approved before it is opened.",
+                ]
+            )
+    else:
+        output_dir = output_dir or "/workspace/output"
+        workspace = workspace or "/workspace"
+        instruction.extend(
+            [
+                " $WEKNORA_SKILL_OUTPUT_DIR (",
+                _escape_attachment_xml(output_dir),
+                ") is the only directory collected for download, so put finished deliverables there "
+                "and keep drafts and intermediate files in any other directory under ",
+                _escape_attachment_xml(workspace),
+                ".",
+            ]
+        )
+    parts.extend(["".join(instruction), "</instruction>\n", "</sandbox_attachments>"])
+    return "".join(parts)
+
+
+def _escape_attachment_xml(value: str) -> str:
+    safe = "".join(character for character in value if ord(character) >= 0x20 and ord(character) != 0x7F)
+    return (
+        safe.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
 
 
 def build_conversation_attachment_prompt(
@@ -834,6 +929,7 @@ def _merge_image_description_and_ocr(description: str, ocr: str) -> str:
 __all__ = [
     "QUERY_INTENTS",
     "ConversationAttachment",
+    "StagedAgentAttachment",
     "ConversationHistoryReader",
     "ConversationImage",
     "ConversationTurn",
@@ -855,6 +951,7 @@ __all__ = [
     "build_query_understanding_messages",
     "build_query_understanding_options",
     "build_agent_attachment_prompt",
+    "build_sandbox_attachments_prompt",
     "attachment_path",
     "build_conversation_attachment_prompt",
     "format_memory_background",

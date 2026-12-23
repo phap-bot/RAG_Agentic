@@ -27,7 +27,9 @@ from rag_agentic.application.agent_prompt_context import (
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.application.query_understanding import (
     ConversationAttachment,
+    StagedAgentAttachment,
     build_agent_attachment_prompt,
+    build_sandbox_attachments_prompt,
 )
 from rag_agentic.models.agent import AgentState, SelectedDocumentInfo
 from rag_agentic.models.api import Message, Options
@@ -63,6 +65,7 @@ class AgentTurnRequest:
     model_supports_vision: bool = False
     quoted_context: str = ""
     attachments: Sequence[ConversationAttachment] = ()
+    staged_attachments: Sequence[StagedAgentAttachment] = ()
     session_id: str = ""
     message_id: str = ""
 
@@ -107,6 +110,7 @@ class AgentTurnService:
             knowledge=self._prompt_knowledge,
         )
         selected_documents = self._selected_documents_for_request(request)
+        agent_prompt_options = request.agent_prompt_options or BuildSystemPromptOptions()
         messages = _prepare_agent_messages(
             request.messages,
             request.image_urls,
@@ -115,6 +119,8 @@ class AgentTurnService:
             self._image_describer,
             request.quoted_context,
             request.attachments,
+            request.staged_attachments,
+            agent_prompt_options.workspace_layout,
         )
         runtime_context = replace(
             request.runtime_context or RuntimeContextOptions(),
@@ -125,7 +131,7 @@ class AgentTurnService:
             messages,
             state=request.state,
             options=request.options,
-            agent_prompt_options=request.agent_prompt_options or BuildSystemPromptOptions(),
+            agent_prompt_options=agent_prompt_options,
             agent_knowledge_bases=knowledge_bases,
             system_prompt_template=request.system_prompt_template,
             runtime_context=runtime_context,
@@ -162,6 +168,8 @@ def _prepare_agent_messages(
     describe_images: Callable[[Sequence[str]], Sequence[str]] | None,
     quoted_context: str = "",
     attachments: Sequence[ConversationAttachment] = (),
+    staged_attachments: Sequence[StagedAgentAttachment] = (),
+    workspace_layout: Any = None,
 ) -> Sequence[Message]:
     """Match Go's agent input rule for vision and text-only chat models."""
     user_index = next(
@@ -195,6 +203,8 @@ def _prepare_agent_messages(
         content += "\n\n" + quoted_context
     if attachments:
         content += build_agent_attachment_prompt(attachments)
+    if staged_attachments:
+        content += build_sandbox_attachments_prompt(staged_attachments, workspace_layout)
     if content != prepared.content:
         prepared = replace(prepared, content=content)
 
