@@ -60,6 +60,7 @@ from rag_agentic.agent.sequential_thinking_tool import (
     TOOL_THINKING,
     SequentialThinkingToolSet,
 )
+from rag_agentic.agent.todo_write_tool import TOOL_TODO_WRITE, TodoWriteToolSet
 
 
 FINAL_SYNTHESIS_NOTICE = (
@@ -106,22 +107,31 @@ class RuntimeToolSet(Protocol):
     handlers: Mapping[str, Any]
 
 
-def _with_default_thinking_tool(
+def _with_selected_builtin_tools(
     tool_sets: Sequence[RuntimeToolSet],
+    configured_tools: Sequence[Tool],
     base_handlers: Mapping[str, Any],
-) -> tuple[Sequence[RuntimeToolSet], bool]:
-    """Expose Go's built-in thinking tool when a caller did not bind it."""
-    names = {name for tool_set in tool_sets for name in tool_set.handlers}
-    if TOOL_THINKING in names or TOOL_THINKING in base_handlers:
-        return tool_sets, False
-    return (*tool_sets, SequentialThinkingToolSet()), True
+) -> tuple[Sequence[RuntimeToolSet], frozenset[str]]:
+    """Bind selected Go built-ins that do not already have Python handlers."""
+    selected = {tool.function.name for tool in configured_tools}
+    bound = set(base_handlers)
+    bound.update(name for tool_set in tool_sets for name in tool_set.handlers)
+    added: list[RuntimeToolSet] = []
+    added_names: set[str] = set()
+    if TOOL_THINKING in selected and TOOL_THINKING not in bound:
+        added.append(SequentialThinkingToolSet())
+        added_names.add(TOOL_THINKING)
+    if TOOL_TODO_WRITE in selected and TOOL_TODO_WRITE not in bound:
+        added.append(TodoWriteToolSet())
+        added_names.add(TOOL_TODO_WRITE)
+    return (*tool_sets, *added), frozenset(added_names)
 
 
-def _without_thinking_definition(options: Options, added_default: bool) -> Options:
-    """Use the canonical built-in schema when the default handler was added."""
-    if not added_default or not any(tool.function.name == TOOL_THINKING for tool in options.tools):
+def _without_builtin_definitions(options: Options, added_names: frozenset[str]) -> Options:
+    """Use canonical built-in schemas when matching handlers were added."""
+    if not added_names:
         return options
-    return replace(options, tools=[tool for tool in options.tools if tool.function.name != TOOL_THINKING])
+    return replace(options, tools=[tool for tool in options.tools if tool.function.name not in added_names])
 
 
 def format_collaboration_event(event: CollaborationEvent) -> str:
@@ -351,10 +361,10 @@ class AgentLoop:
             collisions = definition_names.intersection(self.runner.tool_handlers)
             if collisions:
                 raise ValueError("collaboration tool names are already registered: " + ", ".join(sorted(collisions)))
-        runtime_tool_sets, added_thinking_tool = _with_default_thinking_tool(
-            runtime_tool_sets, self.runner.tool_handlers
+        runtime_tool_sets, added_builtin_names = _with_selected_builtin_tools(
+            runtime_tool_sets, options.tools if options is not None else (), self.runner.tool_handlers
         )
-        options = _without_thinking_definition(options, added_thinking_tool) if options is not None else options
+        options = _without_builtin_definitions(options, added_builtin_names) if options is not None else options
         runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
             runtime_tool_sets,
             base_handlers=self.runner.tool_handlers,
@@ -883,10 +893,10 @@ class AgentLoop:
             if collaboration is not None
             else None
         )
-        runtime_tool_sets, added_thinking_tool = _with_default_thinking_tool(
-            runtime_tool_sets, self.runner.tool_handlers
+        runtime_tool_sets, added_builtin_names = _with_selected_builtin_tools(
+            runtime_tool_sets, options.tools if options is not None else (), self.runner.tool_handlers
         )
-        options = _without_thinking_definition(options, added_thinking_tool) if options is not None else options
+        options = _without_builtin_definitions(options, added_builtin_names) if options is not None else options
         runtime_definitions, runtime_handlers = _compose_runtime_tool_sets(
             runtime_tool_sets,
             base_handlers=self.runner.tool_handlers,
