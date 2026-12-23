@@ -236,6 +236,24 @@ class MCPCallAuthorizer(Protocol):
     def mark_executed(self, pending_id: str) -> None: ...
 
 
+class MCPCallGuard(Protocol):
+    """Decline a duplicate native MCP call before opening another approval.
+
+    Implementations must scope their decision to the active request and may
+    return a result only to fence an in-progress operation. This port grants no
+    execution authority; normal MCP risk and approval checks still run when it
+    returns ``None``.
+    """
+
+    def check(
+        self,
+        scope: MCPRequestScope,
+        target: MCPDirectoryTool,
+        arguments: Mapping[str, Any],
+        context: ToolCallContext,
+    ) -> ToolResult | None: ...
+
+
 class MCPPolicyAdapter(Protocol):
     def is_enabled(self, tenant_id: int, service_id: str, tool_name: str) -> bool: ...
     def tool_risks(
@@ -264,6 +282,7 @@ class MCPCatalog:
         scope_provider: Callable[[ToolCallContext | None], MCPRequestScope] | None = None,
         policy: MCPPolicyAdapter | None = None,
         call_authorizer: MCPCallAuthorizer | None = None,
+        call_guard: MCPCallGuard | None = None,
         output_budget: int = 24_000,
     ) -> None:
         if scope.tenant_id <= 0 or not scope.principal:
@@ -273,6 +292,7 @@ class MCPCatalog:
         self._adapter = adapter
         self._policy = policy
         self._call_authorizer = call_authorizer
+        self._call_guard = call_guard
         self._output_budget = max(1, output_budget)
         self._servers: dict[str, _ServerSnapshot] = {}
         self._described: set[str] = set()
@@ -495,6 +515,21 @@ class MCPCatalog:
         if target_schema_error:
             return _failure("Parameter validation failed: " + target_schema_error, "error")
         call_arguments = cast
+        if self._call_guard is not None:
+            try:
+                guarded = self._call_guard.check(scope, current, call_arguments, context)
+            except Exception:
+                logger.warning(
+                    "MCP call guard failed for service %s tool %s",
+                    current.service.id,
+                    current.definition.name,
+                    exc_info=True,
+                )
+                return _failure("MCP tool execution could not be coordinated", "unavailable")
+            if guarded is not None:
+                if not isinstance(guarded, ToolResult):
+                    return _failure("MCP call guard must return ToolResult or None", "error")
+                return guarded
         approval_pending_id = ""
         requires_approval = _declared_risk(current.definition) != RISK_READ
         if self._policy is not None:

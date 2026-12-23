@@ -204,6 +204,58 @@ class MCPCatalogTests(unittest.TestCase):
         self.assertIn("authorization context", listed.error)
         self.assertEqual([], self.adapter.loads)
 
+    def test_call_guard_declines_native_call_before_requesting_approval(self):
+        class Authorizer:
+            calls = 0
+
+            def authorize(self, *_args):
+                self.calls += 1
+                raise AssertionError("guarded MCP call must not open another approval")
+
+            def mark_executed(self, _pending_id):
+                raise AssertionError("guarded MCP call did not execute")
+
+        class Guard:
+            def __init__(self):
+                self.calls = []
+
+            def check(self, scope, target, arguments, context):
+                self.calls.append((scope, target.service.id, target.definition.name,
+                                   dict(arguments), context.tool_call_id))
+                return ToolResult(
+                    success=False,
+                    error="A child task is already handling this call; wait for its result.",
+                    data={"code": "delegated_call_in_progress"},
+                )
+
+        authorizer = Authorizer()
+        guard = Guard()
+        catalog = MCPCatalog(
+            self.scope,
+            [self.service],
+            self.adapter,
+            scope_provider=lambda _context: self.current_scope,
+            policy=self.policy,
+            call_authorizer=authorizer,
+            call_guard=guard,
+        )
+        description = catalog.discover(
+            {"mode": "describe", "server_id": "orders-1", "tool_name": "delete_order"},
+            self.context,
+        )
+        self.assertTrue(description.success, description.error)
+        ref = json.loads(description.output)["tool_ref"]
+        result = catalog.call(
+            {"tool_ref": ref, "arguments": {}}, self.context,
+        )
+        self.assertFalse(result.success)
+        self.assertEqual("delegated_call_in_progress", result.data["code"])
+        self.assertEqual(
+            [(self.scope, "orders-1", "delete_order", {}, "call-1")], guard.calls,
+        )
+        self.assertEqual(0, authorizer.calls)
+        self.assertEqual([], self.adapter.calls)
+
     def test_remote_schema_refs_do_not_trigger_network_or_file_resolution(self):
         tool = MCPToolDefinition(
             name="remote_ref",

@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from rag_agentic.agent.mcp_approval import ApprovalGateMCPAuthorizer, MCPApprovalContext
 from rag_agentic.agent.mcp_catalog import (
     MCPCallAuthorizer,
+    MCPCallGuard,
     MCPDirectoryAdapter,
     MCPPolicyAdapter,
     MCPRequestScope,
@@ -26,6 +27,7 @@ def create_mcp_runtime_tools(
     directory_adapter: MCPDirectoryAdapter | None = None,
     policy: MCPPolicyAdapter | None = None,
     approval_context: MCPApprovalContext | None = None,
+    call_guard: MCPCallGuard | None = None,
     output_budget: int = 24_000,
 ) -> MCPCatalog:
     """Build the MCP tool set that ``AgentLoop.run_turn(runtime_tool_sets=...)`` consumes.
@@ -35,6 +37,8 @@ def create_mcp_runtime_tools(
     secret-bearing connection under the current scope on every network action.
     When supplied, ``approval_context`` binds MCP policy decisions to this run's
     durable prompt gate; write-capable calls fail closed without that gate.
+    ``call_guard`` can fence an already coordinated native MCP operation before
+    this runtime opens another approval or contacts the upstream server.
     """
     adapter = directory_adapter or SDKMCPDirectoryAdapter(connection_provider)
     authorizer: MCPCallAuthorizer | None = (
@@ -49,5 +53,6 @@ def create_mcp_runtime_tools(
         scope_provider=scope_provider,
         policy=policy,
         call_authorizer=authorizer,
+        call_guard=call_guard,
         output_budget=output_budget,
     )
