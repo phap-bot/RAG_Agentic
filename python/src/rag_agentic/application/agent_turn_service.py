@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import logging
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.agent.system_prompt import BuildSystemPromptOptions
@@ -54,6 +54,9 @@ class AgentTurnRequest:
     runtime_tool_sets: Sequence[Any] = ()
     state: AgentState | None = None
     retain_retrieval_history: bool = False
+    image_urls: Sequence[str] = ()
+    image_description: str = ""
+    model_supports_vision: bool = False
     session_id: str = ""
     message_id: str = ""
 
@@ -72,11 +75,14 @@ class AgentTurnService:
         knowledge_bases: AgentKnowledgeBaseRepository,
         prompt_knowledge: AgentPromptKnowledgeRepository,
         selected_documents: SelectedDocumentRepository,
+        *,
+        image_describer: Callable[[Sequence[str]], Sequence[str]] | None = None,
     ) -> None:
         self._engine = engine
         self._knowledge_bases = knowledge_bases
         self._prompt_knowledge = prompt_knowledge
         self._selected_documents = selected_documents
+        self._image_describer = image_describer
 
     def run_turn(self, request: AgentTurnRequest, **engine_options: Any) -> Any:
         """Build KB/document context and execute the configured agent loop."""
@@ -95,13 +101,20 @@ class AgentTurnService:
             knowledge=self._prompt_knowledge,
         )
         selected_documents = self._selected_documents_for_request(request)
+        messages = _prepare_agent_messages(
+            request.messages,
+            request.image_urls,
+            request.image_description,
+            request.model_supports_vision,
+            self._image_describer,
+        )
         runtime_context = replace(
             request.runtime_context or RuntimeContextOptions(),
             knowledge_bases=knowledge_bases,
             pinned_documents=selected_documents,
         )
         return self._engine.run_turn(
-            request.messages,
+            messages,
             state=request.state,
             options=request.options,
             agent_prompt_options=request.agent_prompt_options or BuildSystemPromptOptions(),
@@ -131,6 +144,45 @@ class AgentTurnService:
                 exc_info=True,
             )
             return ()
+
+
+def _prepare_agent_messages(
+    messages: Sequence[Message],
+    image_urls: Sequence[str],
+    image_description: str,
+    model_supports_vision: bool,
+    describe_images: Callable[[Sequence[str]], Sequence[str]] | None,
+) -> Sequence[Message]:
+    """Match Go's agent input rule for vision and text-only chat models."""
+    user_index = next(
+        (index for index in range(len(messages) - 1, -1, -1) if messages[index].role == "user"),
+        None,
+    )
+    if user_index is None:
+        return messages
+
+    user = messages[user_index]
+    if image_urls and model_supports_vision:
+        prepared = replace(user, images=list(image_urls))
+    else:
+        description = image_description.strip()
+        if not description and image_urls and describe_images is not None:
+            try:
+                descriptions = describe_images(image_urls)
+            except Exception:
+                logger.warning("failed to describe uploaded agent images", exc_info=True)
+                descriptions = ()
+            description = "\n".join(
+                item.strip() for item in descriptions if isinstance(item, str) and item.strip()
+            )
+        content = user.content
+        if description:
+            content += "\n\n[用户上传图片内容]\n" + description
+        prepared = replace(user, content=content, images=[])
+
+    result = list(messages)
+    result[user_index] = prepared
+    return tuple(result)
 
 
 __all__ = ["AgentTurnEngine", "AgentTurnRequest", "AgentTurnService"]

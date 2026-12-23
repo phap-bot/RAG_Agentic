@@ -1,6 +1,12 @@
+import pytest
+
 from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.application.agent_prompt_context import KnowledgeListingPage
-from rag_agentic.application.agent_turn_service import AgentTurnRequest, AgentTurnService
+from rag_agentic.application.agent_turn_service import (
+    AgentTurnRequest,
+    AgentTurnService,
+    _prepare_agent_messages,
+)
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.models.api import Message
 
@@ -138,3 +144,71 @@ def test_turn_service_treats_selected_document_lookup_failure_as_empty_context()
     )
 
     assert engine.calls[0][1]["runtime_context"].pinned_documents == ()
+
+
+def test_agent_input_passes_original_images_to_vision_model_without_describing():
+    messages = (Message(role="user", content="What is in this picture?"),)
+
+    prepared = _prepare_agent_messages(
+        messages,
+        ("data:image/png;base64,AAAA",),
+        "existing description is ignored for a vision model",
+        True,
+        lambda _: pytest.fail("vision path must not call the image describer"),
+    )
+
+    assert prepared[0].content == messages[0].content
+    assert prepared[0].images == ["data:image/png;base64,AAAA"]
+    assert messages[0].images == []
+
+
+def test_agent_input_describes_images_for_text_model_and_uses_existing_description():
+    messages = (Message(role="user", content="Read this."),)
+    calls = []
+
+    prepared = _prepare_agent_messages(
+        messages,
+        ("data:image/png;base64,AAAA",),
+        "  ",
+        False,
+        lambda urls: calls.append(tuple(urls)) or ("  receipt  ", "", " totals "),
+    )
+    assert prepared[0].content == "Read this.\n\n[用户上传图片内容]\nreceipt\ntotals"
+    assert prepared[0].images == []
+    assert calls == [("data:image/png;base64,AAAA",)]
+
+    prepared = _prepare_agent_messages(
+        messages,
+        ("data:image/png;base64,AAAA",),
+        "Already described",
+        False,
+        lambda _: pytest.fail("existing descriptions should be reused"),
+    )
+    assert prepared[0].content.endswith("[用户上传图片内容]\nAlready described")
+
+
+def test_agent_turn_service_prepares_user_image_message_before_running_loop():
+    engine = AgentEngine()
+    described = []
+    service = AgentTurnService(
+        engine,
+        KnowledgeBaseRepository([]),
+        PromptKnowledgeRepository(),
+        SelectedDocumentRepository(),
+        image_describer=lambda urls: described.append(tuple(urls)) or ("receipt",),
+    )
+    message = Message(role="user", content="Please inspect this.")
+
+    service.run_turn(
+        AgentTurnRequest(
+            messages=(message,),
+            caller_tenant_id=7,
+            image_urls=("data:image/png;base64,AAAA",),
+        )
+    )
+
+    prepared = engine.calls[0][0][0]
+    assert prepared.content.endswith("[用户上传图片内容]\nreceipt")
+    assert prepared.images == []
+    assert message.content == "Please inspect this."
+    assert described == [("data:image/png;base64,AAAA",)]
