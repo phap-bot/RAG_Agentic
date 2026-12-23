@@ -14,6 +14,7 @@ sessions = Table(
     "sessions",
     metadata,
     Column("id", String(36), primary_key=True),
+    Column("tenant_id", BigInteger, nullable=False, default=0),
     Column("user_id", String(512)),
     Column("sandbox_config_id", String(255)),
     Column("sandbox_config_tenant_id", BigInteger, nullable=False, default=0),

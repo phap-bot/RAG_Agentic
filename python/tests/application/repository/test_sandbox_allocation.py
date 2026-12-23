@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import create_engine, insert, select, update
+from sqlalchemy import create_engine, insert, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.sandbox_allocation import (
@@ -291,4 +292,121 @@ def test_retire_sessions_releases_assignment_for_soft_deleted_session(repo):
     assert len(retired) == 1
     assert retired[0].assignment.released_at == retired_at
     assert retired[0].assignment.cleanup_due_at is None
+
+
+def test_delete_sessions_retiring_checks_tenant_and_owner(repo):
+    allocation_repo, factory = repo
+    with factory.begin() as db:
+        db.execute(insert(sessions), [
+            {"id": "s-own", "tenant_id": 7, "user_id": "u-1",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-other-owner", "tenant_id": 7, "user_id": "u-2",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-other-tenant", "tenant_id": 8, "user_id": "u-1",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-legacy", "tenant_id": 7, "user_id": "",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+        ])
+
+    retired = allocation_repo.delete_sessions_retiring(
+        7,
+        {"u-1": ["s-own", "s-own", "s-other-owner", "s-other-tenant", "missing"],
+         "": ["s-legacy"]},
+        datetime(2026, 1, 2, tzinfo=timezone.utc),
+    )
+
+    assert [item.session_id for item in retired] == ["s-legacy", "s-own"]
+    assert all(allocation_repo.get_assignment(session_id).is_tombstone
+               for session_id in ("s-own", "s-legacy"))
+    assert allocation_repo.get_assignment("s-other-owner") is None
+    assert allocation_repo.get_assignment("s-other-tenant") is None
+    with factory() as db:
+        live_ids = db.execute(
+            select(sessions.c.id).where(sessions.c.deleted_at.is_(None))
+        ).scalars().all()
+    assert set(live_ids) == {"s-1", "s-other-owner", "s-other-tenant"}
+
+
+def test_delete_sessions_retiring_rolls_back_retirement_on_delete_failure(repo):
+    allocation_repo, factory = repo
+    machine = UserMachine(7, "u-1", 9, "cfg-a")
+    digest = machine.digest("deployment")
+    with factory.begin() as db:
+        db.execute(insert(sessions), [
+            {"id": "s-placed", "tenant_id": 7, "user_id": "u-1",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-unplaced", "tenant_id": 7, "user_id": "u-2",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+        ])
+        db.execute(insert(machines).values(
+            machine_digest=digest, owner_tenant_id=7, owner_id="u-1",
+            config_tenant_id=9, config_id="cfg-a", empty_since=None,
+        ))
+        db.execute(insert(assignments).values(
+            session_id="s-placed", config_tenant_id=9, config_id="cfg-a",
+            machine_digest=digest, released_at=None, cleanup_due_at=None,
+        ))
+        db.execute(text(
+            "CREATE TRIGGER reject_session_soft_delete BEFORE UPDATE OF deleted_at ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'injected soft-delete failure'); END"
+        ))
+
+    with pytest.raises(IntegrityError, match="injected soft-delete failure"):
+        allocation_repo.delete_sessions_retiring(
+            7,
+            {"u-1": ["s-placed"], "u-2": ["s-unplaced"]},
+            datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+
+    assert allocation_repo.get_assignment("s-placed").released_at is None
+    assert allocation_repo.get_assignment("s-placed").cleanup_due_at is None
+    assert allocation_repo.get_assignment("s-unplaced") is None
+    assert allocation_repo.get_user_machine(digest) == machine
+    with factory() as db:
+        assert db.execute(
+            select(sessions.c.deleted_at).where(sessions.c.id == "s-placed")
+        ).scalar_one() is None
+
+
+def test_retire_owner_sessions_includes_stranded_assignments_and_other_tenants(repo):
+    allocation_repo, factory = repo
+    machine = UserMachine(7, "u-1", 9, "cfg-a")
+    digest = machine.digest("deployment")
+    with factory.begin() as db:
+        db.execute(insert(sessions), [
+            {"id": "s-owner", "tenant_id": 7, "user_id": "u-1",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-stranded", "tenant_id": 8, "user_id": "u-2",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+            {"id": "s-other-tenant", "tenant_id": 9, "user_id": "u-1",
+             "sandbox_config_id": None, "sandbox_config_tenant_id": 0, "deleted_at": None},
+        ])
+        db.execute(insert(machines).values(
+            machine_digest=digest, owner_tenant_id=7, owner_id="u-1",
+            config_tenant_id=9, config_id="cfg-a", empty_since=None,
+        ))
+        db.execute(insert(assignments).values(
+            session_id="s-stranded", config_tenant_id=9, config_id="cfg-a",
+            machine_digest=digest, released_at=None, cleanup_due_at=None,
+        ))
+
+    retired = allocation_repo.retire_owner_sessions(
+        "u-1", datetime(2026, 1, 2, tzinfo=timezone.utc)
+    )
+
+    assert {item.session_id for item in retired} == {
+        "s-owner", "s-stranded", "s-other-tenant"
+    }
+    assert all(allocation_repo.get_assignment(session_id).released
+               for session_id in ("s-stranded",))
+    assert allocation_repo.get_assignment("s-owner").is_tombstone
+    assert allocation_repo.get_assignment("s-other-tenant").is_tombstone
+    assert allocation_repo.get_user_machine(digest) == machine
+    with factory() as db:
+        empty_since = db.execute(
+            select(machines.c.empty_since).where(machines.c.machine_digest == digest)
+        ).scalar_one()
+    assert empty_since.replace(tzinfo=timezone.utc) == datetime(
+        2026, 1, 2, tzinfo=timezone.utc
+    )
 
