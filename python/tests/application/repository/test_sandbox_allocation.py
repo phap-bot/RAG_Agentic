@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.application.repository.sandbox_allocation import (
     AssignmentIntegrityError,
+    EmptyMachineCursor,
     PlacementConflictError,
     PersistedAssignment,
     PlacementPin,
@@ -409,4 +410,142 @@ def test_retire_owner_sessions_includes_stranded_assignments_and_other_tenants(r
     assert empty_since.replace(tzinfo=timezone.utc) == datetime(
         2026, 1, 2, tzinfo=timezone.utc
     )
+
+
+def test_machine_queries_filter_and_page_in_stable_keyset_order(repo):
+    allocation_repo, factory = repo
+    empty_since = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(insert(machines), [
+            {"machine_digest": "d-a", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-a", "empty_since": empty_since},
+            {"machine_digest": "d-b", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-a", "empty_since": empty_since},
+            {"machine_digest": "d-c", "owner_tenant_id": 8, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-a", "empty_since": empty_since},
+            {"machine_digest": "d-live", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-a", "empty_since": None},
+            {"machine_digest": "d-other", "owner_tenant_id": 7, "owner_id": "u-2",
+             "config_tenant_id": 10, "config_id": "cfg-b", "empty_since": empty_since},
+        ])
+
+    by_config = allocation_repo.list_user_machines_by_config(9, "cfg-a")
+    owner_tenant = allocation_repo.list_user_machines_by_owner(7, "u-1")
+    all_owner_tenants = allocation_repo.list_user_machines_by_owner(0, "u-1")
+    first_page = allocation_repo.list_empty_user_machines(
+        datetime(2026, 1, 3, tzinfo=timezone.utc), EmptyMachineCursor(), 2
+    )
+    second_page = allocation_repo.list_empty_user_machines(
+        datetime(2026, 1, 3, tzinfo=timezone.utc),
+        EmptyMachineCursor(first_page[-1].empty_since, first_page[-1].machine_digest),
+        2,
+    )
+
+    assert [machine.machine_digest for machine in by_config] == ["d-a", "d-b", "d-c", "d-live"]
+    assert [machine.machine_digest for machine in owner_tenant] == ["d-a", "d-b", "d-live"]
+    assert [machine.machine_digest for machine in all_owner_tenants] == ["d-a", "d-b", "d-c", "d-live"]
+    assert [machine.machine_digest for machine in first_page] == ["d-a", "d-b"]
+    assert [machine.machine_digest for machine in second_page] == ["d-c", "d-other"]
+
+
+def test_delete_user_machine_requires_current_empty_clock_and_no_live_assignment(repo):
+    allocation_repo, factory = repo
+    first_empty = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    second_empty = datetime(2026, 1, 3, tzinfo=timezone.utc)
+    machine = UserMachine(7, "owner", 9, "cfg-a")
+    digest = machine.digest("deployment")
+    with factory.begin() as db:
+        db.execute(insert(machines).values(
+            machine_digest=digest, owner_tenant_id=7, owner_id="owner",
+            config_tenant_id=9, config_id="cfg-a", empty_since=first_empty,
+        ))
+
+    assert not allocation_repo.delete_user_machine_if_empty_since(digest, second_empty)
+    assert allocation_repo.get_user_machine(digest) == machine
+    with factory.begin() as db:
+        db.execute(
+            update(machines).where(machines.c.machine_digest == digest).values(
+                empty_since=second_empty
+            )
+        )
+        db.execute(insert(assignments).values(
+            session_id="s-1", config_tenant_id=9, config_id="cfg-a",
+            machine_digest=digest, released_at=None, cleanup_due_at=None,
+        ))
+    assert allocation_repo.count_live_assignments(digest) == 1
+    assert not allocation_repo.delete_user_machine_if_empty_since(digest, second_empty)
+    with factory.begin() as db:
+        db.execute(
+            update(assignments).where(assignments.c.session_id == "s-1").values(
+                released_at=second_empty
+            )
+        )
+
+    assert not allocation_repo.delete_user_machine_if_empty_since(digest, first_empty)
+    assert allocation_repo.delete_user_machine_if_empty_since(digest, second_empty)
+    assert allocation_repo.get_user_machine(digest) is None
+
+
+def test_lock_empty_machine_abort_and_commit_delete_hold_the_registry_row(repo):
+    allocation_repo, factory = repo
+    empty_since = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    with factory.begin() as db:
+        db.execute(insert(machines).values(
+            machine_digest="d-empty", owner_tenant_id=7, owner_id="owner",
+            config_tenant_id=9, config_id="cfg-a", empty_since=empty_since,
+        ))
+        db.execute(insert(machines).values(
+            machine_digest="d-live", owner_tenant_id=7, owner_id="owner",
+            config_tenant_id=9, config_id="cfg-a", empty_since=empty_since,
+        ))
+        db.execute(insert(assignments).values(
+            session_id="s-1", config_tenant_id=9, config_id="cfg-a",
+            machine_digest="d-live", released_at=None, cleanup_due_at=None,
+        ))
+
+    live_lock = allocation_repo.lock_empty_machine("d-live")
+    assert live_lock is None
+    lock = allocation_repo.lock_empty_machine("d-empty")
+    assert lock is not None
+    assert lock.claim().empty_since == empty_since
+    assert lock.claim().config_tenant_id == 9
+    lock.abort()
+    assert allocation_repo.get_user_machine("d-empty") is not None
+
+    lock = allocation_repo.lock_empty_machine("d-empty")
+    assert lock is not None
+    assert lock.commit_delete()
+    assert allocation_repo.get_user_machine("d-empty") is None
+    with pytest.raises(RuntimeError, match="already closed"):
+        lock.commit_delete()
+
+
+def test_lock_empty_machine_rejects_missing_or_cleared_rows(repo):
+    allocation_repo, factory = repo
+    assert allocation_repo.lock_empty_machine("missing") is None
+    with factory.begin() as db:
+        db.execute(insert(machines).values(
+            machine_digest="d-cleared", owner_tenant_id=7, owner_id="owner",
+            config_tenant_id=9, config_id="cfg-a", empty_since=None,
+        ))
+    assert allocation_repo.lock_empty_machine("d-cleared") is None
+
+
+def test_delete_user_machines_by_config_removes_only_matching_config(repo):
+    allocation_repo, factory = repo
+    with factory.begin() as db:
+        db.execute(insert(machines), [
+            {"machine_digest": "d-a", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-a", "empty_since": None},
+            {"machine_digest": "d-b", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 10, "config_id": "cfg-a", "empty_since": None},
+            {"machine_digest": "d-c", "owner_tenant_id": 7, "owner_id": "u-1",
+             "config_tenant_id": 9, "config_id": "cfg-b", "empty_since": None},
+        ])
+
+    allocation_repo.delete_user_machines_by_config(9, "cfg-a")
+
+    assert allocation_repo.get_user_machine("d-a") is None
+    assert allocation_repo.get_user_machine("d-b") is not None
+    assert allocation_repo.get_user_machine("d-c") is not None
 

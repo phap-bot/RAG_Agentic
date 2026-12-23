@@ -14,6 +14,8 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    delete,
+    func,
     insert,
     or_,
     select,
@@ -107,6 +109,38 @@ class RetiredSession:
     machine_empty: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class EmptyMachineCursor:
+    empty_since: datetime | None = None
+    digest: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EmptyMachineClaim:
+    empty_since: datetime
+    config_tenant_id: int
+    config_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedUserMachine:
+    machine_digest: str
+    owner_tenant_id: int
+    owner_id: str
+    config_tenant_id: int
+    config_id: str
+    empty_since: datetime | None = None
+
+    @property
+    def machine(self) -> UserMachine:
+        return UserMachine(
+            owner_tenant_id=self.owner_tenant_id,
+            owner_id=self.owner_id,
+            config_tenant_id=self.config_tenant_id,
+            config_id=self.config_id,
+        )
+
+
 class SandboxAllocationRepository:
     """Persist immutable session assignments using one DB transaction."""
 
@@ -133,6 +167,128 @@ class SandboxAllocationRepository:
             config_tenant_id=int(row["config_tenant_id"]),
             config_id=str(row["config_id"]),
         )
+
+    def list_user_machines_by_config(
+        self, config_tenant_id: int, config_id: str
+    ) -> list[PersistedUserMachine]:
+        with self._session_factory() as db:
+            rows = db.execute(
+                select(machines)
+                .where(
+                    machines.c.config_tenant_id == config_tenant_id,
+                    machines.c.config_id == config_id,
+                )
+                .order_by(machines.c.machine_digest)
+            ).mappings()
+            return [_persisted_machine(row) for row in rows]
+
+    def list_user_machines_by_owner(
+        self, owner_tenant_id: int, owner_id: str
+    ) -> list[PersistedUserMachine]:
+        query = select(machines).where(machines.c.owner_id == owner_id)
+        if owner_tenant_id != 0:
+            query = query.where(machines.c.owner_tenant_id == owner_tenant_id)
+        with self._session_factory() as db:
+            rows = db.execute(query.order_by(machines.c.machine_digest)).mappings()
+            return [_persisted_machine(row) for row in rows]
+
+    def list_empty_user_machines(
+        self,
+        empty_before: datetime,
+        after: EmptyMachineCursor,
+        limit: int,
+    ) -> list[PersistedUserMachine]:
+        cutoff = _utc_microsecond(empty_before)
+        query = select(machines).where(
+            machines.c.empty_since.is_not(None), machines.c.empty_since <= cutoff
+        )
+        if after.empty_since is not None:
+            cursor_time = _utc_microsecond(after.empty_since)
+            query = query.where(
+                or_(
+                    machines.c.empty_since > cursor_time,
+                    (machines.c.empty_since == cursor_time)
+                    & (machines.c.machine_digest > after.digest),
+                )
+            )
+        with self._session_factory() as db:
+            rows = db.execute(
+                query.order_by(machines.c.empty_since, machines.c.machine_digest).limit(limit)
+            ).mappings()
+            return [_persisted_machine(row) for row in rows]
+
+    def count_live_assignments(self, digest: str) -> int:
+        with self._session_factory() as db:
+            return int(
+                db.execute(
+                    select(func.count())
+                    .select_from(assignments)
+                    .where(
+                        assignments.c.machine_digest == digest,
+                        assignments.c.released_at.is_(None),
+                    )
+                ).scalar_one()
+            )
+
+    def delete_user_machine_if_empty_since(self, digest: str, empty_since: datetime) -> bool:
+        expected = _utc_microsecond(empty_since)
+        with self._session_factory.begin() as db:
+            db.execute(
+                select(machines.c.machine_digest)
+                .where(machines.c.machine_digest == digest)
+                .with_for_update()
+            ).first()
+            if _count_live_assignments(db, digest) > 0:
+                return False
+            result = db.execute(
+                delete(machines).where(
+                    machines.c.machine_digest == digest,
+                    machines.c.empty_since == expected,
+                )
+            )
+            return result.rowcount > 0
+
+    def lock_empty_machine(self, digest: str) -> MachineReclaimLock | None:
+        db = self._session_factory()
+        transaction = db.begin()
+        try:
+            row = db.execute(
+                select(machines)
+                .where(machines.c.machine_digest == digest)
+                .with_for_update()
+            ).mappings().first()
+            if row is None or row["empty_since"] is None:
+                transaction.rollback()
+                db.close()
+                return None
+            if _count_live_assignments(db, digest) > 0:
+                transaction.rollback()
+                db.close()
+                return None
+            machine = _persisted_machine(row)
+            return MachineReclaimLock(
+                db,
+                digest,
+                EmptyMachineClaim(
+                    empty_since=machine.empty_since,
+                    config_tenant_id=machine.config_tenant_id,
+                    config_id=machine.config_id,
+                ),
+            )
+        except Exception:
+            transaction.rollback()
+            db.close()
+            raise
+
+    def delete_user_machines_by_config(self, config_tenant_id: int, config_id: str) -> None:
+        with self._session_factory.begin() as db:
+            db.execute(
+                delete(machines).where(
+                    machines.c.config_tenant_id == config_tenant_id,
+                    machines.c.config_id == config_id,
+                )
+            )
+
 
     def has_sandbox_checkpoint(self, session_id: str) -> bool:
         with self._session_factory() as db:
@@ -386,6 +542,53 @@ class SandboxAllocationRepository:
         return True
 
 
+class MachineReclaimLock:
+    """Hold a machine row lock across provider cleanup and registry deletion."""
+
+    def __init__(self, db: Session, digest: str, claim: EmptyMachineClaim) -> None:
+        self._db = db
+        self._digest = digest
+        self._claim = claim
+        self._done = False
+
+    def claim(self) -> EmptyMachineClaim:
+        return self._claim
+
+    def abort(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        try:
+            self._db.rollback()
+        finally:
+            self._db.close()
+
+    def commit_delete(self) -> bool:
+        if self._done:
+            raise RuntimeError("sandbox allocation: reclaim lock is already closed")
+        self._done = True
+        try:
+            if _count_live_assignments(self._db, self._digest) > 0:
+                self._db.rollback()
+                return False
+            result = self._db.execute(
+                delete(machines).where(
+                    machines.c.machine_digest == self._digest,
+                    machines.c.empty_since == self._claim.empty_since,
+                )
+            )
+            if result.rowcount == 0:
+                self._db.rollback()
+                return False
+            self._db.commit()
+            return True
+        except Exception:
+            self._db.rollback()
+            raise
+        finally:
+            self._db.close()
+
+
 def _retire_sessions_tx(
     db: Session, session_ids: list[str], retired_at: datetime
 ) -> list[RetiredSession]:
@@ -515,6 +718,30 @@ def _assignment(row: Any) -> PersistedAssignment | None:
     )
 
 
+def _persisted_machine(row: Any) -> PersistedUserMachine:
+    return PersistedUserMachine(
+        machine_digest=str(row["machine_digest"]),
+        owner_tenant_id=int(row["owner_tenant_id"]),
+        owner_id=str(row["owner_id"]),
+        config_tenant_id=int(row["config_tenant_id"]),
+        config_id=str(row["config_id"]),
+        empty_since=_as_utc(row["empty_since"]),
+    )
+
+
+def _count_live_assignments(db: Session, digest: str) -> int:
+    return int(
+        db.execute(
+            select(func.count())
+            .select_from(assignments)
+            .where(
+                assignments.c.machine_digest == digest,
+                assignments.c.released_at.is_(None),
+            )
+        ).scalar_one()
+    )
+
+
 def _insert_tombstone(db: Session, session_id: str, retired_at: datetime) -> None:
     dialect = db.get_bind().dialect.name
     insert_fn = {
@@ -554,9 +781,13 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 __all__ = [
     "AssignmentIntegrityError",
+    "EmptyMachineClaim",
+    "EmptyMachineCursor",
+    "MachineReclaimLock",
     "PlacementConflictError",
     "PlacementPin",
     "PersistedAssignment",
+    "PersistedUserMachine",
     "RetiredSession",
     "SandboxAllocationRepository",
     "SessionRetiredError",
