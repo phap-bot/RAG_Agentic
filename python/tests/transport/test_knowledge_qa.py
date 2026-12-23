@@ -35,6 +35,8 @@ class SessionService:
                 session_id=request.session_id,
                 content="Answer",
                 done=True,
+                truncated=True,
+                data={"no_replay": True},
             )
         )
         return SimpleNamespace(plugin_error=None)
@@ -91,7 +93,8 @@ def test_knowledge_qa_route_streams_sse_and_passes_authorized_turn():
     assert response.text == (
         'id: request-1\nevent: message\ndata: '
         '{"id":"request-1","response_type":"answer",'
-        '"content":"Answer","done":true}\n\n'
+        '"content":"Answer","done":true,"data":'
+        '{"event_id":"event-1","truncated":true}}\n\n'
     )
     assert seen == [(principal, "session-1", {"query": "question", "web_search": False})]
     assert len(service.calls) == 1

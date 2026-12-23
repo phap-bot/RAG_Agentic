@@ -231,12 +231,17 @@ def _encode_sse(
             "content": event.content,
             "done": event.done,
         }
+        event_data = {
+            key: value for key, value in event.data.items() if key != "no_replay"
+        }
+        event_data["event_id"] = event.id
         if event.truncated:
-            payload["truncated"] = True
+            event_data["truncated"] = True
+        if event_data:
+            payload["data"] = event_data
         if event.usage is not None:
             usage = event.usage.to_wire() if hasattr(event.usage, "to_wire") else event.usage
             payload["usage"] = _jsonable(usage)
-        payload.update(event.data)
     else:
         event_id = request_id or str(event.get("id") or "")
         if isinstance(event.get("data"), Mapping):
