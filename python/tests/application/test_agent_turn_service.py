@@ -3,6 +3,7 @@ import pytest
 from rag_agentic.agent.runtime_context import RuntimeContextOptions
 from rag_agentic.agent.system_prompt import WorkspacePromptLayout
 from rag_agentic.application.agent_prompt_context import KnowledgeListingPage
+from rag_agentic.application.agent_attachment_staging import AgentAttachmentStager
 from rag_agentic.application.agent_turn_service import (
     AgentTurnRequest,
     AgentTurnService,
@@ -421,3 +422,57 @@ def test_agent_turn_resolves_attachment_resource_before_building_prompt():
     )
 
     assert "expired.pdf" not in engine.calls[0][0][0].content
+
+
+def test_agent_turn_stages_resolved_attachments_before_prompt_creation():
+    class Store:
+        files = {}
+
+        def list_session_files(self, session_id, directory):
+            assert session_id == "session-1"
+            assert directory == "/workspace/input"
+            return ()
+
+        def write_session_input_file(self, session_id, path, content):
+            self.files[path] = content
+
+        def remove_session_input_path(self, session_id, path):
+            self.files.pop(path, None)
+
+    class Files:
+        def get_file(self, resource_ref):
+            assert resource_ref == "local://tenant/report"
+            from io import BytesIO
+
+            return BytesIO(b"report")
+
+    engine = AgentEngine()
+    store = Store()
+    service = AgentTurnService(
+        engine,
+        KnowledgeBaseRepository([]),
+        PromptKnowledgeRepository(),
+        SelectedDocumentRepository(),
+        attachment_stager=AgentAttachmentStager(lambda _: store, Files()),
+    )
+    service.run_turn(
+        AgentTurnRequest(
+            messages=(Message(role="user", content="Review"),),
+            caller_tenant_id=7,
+            session_id="session-1",
+            attachments=(
+                ConversationAttachment(
+                    id="doc-1",
+                    file_name="report.pdf",
+                    file_type=".pdf",
+                    file_size=6,
+                    resource_ref="local://tenant/report",
+                ),
+            ),
+        )
+    )
+
+    content = engine.calls[0][0][0].content
+    assert "report.pdf" in content
+    assert 'path="/workspace/input/' in content
+    assert len(store.files) == 1

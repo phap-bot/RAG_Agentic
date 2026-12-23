@@ -21,6 +21,7 @@ from rag_agentic.application.agent_attachment_resolution import (
     TemporaryDocumentLookup,
     resolve_session_attachment_urls,
 )
+from rag_agentic.application.agent_attachment_staging import AgentAttachmentStager
 from rag_agentic.application.agent_prompt_context import (
     AgentPromptKnowledgeRepository,
     SelectedDocumentMetadataError,
@@ -91,6 +92,7 @@ class AgentTurnService:
         *,
         image_describer: Callable[[Sequence[str]], Sequence[str]] | None = None,
         temporary_documents: TemporaryDocumentLookup | None = None,
+        attachment_stager: AgentAttachmentStager | None = None,
     ) -> None:
         self._engine = engine
         self._knowledge_bases = knowledge_bases
@@ -98,6 +100,7 @@ class AgentTurnService:
         self._selected_documents = selected_documents
         self._image_describer = image_describer
         self._temporary_documents = temporary_documents
+        self._attachment_stager = attachment_stager
 
     def run_turn(self, request: AgentTurnRequest, **engine_options: Any) -> Any:
         """Build KB/document context and execute the configured agent loop."""
@@ -117,13 +120,25 @@ class AgentTurnService:
         )
         selected_documents = self._selected_documents_for_request(request)
         attachments = request.attachments
+        parsed_text_by_resource_ref = {}
         if self._temporary_documents is not None:
-            attachments = resolve_session_attachment_urls(
+            resolved_attachments = resolve_session_attachment_urls(
                 request.caller_tenant_id,
                 attachments,
                 self._temporary_documents,
-            ).attachments
+            )
+            attachments = resolved_attachments.attachments
+            parsed_text_by_resource_ref = resolved_attachments.parsed_text_by_resource_ref or {}
         agent_prompt_options = request.agent_prompt_options or BuildSystemPromptOptions()
+        staged_attachments = request.staged_attachments
+        if self._attachment_stager is not None:
+            layout = agent_prompt_options.workspace_layout
+            staged_attachments = self._attachment_stager.stage(
+                request.session_id,
+                layout.input_dir,
+                attachments,
+                parsed_text_by_resource_ref,
+            )
         messages = _prepare_agent_messages(
             request.messages,
             request.image_urls,
@@ -132,7 +147,7 @@ class AgentTurnService:
             self._image_describer,
             request.quoted_context,
             attachments,
-            request.staged_attachments,
+            staged_attachments,
             agent_prompt_options.workspace_layout,
         )
         runtime_context = replace(
