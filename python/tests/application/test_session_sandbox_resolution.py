@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import create_engine, insert
+from sqlalchemy.orm import sessionmaker
 
+from rag_agentic.application.repository.session_sandbox_pin import (
+    SandboxPin,
+    SessionSandboxPinner,
+    sessions,
+)
 from rag_agentic.application.session_sandbox_resolution import (
     DisabledSandboxManager,
     GLOBAL_DEFAULT_SANDBOX_CONFIG_ID,
+    PinnedSessionSandboxResolver,
+    SandboxResolveOptions,
+    resolve_sandbox_for_execution,
     resolve_tenant_sandbox_for_config,
     workspace_scripts_disabled,
 )
@@ -34,6 +44,26 @@ class Policy:
         if self.error is not None:
             raise self.error
         return self.disabled
+
+
+class Manager:
+    def __init__(self, sandbox_type):
+        self.sandbox_type = sandbox_type
+
+
+@pytest.fixture
+def session_pinner():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    sessions.create(engine)
+    factory = sessionmaker(engine)
+    with factory.begin() as db:
+        db.execute(insert(sessions).values(
+            id="s-1", sandbox_config_id=None, sandbox_config_tenant_id=0, deleted_at=None
+        ))
+    try:
+        yield SessionSandboxPinner(factory)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("config_id", ["", GLOBAL_DEFAULT_SANDBOX_CONFIG_ID])
@@ -102,4 +132,108 @@ def test_named_config_resolution_error_does_not_fall_back():
     with pytest.raises(LookupError, match="config not found"):
         resolve_tenant_sandbox_for_config(None, resolver, fallback, 7, "cfg")
     assert resolver.calls == [(None, 7, "cfg")]
+
+
+def test_execution_pins_only_session_persistent_named_backends(session_pinner):
+    resolver = Resolver(Manager("cube"))
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, resolver, object(), session_pinner, 7, "s-1", "cfg-cube"
+    )
+
+    assert manager.sandbox_type == "cube"
+    assert pin == SandboxPin("cfg-cube", 7)
+    assert session_pinner.read("s-1") == pin
+
+
+def test_execution_adopts_existing_pin_and_resolves_its_owner(session_pinner):
+    session_pinner.pin("s-1", SandboxPin("cfg-owner", 99))
+    expected = Manager("e2b")
+    resolver = Resolver(expected)
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, resolver, None, session_pinner, 7, "s-1", "new-agent-config"
+    )
+
+    assert manager is expected
+    assert pin == SandboxPin("cfg-owner", 99)
+    assert resolver.calls == [(None, 99, "cfg-owner")]
+
+
+def test_execution_records_owner_only_after_legacy_pin_resolves(session_pinner):
+    session_pinner.pin("s-1", SandboxPin("cfg-legacy"))
+    resolver = Resolver(Manager("docker"))
+
+    _, pin = resolve_sandbox_for_execution(
+        None, resolver, None, session_pinner, 99, "s-1", ""
+    )
+
+    assert pin == SandboxPin("cfg-legacy", 99)
+    assert session_pinner.read("s-1") == pin
+    assert resolver.calls == [(None, 99, "cfg-legacy")]
+
+
+def test_execution_does_not_persist_legacy_owner_when_policy_disables(session_pinner):
+    session_pinner.pin("s-1", SandboxPin("cfg-legacy"))
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, Resolver(error=LookupError("must not resolve")), None,
+        session_pinner, 99, "s-1", "", Policy(disabled=True),
+    )
+
+    assert isinstance(manager, DisabledSandboxManager)
+    assert pin == SandboxPin("cfg-legacy")
+    assert session_pinner.read("s-1") == SandboxPin("cfg-legacy")
+
+
+def test_execution_does_not_pin_stateless_manager(session_pinner):
+    resolver = Resolver(Manager("disabled"))
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, resolver, None, session_pinner, 7, "s-1", "cfg-local"
+    )
+
+    assert manager.sandbox_type == "disabled"
+    assert pin == SandboxPin("cfg-local", 7)
+    assert session_pinner.read("s-1").is_zero
+
+
+def test_execution_uses_lite_host_for_unconfigured_agent_without_pinning(session_pinner):
+    host = Manager("host")
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, None, None, session_pinner, 7, "s-1", "",
+        options=SandboxResolveOptions(lite_host_manager=host),
+    )
+
+    assert manager is host
+    assert pin.is_zero
+    assert session_pinner.read("s-1").is_zero
+
+
+def test_lite_only_ignores_remote_config_and_uses_host_skill_installer():
+    host = Manager("host")
+    installer = Manager("host")
+    options = SandboxResolveOptions(
+        lite_host_manager=host, lite_only=True, host_skill_installer=installer
+    )
+
+    manager, pin = resolve_sandbox_for_execution(
+        None, Resolver(error=LookupError("must not resolve")), None, None,
+        7, "s-1", "host", options=options,
+    )
+
+    assert manager is installer
+    assert pin.is_zero
+
+
+def test_pinned_resolver_exposes_session_manager_contract(session_pinner):
+    expected = Manager("cube")
+    config_resolver = Resolver(expected)
+    resolved = PinnedSessionSandboxResolver(config_resolver, session_pinner)
+
+    manager = resolved.resolve_for_session(None, 7, "s-1", "cfg-cube")
+
+    assert manager is expected
+    assert session_pinner.read("s-1") == SandboxPin("cfg-cube", 7)
 
