@@ -1,10 +1,14 @@
 from rag_agentic.application.agent_knowledge_scope import (
     AgentKnowledgeBaseResolver,
     KnowledgeBaseCapabilities,
+    agent_has_knowledge_scope,
+    agent_knowledge_base_ids_for_engine,
     derive_kb_filter_for_agent,
     derive_kb_filter_from_tools,
+    knowledge_base_scopes_for_prompt,
     knowledge_base_satisfies_agent_requirements,
 )
+from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.application.knowledge_search_access import SearchCaller
 from rag_agentic.application.knowledge_scope_resolution import AgentKnowledgeScope
 
@@ -86,6 +90,34 @@ def test_capability_defaults_handle_zero_and_malformed_indexing_strategy():
     )
     assert KnowledgeBaseCapabilities.from_knowledge_base(malformed_strategy) == (
         KnowledgeBaseCapabilities(vector=True, keyword=True)
+    )
+
+
+def test_agent_scope_helpers_preserve_tag_only_and_document_scope_rules():
+    tag_scope = KnowledgeSearchTarget("kb-tag", 42, tag_ids=("tag-a",))
+    empty_document = KnowledgeSearchTarget("kb-empty", 7, target_type="knowledge")
+
+    assert agent_has_knowledge_scope((), (), [tag_scope])
+    assert not agent_has_knowledge_scope((), (), [empty_document])
+    assert agent_has_knowledge_scope(("kb-legacy",), (), [empty_document])
+
+
+def test_prompt_scope_prefers_explicit_ids_and_keeps_shared_source_tenant():
+    targets = [
+        KnowledgeSearchTarget("own-kb", 7),
+        KnowledgeSearchTarget("shared-kb", 42),
+        KnowledgeSearchTarget("own-kb", 7, target_type="knowledge", knowledge_ids=("doc-1",)),
+    ]
+
+    ids, tenants = knowledge_base_scopes_for_prompt(("selected-kb", "shared-kb"), targets)
+    fallback_ids, fallback_tenants = knowledge_base_scopes_for_prompt((), targets)
+
+    assert ids == ("selected-kb", "shared-kb")
+    assert tenants == {"own-kb": 7, "shared-kb": 42}
+    assert fallback_ids == ("own-kb", "shared-kb")
+    assert fallback_tenants == tenants
+    assert agent_knowledge_base_ids_for_engine(("selected-kb",), targets) == (
+        "selected-kb", "own-kb", "shared-kb"
     )
 
 

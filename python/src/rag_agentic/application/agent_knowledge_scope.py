@@ -13,6 +13,7 @@ import logging
 from typing import Any, Protocol
 
 from rag_agentic.application.knowledge_scope_resolution import AgentKnowledgeScope
+from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.application.knowledge_search_access import SearchCaller
 
 
@@ -95,6 +96,55 @@ class ToolCapabilityRequirement:
     all_of: tuple[str, ...] = ()
     consumes_files: bool = False
     auxiliary: bool = False
+
+
+def agent_has_knowledge_scope(
+    knowledge_base_ids: Sequence[str] | None,
+    knowledge_ids: Sequence[str] | None,
+    search_targets: Sequence[KnowledgeSearchTarget | None] | None,
+) -> bool:
+    """Match Go's agent retrieval-scope check, including tag-only targets."""
+    if any(knowledge_base_ids or ()) or any(knowledge_ids or ()):
+        return True
+    return any(
+        target is not None and target.has_retrieval_scope
+        for target in search_targets or ()
+    )
+
+
+def knowledge_base_scopes_for_prompt(
+    knowledge_base_ids: Sequence[str] | None,
+    search_targets: Sequence[KnowledgeSearchTarget | None] | None,
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Return prompt KB IDs and source tenants from resolved search targets."""
+    targets = tuple(target for target in search_targets or () if target is not None)
+    tenant_by_id: dict[str, int] = {}
+    target_ids: list[str] = []
+    seen: set[str] = set()
+    for target in targets:
+        if not target.knowledge_base_id:
+            continue
+        tenant_by_id[target.knowledge_base_id] = target.tenant_id
+        if target.knowledge_base_id not in seen:
+            seen.add(target.knowledge_base_id)
+            target_ids.append(target.knowledge_base_id)
+
+    explicit_ids = tuple(knowledge_base_ids or ())
+    return (explicit_ids or tuple(target_ids)), tenant_by_id
+
+
+def agent_knowledge_base_ids_for_engine(
+    knowledge_base_ids: Sequence[str] | None,
+    search_targets: Sequence[KnowledgeSearchTarget | None] | None,
+) -> tuple[str, ...]:
+    """Union prompt scope and all resolved targets in stable first-seen order."""
+    prompt_ids, _ = knowledge_base_scopes_for_prompt(knowledge_base_ids, search_targets)
+    target_ids = (
+        target.knowledge_base_id
+        for target in search_targets or ()
+        if target is not None and target.knowledge_base_id
+    )
+    return tuple(dict.fromkeys((*prompt_ids, *target_ids)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,7 +356,10 @@ __all__ = [
     "KnowledgeBaseCapabilityFilter",
     "TOOL_CAPABILITY_REQUIREMENTS",
     "ToolCapabilityRequirement",
+    "agent_has_knowledge_scope",
+    "agent_knowledge_base_ids_for_engine",
     "derive_kb_filter_for_agent",
     "derive_kb_filter_from_tools",
     "knowledge_base_satisfies_agent_requirements",
+    "knowledge_base_scopes_for_prompt",
 ]
