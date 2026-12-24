@@ -884,7 +884,10 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertTrue(terminal.data["truncated"])
 
     def test_third_consecutive_truncated_tool_round_finishes_with_fallback(self):
-        cutoff = [answer(finish="length", calls=[llm_call()]) for _ in range(3)]
+        cutoff = [
+            answer("incomplete tool preamble", finish="length", calls=[llm_call()])
+            for _ in range(3)
+        ]
         chat = FakeChat([cutoff, cutoff, cutoff])
         runner = AgentRoundRunner(chat, {"search": lambda _: self.fail("truncated tool call executed")})
         state = AgentState()

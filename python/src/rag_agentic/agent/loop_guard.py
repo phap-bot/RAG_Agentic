@@ -62,7 +62,11 @@ class ResponseLoopGuard:
         if is_length_finish_reason(response.finish_reason):
             self._consecutive_length += 1
             if self._consecutive_length >= self.max_length_rounds:
-                answer = response.content if response.content.strip() else TRUNCATED_ANSWER_FALLBACK
+                answer = (
+                    response.content
+                    if response.content.strip() and not response.tool_calls
+                    else TRUNCATED_ANSWER_FALLBACK
+                )
                 return LoopGuardDecision(
                     stop=True,
                     reason="consecutive_length",

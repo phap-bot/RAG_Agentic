@@ -56,8 +56,17 @@ class ResponseLoopGuardTests(unittest.TestCase):
         )
         self.assertTrue(decision.stop)
         self.assertEqual("consecutive_length", decision.reason)
-        self.assertEqual("partial", decision.answer)
+        self.assertEqual(TRUNCATED_ANSWER_FALLBACK, decision.answer)
         self.assertTrue(decision.truncated)
+
+    def test_length_cutoff_without_tool_calls_preserves_partial_answer(self):
+        guard = ResponseLoopGuard()
+        for _ in range(MAX_CONSECUTIVE_LENGTH_ROUNDS - 1):
+            guard.observe(ChatResponse(finish_reason="length"))
+        decision = guard.observe(
+            ChatResponse(finish_reason="length", content="partial answer")
+        )
+        self.assertEqual("partial answer", decision.answer)
 
     def test_empty_length_streak_uses_truncation_fallback(self):
         guard = ResponseLoopGuard()
