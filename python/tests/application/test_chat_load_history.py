@@ -45,6 +45,26 @@ def test_loads_bounded_complete_turns_and_marks_state_loaded():
     assert chat.history_loaded is True
 
 
+def test_loaded_turn_keeps_assistant_knowledge_references_for_merge():
+    at = datetime.now(timezone.utc)
+    references = ({"id": "chunk-1", "content": "supporting evidence"},)
+    reader = Reader(
+        [
+            StoredConversationMessage("r1", "user", "prior question", at),
+            StoredConversationMessage(
+                "r1", "assistant", "prior answer", at,
+                knowledge_references=references,
+            ),
+        ]
+    )
+    chat = ChatManage(session_id="s1", max_rounds=1)
+
+    assert ChatLoadHistoryPlugin(None, reader).on_event(
+        None, "load_history", chat, lambda: None
+    ) is None
+    assert chat.history[0].knowledge_references == references
+
+
 def test_disabled_or_already_loaded_history_does_not_read_again():
     reader = Reader()
     plugin = ChatLoadHistoryPlugin(None, reader)

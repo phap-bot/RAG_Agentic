@@ -69,6 +69,7 @@ QueryUnderstandingState = ChatManage
 class ConversationTurn:
     query: str = ""
     answer: str = ""
+    knowledge_references: Sequence[Mapping[str, object]] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,12 +120,14 @@ class StoredConversationMessage:
     created_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
     images: Sequence[ConversationImage] = ()
     attachments: Sequence[ConversationAttachment] = ()
+    knowledge_references: Sequence[Mapping[str, object]] = ()
 
 
 @dataclass(slots=True)
 class _ConversationAccumulator:
     query: str = ""
     answer: str = ""
+    knowledge_references: Sequence[Mapping[str, object]] = ()
     created_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
 
 
@@ -308,9 +311,17 @@ def load_and_process_conversation_history(
             turn.query = query
         else:
             turn.answer = _THINK_TAG.sub("", message.content)
+            turn.knowledge_references = message.knowledge_references
 
     complete_turns = [
-        (turn.created_at, ConversationTurn(turn.query, turn.answer))
+        (
+            turn.created_at,
+            ConversationTurn(
+                turn.query,
+                turn.answer,
+                turn.knowledge_references,
+            ),
+        )
         for turn in grouped.values()
         if turn.query != "" and turn.answer != ""
     ]
