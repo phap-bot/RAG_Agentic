@@ -381,7 +381,9 @@ def _start_governed_knowledge_chat_stream(
                 try:
                     record = primary_loader(tenant_id, current_id)
                 except Exception as exc:
-                    raise exc
+                    last_error = exc
+                    index += 1
+                    continue
                 if record.get("type") != "KnowledgeQA" or record.get("status") != "active":
                     index += 1
                     continue

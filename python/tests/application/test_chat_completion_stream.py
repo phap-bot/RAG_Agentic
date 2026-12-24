@@ -732,6 +732,88 @@ def test_governed_stream_timeout_before_first_frame_advances_route():
     ]
 
 
+def test_governed_stream_skips_backup_with_unavailable_metadata():
+    class AttemptsRepository:
+        def __init__(self):
+            self.reservations = []
+
+        def get_policy(self, tenant_id):
+            return ModelGovernancePolicy(
+                tenant_id=tenant_id,
+                routes=(Route("primary", ("missing", "backup"), 2, 30, 1),),
+            )
+
+        def reserve_attempt_atomic(self, **kwargs):
+            self.reservations.append(kwargs)
+            return {}, None
+
+        def settle_attempt_atomic(self, **kwargs):
+            return True
+
+    class FailingPrimary:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            def source():
+                raise TimeoutError("primary timed out before first frame")
+                yield  # pragma: no cover - makes this a generator
+
+            return source()
+
+    class SuccessfulBackup:
+        def chat_stream(self, _messages, _options, *, cancellation_event=None):
+            return iter(
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="available backup",
+                        done=True,
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+    class RoutedModelService:
+        records = {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "source": "local",
+                "type": "KnowledgeQA",
+                "status": "active",
+                "parameters": {"provider": "local", "max_output_tokens": 128},
+            }
+            for model_id in ("primary", "backup")
+        }
+
+        def get_model_by_id(self, _tenant_id, model_id):
+            if model_id == "missing":
+                raise LookupError("backup metadata is unavailable")
+            return self.records[model_id]
+
+        def get_chat_model(self, _tenant_id, model_id):
+            return FailingPrimary() if model_id == "primary" else SuccessfulBackup()
+
+    repository = AttemptsRepository()
+    events = list(
+        start_knowledge_chat_stream(
+            RoutedModelService(),
+            17,
+            "primary",
+            "session-missing-backup",
+            ChatCompletionConfig(max_completion_tokens=128),
+            [Message(role="user", content="question")],
+            governance_repository=repository,
+        )
+    )
+
+    assert "".join(event.content for event in events if event.type == "final_answer") == (
+        "available backup"
+    )
+    assert [attempt["event"]["model_id"] for attempt in repository.reservations] == [
+        "primary",
+        "backup",
+    ]
+
+
 def test_governed_stream_reserves_internal_retry_and_observes_lazy_usage():
     class AttemptsRepository:
         def __init__(self):
