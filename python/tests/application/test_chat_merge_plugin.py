@@ -2,8 +2,10 @@ from rag_agentic.application.chat_manage import ChatManage, RetrievalTruncation
 from rag_agentic.application.chat_merge_orchestration import ChatMergeResult
 from rag_agentic.application.chat_merge_plugin import ChatMergePlugin
 from rag_agentic.application.chat_pipeline import EventManager
+from rag_agentic.application.chat_load_history import ChatLoadHistoryPlugin
 from rag_agentic.application.knowledge_search_service import SearchHit
 from rag_agentic.models.rerank_passage import PassageSource
+from rag_agentic.application.query_understanding import StoredConversationMessage
 
 
 class Orchestrator:
@@ -78,6 +80,48 @@ def test_merge_plugin_adapts_persisted_history_references():
             knowledge_base_id="kb-1",
         ),
     )
+
+
+def test_loaded_history_references_reach_merge_plugin_end_to_end():
+    from datetime import datetime, timezone
+
+    class Reader:
+        def get_recent_messages_by_session(self, _session_id, _limit):
+            at = datetime.now(timezone.utc)
+            return (
+                StoredConversationMessage("turn-1", "user", "prior topic", at),
+                StoredConversationMessage(
+                    "turn-1",
+                    "assistant",
+                    "prior answer",
+                    at,
+                    knowledge_references=(
+                        {
+                            "id": "historical-chunk",
+                            "content": "prior topic details",
+                            "knowledge_id": "doc-1",
+                            "knowledge_base_id": "kb-1",
+                        },
+                    ),
+                ),
+            )
+
+    manager = EventManager()
+    ChatLoadHistoryPlugin(manager, Reader())
+    orchestrator = Orchestrator(ChatMergeResult(()))
+    ChatMergePlugin(manager, orchestrator)
+    chat = ChatManage(
+        session_id="session",
+        max_rounds=1,
+        query="prior topic",
+        rewrite_query="prior topic",
+    )
+
+    assert manager.trigger(None, "load_history", chat) is None
+    assert manager.trigger(None, "chunk_merge", chat) is None
+    history = orchestrator.calls[0][1]["history"]
+    assert history[0].knowledge_references[0].id == "historical-chunk"
+    assert history[0].knowledge_references[0].passage.content == "prior topic details"
 
 
 def test_merge_plugin_records_merge_fallback_truncation():
