@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -138,6 +138,7 @@ class UserMachineGarbageCollector:
                 self._redis.eval(_RELEASE_LOCK_SCRIPT, 1, USER_MACHINE_GC_LOCK_KEY, token)
             except Exception:
                 logger.warning("failed to release user machine GC lock", exc_info=True)
+
 
     def _scan(self, parent_context: Any, cancelled: Event) -> GCReport:
         context = _ScanContext(parent_context, cancelled)
@@ -289,6 +290,64 @@ class UserMachineGarbageCollector:
             raise InterruptedError("sandboxalloc: user machine GC was cancelled")
 
 
+class UserMachineGCRunner:
+    """Run the user-machine scan on the process lifecycle's hourly schedule."""
+
+    def __init__(
+        self,
+        collector: UserMachineGarbageCollector,
+        *,
+        initial_delay: timedelta = timedelta(minutes=2),
+        interval: timedelta = USER_MACHINE_GC_INTERVAL,
+    ) -> None:
+        if initial_delay < timedelta(0) or interval <= timedelta(0):
+            raise ValueError("GC initial_delay must be non-negative and interval positive")
+        self._collector = collector
+        self._initial_delay = initial_delay.total_seconds()
+        self._interval = interval.total_seconds()
+        self._lock = Lock()
+        self._stop_event: Event | None = None
+        self._thread: Thread | None = None
+
+    def start(self) -> None:
+        """Start once; repeated calls while running do not create another loop."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            stop_event = Event()
+            thread = Thread(
+                target=self._run,
+                args=(stop_event,),
+                name="sandbox-user-machine-gc",
+                daemon=True,
+            )
+            self._stop_event = stop_event
+            self._thread = thread
+            thread.start()
+
+    def stop(self, timeout: float | None = None) -> None:
+        """Stop after an active scan returns and wait up to ``timeout``."""
+        with self._lock:
+            stop_event, thread = self._stop_event, self._thread
+        if stop_event is None or thread is None:
+            return
+        stop_event.set()
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError("sandbox user machine GC runner did not stop before the deadline")
+
+    def _run(self, stop_event: Event) -> None:
+        if stop_event.wait(self._initial_delay):
+            return
+        while not stop_event.is_set():
+            try:
+                self._collector.run_once()
+            except Exception:
+                logger.warning("[UserMachineGC] run failed", exc_info=True)
+            if stop_event.wait(self._interval):
+                return
+
+
 def _value(value: Any, key: str, default: Any) -> Any:
     if isinstance(value, Mapping):
         return value.get(key, default)
@@ -319,6 +378,7 @@ __all__ = [
     "GCReport",
     "GCLockOwnershipLostError",
     "UserMachineGarbageCollector",
+    "UserMachineGCRunner",
     "USER_MACHINE_GC_CURSOR_KEY",
     "USER_MACHINE_GC_INTERVAL",
     "USER_MACHINE_GC_LOCK_KEY",

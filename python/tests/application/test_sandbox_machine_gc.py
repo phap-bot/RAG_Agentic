@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from threading import Event
+import time
 
 import fakeredis
 
@@ -15,6 +16,7 @@ from rag_agentic.application.sandbox_machine_gc import (
     GCLockOwnershipLostError,
     USER_MACHINE_GC_LOCK_KEY,
     UserMachineGarbageCollector,
+    UserMachineGCRunner,
 )
 from rag_agentic.application.sandbox_workspace_cleanup import SandboxWorkspaceCleaner
 from rag_agentic.sandbox.allocation import UserMachine
@@ -395,3 +397,78 @@ def test_gc_stops_when_redis_lease_ownership_is_lost():
     else:
         raise AssertionError("GC continued after it lost the Redis lease")
     assert USER_MACHINE_GC_LOCK_KEY not in redis.values
+
+
+def test_gc_runner_delays_first_scan_and_runs_hourly_until_stopped():
+    class Collector:
+        def __init__(self):
+            self.calls = 0
+            self.called = Event()
+
+        def run_once(self):
+            self.calls += 1
+            self.called.set()
+
+    collector = Collector()
+    runner = UserMachineGCRunner(
+        collector,
+        initial_delay=timedelta(milliseconds=40),
+        interval=timedelta(milliseconds=10),
+    )
+
+    runner.start()
+    runner.start()
+    assert not collector.called.wait(0.01)
+    assert collector.called.wait(1)
+    deadline = time.monotonic() + 1
+    while collector.calls < 2 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    runner.stop(timeout=1)
+    calls_at_stop = collector.calls
+    time.sleep(0.03)
+
+    assert calls_at_stop >= 2
+    assert collector.calls == calls_at_stop
+
+
+def test_gc_runner_stop_during_initial_delay_prevents_scan():
+    class Collector:
+        def __init__(self):
+            self.calls = 0
+
+        def run_once(self):
+            self.calls += 1
+
+    collector = Collector()
+    runner = UserMachineGCRunner(
+        collector, initial_delay=timedelta(seconds=1), interval=timedelta(hours=1)
+    )
+
+    runner.start()
+    runner.stop(timeout=1)
+
+    assert collector.calls == 0
+
+
+def test_gc_runner_continues_after_scan_failure():
+    class Collector:
+        def __init__(self):
+            self.calls = 0
+            self.second_call = Event()
+
+        def run_once(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary repository error")
+            self.second_call.set()
+
+    collector = Collector()
+    runner = UserMachineGCRunner(
+        collector, initial_delay=timedelta(0), interval=timedelta(milliseconds=10)
+    )
+
+    runner.start()
+    assert collector.second_call.wait(1)
+    runner.stop(timeout=1)
+
+    assert collector.calls >= 2
