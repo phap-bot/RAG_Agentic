@@ -66,6 +66,7 @@ from rag_agentic.agent.tool_parameters import (
 )
 from rag_agentic.agent.token import Estimator
 from rag_agentic.agent.token_calibration import MIN_CALIBRATION_TOKENS, TokenCalibration
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.agent.tool_execution_policy import can_run_concurrently
 from rag_agentic.agent.tool_timeouts import DEFAULT_TOOL_EXECUTION_TIMEOUT, tool_execution_timeout
 from rag_agentic.agent.suspend import PendingCall, PendingRound, RunSnapshot, encode_run_snapshot
@@ -1176,7 +1177,7 @@ class AgentRoundRunner:
                 emit("answer", protocol_guard.feed(answer_text))
 
         response = ChatResponse(
-            content="".join(answer),
+            content=_trim_go_space(strip_think_blocks("".join(answer))),
             reasoning_content="".join(reasoning),
             reasoning_signature=reasoning_signature,
             reasoning_metadata=reasoning_metadata,

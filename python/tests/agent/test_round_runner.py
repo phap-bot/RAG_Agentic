@@ -580,6 +580,26 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual([{"url": "url://999"}], calls_seen)
         self.assertTrue(fetched.state.round_steps[-1].tool_calls[0].result.success)
 
+    def test_tool_call_round_strips_inline_think_from_step_content(self):
+        chat = FakeChat(
+            [[
+                answer(
+                    "<think>private plan</think>Working on it.",
+                    finish="tool_calls",
+                    calls=[llm_call()],
+                )
+            ]]
+        )
+        outcome = AgentRoundRunner(
+            chat,
+            {"search": lambda _: ToolResult(success=True, output="found")},
+        ).run_round([], AgentState())
+
+        step = outcome.state.round_steps[0]
+        self.assertEqual("Working on it.", step.thought)
+        self.assertEqual("private plan", step.reasoning_content)
+        self.assertNotIn("private plan", step.thought)
+
     def test_natural_answer_stream_strips_inline_think_and_updates_state(self):
         usage = TokenUsage(prompt_tokens=80, completion_tokens=12, total_tokens=92)
         chat = FakeChat([[answer("<think>private plan</think>42", usage=usage)]])
