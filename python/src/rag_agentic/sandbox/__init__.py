@@ -7,6 +7,17 @@ from rag_agentic.sandbox.denial import Denial, DenialReason, ExitStatus
 from rag_agentic.sandbox.workspace import DirLayout, WorkspaceError, WorkspaceResolver, sanitize_segment
 from rag_agentic.sandbox.environment import build_command_env, env_slice, filter_inherited_env
 from rag_agentic.sandbox.command_parser import script_paths
+from rag_agentic.sandbox.network_policy import (
+    CubeEgressRule,
+    CubeHeaderInject,
+    E2BHostRule,
+    SandboxNetworkPolicy,
+    SandboxNetworkPolicyValidationError,
+    TenantSandboxConfig,
+    canonicalize_deny_out,
+    deny_out_covers_all_ipv4,
+    validate_sandbox_network_policy,
+)
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -25,6 +36,9 @@ __all__ = [
     "DirLayout", "WorkspaceError", "WorkspaceResolver", "sanitize_segment",
     "build_command_env", "env_slice", "filter_inherited_env",
     "script_paths",
+    "CubeEgressRule", "CubeHeaderInject", "E2BHostRule", "SandboxNetworkPolicy",
+    "SandboxNetworkPolicyValidationError", "TenantSandboxConfig", "canonicalize_deny_out",
+    "deny_out_covers_all_ipv4", "validate_sandbox_network_policy",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
     "delete_locations", "delete_segments", "delete_targets", "deletes_stay_below",
 ]
