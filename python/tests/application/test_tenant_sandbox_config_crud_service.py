@@ -8,6 +8,7 @@ from rag_agentic.application.tenant_sandbox_config_service import (
     SandboxConfigNameRequiredError,
     TenantSandboxConfigService,
     UpdateSandboxConfigInput,
+    SandboxConfigNotFoundError,
 )
 from rag_agentic.sandbox.config_merge import REDACTED_SECRET_PLACEHOLDER
 from rag_agentic.sandbox.tenant_config import (
@@ -151,3 +152,44 @@ def test_workspace_policy_toggle_is_idempotent_and_tenant_scoped():
     service.set_workspace_scripts_disabled(11, False)
     assert service.workspace_scripts_disabled(11) is False
     assert service.workspace_scripts_disabled(12) is True
+
+
+def test_inventory_maps_remote_metadata_and_reports_unverifiable_provider():
+    repo = MemoryRepository()
+    config = _service(repo).create(
+        9, CreateSandboxConfigInput("main", config=_e2b())
+    )
+    inventory_service = TenantSandboxConfigService(
+        repo,
+        aes_key_provider=lambda: b"k" * 32,
+        docker_enabled=lambda: True,
+        user_allocation_available=lambda: True,
+        sandbox_inventory_loader=lambda tenant_id, config_id, _cfg: [
+            {"weknora_session_id": "session-1"},
+            {"weknora_allocation": "user"},
+            {"weknora_session_id": "session-2", "weknora_allocation": "user"},
+        ],
+        agent_names_loader=lambda tenant_id, config_id: ["research-agent"],
+    )
+
+    inventory = inventory_service.inventory(9, config.id)
+    assert inventory.sandbox_count == 3
+    assert inventory.session_ids == ("session-1", "session-2")
+    assert inventory.user_sandbox_count == 2
+    assert inventory.agent_names == ("research-agent",)
+    assert inventory.unverifiable is False
+
+    unreachable = TenantSandboxConfigService(
+        repo,
+        sandbox_inventory_loader=lambda *_args: (_ for _ in ()).throw(
+            ConnectionError("provider unavailable")
+        ),
+    ).inventory(9, config.id)
+    assert unreachable.sandbox_count == 0
+    assert unreachable.unverifiable is True
+    try:
+        inventory_service.inventory(9, "missing")
+    except SandboxConfigNotFoundError:
+        pass
+    else:
+        raise AssertionError("missing tenant config did not return not found")

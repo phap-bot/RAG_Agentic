@@ -31,13 +31,14 @@ class MemoryRepository:
         self.rows.pop((tenant_id, config_id), None)
 
 
-def _client(principal: SandboxConfigPrincipal):
+def _client(principal: SandboxConfigPrincipal, **service_options):
     repository = MemoryRepository()
     service = TenantSandboxConfigService(
         repository,
         aes_key_provider=lambda: b"k" * 32,
         docker_enabled=lambda: True,
         user_allocation_available=lambda: True,
+        **service_options,
     )
 
     def identity() -> SandboxConfigPrincipal:
@@ -147,3 +148,35 @@ def test_workspace_policy_transport_only_allows_admin_toggle():
     assert viewer.put(
         "/sandbox-configs/workspace-policy", json={"scripts_disabled": True}
     ).status_code == 403
+
+
+def test_inventory_endpoint_is_admin_only_and_reports_provider_state():
+    admin, _ = _client(
+        SandboxConfigPrincipal(tenant_id=3, can_view=True, can_manage=True),
+        sandbox_inventory_loader=lambda *_args: [
+            {"weknora_session_id": "session-4", "weknora_allocation": "user"}
+        ],
+        agent_names_loader=lambda *_args: ["agent-a"],
+    )
+    created = admin.post(
+        "/sandbox-configs",
+        json={
+            "name": "main",
+            "config": {
+                "sandbox_type": "e2b",
+                "e2b": {"api_key": "secret", "template_id": "tpl"},
+            },
+        },
+    )
+    config_id = created.json()["data"]["id"]
+    inventory = admin.get(f"/sandbox-configs/{config_id}/sandboxes")
+    assert inventory.status_code == 200
+    assert inventory.json()["data"] == {
+        "sandbox_count": 1,
+        "session_ids": ["session-4"],
+        "agent_names": ["agent-a"],
+        "user_sandbox_count": 1,
+    }
+
+    viewer, _ = _client(SandboxConfigPrincipal(tenant_id=3, can_view=True, can_manage=False))
+    assert viewer.get(f"/sandbox-configs/{config_id}/sandboxes").status_code == 403

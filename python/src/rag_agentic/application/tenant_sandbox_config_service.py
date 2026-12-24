@@ -7,8 +7,9 @@ the default AES/environment providers.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import logging
 from uuid import uuid4
 
 from rag_agentic.application.repository.tenant_sandbox_config import (
@@ -69,10 +70,18 @@ _DOCKER_DISABLED_MESSAGE = (
     "sandbox: docker backend is disabled; enable it in System Settings or set "
     f"{DOCKER_BACKEND_ENABLED_ENV}=true"
 )
+_SESSION_METADATA_KEY = "weknora_session_id"
+_ALLOCATION_METADATA_KEY = "weknora_allocation"
+_USER_ALLOCATION_VALUE = "user"
+logger = logging.getLogger(__name__)
 
 
 class SandboxConfigNameRequiredError(ValueError):
     """A create request omitted its required display name."""
+
+
+class SandboxConfigNotFoundError(LookupError):
+    """A sandbox config does not exist in the requested tenant."""
 
 
 class NamedSandboxBackendUnsupportedError(ValueError):
@@ -93,6 +102,15 @@ class UpdateSandboxConfigInput:
     config: TenantSandboxConfig | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxInventory:
+    sandbox_count: int = 0
+    session_ids: tuple[str, ...] = ()
+    agent_names: tuple[str, ...] = ()
+    user_sandbox_count: int = 0
+    unverifiable: bool = False
+
+
 class TenantSandboxConfigService:
     """Tenant-scoped CRUD orchestration for named sandbox configurations."""
 
@@ -103,11 +121,18 @@ class TenantSandboxConfigService:
         aes_key_provider: Callable[[], bytes | None] = get_system_aes_key,
         docker_enabled: Callable[[], bool] = docker_backend_enabled,
         user_allocation_available: Callable[[], bool] = user_mode_available,
+        sandbox_inventory_loader: Callable[
+            [int, str, TenantSandboxConfig | None], Sequence[Mapping[str, str]]
+        ]
+        | None = None,
+        agent_names_loader: Callable[[int, str], Sequence[str]] | None = None,
     ) -> None:
         self._repository = repository
         self._aes_key_provider = aes_key_provider
         self._docker_enabled = docker_enabled
         self._user_allocation_available = user_allocation_available
+        self._sandbox_inventory_loader = sandbox_inventory_loader
+        self._agent_names_loader = agent_names_loader
 
     def create(
         self, tenant_id: int, payload: CreateSandboxConfigInput
@@ -172,6 +197,52 @@ class TenantSandboxConfigService:
             return
         if policy is not None:
             self._repository.soft_delete(tenant_id, policy.id)
+
+    def inventory(self, tenant_id: int, config_id: str) -> SandboxInventory:
+        entity = self._repository.get_by_id(tenant_id, config_id)
+        if entity is None:
+            raise SandboxConfigNotFoundError("sandbox config not found")
+        if entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME:
+            raise SandboxConfigBadRequestError("workspace policy has no sandbox inventory")
+
+        summaries: Sequence[Mapping[str, str]] = ()
+        unverifiable = self._sandbox_inventory_loader is None
+        if self._sandbox_inventory_loader is not None:
+            try:
+                config = (
+                    TenantSandboxConfig.from_json_dict(entity.config)
+                    if entity.config is not None
+                    else None
+                )
+                summaries = self._sandbox_inventory_loader(tenant_id, config_id, config)
+            except Exception:
+                logger.warning(
+                    "sandbox inventory of config %s is unverifiable", config_id, exc_info=True
+                )
+                unverifiable = True
+
+        session_ids = tuple(
+            session_id
+            for summary in summaries
+            if (session_id := summary.get(_SESSION_METADATA_KEY, ""))
+        )
+        user_sandbox_count = sum(
+            summary.get(_ALLOCATION_METADATA_KEY, "") == _USER_ALLOCATION_VALUE
+            for summary in summaries
+        )
+        agent_names: tuple[str, ...] = ()
+        if self._agent_names_loader is not None:
+            try:
+                agent_names = tuple(self._agent_names_loader(tenant_id, config_id))
+            except Exception:
+                logger.warning("failed to list agents for sandbox config %s", config_id, exc_info=True)
+        return SandboxInventory(
+            sandbox_count=len(summaries),
+            session_ids=session_ids,
+            agent_names=agent_names,
+            user_sandbox_count=user_sandbox_count,
+            unverifiable=unverifiable,
+        )
 
     def update(
         self, tenant_id: int, config_id: str, payload: UpdateSandboxConfigInput
@@ -353,6 +424,8 @@ __all__ = [
     "NamedSandboxBackendUnsupportedError",
     "SandboxConfigNameRequiredError",
     "SandboxConfigBadRequestError",
+    "SandboxConfigNotFoundError",
+    "SandboxInventory",
     "TenantSandboxConfigService",
     "UpdateSandboxConfigInput",
     "sanitize_sandbox_config",

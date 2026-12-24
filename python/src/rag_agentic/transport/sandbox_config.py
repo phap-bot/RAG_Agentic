@@ -16,6 +16,8 @@ from rag_agentic.application.tenant_sandbox_config_service import (
     NamedSandboxBackendUnsupportedError,
     SandboxConfigBadRequestError,
     SandboxConfigNameRequiredError,
+    SandboxConfigNotFoundError,
+    SandboxInventory,
     TenantSandboxConfigService,
     UpdateSandboxConfigInput,
 )
@@ -43,6 +45,10 @@ class _SandboxConfigRoute(APIRoute):
                     ),
                     exc.detail if isinstance(exc.detail, str) else "Request failed",
                 )
+            except SandboxConfigNotFoundError as exc:
+                return _error_response(404, 1004, str(exc))
+            except SandboxConfigBadRequestError as exc:
+                return _error_response(400, 1000, str(exc))
             except Exception:
                 logger.exception("sandbox config request failed path=%s", request.url.path)
                 return _error_response(500, 1007, "Internal server error")
@@ -114,6 +120,19 @@ def _response(entity: Any) -> dict[str, Any]:
     }
     if entity.description:
         result["description"] = entity.description
+    return result
+
+
+def _inventory_response(inventory: SandboxInventory) -> dict[str, Any]:
+    result: dict[str, Any] = {"sandbox_count": inventory.sandbox_count}
+    if inventory.session_ids:
+        result["session_ids"] = list(inventory.session_ids)
+    if inventory.agent_names:
+        result["agent_names"] = list(inventory.agent_names)
+    if inventory.user_sandbox_count:
+        result["user_sandbox_count"] = inventory.user_sandbox_count
+    if inventory.unverifiable:
+        result["unverifiable"] = True
     return result
 
 
@@ -203,6 +222,17 @@ def create_sandbox_config_router(
             raise HTTPException(status_code=400, detail="scripts_disabled must be a boolean")
         service.set_workspace_scripts_disabled(principal.tenant_id, disabled)
         return {"success": True, "workspace_scripts_disabled": disabled}
+
+    @router.get("/sandbox-configs/{config_id}/sandboxes")
+    async def config_inventory(
+        config_id: str,
+        principal: SandboxConfigPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, SandboxConfigPrincipal):
+            raise RuntimeError("principal dependency must return SandboxConfigPrincipal")
+        _require_access(principal, manage=True)
+        inventory = service.inventory(principal.tenant_id, config_id)
+        return {"success": True, "data": _inventory_response(inventory)}
 
     @router.put("/sandbox-configs/{config_id}")
     async def update_config(
