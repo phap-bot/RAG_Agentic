@@ -1365,11 +1365,13 @@ class AgentLoopTests(unittest.TestCase):
         )
         chat = FakeChat([[answer("First")], [answer("Second")]])
         state = AgentState()
+        events = []
 
         AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(
             [Message(role="user", content="Question")],
             state=state,
             background_run=FakeBackgroundRun(before_final=[notice]),
+            on_event=events.append,
         )
 
         self.assertEqual(2, len(chat.calls))
@@ -1381,6 +1383,10 @@ class AgentLoopTests(unittest.TestCase):
             state.round_steps[1].to_wire()["background_injections"],
         )
         self.assertEqual("Second", state.final_answer)
+        answer_events = [event for event in events if event.kind == "answer"]
+        self.assertEqual(1, sum(event.done for event in answer_events))
+        self.assertTrue(answer_events[-1].done)
+        self.assertTrue(all(not event.done for event in answer_events[:-1]))
 
     def test_background_seen_ids_are_attached_to_the_tool_step(self):
         chat = FakeChat(
