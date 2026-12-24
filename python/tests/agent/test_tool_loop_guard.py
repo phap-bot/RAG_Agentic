@@ -13,7 +13,7 @@ from rag_agentic.models.agent import AgentState, AgentToolCall, ToolResult
 
 
 def call(
-    name="read", args=None, *, raw_arguments="", output="same", success=True, **result_fields
+    name="read", args=None, *, raw_arguments=None, output="same", success=True, **result_fields
 ):
     return AgentToolCall(
         name=name,
