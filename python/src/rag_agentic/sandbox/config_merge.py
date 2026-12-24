@@ -45,10 +45,11 @@ def sandbox_config_for_response(
         result.cube.api_key = REDACTED_SECRET_PLACEHOLDER
     if result.e2b is not None and result.e2b.api_key:
         result.e2b.api_key = REDACTED_SECRET_PLACEHOLDER
-    result.env_vars = {
-        name: REDACTED_SECRET_PLACEHOLDER if value else ""
-        for name, value in result.env_vars.items()
-    }
+    if result.env_vars is not None:
+        result.env_vars = {
+            name: REDACTED_SECRET_PLACEHOLDER if value else ""
+            for name, value in result.env_vars.items()
+        }
     if result.network is not None:
         result.network = result.network.clone_with_secrets(
             lambda value: REDACTED_SECRET_PLACEHOLDER if value else ""

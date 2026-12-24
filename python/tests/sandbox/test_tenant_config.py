@@ -71,7 +71,10 @@ def test_json_shape_omits_zero_fields_but_keeps_volume_enabled():
     config = TenantSandboxConfig(volume_mount=VolumeMountConfig())
 
     assert config.to_json_dict() == {"volume_mount": {"enabled": False}}
-    assert TenantSandboxConfig.from_json_dict({}).to_json_dict() == {}
+    restored = TenantSandboxConfig.from_json_dict({})
+    assert restored.to_json_dict() == {}
+    assert restored.env_vars is None
+    assert TenantSandboxConfig.from_json_dict({"env_vars": {}}).env_vars == {}
 
 
 def test_skill_rollout_and_user_allocation_control_rebuild_behavior():

@@ -85,7 +85,9 @@ class TenantSandboxConfig:
     terminal_idle_disconnect_sec: int = 0
     desktop_enabled: bool = False
     allow_private_endpoints: bool = False
-    env_vars: dict[str, str] = field(default_factory=dict)
+    # None is Go's omitted/nil map; an explicit empty map stays distinguishable
+    # because ResolveEffectiveConfig inherits deployment EnvVars only for nil.
+    env_vars: dict[str, str] | None = None
     volume_mount: VolumeMountConfig | None = None
     skill_image: SkillImageConfig | None = None
     skill_rollout: str = ""
@@ -129,11 +131,11 @@ class TenantSandboxConfig:
     def from_json_dict(cls, payload: Mapping[str, Any]) -> TenantSandboxConfig:
         if not isinstance(payload, Mapping):
             raise TypeError("tenant sandbox config must be a JSON object")
-        env_vars = payload.get("env_vars", {})
-        if not isinstance(env_vars, Mapping) or any(
+        env_vars = payload.get("env_vars")
+        if env_vars is not None and (not isinstance(env_vars, Mapping) or any(
             not isinstance(key, str) or not isinstance(value, str)
             for key, value in env_vars.items()
-        ):
+        )):
             raise TypeError("tenant sandbox config env_vars must map strings to strings")
         return cls(
             sandbox_type=_string(payload, "sandbox_type"),
@@ -141,7 +143,7 @@ class TenantSandboxConfig:
             terminal_idle_disconnect_sec=_integer(payload, "terminal_idle_disconnect_sec"),
             desktop_enabled=_boolean(payload, "desktop_enabled"),
             allow_private_endpoints=_boolean(payload, "allow_private_endpoints"),
-            env_vars=dict(env_vars),
+            env_vars=dict(env_vars) if env_vars is not None else None,
             volume_mount=_nested_from_json(payload, "volume_mount", VolumeMountConfig),
             skill_image=_nested_from_json(payload, "skill_image", SkillImageConfig),
             skill_rollout=_string(payload, "skill_rollout"),

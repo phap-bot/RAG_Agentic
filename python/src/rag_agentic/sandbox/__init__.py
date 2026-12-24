@@ -56,6 +56,19 @@ from rag_agentic.sandbox.outbound_url_policy import (
     UnsafeOutboundURLError,
     validate_outbound_url,
 )
+from rag_agentic.sandbox.effective_config import (
+    EffectiveSandboxConfig,
+    check_private_endpoint_policy,
+    default_config,
+    detect_local_docker_host,
+    docker_skill_image_override,
+    effective_template_id,
+    resolve_effective_config,
+    skill_image_fingerprint,
+    validate_docker_host,
+    validate_docker_network_mode,
+    validate_docker_remote_tls,
+)
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -86,6 +99,10 @@ __all__ = [
     "RemoteHeaderInject", "RemoteNetworkPolicy", "apply_docker_network_policy",
     "resolve_network_policy", "resolved_deny_out_removed",
     "OutboundURLPolicy", "UnsafeOutboundURLError", "validate_outbound_url",
+    "EffectiveSandboxConfig", "check_private_endpoint_policy", "default_config",
+    "detect_local_docker_host", "docker_skill_image_override", "effective_template_id",
+    "resolve_effective_config", "skill_image_fingerprint", "validate_docker_host",
+    "validate_docker_network_mode", "validate_docker_remote_tls",
     "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
     "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
