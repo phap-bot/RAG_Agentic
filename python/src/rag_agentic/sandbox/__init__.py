@@ -71,6 +71,7 @@ from rag_agentic.sandbox.effective_config import (
     validate_docker_network_mode,
     validate_docker_remote_tls,
 )
+from rag_agentic.sandbox.http_transport import new_sandbox_http_client
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -106,6 +107,7 @@ __all__ = [
     "detect_local_docker_host", "docker_skill_image_override", "effective_template_id",
     "resolve_effective_config", "skill_image_fingerprint", "validate_docker_host",
     "validate_docker_network_mode", "validate_docker_remote_tls",
+    "new_sandbox_http_client",
     "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
     "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",

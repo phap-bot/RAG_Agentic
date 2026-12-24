@@ -6,6 +6,11 @@ import pytest
 
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 from rag_agentic.models.http_transport import HTTPClientConfig, HTTPError, SSRFHTTPClient
+from rag_agentic.sandbox.http_transport import new_sandbox_http_client
+from rag_agentic.sandbox.outbound_url_policy import (
+    OutboundURLPolicy,
+    UnsafeOutboundURLError,
+)
 
 
 class Server:
@@ -48,6 +53,53 @@ def test_request_follows_safe_redirect_and_returns_response_body():
         assert response.status == 200
         assert response.read() == b"ok"
         response.close()
+    finally:
+        srv.close()
+
+
+def test_sandbox_http_client_uses_private_endpoint_policy_at_url_and_dial_time(monkeypatch):
+    monkeypatch.setenv("SSRF_DNS_WHITELIST_ONLY", "false")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"sandbox-ok")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        client = new_sandbox_http_client(OutboundURLPolicy(allow_private=True))
+        response = client.request("GET", srv.url)
+        assert response.read() == b"sandbox-ok"
+        response.close()
+
+        denied = new_sandbox_http_client(OutboundURLPolicy(allow_private=False))
+        with pytest.raises(UnsafeOutboundURLError, match="is private"):
+            denied.request("GET", srv.url)
+    finally:
+        srv.close()
+
+
+def test_sandbox_http_client_revalidates_redirect_targets_before_connecting(monkeypatch):
+    monkeypatch.setenv("SSRF_DNS_WHITELIST_ONLY", "false")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    srv = server(Handler)
+    try:
+        client = new_sandbox_http_client(OutboundURLPolicy(allow_private=True))
+        with pytest.raises(UnsafeOutboundURLError, match="never routable"):
+            client.request("GET", srv.url)
     finally:
         srv.close()
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from collections.abc import Callable
 import gzip
 import io
 import http.client
@@ -30,6 +31,10 @@ class HTTPClientConfig:
     timeout: float | None = 30.0
     max_redirects: int = 10
     disable_compression: bool = False
+    # Optional transport hooks let a domain boundary use a stricter or
+    # differently scoped policy without changing the model-client defaults.
+    url_validator: Callable[[str], None] | None = None
+    dial_socket: Callable[[str, int, float | None], socket.socket] | None = None
 
 
 class HTTPError(Exception):
@@ -358,7 +363,10 @@ class SSRFHTTPClient:
         for redirect_count in range(self.config.max_redirects + 1):
             if cancellation_event is not None and cancellation_event.is_set():
                 raise RuntimeError("request canceled")
-            security.validate_url_for_ssrf(current_url)
+            if self.config.url_validator is None:
+                security.validate_url_for_ssrf(current_url)
+            else:
+                self.config.url_validator(current_url)
             auto_decompress = (
                 not self.config.disable_compression
                 and method != "HEAD"
@@ -487,9 +495,14 @@ class SSRFHTTPClient:
         cancellation_monitor = None
         try:
             if not reused:
-                connection.sock = security.dial_safe_socket(
-                    connection_host, connection_port, timeout=timeout
-                )
+                if self.config.dial_socket is None:
+                    connection.sock = security.dial_safe_socket(
+                        connection_host, connection_port, timeout=timeout
+                    )
+                else:
+                    connection.sock = self.config.dial_socket(
+                        connection_host, connection_port, timeout
+                    )
                 if cancellation_event is not None:
                     cancellation_monitor = _CancellationMonitor(
                         connection, cancellation_event
