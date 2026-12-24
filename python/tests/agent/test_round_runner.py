@@ -1300,7 +1300,12 @@ class RoundRunnerTests(unittest.TestCase):
             finish="length",
             usage=TokenUsage(prompt_tokens=9_900, total_tokens=9_900),
         )
-        chat = FakeChat([[first], [answer("complete after compaction")]])
+        chat = FakeChat(
+            [
+                [first],
+                [answer("complete after compaction", usage=TokenUsage(prompt_tokens=20, total_tokens=20))],
+            ]
+        )
         events = []
         outcome = AgentRoundRunner(chat, {}, context_controller=controller).run_round(
             [Message(role="system", content="system"), Message(role="user", content="question")],
@@ -1308,6 +1313,7 @@ class RoundRunnerTests(unittest.TestCase):
             on_event=events.append,
         )
         self.assertEqual("complete after compaction", outcome.state.final_answer)
+        self.assertEqual(20, outcome.state.turn_usage.total_tokens)
         self.assertTrue(controller.overflow_recovered)
         self.assertTrue(any(event.reset_answer for event in events))
         compacted_event = next(event for event in events if event.kind == "context_compacted")
