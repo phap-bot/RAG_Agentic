@@ -29,6 +29,7 @@ from rag_agentic.application.system_setting_registry import (
 )
 from rag_agentic.models.embedding_concurrency import set_global_limit
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
+from rag_agentic.sandbox.effective_config import set_docker_backend_enabled
 
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class SystemSettingsService:
         registration_mode: str | None = None,
         apply_model_limit: Callable[[int], None] = set_global_limit,
         apply_ssrf_whitelist: Callable[[str], None] = set_ssrf_whitelist_from_raw,
+        apply_docker_backend_enabled: Callable[[bool], None] = set_docker_backend_enabled,
         on_setting_change: Callable[[str, object], None] | None = None,
         redis_client: Any = None,
         instance_id: str | None = None,
@@ -89,6 +91,7 @@ class SystemSettingsService:
         self._registration_mode = registration_mode
         self._apply_model_limit = apply_model_limit
         self._apply_ssrf_whitelist = apply_ssrf_whitelist
+        self._apply_docker_backend_enabled = apply_docker_backend_enabled
         self._on_setting_change = on_setting_change
         self._redis = redis_client
         self._instance_id = instance_id or str(uuid4())
@@ -393,6 +396,8 @@ class SystemSettingsService:
                 if extra:
                     merged = f"{merged},{extra}" if merged else extra
                 self._apply_ssrf_whitelist(merged)
+            elif key == "sandbox.docker_enabled":
+                self._apply_docker_backend_enabled(bool(value))
             if self._on_setting_change is not None:
                 self._on_setting_change(key, value)
         except Exception:

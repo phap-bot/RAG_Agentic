@@ -12,8 +12,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from threading import Lock
 
 from rag_agentic.sandbox.config_validation import (
+    IncompleteSandboxConfigError,
     SandboxConfigValidationError,
     SandboxType,
     parse_sandbox_type,
@@ -46,7 +48,10 @@ DEFAULT_TERMINAL_IDLE_DISCONNECT_SECONDS = 15 * 60
 MIN_TERMINAL_IDLE_DISCONNECT_SECONDS = 60
 MAX_TERMINAL_IDLE_DISCONNECT_SECONDS = 24 * 60 * 60
 PRIVATE_ENDPOINTS_ENV = "WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS"
+DOCKER_BACKEND_ENABLED_ENV = "WEKNORA_SANDBOX_DOCKER_ENABLED"
 DOCKER_LOCAL_DAEMON_IDENTITY = "local-daemon"
+_docker_override_lock = Lock()
+_docker_backend_override: bool | None = None
 
 
 @dataclass(slots=True)
@@ -95,6 +100,35 @@ def default_config() -> EffectiveSandboxConfig:
     result = EffectiveSandboxConfig()
     result.network = resolve_network_policy(None)
     return result
+
+
+def set_docker_backend_enabled(enabled: bool) -> None:
+    """Apply the resolved System Settings value process-wide."""
+    global _docker_backend_override
+    with _docker_override_lock:
+        _docker_backend_override = bool(enabled)
+
+
+def clear_docker_backend_enabled_override() -> None:
+    """Return Docker gate resolution to the process environment."""
+    global _docker_backend_override
+    with _docker_override_lock:
+        _docker_backend_override = None
+
+
+def docker_backend_enabled(environ: dict[str, str] | None = None) -> bool:
+    """Resolve DB-pushed setting before the deployment environment fallback."""
+    with _docker_override_lock:
+        override = _docker_backend_override
+    if override is not None:
+        return override
+    env = os.environ if environ is None else environ
+    value = env.get(DOCKER_BACKEND_ENABLED_ENV, "").strip().lower()
+    if value in {"1", "t", "true"}:
+        return True
+    if value in {"0", "f", "false"}:
+        return False
+    return False
 
 
 def check_private_endpoint_policy(config: TenantSandboxConfig | None) -> None:
@@ -416,7 +450,7 @@ def _require_complete_config(config: EffectiveSandboxConfig) -> None:
         missing.append("image")
     if missing:
         fields = ", ".join(missing)
-        raise SandboxConfigValidationError(
+        raise IncompleteSandboxConfigError(
             f"sandbox: config is missing required fields: {config.sandbox_type} backend requires {fields}"
         )
 
@@ -427,15 +461,19 @@ def apply_docker_network_policy(config: EffectiveSandboxConfig) -> None:
 
 
 __all__ = [
+    "DOCKER_BACKEND_ENABLED_ENV",
     "EffectiveSandboxConfig",
     "apply_docker_network_policy",
     "check_private_endpoint_policy",
     "default_config",
     "detect_local_docker_host",
+    "docker_backend_enabled",
     "docker_skill_image_override",
     "effective_template_id",
     "resolve_effective_config",
     "skill_image_fingerprint",
+    "set_docker_backend_enabled",
+    "clear_docker_backend_enabled_override",
     "validate_docker_host",
     "validate_docker_network_mode",
     "validate_docker_remote_tls",

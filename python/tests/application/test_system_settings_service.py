@@ -17,6 +17,10 @@ from rag_agentic.application.system_settings_service import (
     SystemSettingsService,
     UnknownSystemSettingError,
 )
+from rag_agentic.sandbox.effective_config import (
+    clear_docker_backend_enabled_override,
+    docker_backend_enabled,
+)
 
 
 class MemorySettingsRepository:
@@ -364,3 +368,24 @@ def test_redis_pubsub_refreshes_peer_cache_and_stops_cleanly():
         writer.close()
     assert peer._subscriber_thread is not None
     assert not peer._subscriber_thread.is_alive()
+
+
+def test_docker_setting_preload_update_and_reset_apply_runtime_gate():
+    clear_docker_backend_enabled_override()
+    repository = MemorySettingsRepository(
+        [{"key": "sandbox.docker_enabled", "value": False, "last_modified_by": "admin"}]
+    )
+    service = SystemSettingsService(
+        repository,
+        environ={"WEKNORA_SANDBOX_DOCKER_ENABLED": "true"},
+    )
+    try:
+        assert service.preload() is True
+        assert not docker_backend_enabled()  # database setting takes priority over env
+        service.update("sandbox.docker_enabled", True)
+        assert docker_backend_enabled()
+        service.reset("sandbox.docker_enabled")
+        assert docker_backend_enabled()  # reset falls back to the deployment env
+    finally:
+        service.close()
+        clear_docker_backend_enabled_override()

@@ -63,6 +63,11 @@ def _system_aes_key() -> bytes | None:
     return None
 
 
+def get_system_aes_key() -> bytes | None:
+    """Return the configured AES-256 key for persistence preflight checks."""
+    return _system_aes_key()
+
+
 def _encrypt_secret(value: str, key: bytes | None) -> str:
     if not value or key is None or value.startswith(_ENCRYPTED_PREFIX):
         return value

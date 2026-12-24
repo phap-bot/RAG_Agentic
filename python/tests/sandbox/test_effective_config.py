@@ -13,8 +13,11 @@ from rag_agentic.sandbox.effective_config import (
     EffectiveSandboxConfig,
     default_config,
     detect_local_docker_host,
+    docker_backend_enabled,
     effective_template_id,
+    clear_docker_backend_enabled_override,
     resolve_effective_config,
+    set_docker_backend_enabled,
     skill_image_fingerprint,
 )
 from rag_agentic.sandbox.outbound_url_policy import UnsafeOutboundURLError
@@ -261,3 +264,17 @@ def test_effective_template_id_selects_provider_field():
     ) == "e2b-template"
     assert effective_template_id(EffectiveSandboxConfig(sandbox_type=SandboxType.DISABLED)) == ""
     assert effective_template_id(None) == ""
+
+
+def test_docker_backend_gate_prefers_dynamic_system_setting_over_environment(monkeypatch):
+    clear_docker_backend_enabled_override()
+    monkeypatch.setenv("WEKNORA_SANDBOX_DOCKER_ENABLED", "true")
+    try:
+        assert docker_backend_enabled()
+        set_docker_backend_enabled(False)
+        assert not docker_backend_enabled()
+        set_docker_backend_enabled(True)
+        monkeypatch.setenv("WEKNORA_SANDBOX_DOCKER_ENABLED", "false")
+        assert docker_backend_enabled()
+    finally:
+        clear_docker_backend_enabled_override()

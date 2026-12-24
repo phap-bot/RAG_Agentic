@@ -31,7 +31,7 @@ class CubeSandboxConfig:
     template_id: str = ""
     http_timeout_sec: int = 0
     cube_sandbox_ttl_seconds: int = 0
-    dns_servers: list[str] = field(default_factory=list)
+    dns_servers: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -240,7 +240,7 @@ def _nested_from_json(payload: Mapping[str, Any], key: str, cls):
             raise TypeError(f"tenant sandbox config {key}.{name} must be a number")
         if isinstance(default, str) and not isinstance(incoming, str):
             raise TypeError(f"tenant sandbox config {key}.{name} must be a string")
-        if name in {"dns_servers"} and not (
+        if name in {"dns_servers"} and incoming is not None and not (
             isinstance(incoming, list) and all(isinstance(item, str) for item in incoming)
         ):
             raise TypeError(f"tenant sandbox config {key}.{name} must be a string array")
