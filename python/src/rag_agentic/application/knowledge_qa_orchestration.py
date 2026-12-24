@@ -37,6 +37,7 @@ from rag_agentic.application.chat_pipeline import (
     EventType,
     PluginError,
     PipelineBuilder,
+    ChatPipelinePlugin,
 )
 from rag_agentic.application.query_understanding import (
     build_conversation_attachment_prompt,
@@ -59,6 +60,48 @@ class KnowledgeQARunResult:
 
     setup: KnowledgeQABuildResult
     plugin_error: PluginError | None
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeQAPipelinePlugins:
+    """Explicit dependency-injected plugin set for one KnowledgeQA runtime.
+
+    Required plugins cover both pure-chat and retrieval branches. Optional
+    plugins are needed only when the corresponding request feature is enabled.
+    Registration order is kept here so the host cannot accidentally omit the
+    newly ported merge stage while wiring a RAG pipeline.
+    """
+
+    memory_recall: ChatPipelinePlugin
+    completion_stream: ChatPipelinePlugin
+    load_history: ChatPipelinePlugin | None = None
+    query_understanding: ChatPipelinePlugin | None = None
+    chunk_search_parallel: ChatPipelinePlugin | None = None
+    rerank: ChatPipelinePlugin | None = None
+    web_fetch: ChatPipelinePlugin | None = None
+    merge: ChatPipelinePlugin | None = None
+    filter_top_k: ChatPipelinePlugin | None = None
+    data_analysis: ChatPipelinePlugin | None = None
+    into_chat_message: ChatPipelinePlugin | None = None
+
+    def ordered(self) -> tuple[ChatPipelinePlugin, ...]:
+        return tuple(
+            plugin
+            for plugin in (
+                self.load_history,
+                self.memory_recall,
+                self.query_understanding,
+                self.chunk_search_parallel,
+                self.rerank,
+                self.web_fetch,
+                self.merge,
+                self.filter_top_k,
+                self.data_analysis,
+                self.into_chat_message,
+                self.completion_stream,
+            )
+            if plugin is not None
+        )
 
 
 def has_knowledge_retrieval_scope(chat_manage: ChatManage) -> bool:
@@ -206,10 +249,31 @@ class KnowledgeQARunner:
                 release_turn()
 
 
+def compose_knowledge_qa_runner(
+    plugins: KnowledgeQAPipelinePlugins,
+    *,
+    emit_references: Callable[[Any, ChatManage], None] | None = None,
+    fallback_handler: Callable[[Any, ChatManage], None] | None = None,
+    turn_lease_coordinator: SessionTurnLeaseCoordinator | None = None,
+) -> KnowledgeQARunner:
+    """Register the injected plugin set and return a runnable QA pipeline."""
+    manager = EventManager()
+    for plugin in plugins.ordered():
+        manager.register(plugin)
+    return KnowledgeQARunner(
+        manager,
+        emit_references=emit_references,
+        fallback_handler=fallback_handler,
+        turn_lease_coordinator=turn_lease_coordinator,
+    )
+
+
 __all__ = [
     "KnowledgeQAPipelinePlan",
+    "KnowledgeQAPipelinePlugins",
     "KnowledgeQARunResult",
     "KnowledgeQARunner",
     "build_knowledge_qa_plan",
+    "compose_knowledge_qa_runner",
     "has_knowledge_retrieval_scope",
 ]

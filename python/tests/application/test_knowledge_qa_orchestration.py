@@ -13,14 +13,29 @@ from rag_agentic.application.chat_pipeline import (
     EventManager,
 )
 from rag_agentic.application.knowledge_qa_orchestration import (
+    KnowledgeQAPipelinePlugins,
     KnowledgeQARunner,
     build_knowledge_qa_plan,
+    compose_knowledge_qa_runner,
     has_knowledge_retrieval_scope,
 )
 from rag_agentic.application.knowledge_qa_request import KnowledgeQABuildResult
 from rag_agentic.application import knowledge_qa_orchestration
 from rag_agentic.application.knowledge_search import KnowledgeSearchTarget
 from rag_agentic.application.query_understanding import ConversationAttachment
+
+
+class RecordingPlugin:
+    def __init__(self, event_type, calls):
+        self.event_type = event_type
+        self.calls = calls
+
+    def activation_events(self):
+        return [self.event_type]
+
+    def on_event(self, context, event_type, chat_manage, next_plugin):
+        self.calls.append(event_type)
+        return next_plugin()
 
 
 def test_plan_matches_go_pure_chat_branch_and_assembles_user_content():
@@ -97,6 +112,32 @@ def test_plan_uses_retrieval_when_only_web_search_is_enabled():
     assert plan.uses_retrieval
     assert WEB_FETCH in plan.stages
     assert QUERY_UNDERSTAND in plan.stages
+
+
+def test_composed_runner_registers_rag_plugins_in_pipeline_order():
+    calls = []
+    runner = compose_knowledge_qa_runner(
+        KnowledgeQAPipelinePlugins(
+            memory_recall=RecordingPlugin(MEMORY_RECALL, calls),
+            completion_stream=RecordingPlugin(CHAT_COMPLETION_STREAM, calls),
+            query_understanding=RecordingPlugin(QUERY_UNDERSTAND, calls),
+            chunk_search_parallel=RecordingPlugin("chunk_search_parallel", calls),
+            rerank=RecordingPlugin("chunk_rerank", calls),
+            web_fetch=RecordingPlugin(WEB_FETCH, calls),
+            merge=RecordingPlugin("chunk_merge", calls),
+            filter_top_k=RecordingPlugin("filter_top_k", calls),
+            data_analysis=RecordingPlugin("data_analysis", calls),
+            into_chat_message=RecordingPlugin("into_chat_message", calls),
+        )
+    )
+    chat = ChatManage(
+        knowledge_base_ids=["kb-1"],
+        web_search_enabled=True,
+        data_analysis_enabled=True,
+    )
+
+    assert runner.run(None, chat) is None
+    assert calls == list(build_knowledge_qa_plan(chat).stages)
 
 
 def test_runner_emits_references_immediately_before_stream_stage():
