@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from rag_agentic.application.repository.tenant_sandbox_config import TenantSandboxConfigEntity
+from rag_agentic.application.tenant_sandbox_config_service import (
+    CreateSandboxConfigInput,
+    NamedSandboxBackendUnsupportedError,
+    SandboxConfigBadRequestError,
+    SandboxConfigNameRequiredError,
+    TenantSandboxConfigService,
+    UpdateSandboxConfigInput,
+)
+from rag_agentic.sandbox.config_merge import REDACTED_SECRET_PLACEHOLDER
+from rag_agentic.sandbox.tenant_config import (
+    E2BSandboxConfig,
+    SANDBOX_WORKSPACE_POLICY_CONFIG_NAME,
+    TenantSandboxConfig,
+)
+
+
+class MemoryRepository:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[int, str], TenantSandboxConfigEntity] = {}
+
+    def create(self, entity: TenantSandboxConfigEntity) -> None:
+        self.rows[(entity.tenant_id, entity.id)] = entity
+
+    def get_by_id(self, tenant_id: int, config_id: str):
+        return self.rows.get((tenant_id, config_id))
+
+    def list_by_tenant(self, tenant_id: int):
+        return [row for (owner, _), row in self.rows.items() if owner == tenant_id]
+
+    def update(self, entity: TenantSandboxConfigEntity) -> None:
+        self.rows[(entity.tenant_id, entity.id)] = entity
+
+
+def _e2b(api_key: str = "secret") -> TenantSandboxConfig:
+    return TenantSandboxConfig(
+        sandbox_type="e2b",
+        e2b=E2BSandboxConfig(api_key=api_key, template_id="template"),
+    )
+
+
+def _service(repo: MemoryRepository) -> TenantSandboxConfigService:
+    return TenantSandboxConfigService(
+        repo,
+        aes_key_provider=lambda: b"k" * 32,
+        docker_enabled=lambda: True,
+        user_allocation_available=lambda: True,
+    )
+
+
+def test_create_trims_name_scopes_entity_and_serializes_config():
+    repo = MemoryRepository()
+    entity = _service(repo).create(
+        42, CreateSandboxConfigInput("  production  ", "primary", _e2b())
+    )
+
+    assert entity.tenant_id == 42
+    assert entity.name == "production"
+    assert entity.description == "primary"
+    assert entity.sandbox_type == "e2b"
+    assert entity.config["e2b"]["api_key"] == "secret"
+    assert repo.get_by_id(42, entity.id) is entity
+
+
+def test_create_rejects_missing_name_and_non_named_backend():
+    service = _service(MemoryRepository())
+    try:
+        service.create(1, CreateSandboxConfigInput(" ", config=_e2b()))
+    except SandboxConfigNameRequiredError:
+        pass
+    else:
+        raise AssertionError("blank name was accepted")
+
+    unsupported = TenantSandboxConfig(sandbox_type="host")
+    try:
+        service.create(1, CreateSandboxConfigInput("local", config=unsupported))
+    except NamedSandboxBackendUnsupportedError:
+        pass
+    else:
+        raise AssertionError("host backend was accepted as a named config")
+
+
+def test_list_and_get_hide_workspace_policy_rows_and_are_tenant_scoped():
+    repo = MemoryRepository()
+    regular = TenantSandboxConfigEntity("a", 1, "main", "e2b")
+    policy = TenantSandboxConfigEntity(
+        "b", 1, SANDBOX_WORKSPACE_POLICY_CONFIG_NAME, ""
+    )
+    foreign = TenantSandboxConfigEntity("c", 2, "foreign", "e2b")
+    for row in (regular, policy, foreign):
+        repo.create(row)
+
+    service = _service(repo)
+    assert service.list(1) == [regular]
+    assert service.get(1, "b") is None
+    assert service.get(2, "a") is None
+    assert service.get(2, "c") is foreign
+
+
+def test_update_preserves_redacted_secret_and_go_name_description_semantics():
+    repo = MemoryRepository()
+    entity = TenantSandboxConfigEntity(
+        "a", 1, "before", "e2b", config=_e2b("persisted-secret").to_json_dict()
+    )
+    repo.create(entity)
+    incoming = _e2b(REDACTED_SECRET_PLACEHOLDER)
+
+    updated = _service(repo).update(
+        1, "a", UpdateSandboxConfigInput(" ", "updated description", incoming)
+    )
+
+    assert updated is entity
+    assert updated.name == "before"  # Go keeps the stored name for a blank update.
+    assert updated.description == "updated description"
+    assert updated.config["e2b"]["api_key"] == "persisted-secret"
+
+
+def test_update_hides_missing_and_refuses_workspace_policy_row():
+    repo = MemoryRepository()
+    policy = TenantSandboxConfigEntity(
+        "policy", 1, SANDBOX_WORKSPACE_POLICY_CONFIG_NAME, ""
+    )
+    repo.create(policy)
+    service = _service(repo)
+
+    assert service.update(1, "missing", UpdateSandboxConfigInput()) is None
+    try:
+        service.update(1, "policy", UpdateSandboxConfigInput())
+    except SandboxConfigBadRequestError as exc:
+        assert str(exc) == "workspace policy cannot be edited here"
+    else:
+        raise AssertionError("workspace policy row was editable")

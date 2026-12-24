@@ -8,8 +8,14 @@ the default AES/environment providers.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import uuid4
 
-from rag_agentic.application.repository.tenant_sandbox_config import get_system_aes_key
+from rag_agentic.application.repository.tenant_sandbox_config import (
+    TenantSandboxConfigEntity,
+    TenantSandboxConfigRepository,
+    get_system_aes_key,
+)
 from rag_agentic.sandbox.allocation import (
     AllocationModeError,
     Mode,
@@ -47,6 +53,7 @@ from rag_agentic.sandbox.tenant_config import (
     SKILL_ROLLOUT_NEW_SESSION,
     SKILL_ROLLOUT_NEXT_TURN,
     TenantSandboxConfig,
+    SANDBOX_WORKSPACE_POLICY_CONFIG_NAME,
 )
 
 
@@ -62,6 +69,137 @@ _DOCKER_DISABLED_MESSAGE = (
     "sandbox: docker backend is disabled; enable it in System Settings or set "
     f"{DOCKER_BACKEND_ENABLED_ENV}=true"
 )
+
+
+class SandboxConfigNameRequiredError(ValueError):
+    """A create request omitted its required display name."""
+
+
+class NamedSandboxBackendUnsupportedError(ValueError):
+    """Named configs support only provider backends that can be persisted."""
+
+
+@dataclass(frozen=True, slots=True)
+class CreateSandboxConfigInput:
+    name: str
+    description: str = ""
+    config: TenantSandboxConfig | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateSandboxConfigInput:
+    name: str = ""
+    description: str = ""
+    config: TenantSandboxConfig | None = None
+
+
+class TenantSandboxConfigService:
+    """Tenant-scoped CRUD orchestration for named sandbox configurations."""
+
+    def __init__(
+        self,
+        repository: TenantSandboxConfigRepository,
+        *,
+        aes_key_provider: Callable[[], bytes | None] = get_system_aes_key,
+        docker_enabled: Callable[[], bool] = docker_backend_enabled,
+        user_allocation_available: Callable[[], bool] = user_mode_available,
+    ) -> None:
+        self._repository = repository
+        self._aes_key_provider = aes_key_provider
+        self._docker_enabled = docker_enabled
+        self._user_allocation_available = user_allocation_available
+
+    def create(
+        self, tenant_id: int, payload: CreateSandboxConfigInput
+    ) -> TenantSandboxConfigEntity:
+        _validate_named_backend(payload.config, self._docker_enabled)
+        merged = self._sanitize(payload.config, None)
+        name = payload.name.strip()
+        if not name:
+            raise SandboxConfigNameRequiredError("sandbox config name is required")
+        entity = TenantSandboxConfigEntity(
+            id=str(uuid4()),
+            tenant_id=tenant_id,
+            name=name,
+            description=payload.description,
+            sandbox_type=merged.sandbox_type if merged is not None else "",
+            config=merged.to_json_dict() if merged is not None else None,
+        )
+        self._repository.create(entity)
+        return entity
+
+    def list(self, tenant_id: int) -> list[TenantSandboxConfigEntity]:
+        return [
+            entity
+            for entity in self._repository.list_by_tenant(tenant_id)
+            if entity.name != SANDBOX_WORKSPACE_POLICY_CONFIG_NAME
+        ]
+
+    def get(self, tenant_id: int, config_id: str) -> TenantSandboxConfigEntity | None:
+        entity = self._repository.get_by_id(tenant_id, config_id)
+        if entity is not None and entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME:
+            return None
+        return entity
+
+    def update(
+        self, tenant_id: int, config_id: str, payload: UpdateSandboxConfigInput
+    ) -> TenantSandboxConfigEntity | None:
+        entity = self._repository.get_by_id(tenant_id, config_id)
+        if entity is None:
+            return None
+        if entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME:
+            raise SandboxConfigBadRequestError("workspace policy cannot be edited here")
+        incoming = payload.config
+        if incoming is not None and incoming.sandbox_type.strip():
+            _validate_named_backend(incoming, self._docker_enabled)
+        existing = (
+            TenantSandboxConfig.from_json_dict(entity.config)
+            if entity.config is not None
+            else None
+        )
+        merged = self._sanitize(incoming, existing)
+        _validate_named_backend(merged, self._docker_enabled)
+        name = payload.name.strip()
+        if name:
+            entity.name = name
+        entity.description = payload.description
+        entity.config = merged.to_json_dict() if merged is not None else None
+        if merged is not None:
+            entity.sandbox_type = merged.sandbox_type
+        self._repository.update(entity)
+        return entity
+
+    def _sanitize(
+        self,
+        incoming: TenantSandboxConfig | None,
+        existing: TenantSandboxConfig | None,
+    ) -> TenantSandboxConfig | None:
+        return sanitize_sandbox_config(
+            incoming,
+            existing,
+            aes_key_provider=self._aes_key_provider,
+            docker_enabled=self._docker_enabled,
+            user_allocation_available=self._user_allocation_available,
+        )
+
+
+def _validate_named_backend(
+    config: TenantSandboxConfig | None, docker_enabled: Callable[[], bool]
+) -> None:
+    if config is None or not config.sandbox_type.strip():
+        raise SandboxConfigBadRequestError("sandbox backend type is required")
+    try:
+        backend = parse_sandbox_type(config.sandbox_type)
+    except SandboxConfigValidationError as exc:
+        raise NamedSandboxBackendUnsupportedError(
+            "named sandbox configs only support cube, e2b and docker backends"
+        ) from exc
+    if backend.value not in {"cube", "e2b", "docker"}:
+        raise NamedSandboxBackendUnsupportedError(
+            "named sandbox configs only support cube, e2b and docker backends"
+        )
+    if backend.value == "docker" and not docker_enabled():
+        raise DockerSandboxDisabledError(_DOCKER_DISABLED_MESSAGE)
 
 
 def sanitize_sandbox_config(
@@ -178,7 +316,12 @@ def _sandbox_config_has_secrets(config: TenantSandboxConfig) -> bool:
 
 
 __all__ = [
+    "CreateSandboxConfigInput",
     "DockerSandboxDisabledError",
+    "NamedSandboxBackendUnsupportedError",
+    "SandboxConfigNameRequiredError",
     "SandboxConfigBadRequestError",
+    "TenantSandboxConfigService",
+    "UpdateSandboxConfigInput",
     "sanitize_sandbox_config",
 ]
