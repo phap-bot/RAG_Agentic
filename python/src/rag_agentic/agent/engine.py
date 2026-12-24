@@ -596,7 +596,7 @@ class AgentLoop:
                 ):
                     raise
                 try:
-                    self._synthesize_final(
+                    synthesized = self._synthesize_final(
                         conversation,
                         turn_state,
                         options=options,
@@ -607,6 +607,8 @@ class AgentLoop:
                     raise RuntimeError(
                         f"LLM call failed: {exc} (synthesis also failed: {synthesis_error})"
                     ) from exc
+                if not synthesized:
+                    return self._turn_result(turn_state, conversation, last_round, background_run)
                 release_final_event()
                 return self._turn_result(turn_state, conversation, last_round, background_run)
             conversation = last_round.messages
@@ -680,13 +682,15 @@ class AgentLoop:
                         continue
                     if is_parent and not collaboration_finished:
                         raise RuntimeError("collaboration finish wait returned without a result")
-                    self._synthesize_final(
+                    synthesized = self._synthesize_final(
                         conversation,
                         turn_state,
                         options=options,
                         on_event=emit_turn_event,
                         cancellation_event=cancellation_event,
                     )
+                    if not synthesized:
+                        return self._turn_result(turn_state, conversation, last_round, background_run)
                     release_final_event()
                     return self._turn_result(turn_state, conversation, last_round, background_run)
                 if (
@@ -799,13 +803,15 @@ class AgentLoop:
             return self._turn_result(turn_state, conversation, last_round, background_run)
         if is_parent and collaboration.has_delegated_work():
             raise RuntimeError("parent iteration budget exhausted; delegated work remains")
-        self._synthesize_final(
+        synthesized = self._synthesize_final(
             conversation,
             turn_state,
             options=options,
             on_event=emit_turn_event,
             cancellation_event=cancellation_event,
         )
+        if not synthesized:
+            return self._turn_result(turn_state, conversation, last_round, background_run)
         release_final_event()
         return self._turn_result(turn_state, conversation, last_round, background_run)
 
@@ -1428,7 +1434,7 @@ class AgentLoop:
         options: Options | None,
         on_event: Callable[[AgentStreamEvent], None] | None,
         cancellation_event: Event | None,
-    ) -> None:
+    ) -> bool:
         """Ask for a tool-free final answer after the ReAct round budget ends."""
         synthesis_notice = FINAL_SYNTHESIS_NOTICE
         if state.tool_loop_stop:
@@ -1478,6 +1484,10 @@ class AgentLoop:
             )
             if response.usage.total_tokens > 0:
                 state.turn_usage.accumulate(response.usage)
+            if response.cancelled or (
+                cancellation_event is not None and cancellation_event.is_set()
+            ):
+                return False
             answer = strip_think_blocks(response.content)
             if not answer:
                 raise RuntimeError("final answer synthesis returned no visible content")
@@ -1493,6 +1503,8 @@ class AgentLoop:
             state.final_answer = answer
             state.is_complete = True
         except Exception as exc:
+            if cancellation_event is not None and cancellation_event.is_set():
+                return False
             state.final_answer = (
                 REPEATED_TOOL_ROUNDS_STOPPED_ANSWER
                 if state.tool_loop_stop
@@ -1501,6 +1513,7 @@ class AgentLoop:
             state.is_complete = True
             reason = state.tool_loop_stop or "max iterations"
             raise RuntimeError(f"failed to synthesize final answer after {reason}") from exc
+        return True
 
 
 def _has_tool_results(state: AgentState) -> bool:

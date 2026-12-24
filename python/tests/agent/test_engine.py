@@ -1091,6 +1091,50 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("", state.final_answer)
         self.assertEqual("partial", state.round_steps[0].thought)
 
+    def test_cancellation_during_final_synthesis_does_not_complete_with_fallback(self):
+        cancellation = Event()
+
+        class CancellingSynthesisChat(FakeChat):
+            def chat_stream(self, messages, options=None, *, cancellation_event=None):
+                self.calls.append((list(messages), options, cancellation_event))
+                if len(self.calls) == 1:
+                    yield answer(calls=[llm_call()], finish="tool_calls")
+                    return
+                yield StreamResponse(
+                    response_type=ResponseType.ANSWER,
+                    content="partial summary",
+                    usage=TokenUsage(prompt_tokens=8, completion_tokens=2, total_tokens=10),
+                )
+                cancellation.set()
+                yield StreamResponse(response_type=ResponseType.ERROR, content="cancelled", done=True)
+
+        chat = CancellingSynthesisChat([])
+        state = AgentState()
+        events = []
+        result = AgentLoop(
+            AgentRoundRunner(chat, {"search": lambda _: ToolResult(success=True, output="source")}),
+            max_iterations=1,
+        ).run_turn(
+            [Message(role="user", content="Question")],
+            state=state,
+            on_event=events.append,
+            cancellation_event=cancellation,
+        )
+
+        self.assertEqual(2, len(chat.calls))
+        self.assertFalse(state.is_complete)
+        self.assertEqual("", state.final_answer)
+        self.assertEqual(10, state.turn_usage.total_tokens)
+        partial = next(event for event in events if "partial summary" in event.content)
+        self.assertFalse(partial.done)
+        self.assertFalse(
+            any(
+                event.kind == "answer" and event.done
+                for event in events[events.index(partial) + 1 :]
+            )
+        )
+        self.assertEqual(RoundAction.CONTINUE, result.last_round.action)
+
     def test_synthesis_failure_sets_go_compatible_fallback_and_propagates(self):
         chat = FakeChat([RuntimeError("provider unavailable")])
         state = AgentState()
