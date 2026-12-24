@@ -1158,6 +1158,8 @@ class AgentRoundRunner:
                 "incomplete response: the model's response ended before it finished "
                 "(connection interrupted)"
             )
+        if not finish_reason and terminal:
+            finish_reason = "stop"
 
         thinking_tail = thinking_decoder.flush()
         if thinking_tail:

@@ -870,6 +870,16 @@ class RoundRunnerTests(unittest.TestCase):
             [call.id for call in state.round_steps[0].tool_calls],
         )
 
+    def test_terminal_stream_without_finish_reason_defaults_to_stop(self):
+        chat = FakeChat(
+            [[StreamResponse(response_type=ResponseType.ANSWER, content="done", done=True)]]
+        )
+        outcome = AgentRoundRunner(chat, {}).run_round([], AgentState())
+
+        self.assertEqual(RoundAction.FINISH, outcome.action)
+        self.assertEqual("stop", outcome.response.finish_reason)
+        self.assertEqual("done", outcome.state.final_answer)
+
     def test_truncated_final_answer_marks_step_and_terminal_stream_event(self):
         chat = FakeChat([[answer("partial final answer", finish="length")]])
         state = AgentState()
