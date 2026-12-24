@@ -47,7 +47,10 @@ def test_populates_all_duplicate_faq_hits_from_metadata_in_one_batch():
 
     populated = FAQAnswerPopulator(store).populate(12, results)
 
-    expected = "Q: How do returns work?\nAnswer:\n- Returns within 30 days."
+    expected = (
+        "Q: How do returns work?\nAnswer:\n- Returns within 30 days."
+        "\n- Returns within 30 days."
+    )
     assert [result.passage.content for result in populated] == [expected, expected, "document"]
     assert store.calls == [(12, ("faq",))]
     assert results[0].passage.content == "search question"
@@ -57,6 +60,12 @@ def test_question_and_answer_sections_are_independently_optional():
     assert build_faq_answer_content({"standard_question": " Question ", "answers": []}) == "Q: Question"
     assert build_faq_answer_content({"standard_question": "", "answers": [" Answer "]}) == "Answer:\n- Answer"
     assert build_faq_answer_content({"standard_question": " ", "answers": [" "]}) == ""
+
+
+def test_duplicate_answers_keep_go_metadata_order_and_multiplicity():
+    assert build_faq_answer_content(
+        {"standard_question": "Question", "answers": ["same", "same", "other"]}
+    ) == "Q: Question\nAnswer:\n- same\n- same\n- other"
 
 
 def test_faq_trim_uses_go_unicode_space_table():

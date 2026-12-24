@@ -107,13 +107,11 @@ def build_faq_answer_content(metadata: Mapping[str, object] | None) -> str:
     question = _trim_go_space(str(metadata.get("standard_question") or ""))
     raw_answers = metadata.get("answers") or ()
     answers: list[str] = []
-    seen: set[str] = set()
     for answer in raw_answers:
         if not isinstance(answer, str):
             continue
         answer = _trim_go_space(answer)
-        if answer and answer not in seen:
-            seen.add(answer)
+        if answer:
             answers.append(answer)
     if not question and not answers:
         return ""
