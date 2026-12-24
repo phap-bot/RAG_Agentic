@@ -156,9 +156,6 @@ class ChatManage(PipelineRequest, PipelineState, PipelineContext):
         omitted_request_fields = {
             "query_image",
             "query_image_media_type",
-            "faq_priority_enabled",
-            "faq_direct_answer_threshold",
-            "faq_score_boost",
         }
         for item in fields(PipelineRequest):
             if item.name not in omitted_request_fields:

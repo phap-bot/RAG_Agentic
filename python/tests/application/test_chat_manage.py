@@ -49,9 +49,9 @@ def test_chat_manage_clone_copies_request_and_retained_state_without_runtime_han
     assert cloned.knowledge_base_ids == ["kb-1"]
     assert cloned.query_image == b""
     assert cloned.query_image_media_type == ""
-    assert not cloned.faq_priority_enabled
-    assert cloned.faq_direct_answer_threshold == 0
-    assert cloned.faq_score_boost == 0
+    assert cloned.faq_priority_enabled
+    assert cloned.faq_direct_answer_threshold == 0.8
+    assert cloned.faq_score_boost == 0.2
     assert cloned.rewrite_query == "rewritten"
     assert cloned.intent == "kb_search"
     assert cloned.entity == ["entity"]
