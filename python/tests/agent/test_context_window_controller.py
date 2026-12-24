@@ -47,6 +47,22 @@ class ContextWindowControllerTests(unittest.TestCase):
             keep_recent_tokens=1_000,
         ).normalize()
 
+    def test_reset_turn_clears_request_local_accounting(self):
+        controller = ContextWindowController(StubCompactor(self.settings, []), self.estimator)
+        controller.last_usage = TokenUsage(prompt_tokens=500)
+        controller.last_sent_count = 4
+        controller.overflow_recovered = True
+        controller.compaction_exhausted_at = 8
+        controller.context_rewrites = 3
+
+        controller.reset_turn()
+
+        self.assertIsNone(controller.last_usage)
+        self.assertEqual(0, controller.last_sent_count)
+        self.assertFalse(controller.overflow_recovered)
+        self.assertEqual(0, controller.compaction_exhausted_at)
+        self.assertEqual(0, controller.context_rewrites)
+
     def test_below_threshold_does_not_call_compactor(self):
         compactor = StubCompactor(self.settings, [])
         controller = ContextWindowController(compactor, self.estimator)

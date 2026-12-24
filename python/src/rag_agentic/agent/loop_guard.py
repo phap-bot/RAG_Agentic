@@ -49,6 +49,13 @@ class ResponseLoopGuard:
         self._consecutive_length = 0
         self._consecutive_same_content = 0
         self._saw_plain_round = False
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear all response streaks at the start of a new agent turn."""
+        self._consecutive_length = 0
+        self._consecutive_same_content = 0
+        self._saw_plain_round = False
         self._last_response_content = ""
 
     def observe(self, response: ChatResponse) -> LoopGuardDecision:

@@ -117,6 +117,21 @@ class TokenCalibrationTests(unittest.TestCase):
         self.send(0)
         self.assertEqual(scale, self.estimator.scale)
 
+    def test_reset_clears_turn_samples_and_preserves_calibrated_scale(self):
+        self.estimator.set_scale(0.7)
+        self.send(500)
+        self.append_result("tool output " * 400)
+        self.send(900)
+        calibrated_scale = self.estimator.scale
+
+        self.calibration.reset()
+
+        self.assertEqual(0.0, self.calibration.provider_tokens)
+        self.assertEqual(0.0, self.calibration.estimated_tokens)
+        self.assertEqual(0, self.calibration.previous_prompt_tokens)
+        self.assertEqual(0, self.calibration.previous_sent_count)
+        self.assertEqual(calibrated_scale, self.estimator.scale)
+
     def test_image_pricing_is_excluded_from_calibration(self):
         self.send(500)
         estimated = self.append_result("large text " * 400)

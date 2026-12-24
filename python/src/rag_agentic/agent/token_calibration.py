@@ -21,6 +21,10 @@ class TokenCalibration:
 
     def __post_init__(self) -> None:
         self.raw_estimator = self.estimator.unscaled()
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear per-turn samples while retaining the calibrated scale."""
         self.provider_tokens = 0.0
         self.estimated_tokens = 0.0
         self.previous_prompt_tokens = 0

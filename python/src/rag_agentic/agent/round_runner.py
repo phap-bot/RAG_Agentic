@@ -383,6 +383,16 @@ class AgentRoundRunner:
             else DEFAULT_LLM_STALL_TIMEOUT_SECONDS
         )
 
+    def begin_turn(self) -> None:
+        """Reset execution-local guards and accounting for a fresh turn."""
+        self.response_guard.reset()
+        self.empty_retry.reset()
+        self.tool_failure_guard.reset()
+        self.tool_loop_guard.reset()
+        self.token_calibration.reset()
+        if self.context_controller is not None:
+            self.context_controller.reset_turn()
+
     def run_round(
         self,
         messages: Sequence[Message],

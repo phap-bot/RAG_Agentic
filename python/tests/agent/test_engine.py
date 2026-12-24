@@ -6,7 +6,10 @@ from rag_agentic.agent.compaction import CompactionSettings
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.background import BackgroundDelivery
-from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE
+from rag_agentic.agent.empty_response_retry import (
+    EMPTY_RESPONSE_RETRY_NOTICE,
+    STALLED_ANSWER_FALLBACK,
+)
 from rag_agentic.agent.tool_loop_guard import (
     MAX_REPEATED_TOOL_ROUNDS,
     REPEATED_TOOL_ROUND_NOTICE,
@@ -856,6 +859,22 @@ class AgentLoopTests(unittest.TestCase):
             chat.calls[2][1].runtime_notice,
         )
         self.assertEqual("caller notice", original_options.runtime_notice)
+
+    def test_reused_agent_loop_resets_empty_response_retries_each_turn(self):
+        chat = FakeChat([[answer()] for _ in range(6)])
+        runner = AgentRoundRunner(chat, {})
+        loop = AgentLoop(runner, max_iterations=2)
+
+        first = loop.run_turn([Message(role="user", content="first")])
+        second = loop.run_turn([Message(role="user", content="second")])
+
+        self.assertEqual(STALLED_ANSWER_FALLBACK, first.state.final_answer)
+        self.assertEqual(STALLED_ANSWER_FALLBACK, second.state.final_answer)
+        self.assertEqual(6, len(chat.calls))
+        for index in (0, 3):
+            self.assertEqual("", chat.calls[index][1].runtime_notice)
+        for index in (1, 2, 4, 5):
+            self.assertEqual(EMPTY_RESPONSE_RETRY_NOTICE, chat.calls[index][1].runtime_notice)
 
     def test_steer_message_is_persisted_before_first_model_request(self):
         event = {

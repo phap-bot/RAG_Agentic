@@ -48,6 +48,14 @@ class ContextWindowController:
         self.compaction_exhausted_at = 0
         self.context_rewrites = 0
 
+    def reset_turn(self) -> None:
+        """Clear request-local accounting before a new agent execution."""
+        self.last_usage = None
+        self.last_sent_count = 0
+        self.overflow_recovered = False
+        self.compaction_exhausted_at = 0
+        self.context_rewrites = 0
+
     def manage_context_window(
         self,
         messages: list[Message],

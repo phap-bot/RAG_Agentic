@@ -43,6 +43,11 @@ class EmptyResponseRetryPolicy:
         self.max_retries = max_retries
         self.fallback_answer = fallback_answer
         self.attempts = 0
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear retry state at the start of a new agent turn."""
+        self.attempts = 0
         self._pending_notice = ""
 
     def record_empty_response(self) -> EmptyResponseDecision:

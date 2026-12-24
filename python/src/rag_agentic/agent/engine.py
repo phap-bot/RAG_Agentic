@@ -345,7 +345,7 @@ class AgentLoop:
         self._configure_context_budget(completion_budget)
         turn_state = state if state is not None else AgentState()
         turn_state.tool_loop_stop = ""
-        self.runner.tool_loop_guard.reset()
+        self.runner.begin_turn()
         conversation = history_as_sent(messages, retain_retrieval_history)
         is_child = isinstance(collaboration, CollaborationChildBinding)
         is_parent = collaboration is not None and not is_child
@@ -831,7 +831,7 @@ class AgentLoop:
         into ``answered_result`` before calling this method.
         """
         saved = snapshot if isinstance(snapshot, RunSnapshot) else decode_run_snapshot(snapshot)
-        self.runner.tool_loop_guard.reset()
+        self.runner.begin_turn()
         if saved.version != RUN_SNAPSHOT_VERSION:
             raise ValueError(f"unsupported run snapshot version {saved.version}")
         if saved.between_rounds:
