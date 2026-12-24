@@ -147,6 +147,32 @@ class TenantSandboxConfigService:
             for entity in self._repository.list_by_tenant(tenant_id)
         )
 
+    def set_workspace_scripts_disabled(self, tenant_id: int, disabled: bool) -> None:
+        policy = next(
+            (
+                entity
+                for entity in self._repository.list_by_tenant(tenant_id)
+                if entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME
+            ),
+            None,
+        )
+        if disabled:
+            if policy is not None:
+                return
+            config = TenantSandboxConfig(sandbox_type="disabled")
+            self._repository.create(
+                TenantSandboxConfigEntity(
+                    id=str(uuid4()),
+                    tenant_id=tenant_id,
+                    name=SANDBOX_WORKSPACE_POLICY_CONFIG_NAME,
+                    sandbox_type="disabled",
+                    config=config.to_json_dict(),
+                )
+            )
+            return
+        if policy is not None:
+            self._repository.soft_delete(tenant_id, policy.id)
+
     def update(
         self, tenant_id: int, config_id: str, payload: UpdateSandboxConfigInput
     ) -> TenantSandboxConfigEntity | None:

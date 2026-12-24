@@ -33,6 +33,9 @@ class MemoryRepository:
     def update(self, entity: TenantSandboxConfigEntity) -> None:
         self.rows[(entity.tenant_id, entity.id)] = entity
 
+    def soft_delete(self, tenant_id: int, config_id: str) -> None:
+        self.rows.pop((tenant_id, config_id), None)
+
 
 def _e2b(api_key: str = "secret") -> TenantSandboxConfig:
     return TenantSandboxConfig(
@@ -132,3 +135,19 @@ def test_update_hides_missing_and_refuses_workspace_policy_row():
         assert str(exc) == "workspace policy cannot be edited here"
     else:
         raise AssertionError("workspace policy row was editable")
+
+
+def test_workspace_policy_toggle_is_idempotent_and_tenant_scoped():
+    repo = MemoryRepository()
+    service = _service(repo)
+
+    service.set_workspace_scripts_disabled(11, True)
+    service.set_workspace_scripts_disabled(11, True)
+    service.set_workspace_scripts_disabled(12, True)
+    assert service.workspace_scripts_disabled(11) is True
+    assert service.workspace_scripts_disabled(12) is True
+    assert len(repo.list_by_tenant(11)) == 1
+
+    service.set_workspace_scripts_disabled(11, False)
+    assert service.workspace_scripts_disabled(11) is False
+    assert service.workspace_scripts_disabled(12) is True

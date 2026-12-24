@@ -27,6 +27,9 @@ class MemoryRepository:
     def update(self, entity: TenantSandboxConfigEntity) -> None:
         self.rows[(entity.tenant_id, entity.id)] = entity
 
+    def soft_delete(self, tenant_id: int, config_id: str) -> None:
+        self.rows.pop((tenant_id, config_id), None)
+
 
 def _client(principal: SandboxConfigPrincipal):
     repository = MemoryRepository()
@@ -119,3 +122,28 @@ def test_sandbox_config_transport_returns_bad_request_and_not_found_envelopes():
     assert invalid.json()["success"] is False
     assert invalid.json()["error"]["code"] == 1000
     assert client.get("/sandbox-configs/missing").status_code == 404
+
+
+def test_workspace_policy_transport_only_allows_admin_toggle():
+    admin, _ = _client(
+        SandboxConfigPrincipal(tenant_id=3, can_view=True, can_manage=True)
+    )
+    enabled = admin.put(
+        "/sandbox-configs/workspace-policy", json={"scripts_disabled": True}
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["workspace_scripts_disabled"] is True
+    assert admin.get("/sandbox-configs").json()["workspace_scripts_disabled"] is True
+
+    disabled = admin.put(
+        "/sandbox-configs/workspace-policy", json={"scripts_disabled": False}
+    )
+    assert disabled.status_code == 200
+    assert admin.get("/sandbox-configs").json()["workspace_scripts_disabled"] is False
+
+    viewer, _ = _client(
+        SandboxConfigPrincipal(tenant_id=3, can_view=True, can_manage=False)
+    )
+    assert viewer.put(
+        "/sandbox-configs/workspace-policy", json={"scripts_disabled": True}
+    ).status_code == 403

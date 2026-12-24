@@ -190,6 +190,20 @@ def create_sandbox_config_router(
             raise HTTPException(status_code=404, detail="sandbox config not found")
         return {"success": True, "data": _response(entity)}
 
+    @router.put("/sandbox-configs/workspace-policy")
+    async def set_workspace_policy(
+        body: dict[str, Any] = Body(...),
+        principal: SandboxConfigPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, SandboxConfigPrincipal):
+            raise RuntimeError("principal dependency must return SandboxConfigPrincipal")
+        _require_access(principal, manage=True)
+        disabled = body.get("scripts_disabled")
+        if not isinstance(disabled, bool):
+            raise HTTPException(status_code=400, detail="scripts_disabled must be a boolean")
+        service.set_workspace_scripts_disabled(principal.tenant_id, disabled)
+        return {"success": True, "workspace_scripts_disabled": disabled}
+
     @router.put("/sandbox-configs/{config_id}")
     async def update_config(
         config_id: str,
