@@ -110,11 +110,12 @@ def collapse_parent_slots(
         key = result.parent_chunk_id or result.id
         group = groups.get(key)
         if group is None:
-            group = {"parent": None, "best": None, "score": result.score,
+            group = {"parent": None, "best": None, "score": 0.0,
                      "child_ids": [], "image_sources": []}
             groups[key] = group
             order.append(key)
-        group["score"] = max(group["score"], result.score)
+        if result.score > group["score"]:
+            group["score"] = result.score
         if _is_image_evidence(result):
             group["image_sources"].append(result)
         if result.match_type == MATCH_TYPE_PARENT_CHUNK:

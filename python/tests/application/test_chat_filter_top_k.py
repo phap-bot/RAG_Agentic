@@ -121,6 +121,17 @@ def test_parent_slot_without_parent_uses_best_child_and_deduplicates_ids():
     assert collapsed[0].sub_chunk_ids == ("first",)
 
 
+def test_parent_slot_score_uses_go_zero_floor_for_negative_children():
+    collapsed = collapse_parent_slots(
+        [
+            hit("first", -0.4, parent_chunk_id="p"),
+            hit("second", -0.2, parent_chunk_id="p"),
+        ]
+    )
+
+    assert collapsed[0].score == 0.0
+
+
 def test_parent_aggregation_is_optional_and_first_cut_wins():
     chat = ChatManage(rerank_top_k=1, parent_slot_aggregation=False)
     chat.search_result = [hit("a", 2, parent_chunk_id="p"), hit("b", 1, parent_chunk_id="p")]
