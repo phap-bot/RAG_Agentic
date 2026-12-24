@@ -274,6 +274,51 @@ def test_incomplete_terminal_frame_reports_error_and_drains_provider_stream():
     assert model.consumed == 2
 
 
+def test_provider_error_frame_reports_error_and_drains_provider_stream():
+    class RecordingChunks(RecordingStreamChat):
+        consumed = 0
+
+        def chat_stream(self, messages, options, *, cancellation_event=None):
+            self.messages = messages
+            self.options = options
+
+            def source():
+                for chunk in self.chunks:
+                    self.consumed += 1
+                    yield chunk
+
+            return source()
+
+    model = RecordingChunks(
+        [
+            StreamResponse(response_type=ResponseType.ERROR, content="provider warning"),
+            StreamResponse(
+                response_type=ResponseType.ANSWER,
+                content="recovered answer",
+                done=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    events = list(
+        start_knowledge_chat_stream(
+            ModelService(model),
+            17,
+            "knowledge-chat",
+            "session-provider-error",
+            ChatCompletionConfig(),
+            [Message(role="user", content="hi")],
+        )
+    )
+
+    assert [(event.type, event.content, event.done) for event in events] == [
+        ("error", "", False),
+        ("final_answer", "recovered answer", True),
+    ]
+    assert events[0].data["error"] == "provider warning"
+    assert model.consumed == 2
+
+
 def test_cancel_flushes_safe_text_and_drops_partial_private_handle():
     cancel = Event()
     registry = ModelContextRegistry()
