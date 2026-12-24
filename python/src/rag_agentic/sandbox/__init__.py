@@ -51,6 +51,11 @@ from rag_agentic.sandbox.resolved_network import (
     resolve_network_policy,
     resolved_deny_out_removed,
 )
+from rag_agentic.sandbox.outbound_url_policy import (
+    OutboundURLPolicy,
+    UnsafeOutboundURLError,
+    validate_outbound_url,
+)
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -80,6 +85,7 @@ __all__ = [
     "DockerNetworkPolicyTarget", "RemoteCubeEgressRule", "RemoteE2BHostRule",
     "RemoteHeaderInject", "RemoteNetworkPolicy", "apply_docker_network_policy",
     "resolve_network_policy", "resolved_deny_out_removed",
+    "OutboundURLPolicy", "UnsafeOutboundURLError", "validate_outbound_url",
     "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
     "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
