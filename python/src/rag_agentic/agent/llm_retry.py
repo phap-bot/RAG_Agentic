@@ -15,6 +15,11 @@ from rag_agentic.models.http_transport import HTTPError
 MAX_LLM_RETRIES = 2
 MAX_LLM_RETRY_AFTER = timedelta(seconds=30)
 
+
+class RoutedStreamError(RuntimeError):
+    """A routed stream failed after visible output and must not be replayed."""
+
+
 _TRANSIENT_ERROR_MARKERS = (
     "rate limit",
     "overloaded",
@@ -51,6 +56,8 @@ def is_transient_llm_error(error: BaseException | None) -> bool:
     if error is None:
         return False
     chain = tuple(_exception_chain(error))
+    if any(isinstance(item, RoutedStreamError) for item in chain):
+        return False
     if any(
         isinstance(item, (asyncio.CancelledError, FutureCancelledError))
         or (isinstance(item, RuntimeError) and "request canceled" in str(item).lower())

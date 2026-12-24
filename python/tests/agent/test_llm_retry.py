@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from rag_agentic.agent.llm_retry import (
     MAX_LLM_RETRY_AFTER,
+    RoutedStreamError,
     is_transient_llm_error,
     llm_retry_delay,
 )
@@ -64,6 +65,7 @@ class LLMRetryTests(unittest.TestCase):
         self.assertFalse(is_transient_llm_error(None))
         self.assertFalse(is_transient_llm_error(asyncio.CancelledError()))
         self.assertFalse(is_transient_llm_error(RuntimeError("request canceled")))
+        self.assertFalse(is_transient_llm_error(RoutedStreamError("stream interrupted")))
         try:
             raise asyncio.CancelledError()
         except asyncio.CancelledError as cause:

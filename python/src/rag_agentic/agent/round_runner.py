@@ -34,7 +34,12 @@ from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.background import BackgroundRun
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.json_repair import repair_json_detail
-from rag_agentic.agent.llm_retry import MAX_LLM_RETRIES, is_transient_llm_error, llm_retry_delay
+from rag_agentic.agent.llm_retry import (
+    MAX_LLM_RETRIES,
+    RoutedStreamError,
+    is_transient_llm_error,
+    llm_retry_delay,
+)
 from rag_agentic.agent.loop_guard import ResponseLoopGuard, TRUNCATED_ANSWER_FALLBACK
 from rag_agentic.agent.message_sanitizer import sanitize_messages
 from rag_agentic.agent.protocol_artifact import (
@@ -959,6 +964,7 @@ class AgentRoundRunner:
         reasoning_signature = ""
         reasoning_metadata: Mapping[str, Any] = {}
         replay_model_key = ""
+        no_replay = False
         pending_tool_calls: set[str] = set()
         thinking_tool_event_ids: dict[str, str] = {}
         terminal = False
@@ -1021,20 +1027,26 @@ class AgentRoundRunner:
                 event = next(stream_iterator)
             except StopIteration:
                 break
-            except Exception:
-                if cancellation_event is None or not cancellation_event.is_set():
-                    raise
-                break
+            except Exception as exc:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    break
+                if no_replay:
+                    raise RoutedStreamError(str(exc)) from exc
+                raise
             if event.usage is not None:
                 usage = event.usage
                 attempt_state["usage"] = replace(event.usage)
             replay_model_key = event.replay_model_key or replay_model_key
+            no_replay = no_replay or event.no_replay or bool(
+                event.data and event.data.get("no_replay")
+            )
             response_type = event.response_type.value if isinstance(event.response_type, ResponseType) else event.response_type
             if response_type == ResponseType.ERROR.value:
                 if cancellation_event is not None and cancellation_event.is_set():
                     break
                 detail = event.content or str((event.data or {}).get("error", "LLM stream failed"))
-                raise RuntimeError(detail)
+                error_type = RoutedStreamError if no_replay else RuntimeError
+                raise error_type(detail)
 
             if response_type == ResponseType.THINKING.value:
                 content = thinking_decoder.feed(event.content)
@@ -1135,12 +1147,14 @@ class AgentRoundRunner:
 
         cancelled = cancellation_event is not None and cancellation_event.is_set()
         if not terminal and not cancelled:
-            raise IncompleteLLMStreamError(
+            error_type = RoutedStreamError if no_replay else IncompleteLLMStreamError
+            raise error_type(
                 "stream ended early: the model's response ended before it finished "
                 "(connection interrupted)"
             )
         if finish_reason == FinishReasonIncomplete and not cancelled:
-            raise IncompleteLLMStreamError(
+            error_type = RoutedStreamError if no_replay else IncompleteLLMStreamError
+            raise error_type(
                 "incomplete response: the model's response ended before it finished "
                 "(connection interrupted)"
             )

@@ -19,6 +19,7 @@ from rag_agentic.agent.compaction_overflow import is_overflow_error
 from rag_agentic.agent.compactor import CompactionReason, CompactionResult
 from rag_agentic.agent.context_window import ContextWindowController
 from rag_agentic.agent.empty_response_retry import EMPTY_RESPONSE_RETRY_NOTICE, STALLED_ANSWER_FALLBACK
+from rag_agentic.agent.llm_retry import RoutedStreamError
 from rag_agentic.agent.protocol_artifact import (
     ProtocolAnswerGuard,
     ProtocolArtifactError,
@@ -1061,6 +1062,72 @@ class RoundRunnerTests(unittest.TestCase):
             NoWaitRoundRunner(chat, {}).run_round([], state)
         self.assertEqual(3, len(chat.calls))
         self.assertEqual([], state.round_steps)
+
+    def test_routed_stream_after_visible_output_is_not_retried(self):
+        routed = [
+            StreamResponse(
+                response_type=ResponseType.THINKING,
+                content="visible routed output",
+                no_replay=True,
+            ),
+            StreamResponse(
+                response_type=ResponseType.ERROR,
+                content="upstream returned 503",
+                done=True,
+            ),
+        ]
+        chat = FakeChat([routed, [answer("must not be replayed")]])
+
+        with self.assertRaises(RoutedStreamError):
+            AgentRoundRunner(chat, {}).run_round(
+                [Message(role="user", content="question")], AgentState()
+            )
+
+        self.assertEqual(1, len(chat.calls))
+
+    def test_routed_stream_iterator_failure_after_output_is_not_retried(self):
+        def routed_failure():
+            yield StreamResponse(
+                response_type=ResponseType.THINKING,
+                content="visible routed output",
+                no_replay=True,
+            )
+            raise RuntimeError("upstream returned 503")
+
+        chat = FakeChat([routed_failure(), [answer("must not be replayed")]])
+
+        with self.assertRaises(RoutedStreamError):
+            AgentRoundRunner(chat, {}).run_round(
+                [Message(role="user", content="question")], AgentState()
+            )
+
+        self.assertEqual(1, len(chat.calls))
+
+    def test_stream_error_no_replay_flag_in_data_blocks_retry(self):
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(
+                        response_type=ResponseType.THINKING,
+                        content="visible routed output",
+                    ),
+                    StreamResponse(
+                        response_type=ResponseType.ERROR,
+                        content="upstream returned 503",
+                        data={"no_replay": True},
+                        done=True,
+                    ),
+                ],
+                [answer("must not be replayed")],
+            ]
+        )
+
+        with self.assertRaises(RoutedStreamError):
+            AgentRoundRunner(chat, {}).run_round(
+                [Message(role="user", content="question")], AgentState()
+            )
+
+        self.assertEqual(1, len(chat.calls))
 
     def test_transient_error_retries_and_retracts_partial_answer(self):
         chat = FakeChat(
