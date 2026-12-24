@@ -2,9 +2,14 @@ from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, insert, select, text
 from sqlalchemy.orm import sessionmaker
 
+from rag_agentic.application.repository.sandbox_allocation import (
+    SandboxAllocationRepository,
+    machines,
+    metadata as allocation_metadata,
+)
 from rag_agentic.application.repository.tenant_sandbox_config import (
     SANDBOX_CORDON_LEASE,
     SandboxConfigCordonedError,
@@ -55,6 +60,32 @@ def test_repository_scopes_reads_lists_and_deletes_by_tenant():
 
     assert repository.get_by_id(7, "cfg-a") is None
     assert [row.id for row in repository.list_all()] == ["cfg-b"]
+
+
+def test_delete_with_user_machines_scopes_and_removes_rows_in_shared_transaction():
+    engine = create_engine("sqlite://")
+    metadata.create_all(engine)
+    allocation_metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    repository = TenantSandboxConfigRepository(factory)
+    allocations = SandboxAllocationRepository(factory)
+    repository.create(config_entity("cfg-a", 7))
+    with factory.begin() as db:
+        db.execute(
+            insert(machines).values(
+                machine_digest="machine-a",
+                owner_tenant_id=7,
+                owner_id="user-a",
+                config_tenant_id=7,
+                config_id="cfg-a",
+            )
+        )
+
+    repository.delete_with_user_machines(7, "cfg-a", allocations)
+
+    assert repository.get_by_id(7, "cfg-a") is None
+    with factory() as db:
+        assert db.execute(select(machines)).mappings().all() == []
 
 
 def test_repository_enforces_active_name_uniqueness_per_tenant():

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import logging
+from typing import Any, Protocol
 from uuid import uuid4
 
 from rag_agentic.application.repository.tenant_sandbox_config import (
@@ -111,6 +113,30 @@ class SandboxInventory:
     unverifiable: bool = False
 
 
+class SandboxConfigCreateBarrier(Protocol):
+    """Admission barrier held while a config is being removed."""
+
+    def check(self) -> None: ...
+
+    def release(self) -> None: ...
+
+    def seal(self) -> None: ...
+
+
+class SandboxesStillLiveError(RuntimeError):
+    def __init__(self, inventory: SandboxInventory) -> None:
+        super().__init__("sandbox config still owns live sandboxes")
+        self.inventory = inventory
+
+
+class SandboxInventoryUnverifiableError(RuntimeError):
+    """The provider inventory failed; force is required to remove the config."""
+
+
+class SandboxSnapshotReleaseFailedError(RuntimeError):
+    """One or more provider skill snapshots could not be released."""
+
+
 class TenantSandboxConfigService:
     """Tenant-scoped CRUD orchestration for named sandbox configurations."""
 
@@ -126,6 +152,12 @@ class TenantSandboxConfigService:
         ]
         | None = None,
         agent_names_loader: Callable[[int, str], Sequence[str]] | None = None,
+        create_barrier_factory: Callable[[int, str], SandboxConfigCreateBarrier]
+        | None = None,
+        snapshot_release: Callable[[int, str, TenantSandboxConfigEntity, bool], None]
+        | None = None,
+        allocation_repository: Any | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._repository = repository
         self._aes_key_provider = aes_key_provider
@@ -133,6 +165,10 @@ class TenantSandboxConfigService:
         self._user_allocation_available = user_allocation_available
         self._sandbox_inventory_loader = sandbox_inventory_loader
         self._agent_names_loader = agent_names_loader
+        self._create_barrier_factory = create_barrier_factory
+        self._snapshot_release = snapshot_release
+        self._allocation_repository = allocation_repository
+        self._now = now
 
     def create(
         self, tenant_id: int, payload: CreateSandboxConfigInput
@@ -243,6 +279,69 @@ class TenantSandboxConfigService:
             user_sandbox_count=user_sandbox_count,
             unverifiable=unverifiable,
         )
+
+    def delete(self, tenant_id: int, config_id: str, *, force: bool = False) -> None:
+        entity = self._repository.get_by_id(tenant_id, config_id)
+        if entity is None:
+            raise SandboxConfigNotFoundError("sandbox config not found")
+        if entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME:
+            raise SandboxConfigBadRequestError("workspace policy cannot be deleted here")
+
+        cordon_at = self._now()
+        self._repository.set_cordon(tenant_id, config_id, cordon_at)
+        barrier: SandboxConfigCreateBarrier | None = None
+        deleted = False
+        try:
+            if self._create_barrier_factory is not None:
+                barrier = self._create_barrier_factory(tenant_id, config_id)
+            cordon_at = self._keep_delete_cordon(tenant_id, config_id, cordon_at)
+            inventory = self.inventory(tenant_id, config_id)
+            if inventory.unverifiable and not force:
+                raise SandboxInventoryUnverifiableError(
+                    "cannot verify whether the sandbox config still owns sandboxes"
+                )
+            if inventory.sandbox_count > 0:
+                raise SandboxesStillLiveError(inventory)
+
+            cordon_at = self._keep_delete_cordon(tenant_id, config_id, cordon_at)
+            if self._snapshot_release is not None:
+                try:
+                    self._snapshot_release(tenant_id, config_id, entity, force)
+                except Exception as exc:
+                    if not force:
+                        raise SandboxSnapshotReleaseFailedError(
+                            f"failed to release skill snapshots: {exc}"
+                        ) from exc
+                    logger.warning(
+                        "force deleting sandbox config %s after snapshot release failed",
+                        config_id,
+                        exc_info=True,
+                    )
+            if barrier is not None:
+                barrier.check()
+            cordon_at = self._keep_delete_cordon(tenant_id, config_id, cordon_at)
+            self._repository.delete_with_user_machines(
+                tenant_id, config_id, self._allocation_repository
+            )
+            deleted = True
+            if barrier is not None:
+                barrier.seal()
+        except Exception:
+            if barrier is not None:
+                barrier.release()
+            raise
+        finally:
+            if not deleted:
+                self._repository.clear_cordon_if(tenant_id, config_id, cordon_at)
+
+    def _keep_delete_cordon(
+        self, tenant_id: int, config_id: str, cordon_at: datetime
+    ) -> datetime:
+        now = self._now()
+        if now - cordon_at < timedelta(minutes=1):
+            return cordon_at
+        self._repository.refresh_cordon(tenant_id, config_id, cordon_at, now)
+        return now
 
     def update(
         self, tenant_id: int, config_id: str, payload: UpdateSandboxConfigInput
@@ -424,8 +523,12 @@ __all__ = [
     "NamedSandboxBackendUnsupportedError",
     "SandboxConfigNameRequiredError",
     "SandboxConfigBadRequestError",
+    "SandboxConfigCreateBarrier",
     "SandboxConfigNotFoundError",
     "SandboxInventory",
+    "SandboxInventoryUnverifiableError",
+    "SandboxSnapshotReleaseFailedError",
+    "SandboxesStillLiveError",
     "TenantSandboxConfigService",
     "UpdateSandboxConfigInput",
     "sanitize_sandbox_config",

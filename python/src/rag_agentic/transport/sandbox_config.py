@@ -6,10 +6,13 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Callable
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
+from rag_agentic.application.repository.tenant_sandbox_config import (
+    SandboxConfigCordonedError,
+)
 from rag_agentic.application.tenant_sandbox_config_service import (
     CreateSandboxConfigInput,
     DockerSandboxDisabledError,
@@ -18,6 +21,9 @@ from rag_agentic.application.tenant_sandbox_config_service import (
     SandboxConfigNameRequiredError,
     SandboxConfigNotFoundError,
     SandboxInventory,
+    SandboxInventoryUnverifiableError,
+    SandboxSnapshotReleaseFailedError,
+    SandboxesStillLiveError,
     TenantSandboxConfigService,
     UpdateSandboxConfigInput,
 )
@@ -49,6 +55,24 @@ class _SandboxConfigRoute(APIRoute):
                 return _error_response(404, 1004, str(exc))
             except SandboxConfigBadRequestError as exc:
                 return _error_response(400, 1000, str(exc))
+            except SandboxesStillLiveError as exc:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "success": False,
+                        "error": {
+                            "code": "sandboxes_still_live",
+                            "message": "sandbox config still owns live sandboxes",
+                            "data": _inventory_response(exc.inventory),
+                        },
+                    },
+                )
+            except (SandboxInventoryUnverifiableError, SandboxSnapshotReleaseFailedError) as exc:
+                return _error_response(409, 1009, str(exc))
+            except SandboxConfigCordonedError:
+                return _error_response(
+                    423, 1009, "sandbox config is being modified by another request"
+                )
             except Exception:
                 logger.exception("sandbox config request failed path=%s", request.url.path)
                 return _error_response(500, 1007, "Internal server error")
@@ -233,6 +257,18 @@ def create_sandbox_config_router(
         _require_access(principal, manage=True)
         inventory = service.inventory(principal.tenant_id, config_id)
         return {"success": True, "data": _inventory_response(inventory)}
+
+    @router.delete("/sandbox-configs/{config_id}")
+    async def delete_config(
+        config_id: str,
+        force: str = Query(default="false"),
+        principal: SandboxConfigPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, SandboxConfigPrincipal):
+            raise RuntimeError("principal dependency must return SandboxConfigPrincipal")
+        _require_access(principal, manage=True)
+        service.delete(principal.tenant_id, config_id, force=force == "true")
+        return {"success": True}
 
     @router.put("/sandbox-configs/{config_id}")
     async def update_config(

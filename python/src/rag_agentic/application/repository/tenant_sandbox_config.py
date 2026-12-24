@@ -20,6 +20,7 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    delete,
     insert,
     select,
     update,
@@ -288,6 +289,37 @@ class TenantSandboxConfigRepository:
                 )
                 .values(deleted_at=datetime.now(timezone.utc))
             )
+
+    def delete_with_user_machines(
+        self, tenant_id: int, config_id: str, allocation_repository: Any | None = None
+    ) -> None:
+        """Drop user-machine rows and soft-delete the config atomically when possible."""
+        if allocation_repository is None:
+            self.soft_delete(tenant_id, config_id)
+            return
+        allocation_factory = getattr(allocation_repository, "_session_factory", None)
+        if allocation_factory is self._session_factory:
+            from rag_agentic.application.repository.sandbox_allocation import machines
+
+            with self._session_factory.begin() as db:
+                db.execute(
+                    delete(machines).where(
+                        machines.c.config_tenant_id == tenant_id,
+                        machines.c.config_id == config_id,
+                    )
+                )
+                db.execute(
+                    update(tenant_sandbox_configs)
+                    .where(
+                        tenant_sandbox_configs.c.tenant_id == tenant_id,
+                        tenant_sandbox_configs.c.id == config_id,
+                        tenant_sandbox_configs.c.deleted_at.is_(None),
+                    )
+                    .values(deleted_at=datetime.now(timezone.utc))
+                )
+            return
+        allocation_repository.delete_user_machines_by_config(tenant_id, config_id)
+        self.soft_delete(tenant_id, config_id)
 
     def set_cordon(self, tenant_id: int, config_id: str, at: datetime) -> None:
         at = _utc(at)

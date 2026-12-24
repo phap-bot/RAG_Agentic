@@ -9,6 +9,9 @@ from rag_agentic.application.tenant_sandbox_config_service import (
     TenantSandboxConfigService,
     UpdateSandboxConfigInput,
     SandboxConfigNotFoundError,
+    SandboxInventoryUnverifiableError,
+    SandboxSnapshotReleaseFailedError,
+    SandboxesStillLiveError,
 )
 from rag_agentic.sandbox.config_merge import REDACTED_SECRET_PLACEHOLDER
 from rag_agentic.sandbox.tenant_config import (
@@ -36,6 +39,26 @@ class MemoryRepository:
 
     def soft_delete(self, tenant_id: int, config_id: str) -> None:
         self.rows.pop((tenant_id, config_id), None)
+
+    def set_cordon(self, tenant_id: int, config_id: str, at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is None or entity.cordoned_at is not None:
+            raise RuntimeError("sandbox config is being modified")
+        entity.cordoned_at = at
+
+    def refresh_cordon(self, tenant_id: int, config_id: str, previous, next_at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is None or entity.cordoned_at != previous:
+            raise RuntimeError("sandbox config is being modified")
+        entity.cordoned_at = next_at
+
+    def clear_cordon_if(self, tenant_id: int, config_id: str, at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is not None and entity.cordoned_at == at:
+            entity.cordoned_at = None
+
+    def delete_with_user_machines(self, tenant_id: int, config_id: str, _allocations) -> None:
+        self.soft_delete(tenant_id, config_id)
 
 
 def _e2b(api_key: str = "secret") -> TenantSandboxConfig:
@@ -193,3 +216,101 @@ def test_inventory_maps_remote_metadata_and_reports_unverifiable_provider():
         pass
     else:
         raise AssertionError("missing tenant config did not return not found")
+
+
+class FakeBarrier:
+    def __init__(self) -> None:
+        self.checked = 0
+        self.released = 0
+        self.sealed = 0
+
+    def check(self) -> None:
+        self.checked += 1
+
+    def release(self) -> None:
+        self.released += 1
+
+    def seal(self) -> None:
+        self.sealed += 1
+
+
+def test_delete_requires_force_for_unknown_inventory_but_never_for_live_sandboxes():
+    repo = MemoryRepository()
+    entity = _service(repo).create(21, CreateSandboxConfigInput("main", config=_e2b()))
+    barrier = FakeBarrier()
+    service = TenantSandboxConfigService(
+        repo,
+        sandbox_inventory_loader=lambda *_args: (_ for _ in ()).throw(
+            ConnectionError("provider down")
+        ),
+        create_barrier_factory=lambda *_args: barrier,
+    )
+    try:
+        service.delete(21, entity.id)
+    except SandboxInventoryUnverifiableError:
+        pass
+    else:
+        raise AssertionError("unverifiable inventory was deleted without force")
+    assert repo.get_by_id(21, entity.id) is entity
+    assert barrier.released == 1
+    assert entity.cordoned_at is None
+
+    live_service = TenantSandboxConfigService(
+        repo,
+        sandbox_inventory_loader=lambda *_args: [{"weknora_session_id": "live"}],
+        create_barrier_factory=lambda *_args: barrier,
+    )
+    try:
+        live_service.delete(21, entity.id, force=True)
+    except SandboxesStillLiveError as exc:
+        assert exc.inventory.session_ids == ("live",)
+    else:
+        raise AssertionError("force deleted a verified live sandbox")
+    assert repo.get_by_id(21, entity.id) is entity
+
+
+def test_delete_force_seals_admission_and_soft_deletes_after_snapshot_hook():
+    repo = MemoryRepository()
+    entity = _service(repo).create(22, CreateSandboxConfigInput("main", config=_e2b()))
+    barrier = FakeBarrier()
+    calls = []
+    service = TenantSandboxConfigService(
+        repo,
+        sandbox_inventory_loader=lambda *_args: (_ for _ in ()).throw(
+            ConnectionError("provider down")
+        ),
+        create_barrier_factory=lambda *_args: barrier,
+        snapshot_release=lambda tenant_id, config_id, row, force: calls.append(
+            (tenant_id, config_id, row.id, force)
+        ),
+    )
+
+    service.delete(22, entity.id, force=True)
+
+    assert repo.get_by_id(22, entity.id) is None
+    assert calls == [(22, entity.id, entity.id, True)]
+    assert barrier.checked == 1
+    assert barrier.sealed == 1
+    assert barrier.released == 0
+
+
+def test_delete_refuses_snapshot_release_failure_unless_force_is_set():
+    repo = MemoryRepository()
+    entity = _service(repo).create(23, CreateSandboxConfigInput("main", config=_e2b()))
+    service = TenantSandboxConfigService(
+        repo,
+        sandbox_inventory_loader=lambda *_args: [],
+        snapshot_release=lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("snapshot still exists")
+        ),
+    )
+    try:
+        service.delete(23, entity.id)
+    except SandboxSnapshotReleaseFailedError:
+        pass
+    else:
+        raise AssertionError("snapshot failure did not block deletion")
+    assert repo.get_by_id(23, entity.id) is entity
+
+    service.delete(23, entity.id, force=True)
+    assert repo.get_by_id(23, entity.id) is None

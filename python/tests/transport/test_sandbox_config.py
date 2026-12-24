@@ -30,6 +30,26 @@ class MemoryRepository:
     def soft_delete(self, tenant_id: int, config_id: str) -> None:
         self.rows.pop((tenant_id, config_id), None)
 
+    def set_cordon(self, tenant_id: int, config_id: str, at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is None or entity.cordoned_at is not None:
+            raise RuntimeError("sandbox config is being modified")
+        entity.cordoned_at = at
+
+    def refresh_cordon(self, tenant_id: int, config_id: str, previous, next_at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is None or entity.cordoned_at != previous:
+            raise RuntimeError("sandbox config is being modified")
+        entity.cordoned_at = next_at
+
+    def clear_cordon_if(self, tenant_id: int, config_id: str, at) -> None:
+        entity = self.get_by_id(tenant_id, config_id)
+        if entity is not None and entity.cordoned_at == at:
+            entity.cordoned_at = None
+
+    def delete_with_user_machines(self, tenant_id: int, config_id: str, _allocations) -> None:
+        self.soft_delete(tenant_id, config_id)
+
 
 def _client(principal: SandboxConfigPrincipal, **service_options):
     repository = MemoryRepository()
@@ -180,3 +200,40 @@ def test_inventory_endpoint_is_admin_only_and_reports_provider_state():
 
     viewer, _ = _client(SandboxConfigPrincipal(tenant_id=3, can_view=True, can_manage=False))
     assert viewer.get(f"/sandbox-configs/{config_id}/sandboxes").status_code == 403
+
+
+def test_delete_endpoint_requires_force_for_unverifiable_and_blocks_live_inventory():
+    unknown, _ = _client(
+        SandboxConfigPrincipal(tenant_id=5, can_view=True, can_manage=True),
+        sandbox_inventory_loader=lambda *_args: (_ for _ in ()).throw(
+            ConnectionError("provider down")
+        ),
+    )
+    created = unknown.post(
+        "/sandbox-configs",
+        json={
+            "name": "unknown",
+            "config": {"sandbox_type": "e2b", "e2b": {"api_key": "secret", "template_id": "tpl"}},
+        },
+    )
+    config_id = created.json()["data"]["id"]
+    assert unknown.delete(f"/sandbox-configs/{config_id}").status_code == 409
+    assert unknown.delete(f"/sandbox-configs/{config_id}?force=true").status_code == 200
+
+    live, _ = _client(
+        SandboxConfigPrincipal(tenant_id=5, can_view=True, can_manage=True),
+        sandbox_inventory_loader=lambda *_args: [
+            {"weknora_session_id": "active-session"}
+        ],
+    )
+    created_live = live.post(
+        "/sandbox-configs",
+        json={
+            "name": "live",
+            "config": {"sandbox_type": "e2b", "e2b": {"api_key": "secret", "template_id": "tpl"}},
+        },
+    )
+    live_id = created_live.json()["data"]["id"]
+    response = live.delete(f"/sandbox-configs/{live_id}?force=true")
+    assert response.status_code == 409
+    assert response.json()["error"]["data"]["session_ids"] == ["active-session"]
