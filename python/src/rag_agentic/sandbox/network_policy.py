@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import ipaddress
 import re
+from typing import Protocol
 
 
 DENY_ALL_IPV4 = "0.0.0.0/0"
@@ -67,10 +68,9 @@ class SandboxNetworkPolicy:
         return clone
 
 
-@dataclass(slots=True)
-class TenantSandboxConfig:
-    sandbox_type: str = ""
-    network: SandboxNetworkPolicy | None = None
+class _SandboxConfigNetwork(Protocol):
+    sandbox_type: str
+    network: SandboxNetworkPolicy | None
 
 
 class SandboxNetworkPolicyValidationError(ValueError):
@@ -82,7 +82,7 @@ class _TargetKind(Enum):
     DOMAIN = "domain"
 
 
-def validate_sandbox_network_policy(config: TenantSandboxConfig | None) -> None:
+def validate_sandbox_network_policy(config: _SandboxConfigNetwork | None) -> None:
     if config is None or config.network is None:
         return
     policy = config.network
@@ -341,7 +341,6 @@ __all__ = [
     "E2BHostRule",
     "SandboxNetworkPolicy",
     "SandboxNetworkPolicyValidationError",
-    "TenantSandboxConfig",
     "canonicalize_deny_out",
     "deny_out_covers_all_ipv4",
     "validate_sandbox_network_policy",

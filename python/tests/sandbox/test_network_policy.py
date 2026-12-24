@@ -11,15 +11,17 @@ from rag_agentic.sandbox.network_policy import (
     E2BHostRule,
     SandboxNetworkPolicy,
     SandboxNetworkPolicyValidationError,
-    TenantSandboxConfig,
     canonicalize_deny_out,
     deny_out_covers_all_ipv4,
     validate_sandbox_network_policy,
 )
+from rag_agentic.sandbox.tenant_config import TenantSandboxConfig
 
 
 def validate(network, sandbox_type="cube"):
-    validate_sandbox_network_policy(TenantSandboxConfig(sandbox_type, network))
+    validate_sandbox_network_policy(
+        TenantSandboxConfig(sandbox_type=sandbox_type, network=network)
+    )
 
 
 def test_policy_defaults_and_secret_clone_are_isolated():
