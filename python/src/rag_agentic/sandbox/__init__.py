@@ -41,6 +41,16 @@ from rag_agentic.sandbox.config_validation import (
     parse_sandbox_type,
     require_complete_config,
 )
+from rag_agentic.sandbox.resolved_network import (
+    DockerNetworkPolicyTarget,
+    RemoteCubeEgressRule,
+    RemoteE2BHostRule,
+    RemoteHeaderInject,
+    RemoteNetworkPolicy,
+    apply_docker_network_policy,
+    resolve_network_policy,
+    resolved_deny_out_removed,
+)
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -67,6 +77,9 @@ __all__ = [
     "IncompleteSandboxConfigError", "SandboxConfigValidationError", "SandboxType",
     "UnsupportedSandboxTypeError", "missing_required_fields", "normalize_cube_dns_servers",
     "parse_sandbox_type", "require_complete_config",
+    "DockerNetworkPolicyTarget", "RemoteCubeEgressRule", "RemoteE2BHostRule",
+    "RemoteHeaderInject", "RemoteNetworkPolicy", "apply_docker_network_policy",
+    "resolve_network_policy", "resolved_deny_out_removed",
     "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
     "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
