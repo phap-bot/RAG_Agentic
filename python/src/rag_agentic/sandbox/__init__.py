@@ -54,6 +54,8 @@ from rag_agentic.sandbox.resolved_network import (
 from rag_agentic.sandbox.outbound_url_policy import (
     OutboundURLPolicy,
     UnsafeOutboundURLError,
+    dial_control_address,
+    guarded_dial_socket,
     validate_outbound_url,
 )
 from rag_agentic.sandbox.effective_config import (
@@ -98,7 +100,8 @@ __all__ = [
     "DockerNetworkPolicyTarget", "RemoteCubeEgressRule", "RemoteE2BHostRule",
     "RemoteHeaderInject", "RemoteNetworkPolicy", "apply_docker_network_policy",
     "resolve_network_policy", "resolved_deny_out_removed",
-    "OutboundURLPolicy", "UnsafeOutboundURLError", "validate_outbound_url",
+    "OutboundURLPolicy", "UnsafeOutboundURLError", "dial_control_address",
+    "guarded_dial_socket", "validate_outbound_url",
     "EffectiveSandboxConfig", "check_private_endpoint_policy", "default_config",
     "detect_local_docker_host", "docker_skill_image_override", "effective_template_id",
     "resolve_effective_config", "skill_image_fingerprint", "validate_docker_host",

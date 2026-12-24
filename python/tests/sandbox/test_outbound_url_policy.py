@@ -6,6 +6,8 @@ from rag_agentic.models import security
 from rag_agentic.sandbox.outbound_url_policy import (
     OutboundURLPolicy,
     UnsafeOutboundURLError,
+    dial_control_address,
+    guarded_dial_socket,
     validate_outbound_url,
 )
 
@@ -105,3 +107,96 @@ def test_whitelisted_public_host_is_accepted_in_whitelist_only_mode(monkeypatch)
         "https://allowed.example",
         resolver=lambda _host: ["203.0.113.10"],
     )
+
+
+@pytest.mark.parametrize("address", ["169.254.169.254:80", "[::ffff:169.254.169.254]:80", "[fec0::1]:443"])
+def test_dial_control_rejects_never_routable_concrete_addresses(address):
+    with pytest.raises(UnsafeOutboundURLError):
+        dial_control_address(address, OutboundURLPolicy(allow_private=True))
+
+
+def test_dial_control_checks_private_addresses_and_requires_literal_ip():
+    with pytest.raises(UnsafeOutboundURLError, match="is private"):
+        dial_control_address("10.0.0.2:443")
+    dial_control_address("10.0.0.2:443", OutboundURLPolicy(allow_private=True))
+    with pytest.raises(UnsafeOutboundURLError, match="is not an IP"):
+        dial_control_address("api.example:443")
+
+
+def test_guarded_dial_uses_a_validated_pinned_ip(monkeypatch):
+    monkeypatch.setenv("SSRF_DNS_WHITELIST_ONLY", "false")
+    observed = []
+
+    class Connection:
+        def setsockopt(self, level, option, value):
+            observed.append(("keepalive", level, option, value))
+
+    def resolver(host, port):
+        assert (host, port) == ("control.example", 443)
+        return ["10.0.0.5", "203.0.113.9"]
+
+    def dialer(host, port, timeout):
+        observed.append((host, port, timeout))
+        return Connection()
+
+    connection = guarded_dial_socket(
+        "tcp", "control.example:443", OutboundURLPolicy(), resolver=resolver, dialer=dialer
+    )
+    assert isinstance(connection, Connection)
+    assert observed[0] == ("203.0.113.9", 443, 10.0)
+    assert observed[1][0] == "keepalive"
+
+
+def test_guarded_dial_never_connects_to_an_unsafe_dns_answer():
+    attempted = []
+
+    def dialer(host, port, timeout):
+        attempted.append((host, port, timeout))
+        raise AssertionError("unsafe address must not reach the dialer")
+
+    with pytest.raises(UnsafeOutboundURLError):
+        guarded_dial_socket(
+            "tcp",
+            "control.example:443",
+            OutboundURLPolicy(),
+            resolver=lambda _host, _port: ["169.254.169.254"],
+            dialer=dialer,
+        )
+    assert attempted == []
+
+
+def test_guarded_dial_applies_private_opt_in_to_concrete_address():
+    seen = []
+
+    class Connection:
+        def setsockopt(self, *_args):
+            pass
+
+    def dialer(host, port, _timeout):
+        seen.append((host, port))
+        return Connection()
+
+    guarded_dial_socket(
+        "tcp4",
+        "control.example:33000",
+        OutboundURLPolicy(allow_private=True),
+        resolver=lambda _host, _port: ["127.0.0.1"],
+        dialer=dialer,
+    )
+    assert seen == [("127.0.0.1", 33000)]
+
+
+def test_guarded_dial_checks_whitelist_before_dns(monkeypatch):
+    monkeypatch.setenv("SSRF_DNS_WHITELIST_ONLY", "true")
+    monkeypatch.setattr(security, "_configured_whitelist", None)
+    security.set_ssrf_whitelist_from_raw("allowed.example")
+    called = False
+
+    def resolver(_host, _port):
+        nonlocal called
+        called = True
+        return ["203.0.113.7"]
+
+    with pytest.raises(UnsafeOutboundURLError, match="not in the SSRF whitelist"):
+        guarded_dial_socket("tcp", "blocked.example:443", resolver=resolver)
+    assert not called

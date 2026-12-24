@@ -27,6 +27,7 @@ class OutboundURLPolicy:
 
 
 IPResolver = Callable[[str], list[str | ipaddress.IPv4Address | ipaddress.IPv6Address]]
+Dialer = Callable[[str, int, float], socket.socket]
 
 
 def validate_outbound_url(
@@ -100,6 +101,76 @@ def validate_outbound_url(
             ) from exc
 
 
+def dial_control_address(address: str, policy: OutboundURLPolicy = OutboundURLPolicy()) -> None:
+    """Validate the concrete ``host:port`` supplied to Go's DialControl hook."""
+    host, _port = _split_host_port(address)
+    ip = _parse_ip(host)
+    if ip is None:
+        raise UnsafeOutboundURLError(
+            f"sandbox: unsafe outbound URL: dial address {host!r} is not an IP"
+        )
+    _check_ip(ip, policy)
+
+
+def guarded_dial_socket(
+    network: str,
+    address: str,
+    policy: OutboundURLPolicy = OutboundURLPolicy(),
+    *,
+    timeout: float = 10.0,
+    resolver: Callable[[str, int], list[str | ipaddress.IPv4Address | ipaddress.IPv6Address]] | None = None,
+    dialer: Dialer | None = None,
+) -> socket.socket:
+    """Whitelist-check, resolve, validate and connect to a pinned IP address.
+
+    Every concrete answer is judged at the connection boundary. Unsafe answers
+    are skipped as Go's Dialer can continue to its next address; if no safe
+    connection succeeds, the final policy or socket error is raised.
+    """
+    host, port = _split_host_port(address)
+    if ssrf_whitelist_only_enabled() and not is_whitelisted(host):
+        raise UnsafeOutboundURLError(
+            "sandbox: unsafe outbound URL: host is not in the SSRF whitelist: "
+            f"{host} (SSRF_DNS_WHITELIST_ONLY is on; add it to SSRF_WHITELIST to allow it)"
+        )
+
+    literal = _parse_ip(host)
+    if literal is not None:
+        candidates = [literal]
+    else:
+        lookup = resolver or _resolve_dial_addresses
+        candidates = lookup(host, port)
+    if not candidates:
+        raise OSError(f"sandbox: unsafe outbound URL: DNS resolution returned no addresses for {host!r}")
+
+    connect = dialer or _connect_tcp
+    last_error: Exception | None = None
+    for candidate in candidates:
+        ip = _parse_ip(candidate)
+        if ip is None:
+            last_error = UnsafeOutboundURLError(
+                f"sandbox: unsafe outbound URL: resolved dial address for {host!r} is not an IP"
+            )
+            continue
+        if (network.endswith("4") and ip.version != 4) or (network.endswith("6") and ip.version != 6):
+            continue
+        try:
+            _check_ip(ip, policy)
+        except UnsafeOutboundURLError as exc:
+            last_error = exc
+            continue
+        try:
+            connection = connect(str(ip), port, timeout)
+        except OSError as exc:
+            last_error = exc
+            continue
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        return connection
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"sandbox: unable to dial {network} address {address!r}")
+
+
 def _check_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address, policy: OutboundURLPolicy) -> None:
     category, reason = classify(address)
     if category in (IPClass.PUBLIC, IPClass.DOCUMENTATION):
@@ -131,4 +202,52 @@ def _lookup_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address
     return [ipaddress.ip_address(record[4][0]) for record in records]
 
 
-__all__ = ["OutboundURLPolicy", "UnsafeOutboundURLError", "validate_outbound_url"]
+def _resolve_dial_addresses(
+    host: str, port: int
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [ipaddress.ip_address(record[4][0]) for record in records]
+
+
+def _connect_tcp(host: str, port: int, timeout: float) -> socket.socket:
+    return socket.create_connection((host, port), timeout=timeout)
+
+
+def _split_host_port(address: str) -> tuple[str, int]:
+    if address.startswith("["):
+        end = address.find("]")
+        if end < 0 or address[end + 1 : end + 2] != ":":
+            raise UnsafeOutboundURLError(
+                f"sandbox: unsafe outbound URL: cannot parse dial address {address!r}"
+            )
+        host, port_text = address[1:end], address[end + 2 :]
+    else:
+        host, separator, port_text = address.rpartition(":")
+        if not separator or ":" in host:
+            raise UnsafeOutboundURLError(
+                f"sandbox: unsafe outbound URL: cannot parse dial address {address!r}"
+            )
+    if not host:
+        raise UnsafeOutboundURLError(
+            f"sandbox: unsafe outbound URL: cannot parse dial address {address!r}"
+        )
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise UnsafeOutboundURLError(
+            f"sandbox: unsafe outbound URL: cannot parse dial address {address!r}"
+        ) from exc
+    if not 0 <= port <= 65535:
+        raise UnsafeOutboundURLError(
+            f"sandbox: unsafe outbound URL: cannot parse dial address {address!r}"
+        )
+    return host, port
+
+
+__all__ = [
+    "OutboundURLPolicy",
+    "UnsafeOutboundURLError",
+    "dial_control_address",
+    "guarded_dial_socket",
+    "validate_outbound_url",
+]
