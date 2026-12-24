@@ -153,6 +153,16 @@ def test_graph_search_exposes_stable_public_ids_and_only_valid_provenance():
     assert graph_search_public_id("entity", "kb", changed.knowledge_id, changed.name) == result.entities[0].id
 
 
+def test_graph_search_query_trimming_matches_go_unicode_whitespace_table():
+    service, graph_repository, _ = _service(GraphSearchCandidates(), ())
+
+    service.search(
+        _kb(), GraphSearchRequest("\u001cAcme\u001c"), authorization=Authorization()
+    )
+
+    assert graph_repository.calls == [("kb", "\u001cAcme\u001c")]
+
+
 @pytest.mark.parametrize(
     "rows",
     [

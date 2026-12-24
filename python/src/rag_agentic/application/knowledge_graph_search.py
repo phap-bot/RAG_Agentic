@@ -21,6 +21,7 @@ from rag_agentic.application.repository.graph_search import (
     GRAPH_SEARCH_MAX_EVIDENCE,
     GraphSearchSourceChunk,
 )
+from rag_agentic.application.search_text import _trim_go_space
 
 logger = logging.getLogger(__name__)
 
@@ -395,7 +396,7 @@ class KnowledgeGraphSearchService:
 
 
 def normalize_graph_search_request(request: GraphSearchRequest) -> GraphSearchRequest:
-    query = request.query.strip()
+    query = _trim_go_space(request.query)
     try:
         query.encode("utf-8")
     except UnicodeEncodeError as exc:
