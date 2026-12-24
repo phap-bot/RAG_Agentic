@@ -13,6 +13,10 @@ from starlette.responses import JSONResponse
 from rag_agentic.application.repository.tenant_sandbox_config import (
     SandboxConfigCordonedError,
 )
+from rag_agentic.application.sandbox_template_catalog_service import (
+    QuerySandboxTemplatesInput,
+    SandboxTemplateCatalogService,
+)
 from rag_agentic.application.tenant_sandbox_config_service import (
     CreateSandboxConfigInput,
     DockerSandboxDisabledError,
@@ -160,6 +164,33 @@ def _inventory_response(inventory: SandboxInventory) -> dict[str, Any]:
     return result
 
 
+def _template_response(template: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": template.id,
+        "name": template.name,
+        "standard": template.standard,
+    }
+    for key in (
+        "status",
+        "version",
+        "image",
+        "created_at",
+        "updated_at",
+        "desktop",
+        "error",
+        "instance_type",
+        "network_type",
+        "allow_internet_access",
+    ):
+        value = getattr(template, key)
+        if key == "allow_internet_access":
+            if value is not None:
+                result[key] = value
+        elif value not in (None, "", False):
+            result[key] = value
+    return result
+
+
 def _raise_if_config_invalid(exc: Exception) -> None:
     if isinstance(
         exc,
@@ -180,6 +211,7 @@ def create_sandbox_config_router(
     service: TenantSandboxConfigService,
     *,
     principal_dependency: Callable[..., SandboxConfigPrincipal],
+    template_service: SandboxTemplateCatalogService | None = None,
 ) -> APIRouter:
     """Build named config CRUD routes under a host-selected API prefix."""
     router = APIRouter(route_class=_SandboxConfigRoute)
@@ -219,6 +251,49 @@ def create_sandbox_config_router(
         except Exception as exc:
             _raise_if_config_invalid(exc)
         return {"success": True, "data": _response(entity)}
+
+    @router.post("/sandbox-configs/templates/query")
+    async def query_templates(
+        body: dict[str, Any] = Body(...),
+        principal: SandboxConfigPrincipal = Depends(principal_dependency),
+    ) -> dict[str, Any]:
+        if not isinstance(principal, SandboxConfigPrincipal):
+            raise RuntimeError("principal dependency must return SandboxConfigPrincipal")
+        _require_access(principal, manage=True)
+        if template_service is None:
+            raise HTTPException(status_code=503, detail="sandbox template catalog is unavailable")
+        _name, _description, config = _request_fields(body)
+        config_id = body.get("config_id", "")
+        flags = (
+            "ensure_standard",
+            "replace_standard",
+            "ensure_desktop",
+            "replace_desktop",
+        )
+        if not isinstance(config_id, str) or any(
+            key in body and not isinstance(body[key], bool) for key in flags
+        ):
+            raise HTTPException(status_code=400, detail="invalid template query fields")
+        result = template_service.query(
+            principal.tenant_id,
+            QuerySandboxTemplatesInput(
+                config=config,
+                config_id=config_id,
+                ensure_standard=body.get("ensure_standard", False),
+                replace_standard=body.get("replace_standard", False),
+                ensure_desktop=body.get("ensure_desktop", False),
+                replace_desktop=body.get("replace_desktop", False),
+            ),
+        )
+        data: dict[str, Any] = {
+            "templates": [_template_response(item) for item in result.templates],
+            "provisioned": result.provisioned,
+        }
+        if result.standard_template_id:
+            data["standard_template_id"] = result.standard_template_id
+        if result.desktop_template_id:
+            data["desktop_template_id"] = result.desktop_template_id
+        return {"success": True, "data": data}
 
     @router.get("/sandbox-configs/{config_id}")
     async def get_config(

@@ -4,6 +4,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from rag_agentic.application.repository.tenant_sandbox_config import TenantSandboxConfigEntity
+from rag_agentic.application.sandbox_template_catalog_service import (
+    SandboxTemplateCatalogService,
+)
 from rag_agentic.application.tenant_sandbox_config_service import TenantSandboxConfigService
 from rag_agentic.transport.sandbox_config import (
     SandboxConfigPrincipal,
@@ -51,7 +54,12 @@ class MemoryRepository:
         self.soft_delete(tenant_id, config_id)
 
 
-def _client(principal: SandboxConfigPrincipal, **service_options):
+def _client(
+    principal: SandboxConfigPrincipal,
+    *,
+    template_service: SandboxTemplateCatalogService | None = None,
+    **service_options,
+):
     repository = MemoryRepository()
     service = TenantSandboxConfigService(
         repository,
@@ -66,7 +74,9 @@ def _client(principal: SandboxConfigPrincipal, **service_options):
 
     app = FastAPI()
     app.include_router(
-        create_sandbox_config_router(service, principal_dependency=identity)
+        create_sandbox_config_router(
+            service, principal_dependency=identity, template_service=template_service
+        )
     )
     return TestClient(app), repository
 
@@ -237,3 +247,48 @@ def test_delete_endpoint_requires_force_for_unverifiable_and_blocks_live_invento
     response = live.delete(f"/sandbox-configs/{live_id}?force=true")
     assert response.status_code == 409
     assert response.json()["error"]["data"]["session_ids"] == ["active-session"]
+
+
+def test_template_query_route_requires_admin_and_returns_provider_catalog():
+    from rag_agentic.application.sandbox_template_catalog_service import (
+        SandboxTemplateCatalogService as CatalogService,
+    )
+    from rag_agentic.sandbox.template_catalog import RemoteTemplate
+
+    class Catalog:
+        def list_templates(self):
+            return [RemoteTemplate("tpl", "weknora", "ready", standard=True)]
+
+        def ensure_standard_template(self):
+            return None
+
+        def replace_standard_template(self):
+            return None
+
+        def delete_superseded_standard_templates(self, _keep_id: str):
+            return None
+
+    repo = MemoryRepository()
+    template_service = CatalogService(repo, lambda _effective: Catalog())
+    admin, _ = _client(
+        SandboxConfigPrincipal(tenant_id=6, can_view=True, can_manage=True),
+        template_service=template_service,
+    )
+    response = admin.post(
+        "/sandbox-configs/templates/query",
+        json={
+            "config": {
+                "sandbox_type": "e2b",
+                "e2b": {"api_key": "secret", "template_id": "tpl"},
+            }
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["standard_template_id"] == "tpl"
+    assert response.json()["data"]["templates"][0]["standard"] is True
+
+    viewer, _ = _client(
+        SandboxConfigPrincipal(tenant_id=6, can_view=True, can_manage=False),
+        template_service=template_service,
+    )
+    assert viewer.post("/sandbox-configs/templates/query", json={}).status_code == 403

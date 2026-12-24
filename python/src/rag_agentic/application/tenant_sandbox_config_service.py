@@ -68,10 +68,11 @@ class DockerSandboxDisabledError(SandboxConfigValidationError):
     """Docker backend is unavailable until a deployment administrator enables it."""
 
 
-_DOCKER_DISABLED_MESSAGE = (
+DOCKER_DISABLED_MESSAGE = (
     "sandbox: docker backend is disabled; enable it in System Settings or set "
     f"{DOCKER_BACKEND_ENABLED_ENV}=true"
 )
+_DOCKER_DISABLED_MESSAGE = DOCKER_DISABLED_MESSAGE
 _SESSION_METADATA_KEY = "weknora_session_id"
 _ALLOCATION_METADATA_KEY = "weknora_allocation"
 _USER_ALLOCATION_VALUE = "user"
@@ -519,6 +520,7 @@ def _sandbox_config_has_secrets(config: TenantSandboxConfig) -> bool:
 
 __all__ = [
     "CreateSandboxConfigInput",
+    "DOCKER_DISABLED_MESSAGE",
     "DockerSandboxDisabledError",
     "NamedSandboxBackendUnsupportedError",
     "SandboxConfigNameRequiredError",
