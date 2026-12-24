@@ -2,6 +2,8 @@ from concurrent.futures import CancelledError
 from threading import Event
 from types import SimpleNamespace
 
+import pytest
+
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_pipeline import (
     CHAT_COMPLETION_STREAM,
@@ -139,6 +141,24 @@ def test_composed_runner_registers_rag_plugins_in_pipeline_order():
 
     assert runner.run(None, chat) is None
     assert calls == list(build_knowledge_qa_plan(chat).stages)
+
+
+def test_plugin_composition_rejects_a_plugin_bound_to_the_wrong_event():
+    calls = []
+    with pytest.raises(ValueError, match="query_understanding.*query_understand"):
+        KnowledgeQAPipelinePlugins(
+            load_history=RecordingPlugin(LOAD_HISTORY, calls),
+            memory_recall=RecordingPlugin(MEMORY_RECALL, calls),
+            query_understanding=RecordingPlugin(CHAT_COMPLETION_STREAM, calls),
+            chunk_search_parallel=RecordingPlugin("chunk_search_parallel", calls),
+            rerank=RecordingPlugin("chunk_rerank", calls),
+            web_fetch=RecordingPlugin(WEB_FETCH, calls),
+            merge=RecordingPlugin("chunk_merge", calls),
+            filter_top_k=RecordingPlugin("filter_top_k", calls),
+            data_analysis=RecordingPlugin("data_analysis", calls),
+            into_chat_message=RecordingPlugin("into_chat_message", calls),
+            completion_stream=RecordingPlugin(CHAT_COMPLETION_STREAM, calls),
+        )
 
 
 def test_runner_emits_references_immediately_before_stream_stage():

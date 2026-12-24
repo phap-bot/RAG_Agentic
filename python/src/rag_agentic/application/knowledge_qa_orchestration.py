@@ -84,6 +84,28 @@ class KnowledgeQAPipelinePlugins:
     into_chat_message: ChatPipelinePlugin
     completion_stream: ChatPipelinePlugin
 
+    def __post_init__(self) -> None:
+        expected = (
+            ("load_history", LOAD_HISTORY),
+            ("memory_recall", MEMORY_RECALL),
+            ("query_understanding", QUERY_UNDERSTAND),
+            ("chunk_search_parallel", CHUNK_SEARCH_PARALLEL),
+            ("rerank", CHUNK_RERANK),
+            ("web_fetch", WEB_FETCH),
+            ("merge", CHUNK_MERGE),
+            ("filter_top_k", FILTER_TOP_K),
+            ("data_analysis", DATA_ANALYSIS),
+            ("into_chat_message", INTO_CHAT_MESSAGE),
+            ("completion_stream", CHAT_COMPLETION_STREAM),
+        )
+        for field_name, event_type in expected:
+            plugin = getattr(self, field_name)
+            if event_type not in plugin.activation_events():
+                raise ValueError(
+                    f"KnowledgeQA plugin {field_name!r} does not handle event "
+                    f"{event_type!r}"
+                )
+
     def ordered(self) -> tuple[ChatPipelinePlugin, ...]:
         return (
             self.load_history,
