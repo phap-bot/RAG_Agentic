@@ -7,6 +7,12 @@ from rag_agentic.sandbox.denial import Denial, DenialReason, ExitStatus
 from rag_agentic.sandbox.workspace import DirLayout, WorkspaceError, WorkspaceResolver, sanitize_segment
 from rag_agentic.sandbox.environment import build_command_env, env_slice, filter_inherited_env
 from rag_agentic.sandbox.command_parser import script_paths
+from rag_agentic.sandbox.config_merge import (
+    REDACTED_SECRET_PLACEHOLDER,
+    SandboxConfigMergeError,
+    merge_sandbox_config_for_update,
+    sandbox_config_for_response,
+)
 from rag_agentic.sandbox.network_policy import (
     CubeEgressRule,
     CubeHeaderInject,
@@ -48,6 +54,8 @@ __all__ = [
     "deny_out_covers_all_ipv4", "validate_sandbox_network_policy",
     "CubeSandboxConfig", "DockerSandboxConfig", "E2BSandboxConfig", "SkillImageConfig",
     "VolumeMountConfig",
+    "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
+    "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
     "delete_locations", "delete_segments", "delete_targets", "deletes_stay_below",
 ]
