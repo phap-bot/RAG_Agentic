@@ -1441,6 +1441,7 @@ class AgentRoundRunner:
                     result=result,
                     duration=max(0, round((perf_counter() - started) * 1000)),
                     provider_metadata=call.provider_metadata,
+                    raw_arguments=call.function.arguments,
                 )
             execution_context: ToolCallContext | None = None
             timeout_seconds = DEFAULT_TOOL_EXECUTION_TIMEOUT
@@ -1519,6 +1520,7 @@ class AgentRoundRunner:
             result=result,
             duration=max(0, round((perf_counter() - started) * 1000)),
             provider_metadata=call.provider_metadata,
+            raw_arguments=call.function.arguments,
         )
 
     @staticmethod

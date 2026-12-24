@@ -12,11 +12,14 @@ from rag_agentic.agent.tool_loop_guard import (
 from rag_agentic.models.agent import AgentState, AgentToolCall, ToolResult
 
 
-def call(name="read", args=None, *, output="same", success=True, **result_fields):
+def call(
+    name="read", args=None, *, raw_arguments="", output="same", success=True, **result_fields
+):
     return AgentToolCall(
         name=name,
         args=args or {"query": "x"},
         result=ToolResult(success=success, output=output, **result_fields),
+        raw_arguments=raw_arguments,
     )
 
 
@@ -65,6 +68,40 @@ def test_alternating_successful_calls_stop_after_no_progress_rounds():
     assert decisions[CYCLIC_TOOL_ROUND_NOTICE_AT + 1].notify
     assert decisions[-1].stop == TOOL_LOOP_NO_PROGRESS
     assert len(decisions) == MAX_CYCLIC_TOOL_ROUNDS + 2
+
+
+def test_raw_argument_key_order_remains_part_of_call_identity_like_go():
+    guard = ToolLoopGuard()
+    decisions = [
+        observe(
+            guard,
+            call(
+                args={"a": 1, "b": 2},
+                raw_arguments=raw_arguments,
+            ),
+        )
+        for raw_arguments in (
+            '{"a":1,"b":2}',
+            '{"b":2,"a":1}',
+            '{"a":1,"b":2}',
+            '{"b":2,"a":1}',
+        )
+    ]
+
+    assert not any(decision.notify for decision in decisions)
+    assert not any(decision.stop for decision in decisions)
+
+
+def test_empty_raw_arguments_do_not_fall_back_to_normalized_arguments():
+    guard = ToolLoopGuard()
+    empty_raw = call(args={}, raw_arguments="", success=False)
+    object_raw = call(args={}, raw_arguments="{}", success=False)
+
+    observe(guard, empty_raw)
+    decision = observe(guard, object_raw)
+
+    assert not decision.notify
+    assert not decision.stop
 
 
 def test_changed_results_allow_repeated_polls_to_continue():
@@ -159,6 +196,8 @@ def test_runtime_detector_metadata_is_excluded_from_durable_wire_contracts():
         poll_pending=True,
     )
     state = AgentState(tool_loop_stop=TOOL_LOOP_NO_PROGRESS)
+    tool_call = call(raw_arguments='{"query":"x"}')
 
     assert set(result.to_wire()) == {"success", "output"}
+    assert "raw_arguments" not in tool_call.to_wire()
     assert "tool_loop_stop" not in state.to_wire()

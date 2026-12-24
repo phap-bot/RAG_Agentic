@@ -165,6 +165,8 @@ def _observe_call(call: AgentToolCall, output: str) -> _Observation:
 
 
 def _arguments(call: AgentToolCall) -> bytes:
+    if call.raw_arguments is not None:
+        return call.raw_arguments.encode("utf-8")
     try:
         return json.dumps(
             call.args or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")

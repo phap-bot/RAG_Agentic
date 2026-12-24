@@ -127,6 +127,9 @@ class AgentToolCall:
     target: ToolCallTarget | None = None
     reflection: str = ""
     provider_metadata: Mapping[str, Any] = field(default_factory=dict)
+    # Exact decoded/repaired JSON sent by the assistant. The live loop guard
+    # uses it like Go's tool-loop detector; persistence keeps normalized args.
+    raw_arguments: str | None = field(default=None, repr=False, compare=False)
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {
