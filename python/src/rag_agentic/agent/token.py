@@ -56,7 +56,9 @@ class Estimator:
             count = len(self._encoding.encode(text))
         except (ValueError, TypeError):
             # Go len(s) counts UTF-8 bytes, not Unicode code points.
-            count = (len(text.encode("utf-8")) + 3) // 4
+            # surrogatepass keeps malformed model text measurable instead of
+            # letting the fallback encoder raise while deciding compaction.
+            count = (len(text.encode("utf-8", errors="surrogatepass")) + 3) // 4
         scale = self.scale
         if scale != 1.0:
             # math.Round semantics; token counts are non-negative.

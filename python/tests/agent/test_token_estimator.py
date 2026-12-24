@@ -33,6 +33,9 @@ class TokenEstimatorTests(unittest.TestCase):
             self.estimator.estimate_messages(messages),
         )
 
+    def test_malformed_surrogate_text_uses_byte_count_fallback(self):
+        self.assertEqual(1, self.estimator.estimate_string("\ud800"))
+
     def test_reasoning_content_and_protocol_tagged_artifacts_are_counted(self):
         plain = Message(role="assistant", content="short answer")
         reasoning = Message(
