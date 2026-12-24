@@ -141,6 +141,12 @@ class TenantSandboxConfigService:
             return None
         return entity
 
+    def workspace_scripts_disabled(self, tenant_id: int) -> bool:
+        return any(
+            entity.name == SANDBOX_WORKSPACE_POLICY_CONFIG_NAME
+            for entity in self._repository.list_by_tenant(tenant_id)
+        )
+
     def update(
         self, tenant_id: int, config_id: str, payload: UpdateSandboxConfigInput
     ) -> TenantSandboxConfigEntity | None:
