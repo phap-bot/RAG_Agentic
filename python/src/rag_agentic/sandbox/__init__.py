@@ -31,6 +31,16 @@ from rag_agentic.sandbox.tenant_config import (
     TenantSandboxConfig,
     VolumeMountConfig,
 )
+from rag_agentic.sandbox.config_validation import (
+    IncompleteSandboxConfigError,
+    SandboxConfigValidationError,
+    SandboxType,
+    UnsupportedSandboxTypeError,
+    missing_required_fields,
+    normalize_cube_dns_servers,
+    parse_sandbox_type,
+    require_complete_config,
+)
 from rag_agentic.sandbox.delete_analysis import (
     CommandSegment,
     CommandVerdict,
@@ -54,6 +64,9 @@ __all__ = [
     "deny_out_covers_all_ipv4", "validate_sandbox_network_policy",
     "CubeSandboxConfig", "DockerSandboxConfig", "E2BSandboxConfig", "SkillImageConfig",
     "VolumeMountConfig",
+    "IncompleteSandboxConfigError", "SandboxConfigValidationError", "SandboxType",
+    "UnsupportedSandboxTypeError", "missing_required_fields", "normalize_cube_dns_servers",
+    "parse_sandbox_type", "require_complete_config",
     "REDACTED_SECRET_PLACEHOLDER", "SandboxConfigMergeError",
     "merge_sandbox_config_for_update", "sandbox_config_for_response",
     "CommandSegment", "CommandVerdict", "DeleteLocation", "DeleteRule", "classify_command",
