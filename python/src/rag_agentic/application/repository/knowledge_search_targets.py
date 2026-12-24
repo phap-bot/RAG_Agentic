@@ -44,6 +44,7 @@ class SQLKnowledgeSearchTargetAccess:
             knowledge_bases.c.is_temporary,
             knowledge_bases.c.indexing_strategy,
             knowledge_bases.c.extract_config,
+            knowledge_bases.c.question_generation_config,
             knowledge_bases.c.generated_profile,
         ).where(
             knowledge_bases.c.id.in_(tuple(dict.fromkeys(knowledge_base_ids))),
@@ -70,6 +71,7 @@ class SQLKnowledgeSearchTargetAccess:
             knowledge_bases.c.is_temporary,
             knowledge_bases.c.indexing_strategy,
             knowledge_bases.c.extract_config,
+            knowledge_bases.c.question_generation_config,
             knowledge_bases.c.generated_profile,
         ).where(
             knowledge_bases.c.id == knowledge_base_id,
@@ -98,6 +100,7 @@ class SQLKnowledgeSearchTargetAccess:
             knowledge_bases.c.is_temporary,
             knowledge_bases.c.indexing_strategy,
             knowledge_bases.c.extract_config,
+            knowledge_bases.c.question_generation_config,
             knowledge_bases.c.generated_profile,
         ).where(
             knowledge_bases.c.id == knowledge_base_id,

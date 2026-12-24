@@ -35,8 +35,15 @@ class ModelService:
         return self.model
 
 
-def hit(identifier, score=0.4):
-    return SearchHit(identifier, PassageSource(f"content {identifier}"), score)
+def hit(identifier, score=0.4, *, knowledge_base_id="", chunk_metadata_json=None):
+    return SearchHit(
+        identifier,
+        PassageSource(
+            f"content {identifier}", chunk_metadata_json=chunk_metadata_json
+        ),
+        score,
+        knowledge_base_id=knowledge_base_id,
+    )
 
 
 def test_registers_for_rerank_and_skips_empty_query_with_diagnostics():
@@ -127,3 +134,73 @@ def test_no_candidates_continues_without_calling_model():
     ) is None
     assert service.calls == []
     assert chat.rerank_diagnostics.outcome == "no_candidates"
+
+
+def test_disabled_generated_questions_are_removed_only_for_document_kbs():
+    class KnowledgeBases:
+        def __init__(self):
+            self.calls = []
+
+        def get_knowledge_bases_by_ids_only(self, knowledge_base_ids):
+            self.calls.append(tuple(knowledge_base_ids))
+            return (
+                {"id": "docs-off", "type": "document", "question_generation_config": None},
+                {
+                    "id": "docs-on",
+                    "type": "document",
+                    "question_generation_config": {"enabled": True},
+                },
+                {"id": "faq", "type": "faq", "question_generation_config": None},
+            )
+
+    metadata = '{"generated_questions":[{"id":"q1","question":"generated question"}]}'
+    model = Reranker(scores=[(0, 0.9), (1, 0.8), (2, 0.7)])
+    knowledge_bases = KnowledgeBases()
+    chat = ChatManage(
+        rewrite_query="question",
+        rerank_model_id="ranker",
+        rerank_top_k=3,
+        search_result=[
+            hit("disabled", knowledge_base_id="docs-off", chunk_metadata_json=metadata),
+            hit("enabled", knowledge_base_id="docs-on", chunk_metadata_json=metadata),
+            hit("faq-question", knowledge_base_id="faq", chunk_metadata_json=metadata),
+        ],
+    )
+
+    assert ChatRerankPlugin(
+        None, ModelService(model), knowledge_base_reader=knowledge_bases
+    ).on_event(None, "chunk_rerank", chat, lambda: None) is None
+
+    assert knowledge_bases.calls == [("docs-off", "docs-on", "faq")]
+    passages = model.queries[0][1]
+    assert "generated question" not in passages[0]
+    assert "generated question" in passages[1]
+    assert "generated question" in passages[2]
+
+
+def test_generated_question_config_lookup_failure_keeps_passages_unchanged():
+    class UnavailableKnowledgeBases:
+        def get_knowledge_bases_by_ids_only(self, _knowledge_base_ids):
+            raise RuntimeError("knowledge base store unavailable")
+
+    model = Reranker(scores=[(0, 0.9)])
+    chat = ChatManage(
+        rewrite_query="question",
+        rerank_model_id="ranker",
+        search_result=[
+            hit(
+                "candidate",
+                knowledge_base_id="docs",
+                chunk_metadata_json=(
+                    '{"generated_questions":[{"id":"q1","question":"generated question"}]}'
+                ),
+            )
+        ],
+    )
+
+    assert ChatRerankPlugin(
+        None,
+        ModelService(model),
+        knowledge_base_reader=UnavailableKnowledgeBases(),
+    ).on_event(None, "chunk_rerank", chat, lambda: None) is None
+    assert "generated question" in model.queries[0][1][0]

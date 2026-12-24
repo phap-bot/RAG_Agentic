@@ -6,10 +6,12 @@ Scoring and result selection are delegated to the shared ``reranking`` unit.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+import json
 import logging
 from threading import Event
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from rag_agentic.application.chat_manage import ChatManage
 from rag_agentic.application.chat_pipeline import (
@@ -52,6 +54,14 @@ class ChatRerankDiagnostics:
 ImageLoader = Callable[[SearchHit, Event | None], bytes]
 
 
+class QuestionGenerationKnowledgeBaseReader(Protocol):
+    """Read the live KB switches that control generated-question passages."""
+
+    def get_knowledge_bases_by_ids_only(
+        self, knowledge_base_ids: Sequence[str]
+    ) -> Sequence[Mapping[str, Any]]: ...
+
+
 class ChatRerankPlugin:
     """Apply model reranking to search results and continue on model failure."""
 
@@ -61,9 +71,11 @@ class ChatRerankPlugin:
         model_service: Any,
         *,
         image_loader: ImageLoader | None = None,
+        knowledge_base_reader: QuestionGenerationKnowledgeBaseReader | None = None,
     ) -> None:
         self._model_service = model_service
         self._image_loader = image_loader
+        self._knowledge_base_reader = knowledge_base_reader
         if event_manager is not None:
             event_manager.register(self)
 
@@ -124,10 +136,16 @@ class ChatRerankPlugin:
                 raise ValueError(f"rerank candidate {document.id!r} disappeared")
             return self._image_loader(candidate, cancellation)
 
+        skip_generated_questions = self._disabled_question_generation_kb_ids(candidates)
         rerank_input = [
             RerankDocument(
                 id=candidate.id,
-                passage=candidate.passage,
+                passage=replace(
+                    candidate.passage,
+                    skip_generated_questions=(
+                        candidate.knowledge_base_id in skip_generated_questions
+                    ),
+                ),
                 score=candidate.score,
                 match_type=candidate.match_type,
                 vector_score=candidate.vector_score,
@@ -207,5 +225,47 @@ class ChatRerankPlugin:
             return ERR_SEARCH_NOTHING
         return next_plugin()
 
+    def _disabled_question_generation_kb_ids(
+        self, candidates: Sequence[SearchHit]
+    ) -> set[str]:
+        reader = self._knowledge_base_reader
+        knowledge_base_ids = tuple(
+            dict.fromkeys(
+                candidate.knowledge_base_id
+                for candidate in candidates
+                if candidate.knowledge_base_id
+            )
+        )
+        if reader is None or not knowledge_base_ids:
+            return set()
+        try:
+            records = reader.get_knowledge_bases_by_ids_only(knowledge_base_ids)
+        except Exception as exc:
+            # Go leaves the transient skip flag unset when the live-config
+            # lookup fails, so the rerank path remains available.
+            logger.warning("generated-question KB settings unavailable: %s", exc)
+            return set()
 
-__all__ = ["ChatRerankDiagnostics", "ChatRerankPlugin"]
+        disabled: set[str] = set()
+        for record in records:
+            knowledge_base_id = str(record.get("id") or "")
+            if not knowledge_base_id or str(record.get("type") or "").casefold() == "faq":
+                continue
+            config = record.get("question_generation_config")
+            if isinstance(config, (str, bytes)):
+                try:
+                    config = json.loads(config)
+                except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                    continue
+            if config is None:
+                disabled.add(knowledge_base_id)
+            elif isinstance(config, Mapping) and config.get("enabled") is not True:
+                disabled.add(knowledge_base_id)
+        return disabled
+
+
+__all__ = [
+    "ChatRerankDiagnostics",
+    "ChatRerankPlugin",
+    "QuestionGenerationKnowledgeBaseReader",
+]
