@@ -951,14 +951,17 @@ class AgentLoopTests(unittest.TestCase):
         chat = FakeChat([[answer("Initial answer")], [answer("Revised answer")]])
         sink = SteerSink()
         state = AgentState()
+        events = []
         AgentLoop(AgentRoundRunner(chat, {}), max_iterations=1).run_turn(
             [Message(role="user", content="Question")],
             state=state,
             steer_sink=sink,
             session_id="session-1",
             message_id="message-1",
+            on_event=events.append,
         )
 
+        self.assertEqual(1, sum(event.kind == "answer" and event.done for event in events))
         self.assertEqual("Revised answer", state.final_answer)
         self.assertTrue(state.is_complete)
         self.assertTrue(state.round_steps[0].intermediate_answer)

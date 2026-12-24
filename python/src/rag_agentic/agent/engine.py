@@ -409,7 +409,11 @@ class AgentLoop:
             nonlocal held_final_event
             if on_event is None:
                 return
-            if collaboration is not None and event.kind == "answer" and event.done:
+            if (
+                (steer_sink is not None or background_run is not None or collaboration is not None)
+                and event.kind == "answer"
+                and event.done
+            ):
                 held_final_event = event
                 event = replace(event, done=False)
             on_event(event)
