@@ -118,6 +118,7 @@ def test_composed_runner_registers_rag_plugins_in_pipeline_order():
     calls = []
     runner = compose_knowledge_qa_runner(
         KnowledgeQAPipelinePlugins(
+            load_history=RecordingPlugin(LOAD_HISTORY, calls),
             memory_recall=RecordingPlugin(MEMORY_RECALL, calls),
             completion_stream=RecordingPlugin(CHAT_COMPLETION_STREAM, calls),
             query_understanding=RecordingPlugin(QUERY_UNDERSTAND, calls),

@@ -66,41 +66,37 @@ class KnowledgeQARunResult:
 class KnowledgeQAPipelinePlugins:
     """Explicit dependency-injected plugin set for one KnowledgeQA runtime.
 
-    Required plugins cover both pure-chat and retrieval branches. Optional
-    plugins are needed only when the corresponding request feature is enabled.
-    Registration order is kept here so the host cannot accidentally omit the
-    newly ported merge stage while wiring a RAG pipeline.
+    The complete plugin set covers history, pure chat, and retrieval branches.
+    Web fetch and data analysis are registered even when a deployment does not
+    enable them; their stages are selected per request. Registration order is
+    kept here so the host cannot accidentally omit a core RAG stage.
     """
 
+    load_history: ChatPipelinePlugin
     memory_recall: ChatPipelinePlugin
+    query_understanding: ChatPipelinePlugin
+    chunk_search_parallel: ChatPipelinePlugin
+    rerank: ChatPipelinePlugin
+    web_fetch: ChatPipelinePlugin
+    merge: ChatPipelinePlugin
+    filter_top_k: ChatPipelinePlugin
+    data_analysis: ChatPipelinePlugin
+    into_chat_message: ChatPipelinePlugin
     completion_stream: ChatPipelinePlugin
-    load_history: ChatPipelinePlugin | None = None
-    query_understanding: ChatPipelinePlugin | None = None
-    chunk_search_parallel: ChatPipelinePlugin | None = None
-    rerank: ChatPipelinePlugin | None = None
-    web_fetch: ChatPipelinePlugin | None = None
-    merge: ChatPipelinePlugin | None = None
-    filter_top_k: ChatPipelinePlugin | None = None
-    data_analysis: ChatPipelinePlugin | None = None
-    into_chat_message: ChatPipelinePlugin | None = None
 
     def ordered(self) -> tuple[ChatPipelinePlugin, ...]:
-        return tuple(
-            plugin
-            for plugin in (
-                self.load_history,
-                self.memory_recall,
-                self.query_understanding,
-                self.chunk_search_parallel,
-                self.rerank,
-                self.web_fetch,
-                self.merge,
-                self.filter_top_k,
-                self.data_analysis,
-                self.into_chat_message,
-                self.completion_stream,
-            )
-            if plugin is not None
+        return (
+            self.load_history,
+            self.memory_recall,
+            self.query_understanding,
+            self.chunk_search_parallel,
+            self.rerank,
+            self.web_fetch,
+            self.merge,
+            self.filter_top_k,
+            self.data_analysis,
+            self.into_chat_message,
+            self.completion_stream,
         )
 
 
