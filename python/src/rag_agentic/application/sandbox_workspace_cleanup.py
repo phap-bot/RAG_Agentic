@@ -9,7 +9,10 @@ import logging
 from typing import Any, Protocol
 
 from rag_agentic.application.repository.sandbox_allocation import (
+    EmptyMachineClaim,
+    MachineReclaimLock,
     PersistedAssignment,
+    PersistedUserMachine,
     RetiredSession,
     SandboxAllocationRepository,
 )
@@ -31,6 +34,12 @@ class UserMachineManagerResolver(Protocol):
     def resolve_user_machine(self, context: Any, machine: UserMachine) -> Any: ...
 
 
+class UserMachineReclaimer(Protocol):
+    def reclaim_user_machine(
+        self, context: Any, machine: UserMachine, check: Callable[[Any], bool]
+    ) -> bool: ...
+
+
 class SandboxWorkspaceCleaner:
     """Coordinate repository retirement with best-effort provider cleanup."""
 
@@ -40,10 +49,12 @@ class SandboxWorkspaceCleaner:
         resolver: UserMachineManagerResolver | None,
         *,
         now: Callable[[], datetime] | None = None,
+        namespace: str | None = None,
     ) -> None:
         self._repository = repository
         self._resolver = resolver
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._namespace = namespace
 
     def release_sessions(self, context: Any, session_ids: list[str]) -> set[str]:
         retired = self._repository.retire_sessions(session_ids, self._now())
@@ -98,6 +109,95 @@ class SandboxWorkspaceCleaner:
     def owner_machines(self, owner_tenant_id: int, owner_id: str) -> list[UserMachine]:
         rows = self._repository.list_user_machines_by_owner(owner_tenant_id, owner_id)
         return [row.machine for row in rows]
+
+    def reclaim_owner(self, context: Any, owner_id: str) -> None:
+        rows = self._repository.list_user_machines_by_owner(0, owner_id)
+        self.reclaim_owner_machines(context, rows, owner_id=owner_id)
+
+    def reclaim_owner_machines(
+        self,
+        context: Any,
+        rows: Iterable[PersistedUserMachine],
+        *,
+        owner_id: str = "",
+    ) -> None:
+        for row in rows:
+            try:
+                self.reclaim_empty_machine(context, row)
+            except Exception:
+                logger.warning(
+                    "failed to reclaim user machine %s for owner %s",
+                    row.machine_digest[:12],
+                    owner_id,
+                    exc_info=True,
+                )
+
+    def release_machine(
+        self, context: Any, machine: UserMachine | PersistedUserMachine
+    ) -> bool:
+        if isinstance(machine, PersistedUserMachine):
+            record = machine
+        else:
+            if not self._namespace:
+                raise RuntimeError("sandboxalloc: machine digest namespace is unavailable")
+            record = PersistedUserMachine(
+                machine_digest=machine.digest(self._namespace),
+                owner_tenant_id=machine.owner_tenant_id,
+                owner_id=machine.owner_id,
+                config_tenant_id=machine.config_tenant_id,
+                config_id=machine.config_id,
+            )
+        return self.reclaim_empty_machine(context, record)
+
+    def reclaim_empty_machine(
+        self,
+        context: Any,
+        record: PersistedUserMachine,
+        eligible: Callable[[EmptyMachineClaim], bool] | None = None,
+        *,
+        manager: UserMachineReclaimer | None = None,
+    ) -> bool:
+        machine = record.machine
+        reclaimer = (
+            manager if manager is not None else self.resolve_reclaimer(context, machine)
+        )
+
+        lock: MachineReclaimLock | None = None
+
+        def check(_manager_context: Any) -> bool:
+            nonlocal lock
+            lock = self._repository.lock_empty_machine(record.machine_digest)
+            if lock is None:
+                return False
+            if eligible is not None and not eligible(lock.claim()):
+                lock.abort()
+                lock = None
+                return False
+            return True
+
+        try:
+            reclaimed = reclaimer.reclaim_user_machine(context, machine, check)
+            if not reclaimed:
+                return False
+            if lock is None:
+                raise RuntimeError(
+                    "sandboxalloc: manager reported reclaim without running the empty-machine check"
+                )
+            return lock.commit_delete()
+        finally:
+            if lock is not None:
+                lock.abort()
+
+    def resolve_reclaimer(
+        self, context: Any, machine: UserMachine
+    ) -> UserMachineReclaimer:
+        manager = self._resolve_manager(context, machine)
+        if not callable(getattr(manager, "reclaim_user_machine", None)):
+            raise RuntimeError(
+                "sandboxalloc: config "
+                f"{machine.config_tenant_id}/{machine.config_id} does not reclaim user machines"
+            )
+        return manager
 
     def _execute(
         self, context: Any, rows: Iterable[PersistedAssignment]
@@ -209,4 +309,9 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-__all__ = ["SandboxWorkspaceCleaner", "UserMachineManagerResolver", "cleanup_backoff"]
+__all__ = [
+    "SandboxWorkspaceCleaner",
+    "UserMachineManagerResolver",
+    "UserMachineReclaimer",
+    "cleanup_backoff",
+]
