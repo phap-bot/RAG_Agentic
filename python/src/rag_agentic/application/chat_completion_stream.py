@@ -949,13 +949,14 @@ def _consume_stream(
             ):
                 terminal_error = True
                 yield error_event(STREAM_ENDED_EARLY_ERROR)
-                # Go's stream forwarder treats an incomplete terminal frame as
-                # a failed attempt. It never consumes later provider frames.
-                break
+                # Match the Go event forwarder: report the malformed terminal
+                # frame, then continue draining the provider channel. This also
+                # prevents a second synthetic EOF error when the channel closes.
+                continue
             if response_type == ResponseType.ERROR.value:
                 terminal_error = True
                 yield error_event(response.content)
-                break
+                continue
 
             if response_type == ResponseType.THINKING.value:
                 content = thinking_decoder.feed(response.content)

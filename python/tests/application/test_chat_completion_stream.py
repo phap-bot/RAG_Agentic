@@ -226,7 +226,7 @@ def test_provider_exception_is_reported_once_without_early_eof_duplicate():
     assert events[0].data["error"] == "provider timed out"
 
 
-def test_incomplete_terminal_frame_stops_consuming_provider_stream():
+def test_incomplete_terminal_frame_reports_error_and_drains_provider_stream():
     class RecordingChunks(RecordingStreamChat):
         consumed = 0
 
@@ -250,7 +250,7 @@ def test_incomplete_terminal_frame_stops_consuming_provider_stream():
             ),
             StreamResponse(
                 response_type=ResponseType.ANSWER,
-                content="must not be consumed",
+                content="provider continued after terminal error",
                 done=True,
                 finish_reason="stop",
             ),
@@ -267,8 +267,11 @@ def test_incomplete_terminal_frame_stops_consuming_provider_stream():
         )
     )
 
-    assert len(events) == 1 and events[0].type == "error"
-    assert model.consumed == 1
+    assert [(event.type, event.content, event.done) for event in events] == [
+        ("error", "", False),
+        ("final_answer", "provider continued after terminal error", True),
+    ]
+    assert model.consumed == 2
 
 
 def test_cancel_flushes_safe_text_and_drops_partial_private_handle():
