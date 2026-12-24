@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from rag_agentic.agent.token import Estimator
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import Message, ToolCall
 
 
@@ -15,7 +16,7 @@ ARCHIVE_TEXT_MAX_CHARS = 500
 
 
 def join_non_empty(*parts: str) -> str:
-    return "\n\n".join(part for part in parts if part.strip())
+    return "\n\n".join(part for part in parts if _trim_go_space(part))
 
 
 def serialize_conversation(messages: list[Message]) -> str:
@@ -67,19 +68,22 @@ def render_tool_args(arguments: str) -> str:
     for key in sorted(parsed):
         encoded = json.dumps(parsed[key], ensure_ascii=False, separators=(",", ":"))
         # encoding/json escapes HTML-sensitive characters by default.
-        encoded = encoded.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        encoded = (
+            encoded.replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
         encoded = encoded.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         pairs.append(f"{key}={truncate_text(encoded, TOOL_ARGS_MAX_CHARS)}")
     return ", ".join(pairs)
 
 
 def truncate_text(text: str, max_chars: int) -> str:
-    text = text.strip()
+    text = _trim_go_space(text)
     if len(text) <= max_chars:
         return text
     return (
-        f"{text[:max_chars]}\n\n"
-        f"[... {len(text) - max_chars} more characters truncated]"
+        f"{text[:max_chars]}\n\n[... {len(text) - max_chars} more characters truncated]"
     )
 
 
@@ -114,7 +118,9 @@ def archive_line(message: Message) -> str:
             return f"- Assistant [{calls}]: {truncate_text(text, ARCHIVE_TEXT_MAX_CHARS)}\n"
         return f"- Assistant: {truncate_text(text, ARCHIVE_TEXT_MAX_CHARS)}\n"
     if message.role == "tool":
-        return f"- Tool[{message.name}]: {truncate_text(text, ARCHIVE_TEXT_MAX_CHARS)}\n"
+        return (
+            f"- Tool[{message.name}]: {truncate_text(text, ARCHIVE_TEXT_MAX_CHARS)}\n"
+        )
     return ""
 
 
@@ -122,6 +128,4 @@ def message_text(message: Message) -> str:
     """Prefer multipart text because sanitization may clear legacy content."""
     if not message.multi_content:
         return message.content
-    return "".join(
-        part.text for part in message.multi_content if part.type == "text"
-    )
+    return "".join(part.text for part in message.multi_content if part.type == "text")

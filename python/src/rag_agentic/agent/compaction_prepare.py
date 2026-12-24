@@ -12,6 +12,7 @@ from rag_agentic.agent.compaction import (
 from rag_agentic.agent.compaction_fileops import FileOps, extract_file_ops
 from rag_agentic.agent.compaction_transcript import message_text, serialize_conversation
 from rag_agentic.agent.token import Estimator
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import MESSAGE_KIND_COMPACTION_SUMMARY, Message
 
 
@@ -72,7 +73,9 @@ def prepare_compaction(
     if boundary_start >= len(messages):
         return None
 
-    cut = find_cut_point(messages, boundary_start, settings.keep_recent_tokens, estimator)
+    cut = find_cut_point(
+        messages, boundary_start, settings.keep_recent_tokens, estimator
+    )
     history_end = cut.turn_start_idx if cut.is_split_turn else cut.first_kept_idx
     to_summarize = clone_range(messages, boundary_start, history_end)
     turn_prefix = (
@@ -92,12 +95,14 @@ def prepare_compaction(
         history_file_ops=extract_file_ops(previous_summary, to_summarize),
         stored_turn_id=stored_turn_ending_at(messages, history_end),
     )
-    preparation.messages_to_summarize, preparation.omitted_history = fit_summarizer_input(
-        to_summarize,
-        settings.summarizer_input_budget(
-            estimator, previous_summary, settings.summary_budget()
-        ),
-        estimator,
+    preparation.messages_to_summarize, preparation.omitted_history = (
+        fit_summarizer_input(
+            to_summarize,
+            settings.summarizer_input_budget(
+                estimator, previous_summary, settings.summary_budget()
+            ),
+            estimator,
+        )
     )
     (
         preparation.turn_prefix_messages,
@@ -160,12 +165,12 @@ def summary_message(summary: str) -> Message:
 def unwrap_summary(content: str) -> str:
     start = content.find("<summary>")
     if start < 0:
-        return content.strip()
+        return _trim_go_space(content)
     start += len("<summary>")
     end = content.rfind("</summary>")
     if end < start:
-        return content[start:].strip()
-    return content[start:end].strip()
+        return _trim_go_space(content[start:])
+    return _trim_go_space(content[start:end])
 
 
 def clone_range(messages: list[Message], start: int, end: int) -> list[Message]:

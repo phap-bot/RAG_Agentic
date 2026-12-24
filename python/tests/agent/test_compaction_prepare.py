@@ -22,7 +22,9 @@ class CompactionPrepareTests(unittest.TestCase):
 
     def test_prepare_noops_without_estimator_history_or_removable_messages(self):
         self.assertIsNone(prepare_compaction([], CompactionSettings(), self.estimator))
-        self.assertIsNone(prepare_compaction([Message(role="user")], CompactionSettings(), None))
+        self.assertIsNone(
+            prepare_compaction([Message(role="user")], CompactionSettings(), None)
+        )
         self.assertIsNone(
             prepare_compaction(
                 [Message(role="system"), Message(role="user", content="only turn")],
@@ -54,7 +56,9 @@ class CompactionPrepareTests(unittest.TestCase):
         )
         self.assertEqual(7, prepared.first_kept_idx)
         self.assertTrue(prepared.is_split_turn)
-        self.assertEqual(["latest request"], [m.content for m in prepared.turn_prefix_messages])
+        self.assertEqual(
+            ["latest request"], [m.content for m in prepared.turn_prefix_messages]
+        )
 
     def test_split_turn_prefix_and_history_are_separate(self):
         messages = [
@@ -72,9 +76,10 @@ class CompactionPrepareTests(unittest.TestCase):
         )
         self.assertIsNotNone(prepared)
         self.assertTrue(prepared.is_split_turn)
-        self.assertEqual(["original request", "early progress", "large result " * 200], [
-            message.content for message in prepared.turn_prefix_messages
-        ])
+        self.assertEqual(
+            ["original request", "early progress", "large result " * 200],
+            [message.content for message in prepared.turn_prefix_messages],
+        )
         self.assertEqual([], prepared.messages_to_summarize)
         self.assertEqual(4, prepared.first_kept_idx)
 
@@ -90,7 +95,9 @@ class CompactionPrepareTests(unittest.TestCase):
         selected, omitted = fit_summarizer_input(messages[-1:], 1, self.estimator)
         self.assertEqual([messages[-1]], selected)
         self.assertEqual(0, omitted)
-        self.assertEqual((messages, 0), fit_summarizer_input(messages, 0, self.estimator))
+        self.assertEqual(
+            (messages, 0), fit_summarizer_input(messages, 0, self.estimator)
+        )
 
     def test_apply_preserves_system_and_adds_tagged_summary_before_tail(self):
         messages = [
@@ -110,7 +117,12 @@ class CompactionPrepareTests(unittest.TestCase):
     def test_summary_unwrap_handles_missing_or_incomplete_envelope(self):
         self.assertEqual("plain summary", unwrap_summary("  plain summary  "))
         self.assertEqual("partial", unwrap_summary("<summary>partial"))
-        self.assertEqual("inside", unwrap_summary("before <summary> inside </summary> after"))
+        self.assertEqual(
+            "inside", unwrap_summary("before <summary> inside </summary> after")
+        )
+        self.assertEqual(
+            "\x1cinside\x1c", unwrap_summary("<summary>\x1cinside\x1c</summary>")
+        )
 
 
 if __name__ == "__main__":

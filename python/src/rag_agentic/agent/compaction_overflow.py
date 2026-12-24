@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import ChatResponse
 
 
@@ -66,7 +67,7 @@ def is_overflow_error(error: BaseException | str | None) -> bool:
 
 
 def is_length_stop(finish_reason: str) -> bool:
-    return finish_reason.strip().lower() in _LENGTH_STOP_REASONS
+    return _trim_go_space(finish_reason).lower() in _LENGTH_STOP_REASONS
 
 
 def response_hit_context_limit(

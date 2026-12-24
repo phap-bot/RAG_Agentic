@@ -39,14 +39,16 @@ class CompactionTranscriptTests(unittest.TestCase):
                 content="answer",
                 reasoning_content="thought",
                 tool_calls=[
-                    ToolCall(function=FunctionCall(name="search", arguments='{"q":"x"}'))
+                    ToolCall(
+                        function=FunctionCall(name="search", arguments='{"q":"x"}')
+                    )
                 ],
             ),
             Message(role="tool", name="search", content="result"),
         ]
         self.assertEqual(
             "[User]: question\n\n[Assistant thinking]: thought\n\n"
-            "[Assistant]: answer\n\n[Assistant tool calls]: search(q=\"x\")\n\n"
+            '[Assistant]: answer\n\n[Assistant tool calls]: search(q="x")\n\n'
             "[Tool result search]: result",
             serialize_conversation(messages),
         )
@@ -62,6 +64,7 @@ class CompactionTranscriptTests(unittest.TestCase):
 
     def test_truncate_counts_unicode_characters_and_trims_outer_space(self):
         self.assertEqual("hello", truncate_text("  hello  ", 5))
+        self.assertEqual("\x1c hello", truncate_text("\x1c hello", 20))
         self.assertEqual(
             "你好\n\n[... 2 more characters truncated]",
             truncate_text("你好世界", 2),
@@ -97,7 +100,7 @@ class CompactionTranscriptTests(unittest.TestCase):
             Message(role="tool", name="write_file", content="saved"),
         ]
         archive = raw_archive(messages, 0, self.estimator)
-        self.assertIn("write_file(path=\"/workspace/a.txt\")", archive)
+        self.assertIn('write_file(path="/workspace/a.txt")', archive)
         self.assertIn("Tool[write_file]: saved", archive)
         self.assertNotIn("hidden", archive)
 

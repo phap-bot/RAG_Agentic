@@ -7,6 +7,7 @@ import json
 from typing import Iterable
 
 from rag_agentic.agent.compaction_transcript import message_text
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import Message
 
 
@@ -20,7 +21,7 @@ _READ_TOOLS = {"read_file", "read_sandbox_file"}
 
 
 def _append_unique(paths: list[str], path: str) -> None:
-    path = path.strip()
+    path = _trim_go_space(path)
     if not path or path in paths:
         return
     if len(paths) >= MAX_TRACKED_FILE_PATHS:
@@ -93,11 +94,13 @@ def _tool_call_path(arguments: str) -> str:
         return ""
     if not isinstance(decoded, dict) or not isinstance(decoded.get("path"), str):
         return ""
-    return decoded["path"].strip()
+    return _trim_go_space(decoded["path"])
 
 
 def parse_file_ops_block(content: str) -> tuple[list[str], list[str]]:
-    return parse_tagged(content, READ_FILES_TAG), parse_tagged(content, MODIFIED_FILES_TAG)
+    return parse_tagged(content, READ_FILES_TAG), parse_tagged(
+        content, MODIFIED_FILES_TAG
+    )
 
 
 def parse_tagged(content: str, tag: str) -> list[str]:

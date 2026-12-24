@@ -101,7 +101,11 @@ class CompactionOverflowTests(unittest.TestCase):
                 budget,
             )
         )
-        self.assertFalse(response_hit_context_limit(ChatResponse(finish_reason="length"), window, budget))
+        self.assertFalse(
+            response_hit_context_limit(
+                ChatResponse(finish_reason="length"), window, budget
+            )
+        )
         self.assertFalse(response_hit_context_limit(None, window, budget))
 
     def test_length_stop_is_normalized_case_insensitively(self):
@@ -109,6 +113,7 @@ class CompactionOverflowTests(unittest.TestCase):
         self.assertTrue(is_length_stop(" Model_Context_Window_Exceeded\n"))
         self.assertTrue(is_length_stop("max_output_tokens"))
         self.assertFalse(is_length_stop("stop"))
+        self.assertFalse(is_length_stop("\x1cmax_tokens\x1c"))
 
 
 if __name__ == "__main__":

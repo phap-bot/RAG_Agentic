@@ -28,6 +28,12 @@ class CompactionFileOpsTests(unittest.TestCase):
             ops.resolve(),
         )
 
+    def test_go_trim_space_preserves_non_space_control_characters_in_paths(self):
+        ops = extract_file_ops(
+            "", [tool_call("read_file", '{"path":"\\u001c/workspace/a\\u001c"}')]
+        )
+        self.assertEqual((["\x1c/workspace/a\x1c"], []), ops.resolve())
+
     def test_read_then_write_is_only_reported_as_modified(self):
         ops = extract_file_ops(
             "",
@@ -49,9 +55,7 @@ class CompactionFileOpsTests(unittest.TestCase):
         self.assertEqual(([], []), ops.resolve())
 
     def test_previous_summary_file_block_is_inherited(self):
-        earlier = FileOps(
-            written=["/workspace/old.txt"], read=["/workspace/input.txt"]
-        )
+        earlier = FileOps(written=["/workspace/old.txt"], read=["/workspace/input.txt"])
         ops = extract_file_ops(
             "Earlier notes." + earlier.format(),
             [tool_call("write_sandbox_file", '{"path":"/workspace/new.txt"}')],

@@ -29,13 +29,18 @@ from rag_agentic.agent.compaction_transcript import (
     serialize_conversation,
 )
 from rag_agentic.agent.token import Estimator
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import CACHE_RETENTION_NONE, Message, Options
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType
 
 
 MAX_SUMMARIZATION_ATTEMPTS = 2
-FALLBACK_OMISSION = "[Earlier context omitted to keep the fallback summary within its token budget.]"
-STREAM_ENDED_EARLY_ERROR = "the model's response ended before it finished (connection interrupted)"
+FALLBACK_OMISSION = (
+    "[Earlier context omitted to keep the fallback summary within its token budget.]"
+)
+STREAM_ENDED_EARLY_ERROR = (
+    "the model's response ended before it finished (connection interrupted)"
+)
 _LENGTH_FINISH_REASONS = {
     "length",
     "max_tokens",
@@ -102,9 +107,13 @@ class Compactor:
         _raise_if_cancelled(cancellation_event)
         preparation = prepare_compaction(messages, self.settings, self.estimator)
         if preparation is None:
-            raise ErrNothingToCompact("compaction: nothing outside the keep-recent budget")
+            raise ErrNothingToCompact(
+                "compaction: nothing outside the keep-recent budget"
+            )
 
-        history, history_degraded = self._summarize_history(preparation, cancellation_event)
+        history, history_degraded = self._summarize_history(
+            preparation, cancellation_event
+        )
         _raise_if_cancelled(cancellation_event)
         summary, prefix_degraded = self._append_turn_prefix(
             preparation, history, cancellation_event
@@ -220,7 +229,7 @@ class Compactor:
                     request, options, cancellation_event
                 )
                 validate_summary(content, finish_reason)
-                return content.strip()
+                return _trim_go_space(content)
             except CompactionCancelled:
                 raise
             except Exception as exc:
@@ -246,7 +255,9 @@ class Compactor:
                     messages, options, cancellation_event=call_cancellation
                 )
                 if stream is None:
-                    events.put(("failure", RuntimeError("summarization stream was not opened")))
+                    events.put(
+                        ("failure", RuntimeError("summarization stream was not opened"))
+                    )
                     return
                 for response in stream:
                     events.put(("chunk", response))
@@ -254,7 +265,9 @@ class Compactor:
             except Exception as exc:
                 events.put(("failure", exc))
 
-        threading.Thread(target=produce, name="agent-compaction-stream", daemon=True).start()
+        threading.Thread(
+            target=produce, name="agent-compaction-stream", daemon=True
+        ).start()
         timeout = self.settings.summarization_stall_timeout()
         deadline = time.monotonic() + timeout
         output: list[str] = []
@@ -277,7 +290,9 @@ class Compactor:
                 if kind == "done":
                     _raise_if_cancelled(parent_cancellation)
                     if stream_error:
-                        raise RuntimeError(f"summarization stream error: {stream_error}")
+                        raise RuntimeError(
+                            f"summarization stream error: {stream_error}"
+                        )
                     return "".join(output), finish_reason
 
                 deadline = time.monotonic() + timeout
@@ -308,8 +323,9 @@ class Compactor:
         prefix = join_non_empty(previous, FALLBACK_OMISSION)
         archive = fit_fallback_text(
             archive,
-            lambda text: self.estimator.estimate_string(join_non_empty(prefix, text))
-            <= budget,
+            lambda text: (
+                self.estimator.estimate_string(join_non_empty(prefix, text)) <= budget
+            ),
             keep_end=True,
         )
         return join_non_empty(prefix, archive)
@@ -321,9 +337,9 @@ def _raise_if_cancelled(event: threading.Event | None) -> None:
 
 
 def validate_summary(content: str, finish_reason: str) -> None:
-    if not content.strip():
+    if not _trim_go_space(content):
         raise ValueError("empty response from LLM")
-    reason = finish_reason.strip().lower()
+    reason = _trim_go_space(finish_reason).lower()
     if reason == FinishReasonIncomplete:
         raise ValueError(STREAM_ENDED_EARLY_ERROR)
     if reason in _LENGTH_FINISH_REASONS:
@@ -353,6 +369,7 @@ def fit_fallback_text(text: str, fits: Callable[[str], bool], *, keep_end: bool)
         return text
     if not text:
         return ""
+
     def part(size: int) -> str:
         if keep_end and size:
             return text[-size:]
@@ -380,4 +397,4 @@ def without_file_ops(summary: str) -> str:
                 break
             end = closing_start + len(closing)
             summary = summary[:start] + summary[end:]
-    return summary.strip()
+    return _trim_go_space(summary)
