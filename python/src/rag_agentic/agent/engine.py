@@ -1451,8 +1451,19 @@ class AgentLoop:
         )
         controller = self.runner.context_controller
         requested_budget = None
+        input_overhead_tokens = 0
         try:
             if controller is not None:
+                protocol_prompt = self.runner.model_context.protocol_prompt().strip()
+                has_protocol = bool(
+                    messages
+                    and messages[0].role == "system"
+                    and "## Source handling protocol (system-owned)" in messages[0].content
+                )
+                if protocol_prompt and not has_protocol:
+                    input_overhead_tokens = controller.estimator.estimate_message(
+                        Message(role="system", content=protocol_prompt)
+                    )
                 requested_budget = (
                     final_options.completion_budget()
                     or controller.completion_budget
@@ -1462,6 +1473,7 @@ class AgentLoop:
                     messages,
                     synthesis_notice,
                     completion_budget=requested_budget,
+                    input_overhead_tokens=input_overhead_tokens,
                     cancellation_event=cancellation_event,
                     on_compaction=lambda result: emit_context_compaction(
                         result, state.current_round, on_event
@@ -1478,6 +1490,7 @@ class AgentLoop:
                 recover_protocol_artifact=False,
                 independent_overflow_recovery=controller is not None,
                 final_answer_completion_budget=requested_budget,
+                final_answer_input_overhead_tokens=input_overhead_tokens,
                 retry_transient_errors=False,
                 on_failed_attempt_usage=state.turn_usage.accumulate,
                 buffer_terminal_answer=True,

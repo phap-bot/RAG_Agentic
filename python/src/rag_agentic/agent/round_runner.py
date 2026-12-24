@@ -729,6 +729,7 @@ class AgentRoundRunner:
         recover_protocol_artifact: bool = True,
         independent_overflow_recovery: bool = False,
         final_answer_completion_budget: int | None = None,
+        final_answer_input_overhead_tokens: int = 0,
         retry_transient_errors: bool = True,
         on_failed_attempt_usage: Callable[[TokenUsage], None] | None = None,
         buffer_terminal_answer: bool = False,
@@ -802,6 +803,7 @@ class AgentRoundRunner:
                                 messages,
                                 options.runtime_notice if options is not None else "",
                                 completion_budget=final_answer_completion_budget,
+                                input_overhead_tokens=final_answer_input_overhead_tokens,
                                 cancellation_event=cancellation_event,
                                 on_compaction=lambda result: emit_context_compaction(
                                     result, iteration, on_event
@@ -876,6 +878,7 @@ class AgentRoundRunner:
                         messages,
                         options.runtime_notice if options is not None else "",
                         completion_budget=final_answer_completion_budget,
+                        input_overhead_tokens=final_answer_input_overhead_tokens,
                         cancellation_event=cancellation_event,
                         on_compaction=lambda result: emit_context_compaction(
                             result, iteration, on_event

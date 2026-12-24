@@ -1281,6 +1281,53 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(2_000, chat.calls[0][1].max_completion_tokens)
         self.assertEqual(20_900, state.turn_usage.total_tokens)
 
+    def test_final_synthesis_bounds_large_tool_result_and_keeps_call_pair(self):
+        settings = CompactionSettings(
+            enabled=True,
+            max_context_tokens=8_192,
+            reserve_tokens=1_000,
+            keep_recent_tokens=1_000,
+        ).normalize()
+        controller = ContextWindowController(
+            None, Estimator(), settings=settings, completion_budget=2_048
+        )
+        call = ToolCall(
+            id="call-large",
+            type="function",
+            function=FunctionCall(name="large_search", arguments="{}"),
+        )
+        chat = FakeChat([[answer("Bounded answer.")]])
+        messages = [
+            Message(role="system", content="Use only evidence."),
+            Message(role="user", content="Summarize the evidence."),
+            Message(role="assistant", tool_calls=[call]),
+            Message(
+                role="tool",
+                name="large_search",
+                tool_call_id="call-large",
+                content="synthetic evidence " * 10_000,
+            ),
+        ]
+
+        state = AgentState()
+        AgentLoop(
+            AgentRoundRunner(chat, {}, context_controller=controller), max_iterations=0
+        ).run_turn(messages, state=state)
+
+        sent = chat.calls[0][0]
+        assistant_call = next(message for message in sent if message.role == "assistant")
+        tool_result = next(message for message in sent if message.role == "tool")
+        self.assertEqual("call-large", assistant_call.tool_calls[0].id)
+        self.assertEqual("call-large", tool_result.tool_call_id)
+        self.assertIn("Tool result compacted", tool_result.content)
+        self.assertLessEqual(
+            controller.final_answer_input_tokens(sent, FINAL_SYNTHESIS_NOTICE)
+            + chat.calls[0][1].max_completion_tokens
+            + 4_096,
+            settings.max_context_tokens,
+        )
+        self.assertEqual("Bounded answer.", state.final_answer)
+
     def test_final_synthesis_overflow_retry_keeps_partial_usage_without_total(self):
         settings = CompactionSettings(
             enabled=True,

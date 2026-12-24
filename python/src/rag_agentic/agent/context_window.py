@@ -149,6 +149,7 @@ class ContextWindowController:
         notice: str,
         *,
         completion_budget: int,
+        input_overhead_tokens: int = 0,
         cancellation_event: Event | None = None,
         on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], int]:
@@ -157,7 +158,10 @@ class ContextWindowController:
         if max_context <= 0:
             return messages, completion_budget
 
-        input_budget = max(max_context - completion_budget - CONTEXT_SAFETY_TOKENS, 1)
+        input_budget = max(
+            max_context - completion_budget - CONTEXT_SAFETY_TOKENS - input_overhead_tokens,
+            1,
+        )
         if self.final_answer_input_tokens(messages, notice) > input_budget:
             compacted, changed = self.run_compaction(
                 messages,
@@ -170,12 +174,23 @@ class ContextWindowController:
             if input_tokens > input_budget:
                 messages, _ = self._trim_final_tool_results(messages, notice, input_budget)
 
-        available = max_context - self.final_answer_input_tokens(messages, notice) - CONTEXT_SAFETY_TOKENS
+        available = (
+            max_context
+            - self.final_answer_input_tokens(messages, notice)
+            - input_overhead_tokens
+            - CONTEXT_SAFETY_TOKENS
+        )
         clamped_budget = max(min(completion_budget, available), 1)
-        if self.final_answer_input_tokens(messages, notice) + clamped_budget > max_context:
+        if (
+            self.final_answer_input_tokens(messages, notice)
+            + input_overhead_tokens
+            + clamped_budget
+            > max_context
+        ):
             raise ContextWindowBudgetError(
                 "final answer synthesis cannot fit after compaction: estimated input "
-                f"{self.final_answer_input_tokens(messages, notice)} tokens plus completion "
+                f"{self.final_answer_input_tokens(messages, notice) + input_overhead_tokens} "
+                "tokens plus completion "
                 f"budget {clamped_budget} exceeds context window {max_context}"
             )
         return messages, clamped_budget
@@ -186,6 +201,7 @@ class ContextWindowController:
         notice: str,
         *,
         completion_budget: int | None = None,
+        input_overhead_tokens: int = 0,
         cancellation_event: Event | None = None,
         on_compaction: Callable[[CompactionResult], None] | None = None,
     ) -> tuple[list[Message], bool]:
@@ -202,7 +218,8 @@ class ContextWindowController:
         input_budget = max(
             self.settings.max_context_tokens
             - (completion_budget or self.completion_budget or DEFAULT_COMPLETION_BUDGET)
-            - CONTEXT_SAFETY_TOKENS,
+            - CONTEXT_SAFETY_TOKENS
+            - input_overhead_tokens,
             1,
         )
         if self.final_answer_input_tokens(compacted, notice) > input_budget or not changed:
