@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from rag_agentic.agent.think_stream import strip_think_blocks
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import ChatResponse
 
 CONTENT_FILTER_FALLBACK = (
@@ -30,12 +31,12 @@ class ResponseVerdict:
 
 def is_natural_stop_finish_reason(reason: str) -> bool:
     """Whether the provider ended the assistant message normally."""
-    return reason.strip().lower() in {"stop", "end_turn", "stop_sequence"}
+    return _trim_go_space(reason).lower() in {"stop", "end_turn", "stop_sequence"}
 
 
 def is_length_finish_reason(reason: str) -> bool:
     """Whether the provider stopped at an output or context token limit."""
-    return reason.strip().lower() in {
+    return _trim_go_space(reason).lower() in {
         "length",
         "max_tokens",
         "max_output_tokens",
@@ -63,7 +64,7 @@ def analyze_response(response: ChatResponse) -> ResponseVerdict:
 
     if is_length_finish_reason(response.finish_reason) and not response.tool_calls:
         response.content = strip_think_blocks(response.content)
-        if not response.content.strip():
+        if not _trim_go_space(response.content):
             return ResponseVerdict(done=True, empty_content=True)
         return ResponseVerdict(done=True, final_answer=response.content, truncated=True)
 

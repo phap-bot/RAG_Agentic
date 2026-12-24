@@ -18,6 +18,8 @@ class ResponsePolicyTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertTrue(is_length_finish_reason(reason))
         self.assertFalse(is_natural_stop_finish_reason("content_filter"))
+        self.assertFalse(is_natural_stop_finish_reason("\x1cstop\x1c"))
+        self.assertFalse(is_length_finish_reason("\x1clength\x1c"))
         self.assertFalse(is_length_finish_reason("stop"))
 
     def test_natural_stop_strips_thinking_and_preserves_answer(self):
@@ -64,6 +66,13 @@ class ResponsePolicyTests(unittest.TestCase):
                 self.assertTrue(verdict.done)
                 self.assertTrue(verdict.empty_content)
                 self.assertFalse(verdict.truncated)
+
+    def test_go_trim_space_preserves_control_only_truncated_answer(self):
+        verdict = analyze_response(ChatResponse(finish_reason="length", content="\x1c"))
+        self.assertTrue(verdict.done)
+        self.assertTrue(verdict.truncated)
+        self.assertFalse(verdict.empty_content)
+        self.assertEqual("\x1c", verdict.final_answer)
 
     def test_tool_calls_keep_round_non_terminal_for_all_finish_reasons(self):
         call = LLMToolCall(

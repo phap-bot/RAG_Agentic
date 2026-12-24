@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from rag_agentic.agent.response_policy import is_length_finish_reason
+from rag_agentic.application.search_text import _trim_go_space
 from rag_agentic.models.api import ChatResponse
 
 MAX_REPEATED_RESPONSE_ROUNDS = 2
@@ -71,7 +72,7 @@ class ResponseLoopGuard:
             if self._consecutive_length >= self.max_length_rounds:
                 answer = (
                     response.content
-                    if response.content.strip() and not response.tool_calls
+                    if _trim_go_space(response.content) and not response.tool_calls
                     else TRUNCATED_ANSWER_FALLBACK
                 )
                 return LoopGuardDecision(
@@ -102,7 +103,7 @@ class ResponseLoopGuard:
                 reason="repeated_response",
                 answer=(
                     response.content
-                    if response.content.strip()
+                    if _trim_go_space(response.content)
                     else STALLED_ANSWER_FALLBACK
                 ),
             )

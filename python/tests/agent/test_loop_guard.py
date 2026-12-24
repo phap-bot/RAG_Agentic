@@ -34,6 +34,14 @@ class ResponseLoopGuardTests(unittest.TestCase):
         decision = guard.observe(ChatResponse(content=" \n "))
         self.assertEqual(STALLED_ANSWER_FALLBACK, decision.answer)
 
+    def test_go_trim_space_preserves_control_only_repeated_answer(self):
+        guard = ResponseLoopGuard()
+        guard.observe(ChatResponse(content="\x1c"))
+        guard.observe(ChatResponse(content="\x1c"))
+        decision = guard.observe(ChatResponse(content="\x1c"))
+        self.assertTrue(decision.stop)
+        self.assertEqual("\x1c", decision.answer)
+
     def test_tool_work_breaks_repeated_plain_response_sequence(self):
         guard = ResponseLoopGuard()
         for _ in range(2):
