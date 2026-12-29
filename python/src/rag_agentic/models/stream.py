@@ -392,6 +392,7 @@ class StreamAssembler:
                 tool_calls=self.ordered_tool_calls(),
                 usage=self.usage,
                 finish_reason=FinishReasonIncomplete,
+                stream_cause=error,
             )
         )
 

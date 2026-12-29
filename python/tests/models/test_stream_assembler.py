@@ -112,12 +112,14 @@ def test_eof_without_finish_is_incomplete_and_fail_emits_error_with_partial_call
     failed = StreamAssembler()
     apply(failed, Delta(reasoning="thinking"))
     apply(failed, Delta(tool_calls=[ToolCallDelta(index=0, id="c", name="search")]))
-    failed_events = list(failed.fail(RuntimeError("broken stream")))
+    failure = ConnectionError("broken stream")
+    failed_events = list(failed.fail(failure))
     assert failed_events[0].response_type == ResponseType.THINKING
     assert failed_events[0].done is True
     error = failed_events[-1]
     assert error.response_type == ResponseType.ERROR
     assert error.content == "broken stream"
+    assert error.stream_cause is failure
     assert error.finish_reason == FinishReasonIncomplete
     assert [call.id for call in error.tool_calls] == ["c"]
 
