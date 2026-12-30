@@ -1,0 +1,147 @@
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from rag_agentic.agent.round_runner import AgentStreamEvent
+from rag_agentic.application.agent_turn_service import AgentTurnRequest
+from rag_agentic.models.api import Message
+from rag_agentic.transport.agent_session import (
+    AgentSessionEventChannel,
+    AgentTransportTurn,
+    create_agent_session_router,
+)
+
+
+class SessionService:
+    def __init__(self):
+        self.calls = []
+
+    def run_request(
+        self,
+        context,
+        request,
+        *,
+        user_content=None,
+        user_message=None,
+        **engine_options,
+    ):
+        self.calls.append(
+            (context, request, user_content, user_message, engine_options)
+        )
+        engine_options["on_event"](
+            AgentStreamEvent(
+                kind="answer",
+                content="Streaming answer",
+                done=True,
+                iteration=2,
+                event_id="answer-event",
+            )
+        )
+        return object()
+
+
+def _turn(session_id="session-agent"):
+    return AgentTransportTurn(
+        request=AgentTurnRequest(
+            messages=(Message(role="user", content="Question"),),
+            caller_tenant_id=23,
+            session_id=session_id,
+            request_id="request-agent",
+            message_id="assistant-agent",
+        ),
+        user_content="Question with metadata",
+        engine_options={"runtime_tool_sets": ()},
+    )
+
+
+def test_agent_route_streams_events_and_passes_authorized_turn():
+    service = SessionService()
+    principal = object()
+    resolved = []
+
+    async def resolve(caller, session_id, body):
+        resolved.append((caller, session_id, body))
+        return _turn(session_id)
+
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            service,
+            resolve,
+            principal_dependency=lambda: principal,
+        )
+    )
+
+    response = TestClient(app).post(
+        "/agent-chat/session-agent",
+        json={"query": "question", "tool_names": ["search_knowledge"]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text == (
+        "id: request-agent\nevent: message\ndata: "
+        '{"id":"request-agent","response_type":"answer",'
+        '"content":"Streaming answer","done":true,"data":'
+        '{"event_id":"answer-event","iteration":2}}\n\n'
+        "id: request-agent\nevent: message\ndata: "
+        '{"id":"request-agent","response_type":"complete",'
+        '"content":"","done":true,"session_id":"session-agent",'
+        '"assistant_message_id":"assistant-agent"}\n\n'
+    )
+    assert resolved == [
+        (principal, "session-agent", {"query": "question", "tool_names": ["search_knowledge"]})
+    ]
+    assert len(service.calls) == 1
+    assert service.calls[0][1].message_id == "assistant-agent"
+    assert service.calls[0][2] == "Question with metadata"
+    assert service.calls[0][4]["cancellation_event"] is not None
+
+
+def test_agent_route_rejects_resolver_session_mismatch():
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            SessionService(),
+            lambda _principal, _session_id, _body: _turn("other-session"),
+            principal_dependency=lambda: object(),
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "session not found"}
+
+
+def test_agent_route_rejects_non_object_json():
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            SessionService(),
+            lambda _principal, _session_id, _body: _turn(),
+            principal_dependency=lambda: object(),
+        )
+    )
+
+    response = TestClient(app).post(
+        "/agent-chat/session-agent",
+        content='["query"]',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "request body must be a JSON object"}
+
+
+def test_agent_event_channel_maps_resets_to_replace_progress_events():
+    channel = AgentSessionEventChannel()
+    assert channel.emit(
+        AgentStreamEvent(kind="answer_reset", iteration=3, event_id="answer-event")
+    )
+
+    event = channel.next_event()
+
+    assert event is not None
+    assert event["response_type"] == "progress"
+    assert event["data"] == {"event_id": "answer-event", "iteration": 3, "replace": True}
+    channel.close()

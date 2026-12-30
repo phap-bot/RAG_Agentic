@@ -110,6 +110,7 @@ class AgentTurnService:
 
     def run_turn(self, request: AgentTurnRequest, **engine_options: Any) -> Any:
         """Build KB/document context and execute the configured agent loop."""
+        context = engine_options.pop("context", None)
         if self._turn_finalizer is not None:
             existing_before_complete = engine_options.pop("before_complete", None)
 
@@ -153,7 +154,7 @@ class AgentTurnService:
                 layout.input_dir,
                 attachments,
                 parsed_text_by_resource_ref,
-                context=engine_options.get("context"),
+                context=context,
                 tenant_id=request.caller_tenant_id,
                 sandbox_config_id=request.sandbox_config_id,
             )
