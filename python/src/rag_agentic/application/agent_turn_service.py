@@ -74,6 +74,9 @@ class AgentTurnRequest:
     session_id: str = ""
     sandbox_config_id: str = ""
     message_id: str = ""
+    request_id: str = ""
+    user_message_id: str = ""
+    turn_lease_held: bool = False
 
 
 class AgentTurnService:

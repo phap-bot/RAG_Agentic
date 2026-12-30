@@ -1,0 +1,120 @@
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from rag_agentic.application.agent_turn_service import AgentTurnRequest
+from rag_agentic.application.repository.message import (
+    ConversationMessage,
+    MessageRepository,
+    metadata,
+)
+from rag_agentic.application.session_agent import AgentSessionService
+from rag_agentic.application.session_turn_lease import SessionTurnLeaseCoordinator
+from rag_agentic.application.session_turn_messages import SessionTurnMessageService
+from rag_agentic.models.api import Message
+
+
+def test_agent_session_persists_turn_rows_inside_lease_before_dispatch():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+    timeline = []
+
+    class AgentTurns:
+        def run_turn(self, request, **kwargs):
+            timeline.append(
+                ("dispatch", request.user_message_id, request.message_id, request.turn_lease_held)
+            )
+            assert kwargs["context"] == "leased-context"
+            assert request.messages[-1].content == "Typed question"
+            assert repository.get_message(request.session_id, request.user_message_id) is not None
+            assistant = repository.get_message(request.session_id, request.message_id)
+            assert assistant is not None and not assistant.is_completed
+            return "agent-result"
+
+    class Leases:
+        def reject_send_if_rewinding(self, *_args):
+            timeline.append(("rewind-check", "session-agent"))
+
+        def hold_sandbox_turn(self, *_args, **_kwargs):
+            timeline.append(("sandbox-hold", "session-agent"))
+            return "leased-context", lambda: timeline.append(("release", "session-agent"))
+
+    request = AgentTurnRequest(
+        messages=(Message(role="user", content="What is in this report?"),),
+        caller_tenant_id=23,
+        session_id="session-agent",
+        request_id="request-agent",
+        sandbox_config_id="sandbox-config",
+    )
+    service = AgentSessionService(
+        AgentTurns(),
+        SessionTurnMessageService(repository),
+        turn_leases=Leases(),
+    )
+
+    result = service.run_request(
+        "request-context",
+        request,
+        user_content="Typed question",
+        user_message=ConversationMessage(
+            "",
+            "session-agent",
+            "user",
+            "Typed question",
+            channel="web",
+            execution_context={"web_search_enabled": True},
+        ),
+    )
+
+    assert result == "agent-result"
+    assert [item[0] for item in timeline] == ["rewind-check", "sandbox-hold", "dispatch", "release"]
+    assert timeline[2][1] and timeline[2][2] and timeline[2][3] is True
+    assistant = repository.get_message("session-agent", timeline[2][2])
+    user = repository.get_message("session-agent", timeline[2][1])
+    assert assistant is not None and assistant.role == "assistant" and not assistant.is_completed
+    assert user is not None and user.content == "Typed question"
+    assert user.channel == "web"
+    assert user.execution_context == {"web_search_enabled": True}
+    engine.dispose()
+
+
+def test_agent_session_releases_lease_when_dispatch_fails():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+    calls = []
+
+    class Gate:
+        def hold_send(self, _session_id):
+            calls.append("hold")
+            return lambda: calls.append("release")
+
+        def rewind_held(self, _session_id):
+            return False
+
+    class AgentTurns:
+        def run_turn(self, _request, **_kwargs):
+            calls.append("dispatch")
+            raise RuntimeError("agent failed")
+
+    request = AgentTurnRequest(
+        messages=(Message(role="user", content="Question"),),
+        caller_tenant_id=23,
+        session_id="session-failure",
+        request_id="request-failure",
+    )
+    service = AgentSessionService(
+        AgentTurns(),
+        SessionTurnMessageService(repository),
+        turn_leases=SessionTurnLeaseCoordinator(Gate()),
+    )
+
+    try:
+        service.run_request("context", request)
+    except RuntimeError as exc:
+        assert str(exc) == "agent failed"
+    else:
+        raise AssertionError("agent dispatch error should propagate")
+
+    assert calls == ["hold", "dispatch", "release"]
+    engine.dispose()
