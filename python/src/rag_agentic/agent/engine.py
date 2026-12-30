@@ -32,6 +32,7 @@ from rag_agentic.agent.steer import (
     sanitize_steer_content,
     steer_message_content,
 )
+from rag_agentic.agent.tool_loop_guard import REPEATED_TOOL_ROUND_NOTICE
 from rag_agentic.agent.think_stream import strip_think_blocks
 from rag_agentic.agent.suspend import (
     RUN_SNAPSHOT_VERSION,
@@ -467,7 +468,9 @@ class AgentLoop:
         before_model_request: Callable[[list[Message]], None] | None = None
         runtime_context_originals: dict[str, str] = {}
         if steer_sink is not None or background_run is not None or collaboration is not None or runtime_context is not None:
-            def drain_before_model_request(transcript: list[Message]) -> None:
+            def drain_before_model_request(transcript: list[Message]) -> bool:
+                nonlocal pending_runtime_notice
+                messages_before = len(transcript)
                 if steer_sink is not None:
                     self._drain_steer_messages(
                         steer_sink,
@@ -510,6 +513,10 @@ class AgentLoop:
                         )
                         runtime_context_originals[rendered] = user_message.content
                         transcript[user_index] = replace(user_message, content=rendered)
+                if len(transcript) > messages_before:
+                    self.runner.tool_loop_guard.reset()
+                    if pending_runtime_notice == REPEATED_TOOL_ROUND_NOTICE:
+                        pending_runtime_notice = ""
                 if collaboration_snapshot is not None:
                     collaboration_snapshot.query = turn_state.turn_query
                     collaboration_snapshot.completed_steps = deepcopy(turn_state.round_steps)
@@ -520,6 +527,8 @@ class AgentLoop:
                     collaboration_snapshot.image_urls = list(turn_state.turn_image_urls)
                     collaboration_snapshot.user_messages = dict(turn_state.user_messages)
                     collaboration_snapshot.knowledge_refs = list(turn_state.knowledge_refs)
+
+                return len(transcript) > messages_before
 
             before_model_request = drain_before_model_request
 

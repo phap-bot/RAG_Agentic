@@ -189,6 +189,58 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("I found no matching evidence.", result.state.final_answer)
         self.assertTrue(result.state.is_complete)
 
+    def test_steer_input_before_next_model_request_resets_tool_loop_warning(self):
+        class SteerSink:
+            def __init__(self):
+                self.poll_count = 0
+
+            def poll_steer(
+                self, _session_id, _message_id, _offset, *, cancellation_event=None
+            ):
+                self.poll_count += 1
+                if self.poll_count == 4:
+                    return [{"id": "correction", "content": "check the new source"}], 1
+                return [], self.poll_count - 1
+
+            def persist_steer_message(
+                self,
+                _session_id,
+                _message_id,
+                _steer_id,
+                _content,
+                _mentioned_items,
+                _channel,
+                *,
+                cancellation_event=None,
+            ):
+                return "steer-row"
+
+        repeated_tools = [
+            [answer(calls=[llm_call()], finish="tool_calls")]
+            for _ in range(MAX_REPEATED_TOOL_ROUNDS)
+        ]
+        chat = FakeChat([*repeated_tools, [answer("Done with the correction.")]])
+        state = AgentState()
+        result = AgentLoop(
+            AgentRoundRunner(
+                chat,
+                {"search": lambda _args: ToolResult(success=True, output="same")},
+            ),
+            max_iterations=10,
+        ).run_turn(
+            [Message(role="user", content="Inspect the source")],
+            state=state,
+            steer_sink=SteerSink(),
+            session_id="session-1",
+            message_id="message-1",
+        )
+
+        self.assertEqual(7, len(chat.calls))
+        self.assertNotEqual(REPEATED_TOOL_ROUND_NOTICE, chat.calls[3][1].runtime_notice)
+        self.assertTrue(any("check the new source" in message.content for message in chat.calls[3][0]))
+        self.assertEqual("", state.tool_loop_stop)
+        self.assertEqual("Done with the correction.", result.state.final_answer)
+
     def test_completion_budget_matches_go_defaults_sandbox_floor_and_model_cap(self):
         self.assertEqual(24_576, completion_budget_for())
         self.assertEqual(4_096, completion_budget_for(4_096))

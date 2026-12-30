@@ -414,7 +414,7 @@ class AgentRoundRunner:
         options: Options | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         cancellation_event: Event | None = None,
-        before_model_request: Callable[[list[Message]], None] | None = None,
+        before_model_request: Callable[[list[Message]], bool | None] | None = None,
         background_run: BackgroundRun | None = None,
         extra_tool_handlers: Mapping[str, ToolHandler | ContextualToolHandler] | None = None,
         collaboration_snapshot: RunSnapshot | None = None,
@@ -742,7 +742,7 @@ class AgentRoundRunner:
         retry_transient_errors: bool = True,
         on_failed_attempt_usage: Callable[[TokenUsage], None] | None = None,
         buffer_terminal_answer: bool = False,
-        before_model_request: Callable[[list[Message]], None] | None = None,
+        before_model_request: Callable[[list[Message]], bool | None] | None = None,
     ) -> ChatResponse:
         """Collect a complete response, optionally preparing the compacted transcript.
 
@@ -762,8 +762,11 @@ class AgentRoundRunner:
             if changed:
                 messages[:] = managed
 
-        if before_model_request is not None:
-            before_model_request(messages)
+        if before_model_request is not None and before_model_request(messages):
+            runtime_notice = (options.runtime_notice if options is not None else "").replace(
+                REPEATED_TOOL_ROUND_NOTICE, ""
+            ).strip()
+            options = replace(options or Options(), runtime_notice=runtime_notice)
 
         transient_retries = 0
         overflow_error_checked = False
