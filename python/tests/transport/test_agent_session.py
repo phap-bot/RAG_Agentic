@@ -133,6 +133,47 @@ def test_agent_route_rejects_non_object_json():
     assert response.json() == {"detail": "request body must be a JSON object"}
 
 
+def test_agent_route_forwards_prompt_events_bound_by_the_resolver():
+    class PromptService:
+        emit = None
+
+        def run_request(self, *_args, **_kwargs):
+            assert self.emit is not None
+            self.emit(
+                {
+                    "id": "approval-1-required",
+                    "type": "tool_approval_required",
+                    "session_id": "session-agent",
+                    "metadata": {"assistant_message_id": "assistant-agent"},
+                    "data": {"pending_id": "approval-1", "tool_name": "write_file"},
+                }
+            )
+
+    service = PromptService()
+    turn = _turn()
+    turn = AgentTransportTurn(
+        request=turn.request,
+        bind_event_sink=lambda emit: setattr(service, "emit", emit),
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            service,
+            lambda _principal, _session_id, _body: turn,
+            principal_dependency=lambda: object(),
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    assert (
+        '"response_type":"tool_approval_required","content":"","done":true,'
+        '"session_id":"session-agent","assistant_message_id":"assistant-agent",'
+        '"data":{"pending_id":"approval-1","tool_name":"write_file"}'
+    ) in response.text
+
+
 def test_agent_event_channel_maps_resets_to_replace_progress_events():
     channel = AgentSessionEventChannel()
     assert channel.emit(

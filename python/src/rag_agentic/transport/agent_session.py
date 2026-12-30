@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass, replace
 import inspect
 import json
@@ -32,6 +32,12 @@ _RESPONSE_TYPES = {
     "progress": "progress",
     "tool_call": "tool_call",
     "tool_result": "tool_result",
+    "tool_approval_required": "tool_approval_required",
+    "tool_approval_resolved": "tool_approval_resolved",
+    "agent_prompt_required": "agent_prompt_required",
+    "agent_prompt_resolved": "agent_prompt_resolved",
+    "mcp_oauth_required": "mcp_oauth_required",
+    "mcp_oauth_resolved": "mcp_oauth_resolved",
     "context_compacted": "context_compacted",
     "user_message_injected": "user_message_injected",
 }
@@ -45,6 +51,7 @@ class AgentTransportTurn:
     user_content: str | None = None
     user_message: ConversationMessage | None = None
     engine_options: Mapping[str, Any] | None = None
+    bind_event_sink: Callable[[Callable[[Mapping[str, Any]], bool]], None] | None = None
 
 
 class AgentTurnResolver(Protocol):
@@ -65,7 +72,9 @@ class AgentSessionEventChannel:
         self._lock = Lock()
         self._ended = False
 
-    def emit(self, event: AgentStreamEvent) -> bool:
+    def emit(self, event: AgentStreamEvent | Mapping[str, Any]) -> bool:
+        if isinstance(event, Mapping):
+            return self.emit_host_event(event)
         response_type = _RESPONSE_TYPES.get(event.kind)
         if response_type is None:
             return True
@@ -84,6 +93,32 @@ class AgentSessionEventChannel:
                 "response_type": response_type,
                 "content": event.content,
                 "done": event.done,
+                "data": data,
+            }
+        )
+
+    def emit_host_event(self, event: Mapping[str, Any]) -> bool:
+        response_type = _RESPONSE_TYPES.get(str(event.get("type") or ""))
+        if response_type is None:
+            return True
+        with self._lock:
+            if self._ended:
+                return False
+        raw_metadata = event.get("metadata")
+        metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+        raw_data = event.get("data")
+        data = dict(raw_data) if isinstance(raw_data, Mapping) else {}
+        assistant_message_id = metadata.get("assistant_message_id")
+        if not assistant_message_id:
+            assistant_message_id = data.get("assistant_message_id")
+        return self._put(
+            {
+                "id": str(event.get("id") or ""),
+                "response_type": response_type,
+                "session_id": str(event.get("session_id") or ""),
+                "assistant_message_id": str(assistant_message_id or ""),
+                "content": str(event.get("content") or ""),
+                "done": True,
                 "data": data,
             }
         )
@@ -186,6 +221,12 @@ def create_agent_session_router(
             )
 
         channel = AgentSessionEventChannel()
+        if turn.bind_event_sink is not None:
+            try:
+                turn.bind_event_sink(channel.emit_host_event)
+            except Exception as exc:
+                logger.exception("Agent event sink binding failed session_id=%s", session_id)
+                raise HTTPException(status_code=500, detail="could not bind agent event stream") from exc
         engine_options = dict(turn.engine_options or {})
         engine_options["cancellation_event"] = channel.cancellation_event
 
