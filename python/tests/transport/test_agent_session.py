@@ -29,6 +29,9 @@ class SessionService:
         user_message=None,
         **engine_options,
     ):
+        on_turn_ready = engine_options.get("on_turn_ready")
+        if on_turn_ready is not None:
+            on_turn_ready(request)
         self.calls.append(
             (context, request, user_content, user_message, engine_options)
         )
@@ -241,11 +244,12 @@ def test_agent_route_claims_live_run_before_dispatch_and_clears_it_afterward():
 
     class LiveRunObservingService(SessionService):
         def run_request(self, context, request, **kwargs):
+            result = super().run_request(context, request, **kwargs)
             assert streams.get_live_run(request.session_id) == (
                 request.message_id,
                 request.request_id,
             )
-            return super().run_request(context, request, **kwargs)
+            return result
 
     app = FastAPI()
     app.include_router(

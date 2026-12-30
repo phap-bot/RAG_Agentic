@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 import logging
-from typing import Any
+from typing import Any, Callable
 
-from rag_agentic.application.agent_turn_service import AgentTurnRequest, AgentTurnService
+from rag_agentic.application.agent_turn_service import (
+    AgentTurnRequest,
+    AgentTurnService,
+)
 from rag_agentic.application.repository.message import ConversationMessage
 from rag_agentic.application.session_turn_lease import SessionTurnLeaseCoordinator
 from rag_agentic.application.session_turn_messages import SessionTurnMessageService
@@ -38,6 +41,7 @@ class AgentSessionService:
         *,
         user_content: str | None = None,
         user_message: ConversationMessage | None = None,
+        on_turn_ready: Callable[[AgentTurnRequest], None] | None = None,
         **engine_options: Any,
     ) -> Any:
         """Save user and assistant rows before execution and release the lease."""
@@ -82,6 +86,8 @@ class AgentSessionService:
                 user_message_id=persisted.user_message_id,
                 turn_lease_held=lease_already_held,
             )
+            if on_turn_ready is not None:
+                on_turn_ready(prepared_request)
             return self._agent_turns.run_turn(
                 prepared_request,
                 context=run_context,

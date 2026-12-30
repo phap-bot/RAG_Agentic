@@ -322,23 +322,39 @@ def create_agent_session_router(
                 ) from exc
         if stream_manager is not None:
             try:
-                stream_manager.set_live_run(
-                    session_id,
-                    resolved_request.message_id,
-                    resolved_request.request_id,
+                active_message_id, _active_request_id = stream_manager.get_live_run(
+                    session_id
                 )
-            except LiveRunExistsError as exc:
-                raise HTTPException(
-                    status_code=409, detail="session already has a live agent run"
-                ) from exc
             except Exception as exc:
                 logger.exception(
-                    "Agent live-run claim failed session_id=%s", session_id
+                    "Agent live-run lookup failed session_id=%s", session_id
                 )
                 raise HTTPException(
-                    status_code=500, detail="could not claim live agent run"
+                    status_code=500, detail="could not check live agent run"
                 ) from exc
+            if active_message_id and active_message_id != resolved_request.message_id:
+                raise HTTPException(
+                    status_code=409, detail="session already has a live agent run"
+                )
         engine_options = dict(turn.engine_options or {})
+        if stream_manager is not None:
+
+            def claim_live_run(prepared_request: AgentTurnRequest) -> None:
+                try:
+                    stream_manager.set_live_run(
+                        prepared_request.session_id,
+                        prepared_request.message_id,
+                        prepared_request.request_id,
+                    )
+                except LiveRunExistsError:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Agent live-run claim failed session_id=%s", session_id
+                    )
+                    raise RuntimeError("could not claim live agent run") from exc
+
+            engine_options["on_turn_ready"] = claim_live_run
         if stream_manager is not None and message_repository is not None:
             engine_options.setdefault(
                 "steer_sink",
