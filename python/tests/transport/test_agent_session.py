@@ -307,7 +307,18 @@ def test_agent_route_hands_unconsumed_steer_to_a_persisted_follow_up_run():
         def delete_message(self, _session_id, message_id):
             return self.rows.pop(message_id, None) is not None
 
-    streams = MemoryStreamManager()
+    class FailOnceCarryOverStreams(MemoryStreamManager):
+        def __init__(self):
+            super().__init__()
+            self.failed_carry_over = False
+
+        def append_steer_events(self, session_id, message_id, events):
+            if message_id == "assistant-follow-up" and not self.failed_carry_over:
+                self.failed_carry_over = True
+                raise RuntimeError("temporary stream write failure")
+            return super().append_steer_events(session_id, message_id, events)
+
+    streams = FailOnceCarryOverStreams()
     messages = Messages()
 
     class FollowUpService:
@@ -349,7 +360,12 @@ def test_agent_route_hands_unconsumed_steer_to_a_persisted_follow_up_run():
                 message_id=saved_assistant.id,
                 user_message_id=saved_user.id,
             )
-            engine_options["on_turn_ready"](prepared)
+            try:
+                engine_options["on_turn_ready"](prepared)
+            except Exception:
+                messages.delete_message(request.session_id, saved_assistant.id)
+                messages.delete_message(request.session_id, saved_user.id)
+                raise
             self.requests.append((prepared, user_content, user_message))
             on_event(
                 AgentStreamEvent(
@@ -400,7 +416,10 @@ def test_agent_route_hands_unconsumed_steer_to_a_persisted_follow_up_run():
 
     service = FollowUpService()
 
+    resolved_follow_ups = []
+
     def resolve_follow_up(_principal, previous, event):
+        resolved_follow_ups.append(event.id)
         return AgentTransportTurn(
             request=replace(
                 previous,
@@ -426,6 +445,7 @@ def test_agent_route_hands_unconsumed_steer_to_a_persisted_follow_up_run():
 
     assert response.status_code == 200
     assert len(service.requests) == 2
+    assert resolved_follow_ups == ["steer-first", "steer-first"]
     first, second = service.requests
     assert first[0].message_id == "assistant-agent"
     assert second[0].message_id == "assistant-follow-up"
@@ -462,8 +482,10 @@ def test_agent_route_leaves_backlog_pending_when_follow_up_resolution_fails():
             return result
 
     def fail_follow_up(_principal, _previous, _event):
+        attempts.append("resolve")
         raise RuntimeError("authorization lookup failed")
 
+    attempts = []
     app = FastAPI()
     app.include_router(
         create_agent_session_router(
@@ -479,6 +501,7 @@ def test_agent_route_leaves_backlog_pending_when_follow_up_resolution_fails():
 
     assert response.status_code == 200
     assert '"response_type":"error"' in response.text
+    assert attempts == ["resolve", "resolve"]
     events, _offset = streams.get_steer_events("session-agent", "assistant-agent", 0)
     assert len(events) == 1
     assert events[0].data.get("consumed") is not True

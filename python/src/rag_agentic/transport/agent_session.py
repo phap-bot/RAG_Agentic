@@ -383,6 +383,7 @@ def create_agent_session_router(
                 event_channel: AgentSessionEventChannel,
                 *,
                 parent_message_id: str = "",
+                parent_request_id: str = "",
                 parent_steer_id: str = "",
                 parent_injected_ids: tuple[str, ...] | set[str] = (),
                 carry_over: tuple[StreamEvent, ...] = (),
@@ -439,12 +440,16 @@ def create_agent_session_router(
                                     )
                             except Exception:
                                 if claimed:
-                                    stream_manager.clear_live_run(
-                                        session_id, prepared_request.message_id
-                                    )
-                                    stream_manager.drop_message_streams(
-                                        session_id, [prepared_request.message_id]
-                                    )
+                                    try:
+                                        stream_manager.drop_message_streams(
+                                            session_id, [prepared_request.message_id]
+                                        )
+                                    finally:
+                                        stream_manager.claim_live_run(
+                                            session_id,
+                                            parent_message_id,
+                                            parent_request_id,
+                                        )
                                     if (
                                         prepared_request.message_id
                                         in claimed_message_ids
@@ -502,6 +507,86 @@ def create_agent_session_router(
                 )
                 return current_sink, result
 
+            async def make_follow_up(
+                previous: AgentTransportTurn, event: StreamEvent
+            ) -> AgentTransportTurn:
+                if inspect.iscoroutinefunction(follow_up_resolver):
+                    resolved = await follow_up_resolver(
+                        principal, previous.request, event
+                    )
+                else:
+                    resolved = await asyncio.to_thread(
+                        follow_up_resolver, principal, previous.request, event
+                    )
+                    if inspect.isawaitable(resolved):
+                        resolved = await resolved
+                if not isinstance(resolved, AgentTransportTurn):
+                    raise TypeError("invalid agent follow-up resolver result")
+                if resolved.request.session_id != session_id:
+                    raise ValueError("follow-up resolver returned another session")
+                request_id = str(uuid4())
+                follow_up_request = replace(
+                    resolved.request,
+                    message_id=(
+                        resolved.request.message_id
+                        if resolved.request.message_id
+                        and resolved.request.message_id != previous.request.message_id
+                        else str(uuid4())
+                    ),
+                    request_id=request_id,
+                    user_message_id="",
+                    state=None,
+                    image_urls=(),
+                    image_description="",
+                    attachments=(),
+                    staged_attachments=(),
+                    quoted_context="",
+                )
+                channel_name = event.data.get("channel")
+                mentions = event.data.get("mentioned_items")
+                mentioned_items = (
+                    tuple(
+                        {
+                            key: item.get(key, "")
+                            for key in (
+                                "id",
+                                "name",
+                                "type",
+                                "kb_type",
+                                "kb_id",
+                                "kb_name",
+                                "service_id",
+                                "skill_name",
+                            )
+                        }
+                        for item in mentions
+                        if isinstance(item, Mapping)
+                    )
+                    if isinstance(mentions, Sequence)
+                    and not isinstance(mentions, (str, bytes, bytearray))
+                    else ()
+                )
+                follow_up_message = ConversationMessage(
+                    id="",
+                    session_id=session_id,
+                    role="user",
+                    content=event.content,
+                    request_id=request_id,
+                    mentioned_items=mentioned_items,
+                    channel=(
+                        channel_name
+                        if isinstance(channel_name, str) and channel_name.strip()
+                        else "web"
+                    ),
+                    is_completed=True,
+                )
+                return replace(
+                    resolved,
+                    request=follow_up_request,
+                    user_content=event.content,
+                    user_message=follow_up_message,
+                )
+
             current_turn = turn
             current_sink = engine_options.get("steer_sink")
             try:
@@ -539,119 +624,67 @@ def create_agent_session_router(
                     if not backlog:
                         break
                     first, *remaining = backlog
-                    try:
-                        if inspect.iscoroutinefunction(follow_up_resolver):
-                            next_turn = await follow_up_resolver(
-                                principal, current_turn.request, first
-                            )
-                        else:
-                            next_turn = await asyncio.to_thread(
-                                follow_up_resolver,
-                                principal,
-                                current_turn.request,
-                                first,
-                            )
-                            if inspect.isawaitable(next_turn):
-                                next_turn = await next_turn
-                        if not isinstance(next_turn, AgentTransportTurn):
-                            raise TypeError("invalid agent follow-up resolver result")
-                        if next_turn.request.session_id != session_id:
-                            raise ValueError(
-                                "follow-up resolver returned another session"
-                            )
-                        next_request = replace(
-                            next_turn.request,
-                            message_id=(
-                                next_turn.request.message_id
-                                if next_turn.request.message_id
-                                and next_turn.request.message_id
-                                != current_turn.request.message_id
-                                else str(uuid4())
-                            ),
-                            request_id=str(uuid4()),
-                            user_message_id="",
-                            state=None,
-                            image_urls=(),
-                            image_description="",
-                            attachments=(),
-                            staged_attachments=(),
-                            quoted_context="",
-                        )
-                        channel_name = first.data.get("channel")
-                        mentions = first.data.get("mentioned_items")
-                        mentioned_items = (
-                            tuple(
-                                {
-                                    key: item.get(key, "")
-                                    for key in (
-                                        "id",
-                                        "name",
-                                        "type",
-                                        "kb_type",
-                                        "kb_id",
-                                        "kb_name",
-                                        "service_id",
-                                        "skill_name",
-                                    )
-                                }
-                                for item in mentions
-                                if isinstance(item, Mapping)
-                            )
-                            if isinstance(mentions, Sequence)
-                            and not isinstance(mentions, (str, bytes, bytearray))
-                            else ()
-                        )
-                        follow_up_message = ConversationMessage(
-                            id="",
-                            session_id=session_id,
-                            role="user",
-                            content=first.content,
-                            request_id=next_request.request_id,
-                            mentioned_items=mentioned_items,
-                            channel=(
-                                channel_name
-                                if isinstance(channel_name, str)
-                                and channel_name.strip()
-                                else "web"
-                            ),
-                            is_completed=True,
-                        )
-                        next_turn = replace(
-                            next_turn,
-                            request=next_request,
-                            user_content=first.content,
-                            user_message=follow_up_message,
-                        )
-                        follow_up_channel = AgentSessionEventChannel(
-                            stream_manager=stream_manager,
-                            session_id=session_id,
-                            message_id=next_request.message_id,
-                            persist_only=True,
-                        )
-                        previous_turn = current_turn
+                    handed_off = False
+                    for attempt in range(2):
                         try:
-                            current_sink, _result = await run_turn(
-                                next_turn,
-                                follow_up_channel,
-                                parent_message_id=previous_turn.request.message_id,
-                                parent_steer_id=first.id,
-                                parent_injected_ids=set(injected),
-                                carry_over=tuple(remaining),
+                            next_turn = await make_follow_up(current_turn, first)
+                            next_request = next_turn.request
+                            follow_up_channel = AgentSessionEventChannel(
+                                stream_manager=stream_manager,
+                                session_id=session_id,
+                                message_id=next_request.message_id,
+                                persist_only=True,
                             )
-                        finally:
+                            previous_turn = current_turn
+                            try:
+                                current_sink, _result = await run_turn(
+                                    next_turn,
+                                    follow_up_channel,
+                                    parent_message_id=previous_turn.request.message_id,
+                                    parent_request_id=previous_turn.request.request_id,
+                                    parent_steer_id=first.id,
+                                    parent_injected_ids=set(injected),
+                                    carry_over=tuple(remaining),
+                                )
+                            except Exception:
+                                active_id, _active_request_id = (
+                                    stream_manager.get_live_run(session_id)
+                                )
+                                if active_id == next_request.message_id:
+                                    follow_up_channel.finish(
+                                        session_id, next_request.message_id
+                                    )
+                                raise
                             follow_up_channel.finish(
                                 session_id, next_request.message_id
                             )
-                        current_turn = next_turn
-                    except Exception as exc:
-                        logger.exception(
-                            "Agent steer follow-up failed session_id=%s message_id=%s",
-                            session_id,
-                            current_turn.request.message_id,
-                        )
-                        channel.emit_error(
-                            str(exc) or "Agent follow-up failed", session_id
-                        )
+                            current_turn = next_turn
+                            handed_off = True
+                            break
+                        except Exception as exc:
+                            logger.warning(
+                                "Agent steer follow-up attempt %d failed session_id=%s message_id=%s",
+                                attempt + 1,
+                                session_id,
+                                current_turn.request.message_id,
+                                exc_info=True,
+                            )
+                            try:
+                                active_id, _active_request_id = (
+                                    stream_manager.get_live_run(session_id)
+                                )
+                            except Exception:
+                                active_id = ""
+                            if (
+                                attempt == 0
+                                and active_id == current_turn.request.message_id
+                            ):
+                                continue
+                            channel.emit_error(
+                                str(exc) or "Agent follow-up failed", session_id
+                            )
+                            break
+                    if not handed_off:
                         break
                 if stream_manager is not None and channel.cancellation_event.is_set():
                     injected = (
