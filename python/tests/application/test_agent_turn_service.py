@@ -498,3 +498,30 @@ def test_agent_turn_stages_resolved_attachments_before_prompt_creation():
     assert 'path="/workspace/input/' in content
     assert len(store.files) == 1
     assert resolver.calls == [(turn_context, 7, "session-1", "remote-cfg")]
+
+
+def test_turn_service_wires_finalizer_into_engine_completion_hook():
+    class CompletingEngine:
+        def run_turn(self, _messages, **kwargs):
+            turn = object()
+            kwargs["before_complete"](turn)
+            return turn
+
+    finalized = []
+    request = AgentTurnRequest(
+        messages=(Message(role="user", content="Question"),),
+        caller_tenant_id=7,
+        session_id="session-1",
+        message_id="assistant-1",
+    )
+    service = AgentTurnService(
+        CompletingEngine(),
+        KnowledgeBaseRepository([]),
+        PromptKnowledgeRepository(),
+        SelectedDocumentRepository(),
+        turn_finalizer=lambda seen_request, turn: finalized.append((seen_request, turn)),
+    )
+
+    result = service.run_turn(request)
+
+    assert finalized == [(request, result)]

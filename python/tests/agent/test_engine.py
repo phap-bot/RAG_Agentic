@@ -1240,6 +1240,21 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual("Final synthesized answer.", final_events[0].content)
         self.assertTrue(final_events[0].done)
 
+    def test_before_complete_runs_before_terminal_answer_event(self):
+        chat = FakeChat([[answer("Persist me first.")]])
+        sequence = []
+
+        result = AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+            [Message(role="user", content="Question")],
+            on_event=lambda event: sequence.append("terminal" if event.done else "chunk"),
+            before_complete=lambda turn: sequence.append("persisted"),
+        )
+
+        self.assertTrue(result.state.is_complete)
+        self.assertEqual("Persist me first.", result.state.final_answer)
+        self.assertEqual("persisted", sequence[-2])
+        self.assertEqual("terminal", sequence[-1])
+
     def test_llm_failure_after_tool_results_synthesizes_from_live_transcript(self):
         chat = FakeChat(
             [

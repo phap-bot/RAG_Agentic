@@ -94,6 +94,7 @@ class AgentTurnService:
         image_describer: Callable[[Sequence[str]], Sequence[str]] | None = None,
         temporary_documents: TemporaryDocumentLookup | None = None,
         attachment_stager: AgentAttachmentStager | None = None,
+        turn_finalizer: Callable[[AgentTurnRequest, Any], None] | None = None,
     ) -> None:
         self._engine = engine
         self._knowledge_bases = knowledge_bases
@@ -102,9 +103,19 @@ class AgentTurnService:
         self._image_describer = image_describer
         self._temporary_documents = temporary_documents
         self._attachment_stager = attachment_stager
+        self._turn_finalizer = turn_finalizer
 
     def run_turn(self, request: AgentTurnRequest, **engine_options: Any) -> Any:
         """Build KB/document context and execute the configured agent loop."""
+        if self._turn_finalizer is not None:
+            existing_before_complete = engine_options.pop("before_complete", None)
+
+            def before_complete(turn: Any) -> None:
+                if existing_before_complete is not None:
+                    existing_before_complete(turn)
+                self._turn_finalizer(request, turn)
+
+            engine_options["before_complete"] = before_complete
         prompt_kb_ids, kb_tenants = knowledge_base_scopes_for_prompt(
             request.knowledge_base_ids, request.search_targets
         )

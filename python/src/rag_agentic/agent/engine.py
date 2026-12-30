@@ -338,6 +338,7 @@ class AgentLoop:
         runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
+        before_complete: Callable[[AgentTurnResult], None] | None = None,
     ) -> AgentTurnResult:
         """Execute the turn and synthesize a text-only answer at the cap."""
         completion_budget = self._resolve_completion_budget(options)
@@ -410,7 +411,12 @@ class AgentLoop:
             if on_event is None:
                 return
             if (
-                (steer_sink is not None or background_run is not None or collaboration is not None)
+                (
+                    before_complete is not None
+                    or steer_sink is not None
+                    or background_run is not None
+                    or collaboration is not None
+                )
                 and event.kind == "answer"
                 and event.done
             ):
@@ -425,6 +431,18 @@ class AgentLoop:
             event = replace(held_final_event, content="", done=True)
             held_final_event = None
             on_event(event)
+
+        def finish_turn(*, release_answer: bool = False) -> AgentTurnResult:
+            result = self._turn_result(turn_state, conversation, last_round, background_run)
+            if (
+                before_complete is not None
+                and result.state.is_complete
+                and result.state.suspended is None
+            ):
+                before_complete(result)
+            if release_answer:
+                release_final_event()
+            return result
 
         if is_parent and collaboration.has_input is None and steer_sink is not None:
             collaboration.has_input = lambda: has_pending_input(
@@ -518,8 +536,7 @@ class AgentLoop:
                 # immediately returns the canceled-context error.
                 if _has_tool_results(turn_state):
                     turn_state.is_complete = True
-                release_final_event()
-                return self._turn_result(turn_state, conversation, last_round, background_run)
+                return finish_turn(release_answer=True)
             round_options = options
             if pending_runtime_notice:
                 base_notice = options.runtime_notice if options is not None else ""
@@ -608,9 +625,8 @@ class AgentLoop:
                         f"LLM call failed: {exc} (synthesis also failed: {synthesis_error})"
                     ) from exc
                 if not synthesized:
-                    return self._turn_result(turn_state, conversation, last_round, background_run)
-                release_final_event()
-                return self._turn_result(turn_state, conversation, last_round, background_run)
+                    return finish_turn()
+                return finish_turn(release_answer=True)
             conversation = last_round.messages
             if last_round.action is RoundAction.RETRY_EMPTY:
                 pending_runtime_notice = (
@@ -620,11 +636,9 @@ class AgentLoop:
             if last_round.action is RoundAction.CONTINUE and last_round.runtime_notice:
                 pending_runtime_notice = last_round.runtime_notice
             if last_round.action is RoundAction.CANCELLED:
-                release_final_event()
-                return self._turn_result(turn_state, conversation, last_round, background_run)
+                return finish_turn(release_answer=True)
             if last_round.action is RoundAction.SUSPENDED:
-                release_final_event()
-                return self._turn_result(turn_state, conversation, last_round, background_run)
+                return finish_turn(release_answer=True)
             if last_round.action is RoundAction.FINISH:
                 if last_round.guard_reason == "tool_loop":
                     injected = 0
@@ -690,9 +704,8 @@ class AgentLoop:
                         cancellation_event=cancellation_event,
                     )
                     if not synthesized:
-                        return self._turn_result(turn_state, conversation, last_round, background_run)
-                    release_final_event()
-                    return self._turn_result(turn_state, conversation, last_round, background_run)
+                        return finish_turn()
+                    return finish_turn(release_answer=True)
                 if (
                     (steer_sink is not None or background_run is not None)
                     and last_round.guard_reason == ""
@@ -795,12 +808,10 @@ class AgentLoop:
                         continue
                     if not finished:
                         raise RuntimeError("collaboration finish wait returned without a result")
-                release_final_event()
-                return self._turn_result(turn_state, conversation, last_round, background_run)
+                return finish_turn(release_answer=True)
 
         if cancellation_event is not None and cancellation_event.is_set():
-            release_final_event()
-            return self._turn_result(turn_state, conversation, last_round, background_run)
+            return finish_turn(release_answer=True)
         if is_parent and collaboration.has_delegated_work():
             raise RuntimeError("parent iteration budget exhausted; delegated work remains")
         synthesized = self._synthesize_final(
@@ -811,9 +822,8 @@ class AgentLoop:
             cancellation_event=cancellation_event,
         )
         if not synthesized:
-            return self._turn_result(turn_state, conversation, last_round, background_run)
-        release_final_event()
-        return self._turn_result(turn_state, conversation, last_round, background_run)
+            return finish_turn()
+        return finish_turn(release_answer=True)
 
     def resume_turn(
         self,
@@ -833,6 +843,7 @@ class AgentLoop:
         runtime_tool_sets: Sequence[RuntimeToolSet] = (),
         session_id: str = "",
         message_id: str = "",
+        before_complete: Callable[[AgentTurnResult], None] | None = None,
     ) -> AgentTurnResult:
         """Resume a suspended round from a durable snapshot.
 
@@ -1005,6 +1016,7 @@ class AgentLoop:
             runtime_tool_sets=runtime_tool_sets,
             session_id=session_id,
             message_id=message_id,
+            before_complete=before_complete,
         )
 
     def resume_collaboration_wait(
