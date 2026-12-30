@@ -23,7 +23,11 @@ from rag_agentic.application.agent_steer_sink import (
 )
 from rag_agentic.application.session_agent import AgentSessionService
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
-from rag_agentic.application.stream_manager import StreamEvent, StreamManager
+from rag_agentic.application.stream_manager import (
+    LiveRunExistsError,
+    StreamEvent,
+    StreamManager,
+)
 from rag_agentic.agent.round_runner import AgentStreamEvent
 
 
@@ -316,6 +320,24 @@ def create_agent_session_router(
                 raise HTTPException(
                     status_code=500, detail="could not bind agent event stream"
                 ) from exc
+        if stream_manager is not None:
+            try:
+                stream_manager.set_live_run(
+                    session_id,
+                    resolved_request.message_id,
+                    resolved_request.request_id,
+                )
+            except LiveRunExistsError as exc:
+                raise HTTPException(
+                    status_code=409, detail="session already has a live agent run"
+                ) from exc
+            except Exception as exc:
+                logger.exception(
+                    "Agent live-run claim failed session_id=%s", session_id
+                )
+                raise HTTPException(
+                    status_code=500, detail="could not claim live agent run"
+                ) from exc
         engine_options = dict(turn.engine_options or {})
         if stream_manager is not None and message_repository is not None:
             engine_options.setdefault(
@@ -346,6 +368,17 @@ def create_agent_session_router(
                 )
                 channel.emit_error(str(exc) or "Agent turn failed", session_id)
             finally:
+                if stream_manager is not None:
+                    try:
+                        stream_manager.clear_live_run(
+                            session_id, resolved_request.message_id
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Agent live-run clear failed session_id=%s message_id=%s",
+                            session_id,
+                            resolved_request.message_id,
+                        )
                 channel.finish(session_id, resolved_request.message_id)
 
         asyncio.create_task(asyncio.to_thread(dispatch))

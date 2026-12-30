@@ -3,7 +3,10 @@ from fastapi.testclient import TestClient
 
 from rag_agentic.agent.round_runner import AgentStreamEvent
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
-from rag_agentic.application.stream_manager import MemoryStreamManager, StreamEvent
+from rag_agentic.application.stream_manager import (
+    MemoryStreamManager,
+    StreamEvent,
+)
 from rag_agentic.models.api import Message
 from rag_agentic.transport.agent_session import (
     AgentSessionEventChannel,
@@ -231,6 +234,57 @@ def test_agent_route_persists_events_and_continue_stream_replays_them():
     assert '"response_type":"answer"' in replay.text
     assert '"response_type":"complete"' in replay.text
     assert replay.text.count('"id":"request-agent"') == 2
+
+
+def test_agent_route_claims_live_run_before_dispatch_and_clears_it_afterward():
+    streams = MemoryStreamManager()
+
+    class LiveRunObservingService(SessionService):
+        def run_request(self, context, request, **kwargs):
+            assert streams.get_live_run(request.session_id) == (
+                request.message_id,
+                request.request_id,
+            )
+            return super().run_request(context, request, **kwargs)
+
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            LiveRunObservingService(),
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    assert streams.get_live_run("session-agent") == ("", "")
+
+
+def test_agent_route_rejects_a_second_live_run_without_replacing_the_first():
+    streams = MemoryStreamManager()
+    streams.set_live_run("session-agent", "assistant-active", "request-active")
+    service = SessionService()
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            service,
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 409
+    assert not service.calls
+    assert streams.get_live_run("session-agent") == (
+        "assistant-active",
+        "request-active",
+    )
 
 
 def test_continue_stream_rejects_missing_stream_and_checks_resume_readiness():
