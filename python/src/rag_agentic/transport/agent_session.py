@@ -14,11 +14,12 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from rag_agentic.application.repository.message import ConversationMessage
 from rag_agentic.application.session_agent import AgentSessionService
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
+from rag_agentic.application.stream_manager import StreamEvent, StreamManager
 from rag_agentic.agent.round_runner import AgentStreamEvent
 
 
@@ -29,7 +30,11 @@ _RESPONSE_TYPES = {
     "answer": "answer",
     "answer_reset": "progress",
     "thinking": "thinking",
+    "reflection": "reflection",
     "progress": "progress",
+    "references": "references",
+    "memory_recalled": "memory_recalled",
+    "session_title": "session_title",
     "tool_call": "tool_call",
     "tool_result": "tool_result",
     "tool_approval_required": "tool_approval_required",
@@ -40,6 +45,17 @@ _RESPONSE_TYPES = {
     "mcp_oauth_resolved": "mcp_oauth_resolved",
     "context_compacted": "context_compacted",
     "user_message_injected": "user_message_injected",
+    "agent_query": "agent_query",
+    "run_suspended": "run_suspended",
+    "run_resumed": "run_resumed",
+    "artifacts_pending": "artifacts_pending",
+    "install_output": "install_output",
+    "install_prompt": "install_prompt",
+    "command_output": "command_output",
+    "work_started": "work_started",
+    "work_event": "work_event",
+    "work_finished": "work_finished",
+    "steer": "steer",
 }
 _HOST_EVENT_CONTENT = {
     "tool_approval_required": "MCP tool requires human approval",
@@ -47,6 +63,7 @@ _HOST_EVENT_CONTENT = {
     "mcp_oauth_required": "MCP service requires OAuth authorization",
     "mcp_oauth_resolved": "MCP OAuth authorization resolved",
 }
+_REPLAY_DELTA_TYPES = {"answer", "thinking", "reflection"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,14 +86,38 @@ class AgentTurnResolver(Protocol):
     ) -> AgentTransportTurn: ...
 
 
+@dataclass(frozen=True, slots=True)
+class AgentStreamReplayTarget:
+    """Authorized message metadata needed to reopen a persisted agent stream."""
+
+    request_id: str
+    is_completed: bool = False
+
+
+class AgentStreamReplayResolver(Protocol):
+    def __call__(
+        self, principal: Any, session_id: str, message_id: str
+    ) -> AgentStreamReplayTarget: ...
+
+
 class AgentSessionEventChannel:
     """Bounded cross-thread agent event queue with client-disconnect cancellation."""
 
-    def __init__(self, *, max_pending_events: int = 64) -> None:
+    def __init__(
+        self,
+        *,
+        max_pending_events: int = 64,
+        stream_manager: StreamManager | None = None,
+        session_id: str = "",
+        message_id: str = "",
+    ) -> None:
         self.cancellation_event = Event()
         self._events: Queue[object] = Queue(maxsize=max(1, max_pending_events))
         self._lock = Lock()
         self._ended = False
+        self._stream_manager = stream_manager
+        self._session_id = session_id
+        self._message_id = message_id
 
     def emit(self, event: AgentStreamEvent | Mapping[str, Any]) -> bool:
         if isinstance(event, Mapping):
@@ -123,7 +164,10 @@ class AgentSessionEventChannel:
                 "response_type": response_type,
                 "session_id": str(event.get("session_id") or ""),
                 "assistant_message_id": str(assistant_message_id or ""),
-                "content": str(event.get("content") or _HOST_EVENT_CONTENT.get(str(event.get("type") or ""), "")),
+                "content": str(
+                    event.get("content")
+                    or _HOST_EVENT_CONTENT.get(str(event.get("type") or ""), "")
+                ),
                 "done": True,
                 "data": data,
             }
@@ -175,6 +219,26 @@ class AgentSessionEventChannel:
             self._ended = True
 
     def _put(self, item: object) -> bool:
+        if isinstance(item, Mapping) and self._stream_manager is not None:
+            data = item.get("data")
+            try:
+                self._stream_manager.append_event(
+                    self._session_id,
+                    self._message_id,
+                    StreamEvent(
+                        id=str(item.get("id") or ""),
+                        type=str(item.get("response_type") or "message"),
+                        content=str(item.get("content") or ""),
+                        done=bool(item.get("done", False)),
+                        data=dict(data) if isinstance(data, Mapping) else {},
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "Could not persist agent stream event session_id=%s message_id=%s",
+                    self._session_id,
+                    self._message_id,
+                )
         while not self.cancellation_event.is_set():
             try:
                 self._events.put(item, timeout=0.1)
@@ -189,8 +253,14 @@ def create_agent_session_router(
     resolver: AgentTurnResolver,
     *,
     principal_dependency,
+    stream_manager: StreamManager | None = None,
+    replay_resolver: AgentStreamReplayResolver | None = None,
 ) -> APIRouter:
     """Create ``POST /agent-chat/{session_id}`` with injected host authorization."""
+    if (stream_manager is None) != (replay_resolver is None):
+        raise ValueError(
+            "stream replay requires both a stream manager and replay resolver"
+        )
     router = APIRouter()
 
     @router.post("/agent-chat/{session_id}")
@@ -212,7 +282,9 @@ def create_agent_session_router(
         except HTTPException:
             raise
         except Exception as exc:
-            logger.exception("Agent request resolution failed session_id=%s", session_id)
+            logger.exception(
+                "Agent request resolution failed session_id=%s", session_id
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not isinstance(turn, AgentTransportTurn):
             raise HTTPException(status_code=500, detail="invalid agent resolver result")
@@ -226,20 +298,30 @@ def create_agent_session_router(
                 request_id=resolved_request.request_id or str(uuid4()),
             )
 
-        channel = AgentSessionEventChannel()
+        channel = AgentSessionEventChannel(
+            stream_manager=stream_manager,
+            session_id=session_id,
+            message_id=resolved_request.message_id,
+        )
         if turn.bind_event_sink is not None:
             try:
                 turn.bind_event_sink(channel.emit_host_event)
             except Exception as exc:
-                logger.exception("Agent event sink binding failed session_id=%s", session_id)
-                raise HTTPException(status_code=500, detail="could not bind agent event stream") from exc
+                logger.exception(
+                    "Agent event sink binding failed session_id=%s", session_id
+                )
+                raise HTTPException(
+                    status_code=500, detail="could not bind agent event stream"
+                ) from exc
         engine_options = dict(turn.engine_options or {})
         engine_options["cancellation_event"] = channel.cancellation_event
 
         def dispatch() -> None:
             try:
                 service.run_request(
-                    request.state.context if hasattr(request.state, "context") else request,
+                    request.state.context
+                    if hasattr(request.state, "context")
+                    else request,
                     resolved_request,
                     user_content=turn.user_content,
                     user_message=turn.user_message,
@@ -247,17 +329,104 @@ def create_agent_session_router(
                     **engine_options,
                 )
             except Exception as exc:
-                logger.exception("Agent session dispatch failed session_id=%s", session_id)
+                logger.exception(
+                    "Agent session dispatch failed session_id=%s", session_id
+                )
                 channel.emit_error(str(exc) or "Agent turn failed", session_id)
             finally:
                 channel.finish(session_id, resolved_request.message_id)
 
         asyncio.create_task(asyncio.to_thread(dispatch))
         return StreamingResponse(
-            _sse_body(channel, resolved_request.request_id or resolved_request.message_id),
+            _sse_body(
+                channel, resolved_request.request_id or resolved_request.message_id
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    if stream_manager is not None and replay_resolver is not None:
+
+        @router.get("/sessions/continue-stream/{session_id}")
+        async def continue_agent_stream(
+            session_id: str,
+            request: Request,
+            principal: Any = Depends(principal_dependency),
+        ):
+            message_id = request.query_params.get("message_id", "").strip()
+            if not session_id.strip() or not message_id:
+                raise HTTPException(
+                    status_code=400, detail="session ID and message ID are required"
+                )
+            try:
+                if inspect.iscoroutinefunction(replay_resolver):
+                    target = await replay_resolver(principal, session_id, message_id)
+                else:
+                    target = await asyncio.to_thread(
+                        replay_resolver, principal, session_id, message_id
+                    )
+                    if inspect.isawaitable(target):
+                        target = await target
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Agent stream replay resolution failed session_id=%s", session_id
+                )
+                raise HTTPException(
+                    status_code=404, detail="session or message not found"
+                ) from exc
+            if not isinstance(target, AgentStreamReplayTarget):
+                raise HTTPException(
+                    status_code=404, detail="session or message not found"
+                )
+            try:
+                events, offset = await asyncio.to_thread(
+                    stream_manager.get_events, session_id, message_id, 0
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Agent stream replay lookup failed session_id=%s", session_id
+                )
+                raise HTTPException(
+                    status_code=500, detail="could not read stream events"
+                ) from exc
+            if not events:
+                raise HTTPException(status_code=404, detail="no stream events found")
+            pending_id = request.query_params.get("resume_pending_id", "")
+            if pending_id and not target.is_completed:
+                ready = any(
+                    (
+                        event.type == "agent_query"
+                        and event.data.get("resume_pending_id") == pending_id
+                    )
+                    or (
+                        event.type == "run_resumed"
+                        and event.data.get("pending_id") == pending_id
+                    )
+                    for event in events
+                )
+                if not ready:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "success": False,
+                            "error": "The resumed stream is not ready yet",
+                        },
+                    )
+            return StreamingResponse(
+                _continue_agent_stream_body(
+                    request,
+                    stream_manager,
+                    session_id,
+                    message_id,
+                    target.request_id,
+                    events,
+                    offset,
+                ),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
     return router
 
@@ -273,9 +442,13 @@ async def _read_json_body(request: Request) -> Mapping[str, Any]:
     try:
         body = json.loads(b"".join(chunks) or b"{}")
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="invalid JSON request body") from exc
+        raise HTTPException(
+            status_code=400, detail="invalid JSON request body"
+        ) from exc
     if not isinstance(body, Mapping):
-        raise HTTPException(status_code=400, detail="request body must be a JSON object")
+        raise HTTPException(
+            status_code=400, detail="request body must be a JSON object"
+        )
     return body
 
 
@@ -288,6 +461,94 @@ async def _sse_body(channel: AgentSessionEventChannel, request_id: str):
             yield _encode_sse(event, request_id=request_id)
     finally:
         channel.close()
+
+
+async def _continue_agent_stream_body(
+    request: Request,
+    stream_manager: StreamManager,
+    session_id: str,
+    message_id: str,
+    request_id: str,
+    events: list[StreamEvent],
+    offset: int,
+):
+    last_heartbeat = asyncio.get_running_loop().time()
+    current_events = events
+    current_offset = offset
+    try:
+        while True:
+            for event in _coalesce_replay_events(current_events):
+                yield _encode_stored_event(event, request_id)
+            if any(event.type == "complete" for event in current_events):
+                return
+            if await request.is_disconnected():
+                return
+            try:
+                current_events, new_offset = await asyncio.to_thread(
+                    stream_manager.get_events, session_id, message_id, current_offset
+                )
+            except Exception:
+                logger.exception(
+                    "Agent stream polling failed session_id=%s", session_id
+                )
+                return
+            current_offset = new_offset
+            if not current_events:
+                now = asyncio.get_running_loop().time()
+                if now - last_heartbeat >= 10:
+                    yield _encode_sse(
+                        {"response_type": "heartbeat"}, request_id=request_id
+                    )
+                    last_heartbeat = now
+                await asyncio.sleep(0.1)
+    except asyncio.CancelledError:
+        return
+
+
+def _coalesce_replay_events(events: list[StreamEvent]) -> list[StreamEvent]:
+    if len(events) < 2:
+        return events
+    output: list[StreamEvent] = []
+    for event in events:
+        if (
+            output
+            and event.type in _REPLAY_DELTA_TYPES
+            and not event.done
+            and output[-1].type == event.type
+            and output[-1].id == event.id
+            and not output[-1].done
+        ):
+            previous = output[-1]
+            previous.content += event.content
+            previous.timestamp = event.timestamp
+            previous.data = {**previous.data, **event.data}
+        else:
+            output.append(
+                replace(event, data=dict(event.data))
+                if event.type in _REPLAY_DELTA_TYPES and not event.done
+                else event
+            )
+    return output
+
+
+def _encode_stored_event(event: StreamEvent, request_id: str) -> bytes:
+    payload: dict[str, Any] = {
+        "id": request_id,
+        "response_type": event.type,
+        "content": event.content,
+        "done": event.done,
+    }
+    if event.type == "agent_query":
+        for field_name in ("session_id", "assistant_message_id"):
+            value = event.data.get(field_name)
+            if isinstance(value, str):
+                payload[field_name] = value
+    if event.data:
+        payload["data"] = event.data
+    if event.usage is not None:
+        payload["usage"] = event.usage
+    rendered = json.dumps(_jsonable(payload), ensure_ascii=False, separators=(",", ":"))
+    return f"id: {request_id}\nevent: message\ndata: {rendered}\n\n".encode("utf-8")
 
 
 def _encode_sse(event: Mapping[str, Any], *, request_id: str = "") -> bytes:
@@ -323,6 +584,8 @@ def _jsonable(value: Any) -> Any:
 
 __all__ = [
     "AgentSessionEventChannel",
+    "AgentStreamReplayResolver",
+    "AgentStreamReplayTarget",
     "AgentTransportTurn",
     "AgentTurnResolver",
     "MAX_AGENT_REQUEST_BODY_BYTES",

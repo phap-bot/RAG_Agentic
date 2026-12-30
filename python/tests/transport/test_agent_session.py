@@ -3,9 +3,11 @@ from fastapi.testclient import TestClient
 
 from rag_agentic.agent.round_runner import AgentStreamEvent
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
+from rag_agentic.application.stream_manager import MemoryStreamManager, StreamEvent
 from rag_agentic.models.api import Message
 from rag_agentic.transport.agent_session import (
     AgentSessionEventChannel,
+    AgentStreamReplayTarget,
     AgentTransportTurn,
     create_agent_session_router,
 )
@@ -89,7 +91,11 @@ def test_agent_route_streams_events_and_passes_authorized_turn():
         '"assistant_message_id":"assistant-agent"}\n\n'
     )
     assert resolved == [
-        (principal, "session-agent", {"query": "question", "tool_names": ["search_knowledge"]})
+        (
+            principal,
+            "session-agent",
+            {"query": "question", "tool_names": ["search_knowledge"]},
+        )
     ]
     assert len(service.calls) == 1
     assert service.calls[0][1].message_id == "assistant-agent"
@@ -189,7 +195,119 @@ def test_agent_route_forwards_prompt_events_bound_by_the_resolver():
     assert '"content":"MCP tool approval resolved"' in response.text
     assert '"content":"MCP service requires OAuth authorization"' in response.text
     assert '"content":"MCP OAuth authorization resolved"' in response.text
-    assert '"session_id":"session-agent","assistant_message_id":"assistant-agent"' in response.text
+    assert (
+        '"session_id":"session-agent","assistant_message_id":"assistant-agent"'
+        in response.text
+    )
+
+
+def test_agent_route_persists_events_and_continue_stream_replays_them():
+    service = SessionService()
+    streams = MemoryStreamManager()
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            service,
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            replay_resolver=lambda _principal, _session_id, _message_id: (
+                AgentStreamReplayTarget(request_id="request-agent", is_completed=True)
+            ),
+        )
+    )
+    client = TestClient(app)
+
+    response = client.post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    stored, next_offset = streams.get_events("session-agent", "assistant-agent", 0)
+    assert [event.type for event in stored] == ["answer", "complete"]
+    assert next_offset == 2
+    replay = client.get(
+        "/sessions/continue-stream/session-agent?message_id=assistant-agent"
+    )
+    assert replay.status_code == 200
+    assert '"response_type":"answer"' in replay.text
+    assert '"response_type":"complete"' in replay.text
+    assert replay.text.count('"id":"request-agent"') == 2
+
+
+def test_continue_stream_rejects_missing_stream_and_checks_resume_readiness():
+    streams = MemoryStreamManager()
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            SessionService(),
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            replay_resolver=lambda _principal, _session_id, _message_id: (
+                AgentStreamReplayTarget(request_id="request-agent", is_completed=False)
+            ),
+        )
+    )
+    client = TestClient(app)
+
+    missing = client.get(
+        "/sessions/continue-stream/session-agent?message_id=assistant-agent"
+    )
+    assert missing.status_code == 404
+
+    streams.append_event(
+        "session-agent",
+        "assistant-agent",
+        StreamEvent(
+            id="query", type="agent_query", data={"resume_pending_id": "pending-1"}
+        ),
+    )
+    streams.append_event(
+        "session-agent",
+        "assistant-agent",
+        StreamEvent(id="complete", type="complete", done=True),
+    )
+    not_ready = client.get(
+        "/sessions/continue-stream/session-agent?message_id=assistant-agent&resume_pending_id=pending-2"
+    )
+    assert not_ready.status_code == 409
+    ready = client.get(
+        "/sessions/continue-stream/session-agent?message_id=assistant-agent&resume_pending_id=pending-1"
+    )
+    assert ready.status_code == 200
+    assert '"response_type":"agent_query"' in ready.text
+
+
+def test_continue_stream_coalesces_replay_chunks_without_mutating_stored_events():
+    streams = MemoryStreamManager()
+    for event in (
+        StreamEvent(id="answer-1", type="answer", content="first ", data={"part": 1}),
+        StreamEvent(id="answer-1", type="answer", content="second", data={"part": 2}),
+        StreamEvent(id="complete", type="complete", done=True),
+    ):
+        streams.append_event("session-agent", "assistant-agent", event)
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            SessionService(),
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            replay_resolver=lambda _principal, _session_id, _message_id: (
+                AgentStreamReplayTarget(request_id="request-agent", is_completed=True)
+            ),
+        )
+    )
+
+    response = TestClient(app).get(
+        "/sessions/continue-stream/session-agent?message_id=assistant-agent"
+    )
+
+    assert response.status_code == 200
+    assert '"content":"first second"' in response.text
+    assert '"data":{"part":2}' in response.text
+    stored, _ = streams.get_events("session-agent", "assistant-agent", 0)
+    assert [event.content for event in stored[:2]] == ["first ", "second"]
+    assert [event.data for event in stored[:2]] == [{"part": 1}, {"part": 2}]
 
 
 def test_agent_event_channel_maps_resets_to_replace_progress_events():
@@ -202,7 +320,11 @@ def test_agent_event_channel_maps_resets_to_replace_progress_events():
 
     assert event is not None
     assert event["response_type"] == "progress"
-    assert event["data"] == {"event_id": "answer-event", "iteration": 3, "replace": True}
+    assert event["data"] == {
+        "event_id": "answer-event",
+        "iteration": 3,
+        "replace": True,
+    }
     assert channel.emit(
         AgentStreamEvent(
             kind="tool_call",
@@ -223,4 +345,48 @@ def test_agent_event_channel_maps_resets_to_replace_progress_events():
     result_event = channel.next_event()
     assert call_event is not None and call_event["response_type"] == "tool_call"
     assert result_event is not None and result_event["response_type"] == "tool_result"
+    channel.close()
+
+
+def test_agent_event_channel_forwards_reflection_and_agent_metadata_events():
+    channel = AgentSessionEventChannel()
+    for event_type in (
+        "reflection",
+        "references",
+        "memory_recalled",
+        "session_title",
+        "agent_query",
+        "run_suspended",
+        "run_resumed",
+        "artifacts_pending",
+        "install_output",
+        "install_prompt",
+        "command_output",
+        "work_started",
+        "work_event",
+        "work_finished",
+        "steer",
+    ):
+        assert channel.emit_host_event(
+            {"type": event_type, "data": {"kind": event_type}}
+        )
+
+    events = [channel.next_event() for _ in range(15)]
+    assert [event["response_type"] for event in events if event is not None] == [
+        "reflection",
+        "references",
+        "memory_recalled",
+        "session_title",
+        "agent_query",
+        "run_suspended",
+        "run_resumed",
+        "artifacts_pending",
+        "install_output",
+        "install_prompt",
+        "command_output",
+        "work_started",
+        "work_event",
+        "work_finished",
+        "steer",
+    ]
     channel.close()
