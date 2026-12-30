@@ -1,8 +1,11 @@
+from dataclasses import replace
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from rag_agentic.agent.round_runner import AgentStreamEvent
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
+from rag_agentic.application.repository.message import ConversationMessage
 from rag_agentic.application.stream_manager import (
     MemoryStreamManager,
     StreamEvent,
@@ -289,6 +292,197 @@ def test_agent_route_rejects_a_second_live_run_without_replacing_the_first():
         "assistant-active",
         "request-active",
     )
+
+
+def test_agent_route_hands_unconsumed_steer_to_a_persisted_follow_up_run():
+    class Messages:
+        def __init__(self):
+            self.rows = {}
+
+        def create_message(self, message):
+            saved = replace(message, id=message.id or f"row-{len(self.rows) + 1}")
+            self.rows[saved.id] = saved
+            return saved
+
+        def delete_message(self, _session_id, message_id):
+            return self.rows.pop(message_id, None) is not None
+
+    streams = MemoryStreamManager()
+    messages = Messages()
+
+    class FollowUpService:
+        def __init__(self):
+            self.requests = []
+            self.carried_messages = []
+
+        def run_request(
+            self,
+            _context,
+            request,
+            *,
+            user_content=None,
+            user_message=None,
+            on_event,
+            **engine_options,
+        ):
+            saved_user = messages.create_message(
+                user_message
+                or ConversationMessage(
+                    "",
+                    request.session_id,
+                    "user",
+                    user_content or "",
+                    request_id=request.request_id,
+                )
+            )
+            saved_assistant = messages.create_message(
+                ConversationMessage(
+                    request.message_id,
+                    request.session_id,
+                    "assistant",
+                    "",
+                    request_id=request.request_id,
+                )
+            )
+            prepared = replace(
+                request,
+                message_id=saved_assistant.id,
+                user_message_id=saved_user.id,
+            )
+            engine_options["on_turn_ready"](prepared)
+            self.requests.append((prepared, user_content, user_message))
+            on_event(
+                AgentStreamEvent(
+                    kind="answer", content="done", done=True, event_id="answer"
+                )
+            )
+            if len(self.requests) == 1:
+                streams.append_steer_events(
+                    request.session_id,
+                    request.message_id,
+                    [
+                        StreamEvent(
+                            id="steer-first",
+                            type="steer",
+                            content="first queued ask",
+                            done=True,
+                            data={"delivery": "after", "channel": "web"},
+                        ),
+                        StreamEvent(
+                            id="steer-carry",
+                            type="steer",
+                            content="second queued ask",
+                            done=True,
+                            data={"delivery": "after", "channel": "api"},
+                        ),
+                    ],
+                )
+            else:
+                sink = engine_options["steer_sink"]
+                streams.update_steer_event_data(
+                    request.session_id,
+                    request.message_id,
+                    "steer-carry",
+                    {"delivery": "inject"},
+                )
+                pending, _offset = sink.poll_steer(
+                    request.session_id, request.message_id, 0
+                )
+                self.carried_messages.extend(item["id"] for item in pending)
+                sink.persist_steer_message(
+                    request.session_id,
+                    request.message_id,
+                    "steer-carry",
+                    "second queued ask",
+                    None,
+                    "api",
+                )
+
+    service = FollowUpService()
+
+    def resolve_follow_up(_principal, previous, event):
+        return AgentTransportTurn(
+            request=replace(
+                previous,
+                messages=(Message(role="user", content=event.content),),
+                message_id="assistant-follow-up",
+                request_id="temporary-follow-up-id",
+            ),
+        )
+
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            service,
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            message_repository=messages,
+            follow_up_resolver=resolve_follow_up,
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    assert len(service.requests) == 2
+    first, second = service.requests
+    assert first[0].message_id == "assistant-agent"
+    assert second[0].message_id == "assistant-follow-up"
+    assert second[1] == "first queued ask"
+    assert second[2].content == "first queued ask"
+    assert second[2].channel == "web"
+    assert service.carried_messages == ["steer-carry"]
+    old_events, _ = streams.get_steer_events("session-agent", "assistant-agent", 0)
+    assert [event.data["consumed"] for event in old_events] == [True, True]
+    assert old_events[0].data["user_message_id"] == second[0].user_message_id
+    assert messages.rows[second[0].user_message_id].content == "first queued ask"
+    assert streams.get_live_run("session-agent") == ("", "")
+
+
+def test_agent_route_leaves_backlog_pending_when_follow_up_resolution_fails():
+    streams = MemoryStreamManager()
+
+    class BacklogService(SessionService):
+        def run_request(self, context, request, **kwargs):
+            result = super().run_request(context, request, **kwargs)
+            streams.append_steer_events(
+                request.session_id,
+                request.message_id,
+                [
+                    StreamEvent(
+                        id="steer-pending",
+                        type="steer",
+                        content="continue this work",
+                        done=True,
+                        data={"delivery": "after"},
+                    )
+                ],
+            )
+            return result
+
+    def fail_follow_up(_principal, _previous, _event):
+        raise RuntimeError("authorization lookup failed")
+
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            BacklogService(),
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            follow_up_resolver=fail_follow_up,
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    assert '"response_type":"error"' in response.text
+    events, _offset = streams.get_steer_events("session-agent", "assistant-agent", 0)
+    assert len(events) == 1
+    assert events[0].data.get("consumed") is not True
+    assert streams.get_live_run("session-agent") == ("", "")
 
 
 def test_continue_stream_rejects_missing_stream_and_checks_resume_readiness():

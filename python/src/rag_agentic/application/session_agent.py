@@ -87,7 +87,11 @@ class AgentSessionService:
                 turn_lease_held=lease_already_held,
             )
             if on_turn_ready is not None:
-                on_turn_ready(prepared_request)
+                try:
+                    on_turn_ready(prepared_request)
+                except Exception:
+                    self._turn_messages.rollback_persisted_turn(persisted)
+                    raise
             return self._agent_turns.run_turn(
                 prepared_request,
                 context=run_context,

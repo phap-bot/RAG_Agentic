@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
 import inspect
 import json
@@ -20,11 +20,12 @@ from rag_agentic.application.repository.message import ConversationMessage
 from rag_agentic.application.agent_steer_sink import (
     AgentStreamSteerSink,
     SteerMessageRepository,
+    copy_steer_events,
+    pending_steer_backlog,
 )
 from rag_agentic.application.session_agent import AgentSessionService
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
 from rag_agentic.application.stream_manager import (
-    LiveRunExistsError,
     StreamEvent,
     StreamManager,
 )
@@ -108,6 +109,17 @@ class AgentStreamReplayResolver(Protocol):
     ) -> AgentStreamReplayTarget: ...
 
 
+class AgentFollowUpResolver(Protocol):
+    """Rebuild an authorized turn and apply the queued message's mentions."""
+
+    def __call__(
+        self,
+        principal: Any,
+        previous_request: AgentTurnRequest,
+        steer_event: StreamEvent,
+    ) -> AgentTransportTurn: ...
+
+
 class AgentSessionEventChannel:
     """Bounded cross-thread agent event queue with client-disconnect cancellation."""
 
@@ -118,6 +130,7 @@ class AgentSessionEventChannel:
         stream_manager: StreamManager | None = None,
         session_id: str = "",
         message_id: str = "",
+        persist_only: bool = False,
     ) -> None:
         self.cancellation_event = Event()
         self._events: Queue[object] = Queue(maxsize=max(1, max_pending_events))
@@ -126,6 +139,7 @@ class AgentSessionEventChannel:
         self._stream_manager = stream_manager
         self._session_id = session_id
         self._message_id = message_id
+        self._persist_only = persist_only
 
     def emit(self, event: AgentStreamEvent | Mapping[str, Any]) -> bool:
         if isinstance(event, Mapping):
@@ -247,6 +261,8 @@ class AgentSessionEventChannel:
                     self._session_id,
                     self._message_id,
                 )
+        if self._persist_only:
+            return True
         while not self.cancellation_event.is_set():
             try:
                 self._events.put(item, timeout=0.1)
@@ -264,8 +280,14 @@ def create_agent_session_router(
     stream_manager: StreamManager | None = None,
     replay_resolver: AgentStreamReplayResolver | None = None,
     message_repository: SteerMessageRepository | None = None,
+    follow_up_resolver: AgentFollowUpResolver | None = None,
 ) -> APIRouter:
-    """Create ``POST /agent-chat/{session_id}`` with injected host authorization."""
+    """Create the agent session routes with injected host authorization.
+
+    The optional follow-up resolver must rebuild a complete authorized turn
+    from the parent request and queued steer event. When omitted, pending
+    backlog stays durable for a host-managed recovery path.
+    """
     if replay_resolver is not None and stream_manager is None:
         raise ValueError("stream replay requires a stream manager")
     router = APIRouter()
@@ -337,24 +359,6 @@ def create_agent_session_router(
                     status_code=409, detail="session already has a live agent run"
                 )
         engine_options = dict(turn.engine_options or {})
-        if stream_manager is not None:
-
-            def claim_live_run(prepared_request: AgentTurnRequest) -> None:
-                try:
-                    stream_manager.set_live_run(
-                        prepared_request.session_id,
-                        prepared_request.message_id,
-                        prepared_request.request_id,
-                    )
-                except LiveRunExistsError:
-                    raise
-                except Exception as exc:
-                    logger.exception(
-                        "Agent live-run claim failed session_id=%s", session_id
-                    )
-                    raise RuntimeError("could not claim live agent run") from exc
-
-            engine_options["on_turn_ready"] = claim_live_run
         if stream_manager is not None and message_repository is not None:
             engine_options.setdefault(
                 "steer_sink",
@@ -365,19 +369,316 @@ def create_agent_session_router(
                 ),
             )
         engine_options["cancellation_event"] = channel.cancellation_event
+        turn = replace(turn, engine_options=engine_options)
 
-        def dispatch() -> None:
-            try:
-                service.run_request(
-                    request.state.context
-                    if hasattr(request.state, "context")
-                    else request,
-                    resolved_request,
-                    user_content=turn.user_content,
-                    user_message=turn.user_message,
-                    on_event=channel.emit,
-                    **engine_options,
+        run_context = (
+            request.state.context if hasattr(request.state, "context") else request
+        )
+
+        async def dispatch() -> None:
+            claimed_message_ids: list[str] = []
+
+            async def run_turn(
+                current_turn: AgentTransportTurn,
+                event_channel: AgentSessionEventChannel,
+                *,
+                parent_message_id: str = "",
+                parent_steer_id: str = "",
+                parent_injected_ids: tuple[str, ...] | set[str] = (),
+                carry_over: tuple[StreamEvent, ...] = (),
+            ) -> Any:
+                current_request = current_turn.request
+                current_options = dict(current_turn.engine_options or {})
+                if stream_manager is not None and message_repository is not None:
+                    current_options.setdefault(
+                        "steer_sink",
+                        AgentStreamSteerSink(
+                            stream_manager,
+                            current_request.request_id,
+                            message_repository,
+                        ),
+                    )
+                current_sink = current_options.get("steer_sink")
+
+                if stream_manager is not None:
+
+                    def on_turn_ready(prepared_request: AgentTurnRequest) -> None:
+                        if parent_message_id:
+                            claimed = False
+                            try:
+                                stream_manager.claim_live_run(
+                                    prepared_request.session_id,
+                                    prepared_request.message_id,
+                                    prepared_request.request_id,
+                                )
+                                claimed = True
+                                claimed_message_ids.append(prepared_request.message_id)
+                                late = pending_steer_backlog(
+                                    stream_manager,
+                                    session_id,
+                                    parent_message_id,
+                                    parent_injected_ids,
+                                )
+                                to_copy = [
+                                    event
+                                    for event in carry_over
+                                    if event.id != parent_steer_id
+                                ]
+                                seen = {event.id for event in to_copy}
+                                to_copy.extend(
+                                    event
+                                    for event in late
+                                    if event.id != parent_steer_id
+                                    and event.id not in seen
+                                )
+                                if to_copy:
+                                    stream_manager.append_steer_events(
+                                        session_id,
+                                        prepared_request.message_id,
+                                        copy_steer_events(to_copy),
+                                    )
+                            except Exception:
+                                if claimed:
+                                    stream_manager.clear_live_run(
+                                        session_id, prepared_request.message_id
+                                    )
+                                    stream_manager.drop_message_streams(
+                                        session_id, [prepared_request.message_id]
+                                    )
+                                    if (
+                                        prepared_request.message_id
+                                        in claimed_message_ids
+                                    ):
+                                        claimed_message_ids.remove(
+                                            prepared_request.message_id
+                                        )
+                                raise
+                            old_events = pending_steer_backlog(
+                                stream_manager,
+                                session_id,
+                                parent_message_id,
+                                parent_injected_ids,
+                            )
+                            for old_event in old_events:
+                                marker: dict[str, Any] = {"consumed": True}
+                                if old_event.id == parent_steer_id:
+                                    marker["user_message_id"] = (
+                                        prepared_request.user_message_id
+                                    )
+                                try:
+                                    stream_manager.update_steer_event_data(
+                                        session_id,
+                                        parent_message_id,
+                                        old_event.id,
+                                        marker,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Agent steer carry-over mark failed session_id=%s steer_id=%s",
+                                        session_id,
+                                        old_event.id,
+                                        exc_info=True,
+                                    )
+                        else:
+                            stream_manager.set_live_run(
+                                prepared_request.session_id,
+                                prepared_request.message_id,
+                                prepared_request.request_id,
+                            )
+                            claimed_message_ids.append(prepared_request.message_id)
+
+                    current_options["on_turn_ready"] = on_turn_ready
+                if current_turn.bind_event_sink is not None:
+                    current_turn.bind_event_sink(event_channel.emit_host_event)
+                current_options["cancellation_event"] = channel.cancellation_event
+                result = await asyncio.to_thread(
+                    service.run_request,
+                    run_context,
+                    current_request,
+                    user_content=current_turn.user_content,
+                    user_message=current_turn.user_message,
+                    on_event=event_channel.emit,
+                    **current_options,
                 )
+                return current_sink, result
+
+            current_turn = turn
+            current_sink = engine_options.get("steer_sink")
+            try:
+                try:
+                    current_sink, _result = await run_turn(turn, channel)
+                except Exception as exc:
+                    logger.exception(
+                        "Agent session dispatch failed session_id=%s", session_id
+                    )
+                    channel.emit_error(str(exc) or "Agent turn failed", session_id)
+                current_turn = turn
+                while (
+                    stream_manager is not None
+                    and follow_up_resolver is not None
+                    and not channel.cancellation_event.is_set()
+                ):
+                    injected = (
+                        current_sink.injected_ids()
+                        if hasattr(current_sink, "injected_ids")
+                        else ()
+                    )
+                    backlog = pending_steer_backlog(
+                        stream_manager,
+                        session_id,
+                        current_turn.request.message_id,
+                        injected,
+                    )
+                    if not backlog:
+                        backlog = pending_steer_backlog(
+                            stream_manager,
+                            session_id,
+                            current_turn.request.message_id,
+                            injected,
+                        )
+                    if not backlog:
+                        break
+                    first, *remaining = backlog
+                    try:
+                        if inspect.iscoroutinefunction(follow_up_resolver):
+                            next_turn = await follow_up_resolver(
+                                principal, current_turn.request, first
+                            )
+                        else:
+                            next_turn = await asyncio.to_thread(
+                                follow_up_resolver,
+                                principal,
+                                current_turn.request,
+                                first,
+                            )
+                            if inspect.isawaitable(next_turn):
+                                next_turn = await next_turn
+                        if not isinstance(next_turn, AgentTransportTurn):
+                            raise TypeError("invalid agent follow-up resolver result")
+                        if next_turn.request.session_id != session_id:
+                            raise ValueError(
+                                "follow-up resolver returned another session"
+                            )
+                        next_request = replace(
+                            next_turn.request,
+                            message_id=(
+                                next_turn.request.message_id
+                                if next_turn.request.message_id
+                                and next_turn.request.message_id
+                                != current_turn.request.message_id
+                                else str(uuid4())
+                            ),
+                            request_id=str(uuid4()),
+                            user_message_id="",
+                            state=None,
+                            image_urls=(),
+                            image_description="",
+                            attachments=(),
+                            staged_attachments=(),
+                            quoted_context="",
+                        )
+                        channel_name = first.data.get("channel")
+                        mentions = first.data.get("mentioned_items")
+                        mentioned_items = (
+                            tuple(
+                                {
+                                    key: item.get(key, "")
+                                    for key in (
+                                        "id",
+                                        "name",
+                                        "type",
+                                        "kb_type",
+                                        "kb_id",
+                                        "kb_name",
+                                        "service_id",
+                                        "skill_name",
+                                    )
+                                }
+                                for item in mentions
+                                if isinstance(item, Mapping)
+                            )
+                            if isinstance(mentions, Sequence)
+                            and not isinstance(mentions, (str, bytes, bytearray))
+                            else ()
+                        )
+                        follow_up_message = ConversationMessage(
+                            id="",
+                            session_id=session_id,
+                            role="user",
+                            content=first.content,
+                            request_id=next_request.request_id,
+                            mentioned_items=mentioned_items,
+                            channel=(
+                                channel_name
+                                if isinstance(channel_name, str)
+                                and channel_name.strip()
+                                else "web"
+                            ),
+                            is_completed=True,
+                        )
+                        next_turn = replace(
+                            next_turn,
+                            request=next_request,
+                            user_content=first.content,
+                            user_message=follow_up_message,
+                        )
+                        follow_up_channel = AgentSessionEventChannel(
+                            stream_manager=stream_manager,
+                            session_id=session_id,
+                            message_id=next_request.message_id,
+                            persist_only=True,
+                        )
+                        previous_turn = current_turn
+                        try:
+                            current_sink, _result = await run_turn(
+                                next_turn,
+                                follow_up_channel,
+                                parent_message_id=previous_turn.request.message_id,
+                                parent_steer_id=first.id,
+                                parent_injected_ids=set(injected),
+                                carry_over=tuple(remaining),
+                            )
+                        finally:
+                            follow_up_channel.finish(
+                                session_id, next_request.message_id
+                            )
+                        current_turn = next_turn
+                    except Exception as exc:
+                        logger.exception(
+                            "Agent steer follow-up failed session_id=%s message_id=%s",
+                            session_id,
+                            current_turn.request.message_id,
+                        )
+                        channel.emit_error(
+                            str(exc) or "Agent follow-up failed", session_id
+                        )
+                        break
+                if stream_manager is not None and channel.cancellation_event.is_set():
+                    injected = (
+                        current_sink.injected_ids()
+                        if hasattr(current_sink, "injected_ids")
+                        else ()
+                    )
+                    for pending in pending_steer_backlog(
+                        stream_manager,
+                        session_id,
+                        current_turn.request.message_id,
+                        injected,
+                    ):
+                        try:
+                            stream_manager.update_steer_event_data(
+                                session_id,
+                                current_turn.request.message_id,
+                                pending.id,
+                                {"consumed": True, "dropped": True},
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Agent stopped steer drop mark failed session_id=%s steer_id=%s",
+                                session_id,
+                                pending.id,
+                                exc_info=True,
+                            )
             except Exception as exc:
                 logger.exception(
                     "Agent session dispatch failed session_id=%s", session_id
@@ -385,19 +686,18 @@ def create_agent_session_router(
                 channel.emit_error(str(exc) or "Agent turn failed", session_id)
             finally:
                 if stream_manager is not None:
-                    try:
-                        stream_manager.clear_live_run(
-                            session_id, resolved_request.message_id
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Agent live-run clear failed session_id=%s message_id=%s",
-                            session_id,
-                            resolved_request.message_id,
-                        )
+                    for message_id in reversed(claimed_message_ids):
+                        try:
+                            stream_manager.clear_live_run(session_id, message_id)
+                        except Exception:
+                            logger.exception(
+                                "Agent live-run clear failed session_id=%s message_id=%s",
+                                session_id,
+                                message_id,
+                            )
                 channel.finish(session_id, resolved_request.message_id)
 
-        asyncio.create_task(asyncio.to_thread(dispatch))
+        asyncio.create_task(dispatch())
         return StreamingResponse(
             _sse_body(
                 channel, resolved_request.request_id or resolved_request.message_id
@@ -644,6 +944,7 @@ def _jsonable(value: Any) -> Any:
 
 
 __all__ = [
+    "AgentFollowUpResolver",
     "AgentSessionEventChannel",
     "AgentStreamReplayResolver",
     "AgentStreamReplayTarget",

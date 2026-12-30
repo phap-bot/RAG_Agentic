@@ -72,9 +72,7 @@ class SessionTurnMessageService:
                 is_completed=True,
                 created_at=turn_created_at,
             )
-            user = self._messages.create_message(
-                user
-            )
+            user = self._messages.create_message(user)
             created_user_id = user.id
             created_user = True
 
@@ -120,6 +118,26 @@ class SessionTurnMessageService:
                 "session turn rollback failed for user message %s",
                 message_id,
                 exc_info=True,
+            )
+
+    def rollback_persisted_turn(self, persisted: PersistedTurnMessages) -> None:
+        """Remove rows created for a turn whose live-run claim failed."""
+        if persisted.created_assistant_message:
+            try:
+                self._messages.delete_message(
+                    persisted.assistant_message.session_id,
+                    persisted.assistant_message.id,
+                )
+            except Exception:
+                logger.warning(
+                    "session turn rollback failed for assistant message %s",
+                    persisted.assistant_message.id,
+                    exc_info=True,
+                )
+        if persisted.created_user_message:
+            self._rollback_user(
+                persisted.assistant_message.session_id,
+                persisted.user_message_id,
             )
 
 

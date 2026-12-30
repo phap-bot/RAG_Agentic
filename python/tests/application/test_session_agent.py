@@ -153,3 +153,43 @@ def test_agent_session_releases_lease_when_dispatch_fails():
 
     assert calls == ["hold", "dispatch", "release"]
     engine.dispose()
+
+
+def test_agent_session_rolls_back_turn_rows_when_live_run_claim_fails():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    metadata.create_all(engine)
+    repository = MessageRepository(sessionmaker(engine))
+
+    class AgentTurns:
+        def run_turn(self, *_args, **_kwargs):
+            raise AssertionError("engine must not run without a live marker")
+
+    request = AgentTurnRequest(
+        messages=(Message(role="user", content="Question"),),
+        caller_tenant_id=23,
+        session_id="session-claim-failure",
+        request_id="request-claim-failure",
+        message_id="assistant-claim-failure",
+    )
+    service = AgentSessionService(AgentTurns(), SessionTurnMessageService(repository))
+    persisted_ids = []
+
+    def fail_claim(prepared):
+        persisted_ids.append((prepared.user_message_id, prepared.message_id))
+        raise RuntimeError("live marker unavailable")
+
+    try:
+        service.run_request(
+            "context",
+            request,
+            on_turn_ready=fail_claim,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "live marker unavailable"
+    else:
+        raise AssertionError("live marker failure should propagate")
+
+    user_id, assistant_id = persisted_ids[0]
+    assert repository.get_message("session-claim-failure", user_id) is None
+    assert repository.get_message("session-claim-failure", assistant_id) is None
+    engine.dispose()

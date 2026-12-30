@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, timezone
 import logging
 from threading import Event, RLock
@@ -10,7 +11,7 @@ from typing import Any, Protocol
 
 from rag_agentic.agent.steer import SteerSink
 from rag_agentic.application.repository.message import ConversationMessage
-from rag_agentic.application.stream_manager import StreamManager
+from rag_agentic.application.stream_manager import StreamEvent, StreamManager
 
 
 logger = logging.getLogger(__name__)
@@ -248,6 +249,38 @@ class AgentStreamSteerSink(SteerSink):
         )
 
 
+def pending_steer_backlog(
+    streams: StreamManager,
+    session_id: str,
+    message_id: str,
+    injected_ids: Sequence[str] | set[str] = (),
+) -> tuple[StreamEvent, ...]:
+    """Return unconsumed messages that need a follow-up turn after shutdown."""
+    events, _total = streams.get_steer_events(session_id, message_id, 0)
+    already_injected = set(injected_ids)
+    return tuple(
+        event
+        for event in events
+        if event.data.get("consumed") is not True and event.id not in already_injected
+    )
+
+
+def copy_steer_events(events: Sequence[StreamEvent]) -> tuple[StreamEvent, ...]:
+    """Copy pending events before rebinding them to a follow-up stream key."""
+    return tuple(
+        StreamEvent(
+            id=event.id,
+            type=event.type,
+            content=event.content,
+            done=event.done,
+            timestamp=event.timestamp,
+            data=deepcopy(event.data),
+            usage=event.usage,
+        )
+        for event in events
+    )
+
+
 def _mentioned_item_records(value: Any) -> tuple[Mapping[str, object], ...]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         return ()
@@ -272,4 +305,6 @@ __all__ = [
     "AgentStreamSteerSink",
     "MAX_STEER_DRAIN_BATCH",
     "MAX_STEER_PERSIST_ATTEMPTS",
+    "copy_steer_events",
+    "pending_steer_backlog",
 ]

@@ -1,7 +1,11 @@
 from dataclasses import replace
 from threading import Event
 
-from rag_agentic.application.agent_steer_sink import AgentStreamSteerSink
+from rag_agentic.application.agent_steer_sink import (
+    AgentStreamSteerSink,
+    copy_steer_events,
+    pending_steer_backlog,
+)
 from rag_agentic.application.stream_manager import MemoryStreamManager, StreamEvent
 
 
@@ -184,3 +188,30 @@ def test_sink_honors_cancellation_without_polling_or_persisting():
         cancellation_event=canceled,
     )
     assert not messages.created
+
+
+def test_pending_backlog_skips_consumed_and_injected_events_and_copies_payloads():
+    streams = MemoryStreamManager()
+    streams.append_steer_events(
+        "session-1",
+        "assistant-old",
+        [
+            _event("already-injected", "in flight"),
+            _event("consumed", "persisted", consumed=True),
+            _event("after-1", "next turn", delivery="after", custom={"x": 1}),
+            _event("after-2", "after that", delivery="after"),
+        ],
+    )
+
+    backlog = pending_steer_backlog(
+        streams, "session-1", "assistant-old", {"already-injected"}
+    )
+    copied = copy_steer_events(backlog)
+
+    assert [event.id for event in backlog] == ["after-1", "after-2"]
+    assert [event.id for event in copied] == ["after-1", "after-2"]
+    assert copied[0] is not backlog[0]
+    assert copied[0].data is not backlog[0].data
+    copied[0].data["custom"]["x"] = 2
+    stored, _ = streams.get_steer_events("session-1", "assistant-old", 0)
+    assert stored[2].data["custom"] == {"x": 1}
