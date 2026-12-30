@@ -7,6 +7,8 @@ from rag_agentic.agent.background import (
     NOTICE_RETENTION,
     BackgroundActivity,
     BackgroundNotice,
+    Lifecycle,
+    Listeners,
     MemoryActivityRegistry,
     MemoryNoticeInbox,
     RunNotices,
@@ -107,3 +109,83 @@ def test_run_notices_mark_seen_returns_each_id_once():
 
 def test_activity_cap_error_is_the_shared_sentinel():
     assert str(ERR_ACTIVITY_LIMIT) == "background: activity limit reached"
+
+
+def test_lifecycle_registers_before_start_and_removes_on_start_failure():
+    session = SessionRef(1, "session")
+    registry = MemoryActivityRegistry()
+    inbox = MemoryNoticeInbox()
+    lifecycle = Lifecycle(registry, inbox)
+    activity = BackgroundActivity("sj_1", "shell")
+
+    def fail_start():
+        assert registry.list(session) == [activity]
+        raise ValueError("start failed")
+
+    with pytest.raises(ValueError, match="start failed"):
+        lifecycle.begin(session, activity, timedelta(minutes=1), 0, fail_start)
+    assert registry.list(session) == []
+
+
+def test_lifecycle_pushes_notice_before_removing_and_emits_once():
+    session = SessionRef(1, "session")
+    registry = MemoryActivityRegistry()
+    inbox = MemoryNoticeInbox()
+    activity = BackgroundActivity("sj_1", "shell")
+    registry.add(session, activity, timedelta(minutes=1), 0)
+    emitted = []
+
+    class Events:
+        def emit_work_finished(self, event_session, parent_message_id, result):
+            assert inbox.pending(event_session)[0].id == "sj_1"
+            assert registry.list(event_session) == [activity]
+            emitted.append((parent_message_id, result))
+
+    lifecycle = Lifecycle(registry, inbox, events=Events())
+    notice = BackgroundNotice("sj_1", "shell", "build finished", datetime.now(timezone.utc))
+    lifecycle.finish(session, notice, {"state": "succeeded"}, "msg")
+    lifecycle.finish(session, notice, {"state": "succeeded"}, "msg")
+
+    assert emitted == [("msg", {"state": "succeeded"})]
+    assert registry.list(session) == []
+    assert inbox.pending(session) == [notice]
+
+
+def test_lifecycle_listeners_preserve_order_and_clear_shared_state_only_after_success():
+    session = SessionRef(1, "session")
+    registry = MemoryActivityRegistry()
+    inbox = MemoryNoticeInbox()
+    activity = BackgroundActivity("sj_1", "shell")
+    notice = BackgroundNotice("sj_1", "shell", "finished", datetime.now(timezone.utc))
+    registry.add(session, activity, timedelta(minutes=1), 0)
+    inbox.push(session, notice)
+    calls = []
+
+    class Listener:
+        def __init__(self, name, failure=None):
+            self.name = name
+            self.failure = failure
+
+        def on_stop(self, _session):
+            calls.append((self.name, "stop"))
+
+        def on_delete(self, _session):
+            calls.append((self.name, "delete"))
+            if self.failure:
+                raise self.failure
+
+    listeners = Listeners(registry, inbox)
+    listeners.register(Listener("first", ValueError("cannot stop job")))
+    listeners.register(Listener("second"))
+    listeners.notify_stop(session)
+    with pytest.raises(RuntimeError, match="cannot stop job"):
+        listeners.notify_delete(session)
+    assert calls == [("first", "stop"), ("second", "stop"), ("first", "delete"), ("second", "delete")]
+    assert registry.list(session) == [activity]
+    assert inbox.pending(session) == [notice]
+
+    successful = Listeners(registry, inbox)
+    successful.register(Listener("cleanup"))
+    successful.notify_delete(session)
+    assert registry.list(session) == []
+    assert inbox.pending(session) == []

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Event
 from threading import Lock
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 
 NOTICE_RETENTION = timedelta(hours=24)
@@ -71,6 +71,20 @@ class NoticeInbox(Protocol):
     def ack(self, session: SessionRef, notice_ids: Sequence[str]) -> None: ...
 
     def clear(self, session: SessionRef) -> None: ...
+
+
+class SessionLifecycleListener(Protocol):
+    def on_stop(self, session: SessionRef) -> None: ...
+
+    def on_delete(self, session: SessionRef) -> None: ...
+
+
+class SessionKeepAliver(Protocol):
+    def keep_alive(self, session: SessionRef) -> None: ...
+
+
+class WorkEventEmitter(Protocol):
+    def emit_work_finished(self, session: SessionRef, parent_message_id: str, result: Any) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -174,6 +188,158 @@ class MemoryNoticeInbox:
     def clear(self, session: SessionRef) -> None:
         with self._lock:
             self._notices.pop(session, None)
+
+
+class Lifecycle:
+    """Keep shared state ordered around background work transitions."""
+
+    def __init__(
+        self,
+        registry: ActivityRegistry,
+        inbox: NoticeInbox,
+        *,
+        keep_alive: SessionKeepAliver | None = None,
+        events: WorkEventEmitter | None = None,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.registry = registry
+        self.inbox = inbox
+        self.keep_alive_service = keep_alive
+        self.events = events
+        self.log = log or (lambda _message: None)
+
+    def _keep_alive(self, session: SessionRef) -> None:
+        if self.keep_alive_service is None:
+            return
+        try:
+            self.keep_alive_service.keep_alive(session)
+        except Exception as exc:
+            self.log(f"[Background] keep-alive failed session={session.session_id}: {exc}")
+
+    def begin(
+        self,
+        session: SessionRef,
+        activity: BackgroundActivity,
+        lease: timedelta,
+        kind_cap: int,
+        start: Callable[[], None],
+    ) -> None:
+        self.registry.add(session, activity, lease, kind_cap)
+        try:
+            start()
+        except Exception:
+            try:
+                self.registry.remove(session, activity.id)
+            except Exception as cleanup_error:
+                self.log(
+                    f"[Background] remove after failed start session={session.session_id} "
+                    f"id={activity.id}: {cleanup_error}"
+                )
+            raise
+        self._keep_alive(session)
+
+    def alive(self, session: SessionRef, activity_id: str, lease: timedelta) -> bool:
+        found = self.registry.renew(session, activity_id, lease)
+        if found:
+            self._keep_alive(session)
+        return found
+
+    def finish(
+        self,
+        session: SessionRef,
+        notice: BackgroundNotice,
+        result: Any,
+        parent_message_id: str,
+    ) -> None:
+        first = self.inbox.push(session, notice)
+        if first and self.events is not None:
+            try:
+                self.events.emit_work_finished(session, parent_message_id, result)
+            except Exception as exc:
+                self.log(
+                    f"[Background] emit work_finished failed session={session.session_id} "
+                    f"id={notice.id}: {exc}"
+                )
+        self.registry.remove(session, notice.id)
+
+    def discard(self, session: SessionRef, activity_id: str) -> None:
+        self.registry.remove(session, activity_id)
+
+
+class Listeners:
+    """Invoke lifecycle listeners in registration order and clean shared state."""
+
+    def __init__(
+        self,
+        registry: ActivityRegistry | None = None,
+        inbox: NoticeInbox | None = None,
+        *,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.registry = registry
+        self.inbox = inbox
+        self.log = log or (lambda _message: None)
+        self._lock = Lock()
+        self._listeners: list[SessionLifecycleListener] = []
+
+    def register(self, listener: SessionLifecycleListener) -> None:
+        with self._lock:
+            self._listeners.append(listener)
+
+    def _snapshot(self) -> tuple[SessionLifecycleListener, ...]:
+        with self._lock:
+            return tuple(self._listeners)
+
+    def notify_stop(self, session: SessionRef) -> None:
+        for listener in self._snapshot():
+            try:
+                listener.on_stop(session)
+            except Exception as exc:
+                self.log(f"[Background] OnStop listener failed session={session.session_id}: {exc}")
+
+    def notify_delete(self, session: SessionRef) -> None:
+        failures = []
+        for listener in self._snapshot():
+            try:
+                listener.on_delete(session)
+            except Exception as exc:
+                self.log(f"[Background] OnDelete listener failed session={session.session_id}: {exc}")
+                failures.append(exc)
+        if failures:
+            details = "; ".join(str(error) for error in failures)
+            raise RuntimeError(f"background session deletion listeners failed: {details}") from failures[0]
+        if self.registry is not None:
+            try:
+                items = self.registry.list(session)
+            except Exception as exc:
+                items = []
+                self.log(f"[Background] list activity on delete failed session={session.session_id}: {exc}")
+            for item in items:
+                try:
+                    self.registry.remove(session, item.id)
+                except Exception as exc:
+                    self.log(
+                        f"[Background] remove activity on delete failed session={session.session_id} "
+                        f"id={item.id}: {exc}"
+                    )
+        if self.inbox is not None:
+            try:
+                self.inbox.clear(session)
+            except Exception as exc:
+                self.log(f"[Background] clear inbox on delete failed session={session.session_id}: {exc}")
+
+    def notify_delete_aborted(self, session: SessionRef) -> None:
+        for listener in self._snapshot():
+            rollback = getattr(listener, "on_delete_aborted", None)
+            if rollback is None:
+                continue
+            try:
+                rollback(session)
+            except Exception as exc:
+                self.log(
+                    f"[Background] reopen session after failed deletion "
+                    f"session={session.session_id}: {exc}"
+                )
 
 
 @dataclass(frozen=True)
