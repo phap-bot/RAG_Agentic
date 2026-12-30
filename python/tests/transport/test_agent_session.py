@@ -139,15 +139,23 @@ def test_agent_route_forwards_prompt_events_bound_by_the_resolver():
 
         def run_request(self, *_args, **_kwargs):
             assert self.emit is not None
-            self.emit(
-                {
-                    "id": "approval-1-required",
-                    "type": "tool_approval_required",
-                    "session_id": "session-agent",
-                    "metadata": {"assistant_message_id": "assistant-agent"},
-                    "data": {"pending_id": "approval-1", "tool_name": "write_file"},
-                }
-            )
+            for event_type in (
+                "tool_approval_required",
+                "tool_approval_resolved",
+                "agent_prompt_required",
+                "agent_prompt_resolved",
+                "mcp_oauth_required",
+                "mcp_oauth_resolved",
+            ):
+                self.emit(
+                    {
+                        "id": f"{event_type}-1",
+                        "type": event_type,
+                        "session_id": "session-agent",
+                        "metadata": {"assistant_message_id": "assistant-agent"},
+                        "data": {"pending_id": event_type, "tool_name": "write_file"},
+                    }
+                )
 
     service = PromptService()
     turn = _turn()
@@ -167,12 +175,21 @@ def test_agent_route_forwards_prompt_events_bound_by_the_resolver():
     response = TestClient(app).post("/agent-chat/session-agent", json={})
 
     assert response.status_code == 200
-    assert (
-        '"response_type":"tool_approval_required",'
-        '"content":"MCP tool requires human approval","done":true,'
-        '"session_id":"session-agent","assistant_message_id":"assistant-agent",'
-        '"data":{"pending_id":"approval-1","tool_name":"write_file"}'
-    ) in response.text
+    for event_type in (
+        "tool_approval_required",
+        "tool_approval_resolved",
+        "agent_prompt_required",
+        "agent_prompt_resolved",
+        "mcp_oauth_required",
+        "mcp_oauth_resolved",
+    ):
+        assert f'"response_type":"{event_type}"' in response.text
+        assert f'"pending_id":"{event_type}"' in response.text
+    assert '"content":"MCP tool requires human approval"' in response.text
+    assert '"content":"MCP tool approval resolved"' in response.text
+    assert '"content":"MCP service requires OAuth authorization"' in response.text
+    assert '"content":"MCP OAuth authorization resolved"' in response.text
+    assert '"session_id":"session-agent","assistant_message_id":"assistant-agent"' in response.text
 
 
 def test_agent_event_channel_maps_resets_to_replace_progress_events():
