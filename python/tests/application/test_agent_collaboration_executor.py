@@ -10,6 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from rag_agentic.agent.collaboration_runtime import CollaborationTaskRuntime, CollaborationWork
+from rag_agentic.agent.background import BackgroundNotice, MemoryNoticeInbox, SessionRef
 from rag_agentic.agent.engine import AgentLoop, AgentTurnResult
 from rag_agentic.application.agent_collaboration import (
     AgentCollaborationExecutor,
@@ -24,7 +25,7 @@ from rag_agentic.models.agent_collaboration import (
     CollaborationScope,
     DelegatedTranscript,
 )
-from rag_agentic.models.agent import AgentState, AgentStep, ToolResult
+from rag_agentic.models.agent import AgentState, AgentStep, BackgroundInjection, ToolResult
 from rag_agentic.models.agent_prompt import (
     AgentPrompt,
     AgentRunSuspension,
@@ -386,6 +387,12 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                 return [{"url": "res://child/report.csv", "file_name": "report.csv"}]
 
         transcripts = Transcripts()
+        inbox = MemoryNoticeInbox()
+        session_ref = SessionRef(self.scope.tenant_id, work.member.session_id)
+        inbox.push(
+            session_ref,
+            BackgroundNotice("sj_child", "shell", "build finished", datetime.now(timezone.utc)),
+        )
 
         class TurnEngine:
             def run_turn(self, _messages, **kwargs):
@@ -394,12 +401,20 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
                     state=AgentState(final_answer="Child answer", is_complete=True),
                     messages=[],
                     last_round=SimpleNamespace(action=RoundAction.FINISH),
+                    completion_steps=[
+                        AgentStep(
+                            background_injections=[
+                                BackgroundInjection("<background_notices>build finished</background_notices>", ["sj_child"])
+                            ]
+                        )
+                    ],
                 )
 
         engine = TurnEngine()
         executor = AgentCollaborationExecutor(
             self.runtime,
             transcripts=transcripts,
+            background_inbox=inbox,
             after_turn_persisted=lambda *_args: transcripts.timeline.append("effects"),
         )
         result = executor.run_child_turn(
@@ -421,6 +436,7 @@ class AgentCollaborationExecutorTests(unittest.TestCase):
         self.assertEqual("Child answer", transcripts.calls[-1][2].state.final_answer)
         self.assertFalse(transcripts.calls[-1][3])
         self.assertEqual(["persist", "effects"], transcripts.timeline)
+        self.assertEqual([], inbox.pending(session_ref))
 
     def test_child_engine_error_is_saved_as_transcript_failure(self):
         parent = self.runtime.acquire_parent(self.scope)

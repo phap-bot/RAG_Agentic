@@ -10,7 +10,12 @@ from threading import Event, Thread
 from time import monotonic
 from typing import Any, Protocol
 
-from rag_agentic.agent.background import BackgroundRun
+from rag_agentic.agent.background import (
+    BackgroundRun,
+    NoticeInbox,
+    SessionRef,
+    acknowledge_persisted_notices,
+)
 from rag_agentic.agent.collaboration_runtime import (
     CollaborationChildBinding,
     CollaborationParentBinding,
@@ -227,11 +232,13 @@ class AgentCollaborationExecutor:
         *,
         resolve_agent: Callable[[str], str] | None = None,
         transcripts: DelegatedTranscriptStore | None = None,
+        background_inbox: NoticeInbox | None = None,
         after_turn_persisted: AfterTurnPersisted | None = None,
     ) -> None:
         self.runtime = runtime
         self.resolve_agent = resolve_agent
         self.transcripts = transcripts
+        self.background_inbox = background_inbox
         self.after_turn_persisted = after_turn_persisted
 
     def reconcile_child_prompts(
@@ -568,6 +575,13 @@ class AgentCollaborationExecutor:
             error=error,
             duration_ms=duration_ms,
         )
+        if not suspended and turn is not None and self.background_inbox is not None:
+            acknowledge_persisted_notices(
+                self.background_inbox,
+                SessionRef(binding.work.scope.tenant_id, transcript.session_id),
+                turn.completion_steps,
+                log=lambda message: _logger.warning("%s", message),
+            )
         if not suspended and self.after_turn_persisted is not None:
             try:
                 self.after_turn_persisted(binding.work, transcript, turn)
