@@ -58,6 +58,7 @@ from rag_agentic.agent.tool_loop_guard import (
     ToolLoopGuard,
 )
 from rag_agentic.agent.tool_output import DEFAULT_MAX_TOOL_OUTPUT, truncate_tool_output
+from rag_agentic.agent.persist import sanitize_tool_result_for_client, stream_content_for_tool_result
 from rag_agentic.agent.tool_parameters import (
     cast_parameters,
     format_validation_errors,
@@ -89,6 +90,12 @@ from rag_agentic.models.api import (
 )
 from rag_agentic.models.model_context_registry import ModelContextRegistry
 from rag_agentic.models.stream import FinishReasonIncomplete, ResponseType, StreamResponse
+from rag_agentic.models.sandbox_file_progress import (
+    count_content_lines,
+    edit_args_line_stats,
+    is_sandbox_mutation_tool,
+    sandbox_content_preview,
+)
 
 
 MAX_TOOL_CALL_ID_LENGTH = 64
@@ -546,6 +553,7 @@ class AgentRoundRunner:
                 state=state,
                 messages=conversation,
                 cancellation_event=cancellation_event,
+                on_event=on_event,
             )
             buttons_succeeded = (
                 suspended_call is None
@@ -630,6 +638,7 @@ class AgentRoundRunner:
                 state=state,
                 messages=conversation,
                 cancellation_event=cancellation_event,
+                on_event=on_event,
             )
         if suspended_call is not None:
             state.suspended = suspended_call.result.suspend
@@ -1300,6 +1309,7 @@ class AgentRoundRunner:
         state: AgentState,
         messages: Sequence[Message],
         cancellation_event: Event | None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
     ) -> AgentToolCall | None:
         calls = response.tool_calls
         if not calls:
@@ -1317,6 +1327,7 @@ class AgentRoundRunner:
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
                     ), cancellation_event=cancellation_event,
+                    on_event=on_event,
                 )
                 if result.result is not None and result.result.suspend is not None:
                     return result
@@ -1337,6 +1348,7 @@ class AgentRoundRunner:
                     snapshot_bytes=self._collaboration_wait_snapshot(
                         response, step, state, collaboration_snapshot, index, messages,
                     ), cancellation_event=cancellation_event,
+                    on_event=on_event,
                 )
                 if result.result is not None and result.result.suspend is not None:
                     step.tool_calls.extend(results)
@@ -1366,6 +1378,7 @@ class AgentRoundRunner:
                             response, step, state, collaboration_snapshot, call_index, messages,
                         ),
                         cancellation_event=cancellation_event,
+                        on_event=on_event,
                     )
                     for call_index in range(batch_start, index)
                 ]
@@ -1387,6 +1400,8 @@ class AgentRoundRunner:
         tool_schemas: Mapping[str, Any] | None = None,
         snapshot_bytes: bytes | None = None,
         cancellation_event: Event | None = None,
+        on_event: Callable[[AgentStreamEvent], None] | None = None,
+        emit_tool_call: bool = True,
     ) -> AgentToolCall:
         """Execute one complete call and convert failures to model-visible results."""
         name = call.function.name
@@ -1414,6 +1429,15 @@ class AgentRoundRunner:
             else:
                 truncated_arguments = True
         started = perf_counter()
+        if emit_tool_call:
+            event_arguments = arguments if isinstance(arguments, Mapping) else {}
+            _emit_tool_call_event(
+                on_event,
+                call_id=call_id,
+                tool_name=name,
+                arguments=_sanitize_tool_call_arguments(name, event_arguments),
+                iteration=iteration,
+            )
 
         if truncated_arguments:
             args: Mapping[str, Any] = {"_raw": raw_arguments}
@@ -1463,6 +1487,14 @@ class AgentRoundRunner:
                 result = ToolResult(
                     success=False,
                     error=validation_message,
+                )
+                _emit_tool_result_event(
+                    on_event,
+                    call_id=call_id,
+                    tool_name=name,
+                    result=result,
+                    duration_ms=max(0, round((perf_counter() - started) * 1000)),
+                    iteration=iteration,
                 )
                 return AgentToolCall(
                     id=call_id,
@@ -1543,12 +1575,21 @@ class AgentRoundRunner:
                     error=f"tool {name} failed with an internal error",
                 )
 
+        duration_ms = max(0, round((perf_counter() - started) * 1000))
+        _emit_tool_result_event(
+            on_event,
+            call_id=call_id,
+            tool_name=name,
+            result=result,
+            duration_ms=duration_ms,
+            iteration=iteration,
+        )
         return AgentToolCall(
             id=call_id,
             name=name,
             args=args,
             result=result,
-            duration=max(0, round((perf_counter() - started) * 1000)),
+            duration=duration_ms,
             provider_metadata=call.provider_metadata,
             raw_arguments=call.function.arguments,
         )
@@ -1739,6 +1780,100 @@ class AgentRoundRunner:
                     ),
                 )
             )
+
+
+def _sanitize_tool_call_arguments(tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep file mutation bodies off the live event while retaining useful stats."""
+    if not is_sandbox_mutation_tool(tool_name):
+        return dict(arguments)
+    result: dict[str, Any] = {}
+    path = arguments.get("path", arguments.get("file_path"))
+    if isinstance(path, str) and path:
+        result["path"] = path
+    if tool_name == "write_sandbox_file":
+        content = arguments.get("content")
+        content = content if isinstance(content, str) else ""
+        mode = arguments.get("mode")
+        if isinstance(mode, str) and mode:
+            result["mode"] = mode
+        result.update(
+            added_lines=count_content_lines(content),
+            removed_lines=0,
+            bytes=len(content.encode("utf-8")),
+        )
+        preview = sandbox_content_preview(content)
+        if preview:
+            result["preview"] = preview
+        return result
+
+    added, removed = edit_args_line_stats(arguments)
+    result["added_lines"] = added
+    result["removed_lines"] = removed
+    return result
+
+
+def _emit_tool_call_event(
+    on_event: Callable[[AgentStreamEvent], None] | None,
+    *,
+    call_id: str,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    iteration: int,
+) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(
+            AgentStreamEvent(
+                kind="tool_call",
+                content=f"Calling tool: {tool_name}",
+                iteration=iteration,
+                event_id=call_id + "-tool-hint",
+                data={
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "arguments": dict(arguments),
+                    "hint": f"Calling tool: {tool_name}",
+                },
+            )
+        )
+    except Exception as exc:
+        raise StreamEventSinkError("stream event callback failed") from exc
+
+
+def _emit_tool_result_event(
+    on_event: Callable[[AgentStreamEvent], None] | None,
+    *,
+    call_id: str,
+    tool_name: str,
+    result: ToolResult,
+    duration_ms: int,
+    iteration: int,
+) -> None:
+    if on_event is None or result.suspend is not None:
+        return
+    data: dict[str, Any] = {
+        "tool_name": tool_name,
+        "success": result.success,
+        "error": result.error,
+        "duration_ms": duration_ms,
+        "tool_call_id": call_id,
+    }
+    data.update(sanitize_tool_result_for_client(tool_name, result))
+    try:
+        on_event(
+            AgentStreamEvent(
+                kind="tool_result",
+                content=stream_content_for_tool_result(
+                    tool_name, result.success, result.error, dict(result.data or {})
+                ),
+                iteration=iteration,
+                event_id=call_id + "-tool-result",
+                data=data,
+            )
+        )
+    except Exception as exc:
+        raise StreamEventSinkError("stream event callback failed") from exc
 
 
 def _decode_arguments(raw: str) -> tuple[dict[str, Any], str]:

@@ -980,6 +980,8 @@ class AgentLoop:
                 tool_schemas=tool_schemas,
                 snapshot_bytes=snapshot_bytes,
                 cancellation_event=cancellation_event,
+                on_event=on_event,
+                emit_tool_call=False,
             )
             if execution.result is not None and execution.result.suspend is not None:
                 state.suspended = execution.result.suspend

@@ -144,4 +144,24 @@ def test_agent_event_channel_maps_resets_to_replace_progress_events():
     assert event is not None
     assert event["response_type"] == "progress"
     assert event["data"] == {"event_id": "answer-event", "iteration": 3, "replace": True}
+    assert channel.emit(
+        AgentStreamEvent(
+            kind="tool_call",
+            content="Calling tool: search",
+            event_id="call-1-tool-hint",
+            data={"tool_call_id": "call-1", "tool_name": "search"},
+        )
+    )
+    assert channel.emit(
+        AgentStreamEvent(
+            kind="tool_result",
+            content="Found result",
+            event_id="call-1-tool-result",
+            data={"tool_call_id": "call-1", "success": True},
+        )
+    )
+    call_event = channel.next_event()
+    result_event = channel.next_event()
+    assert call_event is not None and call_event["response_type"] == "tool_call"
+    assert result_event is not None and result_event["response_type"] == "tool_result"
     channel.close()

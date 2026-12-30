@@ -699,6 +699,63 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual("Found two sources", tool_result.content)
         self.assertEqual(recorded.id, tool_result.tool_call_id)
 
+    def test_tool_execution_emits_call_and_result_events(self):
+        chat = FakeChat([[answer("", finish="tool_calls", calls=[llm_call()])]])
+        events = []
+        runner = AgentRoundRunner(
+            chat,
+            {"search": lambda _args: ToolResult(success=True, output="Found two sources")},
+        )
+
+        outcome = runner.run_round(
+            [Message(role="user", content="Question")],
+            AgentState(),
+            on_event=events.append,
+        )
+
+        tool_events = [event for event in events if event.kind in {"tool_call", "tool_result"}]
+        self.assertEqual(["tool_call", "tool_result"], [event.kind for event in tool_events])
+        self.assertEqual("call_a", tool_events[0].data["tool_call_id"])
+        self.assertEqual("search", tool_events[0].data["tool_name"])
+        self.assertEqual("Calling tool: search", tool_events[0].content)
+        self.assertEqual("call_a", tool_events[1].data["tool_call_id"])
+        self.assertEqual("Found two sources", tool_events[1].data["output"])
+        self.assertEqual(1, len(outcome.step.tool_calls))
+
+    def test_tool_call_event_redacts_sandbox_write_body(self):
+        content = "sensitive generated content\nsecond line\n"
+        chat = FakeChat([[
+            answer(
+                "",
+                finish="tool_calls",
+                calls=[llm_call("write-1", "write_sandbox_file", json.dumps({
+                    "path": "notes.txt",
+                    "content": content,
+                    "mode": "overwrite",
+                }))],
+            )
+        ]])
+        events = []
+        runner = AgentRoundRunner(
+            chat,
+            {"write_sandbox_file": lambda _args: ToolResult(success=True)},
+        )
+
+        runner.run_round(
+            [Message(role="user", content="Write a note")],
+            AgentState(),
+            on_event=events.append,
+        )
+
+        call_event = next(event for event in events if event.kind == "tool_call")
+        arguments = call_event.data["arguments"]
+        self.assertEqual("notes.txt", arguments["path"])
+        self.assertEqual("overwrite", arguments["mode"])
+        self.assertEqual(2, arguments["added_lines"])
+        self.assertEqual(len(content.encode("utf-8")), arguments["bytes"])
+        self.assertNotIn("content", arguments)
+        self.assertNotIn(content, json.dumps(call_event.data))
+
     def test_suspended_tool_stops_round_and_keeps_only_completed_calls(self):
         suspension = {"prompt_id": "prompt-1", "snapshot": "opaque"}
         invoked = []

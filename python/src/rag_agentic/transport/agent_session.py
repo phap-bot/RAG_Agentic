@@ -30,6 +30,8 @@ _RESPONSE_TYPES = {
     "answer_reset": "progress",
     "thinking": "thinking",
     "progress": "progress",
+    "tool_call": "tool_call",
+    "tool_result": "tool_result",
     "context_compacted": "context_compacted",
     "user_message_injected": "user_message_injected",
 }
