@@ -41,6 +41,12 @@ _RESPONSE_TYPES = {
     "context_compacted": "context_compacted",
     "user_message_injected": "user_message_injected",
 }
+_HOST_EVENT_CONTENT = {
+    "tool_approval_required": "MCP tool requires human approval",
+    "tool_approval_resolved": "MCP tool approval resolved",
+    "mcp_oauth_required": "MCP service requires OAuth authorization",
+    "mcp_oauth_resolved": "MCP OAuth authorization resolved",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +123,7 @@ class AgentSessionEventChannel:
                 "response_type": response_type,
                 "session_id": str(event.get("session_id") or ""),
                 "assistant_message_id": str(assistant_message_id or ""),
-                "content": str(event.get("content") or ""),
+                "content": str(event.get("content") or _HOST_EVENT_CONTENT.get(str(event.get("type") or ""), "")),
                 "done": True,
                 "data": data,
             }

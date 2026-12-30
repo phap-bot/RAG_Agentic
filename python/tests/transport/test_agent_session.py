@@ -168,7 +168,8 @@ def test_agent_route_forwards_prompt_events_bound_by_the_resolver():
 
     assert response.status_code == 200
     assert (
-        '"response_type":"tool_approval_required","content":"","done":true,'
+        '"response_type":"tool_approval_required",'
+        '"content":"MCP tool requires human approval","done":true,'
         '"session_id":"session-agent","assistant_message_id":"assistant-agent",'
         '"data":{"pending_id":"approval-1","tool_name":"write_file"}'
     ) in response.text
