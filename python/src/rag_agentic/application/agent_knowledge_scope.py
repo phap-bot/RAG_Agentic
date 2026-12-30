@@ -76,10 +76,9 @@ class KnowledgeBaseCapabilities:
             wiki_enabled = indexing.get("wiki_enabled") is True
 
         extract = knowledge_base.get("extract_config")
-        graph_enabled = (
-            indexing.get("graph_enabled") is True
-            and isinstance(extract, Mapping)
-            and extract.get("enabled") is True
+        extract_enabled = isinstance(extract, Mapping) and extract.get("enabled") is True
+        graph_enabled = extract_enabled and (
+            indexing.get("graph_enabled") is True or "graph_enabled" not in indexing
         )
         return cls(
             vector=vector_enabled,

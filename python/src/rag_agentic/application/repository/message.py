@@ -34,6 +34,9 @@ messages = Table(
     Column("is_completed", Boolean, nullable=False, default=False),
     Column("is_fallback", Boolean, nullable=False, default=False),
     Column("run_state", String(32), nullable=False, default=""),
+    Column("agent_steps", _json_type),
+    Column("agent_duration_ms", BigInteger, nullable=False, default=0),
+    Column("usage", _json_type),
     Column("model_id", String(64), nullable=False, default=""),
     Column("created_at", DateTime(timezone=True)),
     Column("updated_at", DateTime(timezone=True)),
@@ -73,6 +76,9 @@ class ConversationMessage:
     channel: str = ""
     execution_context: Mapping[str, object] | None = None
     knowledge_id: str = ""
+    agent_steps: tuple[Mapping[str, object], ...] = ()
+    agent_duration_ms: int = 0
+    usage: Mapping[str, object] | None = None
 
 
 class MessageRepository:
@@ -101,6 +107,9 @@ class MessageRepository:
             run_state=message.run_state,
             model_id=message.model_id,
             knowledge_id=message.knowledge_id,
+            agent_steps=tuple(message.agent_steps),
+            agent_duration_ms=max(0, message.agent_duration_ms),
+            usage=dict(message.usage) if message.usage is not None else None,
             created_at=created_at,
             updated_at=_cursor_time(message.updated_at) if message.updated_at else created_at,
         )
@@ -387,6 +396,9 @@ def _message_values(message: ConversationMessage) -> dict[str, object]:
         "is_completed": message.is_completed,
         "is_fallback": message.is_fallback,
         "run_state": message.run_state,
+        "agent_steps": [dict(step) for step in message.agent_steps],
+        "agent_duration_ms": max(0, message.agent_duration_ms),
+        "usage": dict(message.usage) if message.usage is not None else None,
         "model_id": message.model_id,
         "created_at": _cursor_time(message.created_at),
         "updated_at": _cursor_time(message.updated_at or message.created_at),
@@ -425,6 +437,11 @@ def _conversation_message(row: object) -> ConversationMessage:
         is_completed=bool(row["is_completed"]),
         is_fallback=bool(row["is_fallback"]),
         run_state=str(row["run_state"] or ""),
+        agent_steps=tuple(
+            dict(step) for step in (row["agent_steps"] or []) if isinstance(step, Mapping)
+        ),
+        agent_duration_ms=max(0, int(row["agent_duration_ms"] or 0)),
+        usage=dict(row["usage"]) if isinstance(row["usage"], Mapping) else None,
         model_id=str(row["model_id"] or ""),
         created_at=_cursor_time(row["created_at"]),
         updated_at=_cursor_time(row["updated_at"]),

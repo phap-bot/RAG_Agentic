@@ -72,6 +72,9 @@ def test_capabilities_match_go_defaults_and_enabled_configuration():
             "extract_config": {"enabled": True},
         }
     ).graph
+    assert KnowledgeBaseCapabilities.from_knowledge_base(
+        {"indexing_strategy": {"vector_enabled": True}, "extract_config": {"enabled": True}}
+    ).graph
 
 
 def test_capability_defaults_handle_zero_and_malformed_indexing_strategy():
