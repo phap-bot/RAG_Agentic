@@ -17,6 +17,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.responses import JSONResponse, StreamingResponse
 
 from rag_agentic.application.repository.message import ConversationMessage
+from rag_agentic.application.agent_steer_sink import (
+    AgentStreamSteerSink,
+    SteerMessageRepository,
+)
 from rag_agentic.application.session_agent import AgentSessionService
 from rag_agentic.application.agent_turn_service import AgentTurnRequest
 from rag_agentic.application.stream_manager import StreamEvent, StreamManager
@@ -255,12 +259,11 @@ def create_agent_session_router(
     principal_dependency,
     stream_manager: StreamManager | None = None,
     replay_resolver: AgentStreamReplayResolver | None = None,
+    message_repository: SteerMessageRepository | None = None,
 ) -> APIRouter:
     """Create ``POST /agent-chat/{session_id}`` with injected host authorization."""
-    if (stream_manager is None) != (replay_resolver is None):
-        raise ValueError(
-            "stream replay requires both a stream manager and replay resolver"
-        )
+    if replay_resolver is not None and stream_manager is None:
+        raise ValueError("stream replay requires a stream manager")
     router = APIRouter()
 
     @router.post("/agent-chat/{session_id}")
@@ -314,6 +317,15 @@ def create_agent_session_router(
                     status_code=500, detail="could not bind agent event stream"
                 ) from exc
         engine_options = dict(turn.engine_options or {})
+        if stream_manager is not None and message_repository is not None:
+            engine_options.setdefault(
+                "steer_sink",
+                AgentStreamSteerSink(
+                    stream_manager,
+                    resolved_request.request_id,
+                    message_repository,
+                ),
+            )
         engine_options["cancellation_event"] = channel.cancellation_event
 
         def dispatch() -> None:

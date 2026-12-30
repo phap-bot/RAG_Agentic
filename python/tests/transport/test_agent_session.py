@@ -310,6 +310,89 @@ def test_continue_stream_coalesces_replay_chunks_without_mutating_stored_events(
     assert [event.data for event in stored[:2]] == [{"part": 1}, {"part": 2}]
 
 
+def test_agent_route_injects_stream_steer_sink_when_message_repository_is_available():
+    class Messages:
+        def __init__(self):
+            self.created = []
+
+        def create_message(self, message):
+            from dataclasses import replace
+
+            saved = replace(message, id=f"user-{len(self.created) + 1}")
+            self.created.append(saved)
+            return saved
+
+        def delete_message(self, _session_id, _message_id):
+            return True
+
+    class SteeringService(SessionService):
+        def run_request(
+            self,
+            context,
+            request,
+            *,
+            user_content=None,
+            user_message=None,
+            **engine_options,
+        ):
+            streams.append_steer_events(
+                request.session_id,
+                request.message_id,
+                [
+                    StreamEvent(
+                        id="steer-1", type="steer", content="add evidence", done=True
+                    )
+                ],
+            )
+            sink = engine_options["steer_sink"]
+            events, _ = sink.poll_steer(request.session_id, request.message_id, 0)
+            assert events[0]["id"] == "steer-1"
+            assert (
+                sink.persist_steer_message(
+                    request.session_id,
+                    request.message_id,
+                    "steer-1",
+                    "add evidence",
+                    None,
+                    "web",
+                )
+                == "user-1"
+            )
+            super().run_request(
+                context,
+                request,
+                user_content=user_content,
+                user_message=user_message,
+                **{
+                    key: value
+                    for key, value in engine_options.items()
+                    if key != "steer_sink"
+                },
+            )
+
+    streams = MemoryStreamManager()
+    messages = Messages()
+    app = FastAPI()
+    app.include_router(
+        create_agent_session_router(
+            SteeringService(),
+            lambda _principal, session_id, _body: _turn(session_id),
+            principal_dependency=lambda: object(),
+            stream_manager=streams,
+            message_repository=messages,
+        )
+    )
+
+    response = TestClient(app).post("/agent-chat/session-agent", json={})
+
+    assert response.status_code == 200
+    assert len(messages.created) == 1
+    assert messages.created[0].request_id == "request-agent"
+    stored, _ = streams.get_steer_events("session-agent", "assistant-agent", 0)
+    assert stored[0].data["consumed"] is True
+    assert stored[0].data["user_message_id"] == "user-1"
+
+
 def test_agent_event_channel_maps_resets_to_replace_progress_events():
     channel = AgentSessionEventChannel()
     assert channel.emit(
