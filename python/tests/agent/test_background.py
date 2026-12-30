@@ -13,7 +13,10 @@ from rag_agentic.agent.background import (
     MemoryNoticeInbox,
     RunNotices,
     SessionRef,
+    acknowledge_persisted_notices,
+    background_notice_ids,
 )
+from rag_agentic.models.agent import AgentStep, BackgroundInjection
 
 
 class FakeClock:
@@ -109,6 +112,25 @@ def test_run_notices_mark_seen_returns_each_id_once():
 
 def test_activity_cap_error_is_the_shared_sentinel():
     assert str(ERR_ACTIVITY_LIMIT) == "background: activity limit reached"
+
+
+def test_persisted_notice_ids_are_deduplicated_in_step_order_and_acknowledged():
+    steps = [
+        AgentStep(background_injections=[BackgroundInjection("notice", ["sj_1", "sj_2"])]),
+        AgentStep(background_seen_ids=["sj_2", "sj_3", ""]),
+    ]
+    assert background_notice_ids(steps) == ["sj_1", "sj_2", "sj_3"]
+
+    session = SessionRef(1, "session")
+    inbox = MemoryNoticeInbox()
+    for notice_id in ("sj_1", "sj_2", "sj_3", "sj_4"):
+        inbox.push(
+            session,
+            BackgroundNotice(notice_id, "shell", notice_id, datetime.now(timezone.utc)),
+        )
+    acknowledge_persisted_notices(inbox, session, steps)
+
+    assert [notice.id for notice in inbox.pending(session)] == ["sj_4"]
 
 
 def test_lifecycle_registers_before_start_and_removes_on_start_failure():

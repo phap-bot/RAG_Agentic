@@ -369,6 +369,45 @@ def background_notices_content(text: str) -> str:
     return "<background_notices>\n" + text.strip() + "\n</background_notices>"
 
 
+def background_notice_ids(steps: Sequence[Any]) -> list[str]:
+    """Collect notice IDs carried by persisted steps, once and in step order."""
+    result = []
+    seen = set()
+    for step in steps:
+        injections = getattr(step, "background_injections", ())
+        for injection in injections:
+            for notice_id in getattr(injection, "ack_ids", ()):
+                if notice_id and notice_id not in seen:
+                    seen.add(notice_id)
+                    result.append(notice_id)
+        for notice_id in getattr(step, "background_seen_ids", ()):
+            if notice_id and notice_id not in seen:
+                seen.add(notice_id)
+                result.append(notice_id)
+    return result
+
+
+def acknowledge_persisted_notices(
+    inbox: NoticeInbox | None,
+    session: SessionRef,
+    steps: Sequence[Any],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> None:
+    """Ack only notices carried by a message after its persistence succeeds."""
+    if inbox is None:
+        return
+    ids = background_notice_ids(steps)
+    if not ids:
+        return
+    try:
+        inbox.ack(session, ids)
+    except Exception as exc:
+        (log or (lambda _message: None))(
+            f"ack background notices for persisted message failed session={session.session_id}: {exc}"
+        )
+
+
 class RunNotices:
     """Choose unseen completion notices and scoped running-work reminders."""
 
