@@ -31,7 +31,17 @@ from rag_agentic.agent.engine import (
 from rag_agentic.agent.suspend import CollaborationDelivery, PendingCall, PendingRound, RunSnapshot
 from rag_agentic.models.agent_collaboration import CollaborationEvent
 from rag_agentic.models.agent import AgentState, AgentStep, AgentToolCall, BackgroundInjection, ToolResult
-from rag_agentic.models.api import FunctionCall, FunctionDef, LLMToolCall, Message, Options, TokenUsage, Tool, ToolCall
+from rag_agentic.models.api import (
+    ChatResponse,
+    FunctionCall,
+    FunctionDef,
+    LLMToolCall,
+    Message,
+    Options,
+    TokenUsage,
+    Tool,
+    ToolCall,
+)
 from rag_agentic.models.stream import ResponseType, StreamResponse
 
 
@@ -1163,6 +1173,27 @@ class AgentLoopTests(unittest.TestCase):
             )
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
         self.assertEqual(1, len(chat.calls))
+
+    def test_final_synthesis_rejects_tool_calls_even_when_answer_text_is_present(self):
+        runner = AgentRoundRunner(FakeChat([]), {})
+        runner.collect_response = lambda *_args, **_kwargs: ChatResponse(
+            content="This answer came with an unhandled tool call.",
+            tool_calls=[
+                LLMToolCall(
+                    id="unexpected-tool-call",
+                    function=FunctionCall(name="search", arguments="{}"),
+                )
+            ],
+        )
+        state = AgentState()
+
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(runner, max_iterations=0).run_turn(
+                [Message(role="user", content="Question")], state=state
+            )
+
+        self.assertTrue(state.is_complete)
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
 
     def test_final_synthesis_does_not_retry_transient_errors_and_keeps_failed_usage(self):
         usage = TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12)

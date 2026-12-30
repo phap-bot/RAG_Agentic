@@ -1501,6 +1501,8 @@ class AgentLoop:
                 cancellation_event is not None and cancellation_event.is_set()
             ):
                 return False
+            if response.tool_calls:
+                raise RuntimeError("final answer synthesis requested tools")
             answer = strip_think_blocks(response.content)
             if not answer:
                 raise RuntimeError("final answer synthesis returned no visible content")
