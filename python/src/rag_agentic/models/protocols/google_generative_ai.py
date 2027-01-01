@@ -635,7 +635,7 @@ def _tool_call(
         id=str(function_call.get("id") or "call_" + secrets.token_hex(6)),
         type="function",
         function=FunctionCall(
-            name=str(function_call.get("name", "")),
+            name=function_call.get("name") or "",
             arguments=(
                 raw_arguments
                 if raw_arguments not in (None, "", "null")
@@ -692,9 +692,9 @@ def parse_response(raw: bytes | str, *, settings: GoogleGenerativeAISettings | N
                 _tool_call(part, raw_arguments=raw_arguments.get((0, part_index)))
             )
         elif part.get("thought"):
-            thoughts.append(str(part.get("text", "")))
+            thoughts.append(part.get("text") or "")
         else:
-            answers.append(str(part.get("text", "")))
+            answers.append(part.get("text") or "")
     usage_payload = envelope.get("usageMetadata")
     if usage_payload is not None and not isinstance(usage_payload, dict):
         raise ValueError("decode response: usageMetadata must be an object or null")
@@ -703,7 +703,7 @@ def parse_response(raw: bytes | str, *, settings: GoogleGenerativeAISettings | N
         reasoning_content="".join(thoughts),
         reasoning_signature=signature,
         tool_calls=calls,
-        finish_reason=map_finish_reason(str(candidate.get("finishReason", "")), bool(calls)),
+        finish_reason=map_finish_reason(candidate.get("finishReason") or "", bool(calls)),
         usage=_usage(usage_payload, settings),
     )
 
@@ -812,9 +812,9 @@ def process_stream(
             if _json_object(part.get("functionCall")) is not None:
                 tool_parts.append((part_index, part))
             elif part.get("thought"):
-                thoughts.append(str(part.get("text", "")))
+                thoughts.append(part.get("text") or "")
             else:
-                answer.append(str(part.get("text", "")))
+                answer.append(part.get("text") or "")
         if thoughts or answer:
             yield from assembler.process(Delta(reasoning="".join(thoughts), content="".join(answer)))
         for part_index, part in tool_parts:
@@ -846,6 +846,6 @@ def process_stream(
                     ]
                 )
             )
-        finish_reason = candidate.get("finishReason", "")
+        finish_reason = candidate.get("finishReason") or ""
         if finish_reason:
-            yield from assembler.process(Delta(finish_reason=map_finish_reason(str(finish_reason), tool_index > 0)))
+            yield from assembler.process(Delta(finish_reason=map_finish_reason(finish_reason, tool_index > 0)))

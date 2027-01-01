@@ -290,6 +290,20 @@ def test_parse_response_preserves_original_function_argument_json():
     assert result.tool_calls[0].function.arguments == '{"a":1,"b":2}'
 
 
+def test_parse_response_treats_null_strings_as_go_zero_values():
+    result = parse_response(
+        b'{"candidates":[{"content":{"parts":[{"text":null},'
+        b'{"text":null,"thought":true},{"functionCall":{"id":null,'
+        b'"name":null,"args":null}}]},"finishReason":null}]}'
+    )
+
+    assert result.content == ""
+    assert result.reasoning_content == ""
+    assert result.finish_reason == ""
+    assert result.tool_calls[0].id.startswith("call_")
+    assert result.tool_calls[0].function == FunctionCall("", "{}")
+
+
 def test_parse_response_rejects_non_integer_usage_counts():
     with pytest.raises(ValueError, match="promptTokenCount must be an integer"):
         parse_response(
@@ -376,6 +390,27 @@ def test_process_stream_emits_thinking_answer_tool_and_terminal_usage():
     assert final.usage.total_tokens == 3
     assert final.tool_calls[0].function.arguments == '{"q":"x"}'
     assert final.data["reasoning_signature"] == f"{API.GOOGLE_GENERATIVE_AI}:sig"
+
+
+def test_process_stream_treats_null_text_and_finish_reason_as_zero_values():
+    stream = (
+        b'data: {"candidates":[{"content":{"parts":[{"text":null},'
+        b'{"functionCall":{"id":null,"name":null,"args":null}}]},'
+        b'"finishReason":null}]}\n\n'
+        b'data: {"candidates":[{"content":{"parts":[{"text":"answer"}]},'
+        b'"finishReason":"STOP"}]}\n\n'
+    )
+    events = list(process_stream(__import__("io").BytesIO(stream), model="gemini"))
+
+    answers = [
+        event.content
+        for event in events
+        if event.response_type == ResponseType.ANSWER and event.content
+    ]
+    assert answers == ["answer"]
+    assert events[-1].finish_reason == "tool_calls"
+    assert events[-1].tool_calls[0].function.name == ""
+    assert events[-1].tool_calls[0].function.arguments == "{}"
 
 
 def test_google_client_chat_posts_native_url_and_key_header():
