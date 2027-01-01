@@ -297,6 +297,25 @@ class ModelContextHandleTests(unittest.TestCase):
             actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
             self.assertEqual(expected, actual, f"split at {split}")
 
+    def test_source_text_stream_decoder_preserves_split_literal_reference_tags(self):
+        registry = SourceRegistry()
+        text = '写法是 <ref weknora_id="c1"/>，以及 <ref id="example"/>。'
+
+        for split in range(len(text) + 1):
+            decoder = SourceTextStreamDecoder(registry)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual(text, actual, f"split at {split}")
+
+    def test_source_text_stream_decoder_preserves_split_literal_reference_in_fence(self):
+        registry = SourceRegistry()
+        registry.register_chunk(ChunkReference(chunk_id="chunk-a", document_title="Doc"))
+        text = '```html\n<ref id="example"/>\n```'
+
+        for split in range(len(text) + 1):
+            decoder = SourceTextStreamDecoder(registry)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual(text, actual, f"split at {split}")
+
     def test_public_citations_compact_to_request_handles_without_granting_evidence(self):
         registry = SourceRegistry()
         public = (
