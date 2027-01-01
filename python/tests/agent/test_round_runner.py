@@ -906,6 +906,39 @@ class RoundRunnerTests(unittest.TestCase):
         self.assertEqual(["read_1", "read_2"], [call.id for call in state.round_steps[0].tool_calls])
         self.assertEqual(["one", "two"], [call.result.output for call in state.round_steps[0].tool_calls])
 
+    def test_parallel_tool_result_events_keep_model_order_when_completion_is_reversed(self):
+        first_started = Event()
+        second_finished = Event()
+        events = []
+
+        def read_file(arguments):
+            if arguments["path"] == "one":
+                first_started.set()
+                if not second_finished.wait(timeout=2):
+                    raise TimeoutError("second read did not finish")
+            else:
+                if not first_started.wait(timeout=2):
+                    raise TimeoutError("first read did not start")
+                second_finished.set()
+            return ToolResult(success=True, output=arguments["path"])
+
+        chat = FakeChat(
+            [[answer(calls=[
+                llm_call("read_1", "read_file", '{"path":"one"}'),
+                llm_call("read_2", "read_file", '{"path":"two"}'),
+            ])]]
+        )
+        outcome = AgentRoundRunner(
+            chat,
+            {"read_file": read_file},
+            parallel_tool_calls=True,
+            max_parallel_tool_calls=2,
+        ).run_round([], AgentState(), on_event=events.append)
+
+        self.assertEqual(RoundAction.CONTINUE, outcome.action)
+        result_ids = [event.event_id for event in events if event.kind == "tool_result"]
+        self.assertEqual(["read_1-tool-result", "read_2-tool-result"], result_ids)
+
     def test_mutation_is_a_barrier_between_concurrent_read_batches(self):
         rendezvous = Barrier(2)
         events = []

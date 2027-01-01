@@ -1352,8 +1352,10 @@ class AgentRoundRunner:
                         response, step, state, collaboration_snapshot, index, messages,
                     ), cancellation_event=cancellation_event,
                     on_event=on_event,
+                    emit_tool_result=False,
                 )
                 if result.result is not None and result.result.suspend is not None:
+                    self._emit_tool_results_in_order(results, on_event, step.iteration)
                     step.tool_calls.extend(results)
                     return result
                 results.append(result)
@@ -1382,13 +1384,33 @@ class AgentRoundRunner:
                         ),
                         cancellation_event=cancellation_event,
                         on_event=on_event,
+                        emit_tool_result=False,
                     )
                     for call_index in range(batch_start, index)
                 ]
                 results.extend(future.result() for future in futures)
 
         step.tool_calls.extend(results)
+        self._emit_tool_results_in_order(results, on_event, step.iteration)
         return None
+
+    @staticmethod
+    def _emit_tool_results_in_order(
+        calls: Sequence[AgentToolCall],
+        on_event: Callable[[AgentStreamEvent], None] | None,
+        iteration: int,
+    ) -> None:
+        for call in calls:
+            if call.result is None or call.result.suspend is not None:
+                continue
+            _emit_tool_result_event(
+                on_event,
+                call_id=call.id,
+                tool_name=call.name,
+                result=call.result,
+                duration_ms=call.duration,
+                iteration=iteration,
+            )
 
     def _execute_one_tool_call(
         self,
@@ -1405,6 +1427,7 @@ class AgentRoundRunner:
         cancellation_event: Event | None = None,
         on_event: Callable[[AgentStreamEvent], None] | None = None,
         emit_tool_call: bool = True,
+        emit_tool_result: bool = True,
     ) -> AgentToolCall:
         """Execute one complete call and convert failures to model-visible results."""
         name = call.function.name
@@ -1491,14 +1514,15 @@ class AgentRoundRunner:
                     success=False,
                     error=validation_message,
                 )
-                _emit_tool_result_event(
-                    on_event,
-                    call_id=call_id,
-                    tool_name=name,
-                    result=result,
-                    duration_ms=max(0, round((perf_counter() - started) * 1000)),
-                    iteration=iteration,
-                )
+                if emit_tool_result:
+                    _emit_tool_result_event(
+                        on_event,
+                        call_id=call_id,
+                        tool_name=name,
+                        result=result,
+                        duration_ms=max(0, round((perf_counter() - started) * 1000)),
+                        iteration=iteration,
+                    )
                 return AgentToolCall(
                     id=call_id,
                     name=name,
@@ -1579,14 +1603,15 @@ class AgentRoundRunner:
                 )
 
         duration_ms = max(0, round((perf_counter() - started) * 1000))
-        _emit_tool_result_event(
-            on_event,
-            call_id=call_id,
-            tool_name=name,
-            result=result,
-            duration_ms=duration_ms,
-            iteration=iteration,
-        )
+        if emit_tool_result:
+            _emit_tool_result_event(
+                on_event,
+                call_id=call_id,
+                tool_name=name,
+                result=result,
+                duration_ms=duration_ms,
+                iteration=iteration,
+            )
         return AgentToolCall(
             id=call_id,
             name=name,
