@@ -498,6 +498,18 @@ def test_stream_decoder_rejects_invalid_ollama_created_at_timestamp():
 
 
 @pytest.mark.parametrize(
+    "created_at",
+    [
+        "2026-12-08T01:02:03Z",
+        "2026-12-08T01:02:03.123456789Z",
+        "2026-12-08T01:02:03.123456789+07:00",
+    ],
+)
+def test_stream_decoder_accepts_go_rfc3339_fractional_precision(created_at):
+    assert validate_chat_chunk({"created_at": created_at, "done": True})["done"]
+
+
+@pytest.mark.parametrize(
     "chunk",
     [
         {"eval_count": 1 << 63},

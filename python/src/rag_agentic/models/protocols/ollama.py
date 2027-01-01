@@ -365,7 +365,11 @@ def validate_chat_chunk(raw: Any) -> dict[str, Any]:
         fraction = match.group(2) or ""
         zone = "+00:00" if match.group(3) == "Z" else match.group(3)
         try:
-            datetime.fromisoformat(timestamp + fraction[:7] + zone)
+            # ``datetime`` accepts at most six fractional digits. Go's RFC3339
+            # parser accepts nanosecond timestamps, so validate the full digit
+            # sequence with the regex and pass only Python's microsecond
+            # precision to ``fromisoformat``.
+            datetime.fromisoformat(timestamp + fraction[:6] + zone)
         except ValueError as exc:
             raise ValueError("Ollama created_at must be an RFC3339 timestamp") from exc
     if raw.get("done") is not None and type(raw["done"]) is not bool:
