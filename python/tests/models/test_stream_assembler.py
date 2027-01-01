@@ -171,8 +171,24 @@ def test_protocol_first_event_and_natural_stop_diagnostics(caplog):
         apply(assembler, Delta(finish_reason="stop"))
     messages = [record.getMessage() for record in caplog.records]
     assert sum("Natural-stop at protocol layer" in message for message in messages) == 1
-    assert "thinking_seen=True" in messages[0]
+    assert "thinking_seen=False" in messages[0]
     assert "first_content_seen=True" in messages[0]
+
+
+def test_natural_stop_reports_thinking_when_reasoning_is_still_open(caplog):
+    assembler = StreamAssembler(model="m")
+    apply(assembler, Delta(reasoning="plan"))
+
+    with caplog.at_level("INFO", logger="rag_agentic.models.api"):
+        apply(assembler, Delta(finish_reason="stop"))
+
+    message = next(
+        record.getMessage()
+        for record in caplog.records
+        if "Natural-stop at protocol layer" in record.getMessage()
+    )
+    assert "thinking_seen=True" in message
+    assert "first_content_seen=False" in message
 
 
 def test_first_tool_call_diagnostic_is_emitted_once(caplog):

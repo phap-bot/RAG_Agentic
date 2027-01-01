@@ -188,7 +188,7 @@ class StreamAssembler:
                 "[LLM Stream] Natural-stop at protocol layer "
                 "(finish=stop, tool_calls never observed, thinking_seen=%s, "
                 "first_content_seen=%s, elapsed_ms=%d)",
-                self._first_reasoning_seen,
+                self._active_thinking,
                 self._first_content_seen,
                 self._elapsed_ms(),
             )
