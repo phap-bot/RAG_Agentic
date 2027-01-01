@@ -306,6 +306,17 @@ class ModelContextHandleTests(unittest.TestCase):
             actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
             self.assertEqual(text, actual, f"split at {split}")
 
+    def test_source_text_stream_decoder_drops_html_escaped_handle_references(self):
+        registry = SourceRegistry()
+        registry.register_chunk(ChunkReference(chunk_id="chunk-a", document_title="Doc"))
+        text = '<ref id="chunk&#58;//1"/> <ref id="chunk&#58;//99"/>'
+
+        self.assertEqual(" ", registry.expand_text(text))
+        for split in range(len(text) + 1):
+            decoder = SourceTextStreamDecoder(registry)
+            actual = decoder.feed(text[:split]) + decoder.feed(text[split:]) + decoder.flush()
+            self.assertEqual(" ", actual, f"split at {split}")
+
     def test_source_text_stream_decoder_preserves_split_literal_reference_in_fence(self):
         registry = SourceRegistry()
         registry.register_chunk(ChunkReference(chunk_id="chunk-a", document_title="Doc"))

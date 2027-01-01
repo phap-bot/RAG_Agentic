@@ -914,7 +914,7 @@ def _keep_literal_ref(tag: str) -> bool:
     match = _REF_ID_DOUBLE.search(tag) or _REF_ID_SINGLE.search(tag)
     if match is None:
         return True
-    source_id = match.group(1)
+    source_id = html_unescape(match.group(1))
     return bool(source_id and not canonical_source_handle(source_id))
 
 
