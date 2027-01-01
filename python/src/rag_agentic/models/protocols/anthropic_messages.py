@@ -503,6 +503,8 @@ def _nonnegative_int(value: Any) -> int:
         return 0
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("usage token counts must be integers")
+    if not -(1 << 63) <= value < (1 << 63):
+        raise ValueError("usage token counts must fit in Go's 64-bit integer range")
     return max(0, value)
 
 
@@ -939,6 +941,8 @@ def _validate_stream_event(event: Mapping[str, Any]) -> None:
     index = event.get("index")
     if index is not None and type(index) is not int:
         raise ValueError("event index must be an integer")
+    if index is not None and not -(1 << 63) <= index < (1 << 63):
+        raise ValueError("event index must fit in Go's 64-bit integer range")
 
     content_block = event.get("content_block")
     if content_block is not None:
@@ -986,3 +990,7 @@ def _validate_usage_block(raw: Any, field_name: str) -> None:
         value = raw.get(name)
         if value is not None and type(value) is not int:
             raise ValueError(f"{field_name}.{name} must be an integer")
+        if value is not None and not -(1 << 63) <= value < (1 << 63):
+            raise ValueError(
+                f"{field_name}.{name} must fit in Go's 64-bit integer range"
+            )

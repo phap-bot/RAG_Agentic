@@ -300,6 +300,12 @@ def test_stream_surfaces_provider_and_decode_errors():
         {"type": "unknown_event", "content_block": {"type": "text", "text": 42}},
         {"type": "unknown_event", "message": "not-an-object"},
         {"type": "error", "error": {"message": 42}},
+        {"type": "content_block_delta", "index": 1 << 63},
+        {
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 1 << 63}},
+        },
+        {"type": "message_delta", "usage": {"output_tokens": -(1 << 63) - 1}},
     ],
 )
 def test_stream_rejects_malformed_typed_fields_before_ignoring_event(event):
@@ -309,6 +315,11 @@ def test_stream_rejects_malformed_typed_fields_before_ignoring_event(event):
 
     assert responses[-1].response_type == ResponseType.ERROR
     assert "decode SSE response:" in responses[-1].content
+
+
+def test_nonstream_usage_rejects_counts_outside_go_integer_range():
+    with pytest.raises(ValueError, match="Go's 64-bit integer range"):
+        parse_response({"usage": {"input_tokens": 1 << 63}})
 
 
 def test_stream_null_content_index_matches_go_zero_value():
