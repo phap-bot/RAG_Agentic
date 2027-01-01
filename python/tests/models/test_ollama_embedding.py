@@ -162,7 +162,7 @@ def test_batch_embed_sends_ollama_options_and_returns_float32_vectors():
                     "keep_alive": "30m0s",
                     "truncate": True,
                     "dimensions": 3,
-                    "options": {"num_ctx": 511},
+                    "options": {},
                 },
             )
         ]
@@ -395,6 +395,28 @@ def test_batch_embed_omits_unrequested_dimensions_and_nonpositive_truncation():
         "model": "custom",
         "input": ["query"],
         "options": {},
+        "truncate": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("truncate_prompt_tokens", "expected_options"),
+    [(0, {}), (2048, {"num_ctx": 2048})],
+)
+def test_ollama_embedding_truncates_at_model_context_or_explicit_num_ctx(
+    truncate_prompt_tokens, expected_options
+):
+    embedder = OllamaEmbedder(
+        service=OllamaService(base_url="http://127.0.0.1:1", optional=True),
+        model_name="bge-m3",
+        truncate_prompt_tokens=truncate_prompt_tokens,
+    )
+
+    assert embedder.build_embedding_request(["text"]) == {
+        "model": "bge-m3",
+        "input": ["text"],
+        "options": expected_options,
+        "truncate": True,
     }
 
 

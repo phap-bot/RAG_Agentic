@@ -1356,7 +1356,7 @@ def test_local_embedding_factory_uses_shared_batch_pooler_by_default(monkeypatch
     assert pooler.texts == ["first", "second"]
 
 
-def test_local_factory_preserves_ollama_zero_value_defaults():
+def test_local_factory_preserves_ollama_model_context_default():
     embedder = create_local_ollama_embedder(
         EmbeddingConfig(source="local"),
         service=OllamaService(base_url="http://localhost:11434", optional=True),
@@ -1364,7 +1364,8 @@ def test_local_factory_preserves_ollama_zero_value_defaults():
 
     request = embedder.build_embedding_request(["text"])
     assert request["model"] == "nomic-embed-text"
-    assert request["options"] == {"num_ctx": 511}
+    assert request["options"] == {}
+    assert request["truncate"] is True
 
 
 def test_remote_source_uses_go_compatibility_path_until_migrated():

@@ -169,7 +169,7 @@ class OllamaEmbedder:
     ):
         self.service = service
         self.model_name = model_name or "nomic-embed-text"
-        self.truncate_prompt_tokens = truncate_prompt_tokens or 511
+        self.truncate_prompt_tokens = truncate_prompt_tokens
         self.dimensions = dimensions
         self.model_id = model_id
         self.supports_dimension_override = supports_dimension_override
@@ -183,6 +183,10 @@ class OllamaEmbedder:
             "model": self.model_name,
             "input": list(texts),
             "options": {},
+            # Ollama should truncate at the model context when no explicit
+            # num_ctx override is configured. This is the same behavior as
+            # Go's EmbedRequest with Truncate set to true.
+            "truncate": True,
         }
         if self.keep_alive is not None:
             request["keep_alive"] = self.keep_alive
@@ -190,7 +194,6 @@ class OllamaEmbedder:
             request["dimensions"] = self.dimensions
         if self.truncate_prompt_tokens > 0:
             request["options"]["num_ctx"] = self.truncate_prompt_tokens
-            request["truncate"] = True
         return request
 
     def embed(self, text: str, *, timeout: float | None = None) -> list[float]:
