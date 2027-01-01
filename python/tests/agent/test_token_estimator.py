@@ -45,14 +45,12 @@ class TokenEstimatorTests(unittest.TestCase):
             reasoning_signature="anthropic-messages:" + "sig " * 100,
             reasoning_metadata={"openai_responses_reasoning": ["opaque " * 400]},
         )
-        delta = (
-            self.estimator.estimate_message(reasoning)
-            - self.estimator.estimate_message(plain)
-        )
-        expected = (
-            self.estimator.estimate_string(reasoning.reasoning_content)
-            + self.estimator.estimate_reasoning_artifacts(reasoning)
-        )
+        delta = self.estimator.estimate_message(
+            reasoning
+        ) - self.estimator.estimate_message(plain)
+        expected = self.estimator.estimate_string(
+            reasoning.reasoning_content
+        ) + self.estimator.estimate_reasoning_artifacts(reasoning)
         self.assertEqual(expected, delta)
         self.assertGreater(delta, 500)
 
@@ -128,6 +126,46 @@ class TokenEstimatorTests(unittest.TestCase):
         )
         self.assertGreater(self.estimator.estimate_tools([tool]), 8)
         self.assertEqual(0, self.estimator.estimate_tools([]))
+
+    def test_reasoning_signature_protocol_tag_is_not_counted(self):
+        payload = "c2ln" * 50
+        tagged = Message(
+            role="assistant", reasoning_signature="anthropic-messages:" + payload
+        )
+        untagged = Message(role="assistant", reasoning_signature=payload)
+
+        self.assertEqual(
+            self.estimator.estimate_reasoning_artifacts(untagged),
+            self.estimator.estimate_reasoning_artifacts(tagged),
+        )
+        self.assertEqual(
+            0,
+            self.estimator.estimate_reasoning_artifacts(
+                Message(role="user", content="question")
+            ),
+        )
+
+    def test_tool_call_provider_metadata_is_counted_for_each_parallel_call(self):
+        metadata = {"thought_signature": '"' + "CtoB" * 200 + '"'}
+        call = ToolCall(
+            id="call-1",
+            type="function",
+            function=FunctionCall(name="search", arguments="{}"),
+            provider_metadata=metadata,
+        )
+        one = Message(role="assistant", tool_calls=[call])
+        two = Message(role="assistant", tool_calls=[call, call])
+        baseline = Message(role="assistant")
+
+        single_cost = self.estimator.estimate_message(
+            one
+        ) - self.estimator.estimate_message(baseline)
+        double_cost = self.estimator.estimate_message(
+            two
+        ) - self.estimator.estimate_message(baseline)
+
+        self.assertGreater(single_cost, 300)
+        self.assertGreaterEqual(double_cost, single_cost * 2 - 4)
 
     def test_image_estimate_uses_fixed_cost_without_double_counting(self):
         legacy = Message(role="user", content="what?", images=["https://x/image.png"])
