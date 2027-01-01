@@ -1247,6 +1247,36 @@ class AgentLoopTests(unittest.TestCase):
         self.assertTrue(state.is_complete)
         self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
 
+    def test_final_synthesis_resets_streamed_answer_when_rejecting_tool_calls(self):
+        chat = FakeChat(
+            [
+                [
+                    StreamResponse(
+                        response_type=ResponseType.ANSWER,
+                        content="partial answer",
+                    ),
+                    answer(" terminal answer", calls=[llm_call()]),
+                ]
+            ]
+        )
+        events = []
+        state = AgentState()
+
+        with self.assertRaisesRegex(RuntimeError, "failed to synthesize"):
+            AgentLoop(AgentRoundRunner(chat, {}), max_iterations=0).run_turn(
+                [Message(role="user", content="Question")],
+                state=state,
+                on_event=events.append,
+            )
+
+        answers = [event for event in events if event.kind == "answer"]
+        resets = [event for event in events if event.kind == "answer_reset"]
+        self.assertTrue(answers)
+        self.assertEqual(1, len(resets))
+        self.assertTrue(resets[0].reset_answer)
+        self.assertEqual(answers[0].event_id, resets[0].event_id)
+        self.assertEqual(MAX_ITERATIONS_FALLBACK, state.final_answer)
+
     def test_final_synthesis_does_not_retry_transient_errors_and_keeps_failed_usage(self):
         usage = TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12)
         chat = FakeChat(

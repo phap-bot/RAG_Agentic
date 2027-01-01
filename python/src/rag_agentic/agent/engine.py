@@ -1525,6 +1525,20 @@ class AgentLoop:
             ):
                 return False
             if response.tool_calls:
+                if on_event is not None and response.content:
+                    try:
+                        on_event(
+                            AgentStreamEvent(
+                                kind="answer_reset",
+                                iteration=state.current_round,
+                                event_id=response.answer_event_id,
+                                reset_answer=True,
+                            )
+                        )
+                    except Exception as exc:
+                        raise StreamEventSinkError(
+                            "stream event callback failed"
+                        ) from exc
                 raise RuntimeError("final answer synthesis requested tools")
             answer = strip_think_blocks(response.content)
             if not answer:
@@ -1541,6 +1555,8 @@ class AgentLoop:
             state.final_answer = answer
             state.is_complete = True
         except Exception as exc:
+            if isinstance(exc, StreamEventSinkError):
+                raise
             if cancellation_event is not None and cancellation_event.is_set():
                 return False
             state.final_answer = (
