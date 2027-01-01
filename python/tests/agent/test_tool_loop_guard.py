@@ -13,7 +13,13 @@ from rag_agentic.models.agent import AgentState, AgentToolCall, ToolResult
 
 
 def call(
-    name="read", args=None, *, raw_arguments=None, output="same", success=True, **result_fields
+    name="read",
+    args=None,
+    *,
+    raw_arguments=None,
+    output="same",
+    success=True,
+    **result_fields,
 ):
     return AgentToolCall(
         name=name,
@@ -51,7 +57,10 @@ def test_identical_successful_calls_warn_once_then_stop():
 def test_identical_failures_have_distinct_terminal_reason():
     guard = ToolLoopGuard()
 
-    decisions = [observe(guard, call(success=False, output="failed")) for _ in range(MAX_REPEATED_TOOL_ROUNDS)]
+    decisions = [
+        observe(guard, call(success=False, output="failed"))
+        for _ in range(MAX_REPEATED_TOOL_ROUNDS)
+    ]
 
     assert decisions[-1].stop == TOOL_LOOP_REPEATED_FAILURES
 
@@ -119,7 +128,10 @@ def test_changed_results_allow_repeated_polls_to_continue():
 
 def test_stable_shell_digest_ignores_unstable_rendered_timing():
     guard = ToolLoopGuard()
-    observe(guard, call("shell_exec", output="completed in 10ms", shell_output_digest=b"s" * 32))
+    observe(
+        guard,
+        call("shell_exec", output="completed in 10ms", shell_output_digest=b"s" * 32),
+    )
     decision = observe(
         guard,
         call("shell_exec", output="completed in 20ms", shell_output_digest=b"s" * 32),
@@ -176,6 +188,137 @@ def test_none_and_empty_output_file_inspection_are_distinct():
     observe(guard, call(output_files=None))
     changed = observe(guard, call(output_files=[]))
     assert not changed.notify
+
+
+def test_model_visible_data_images_descriptions_and_files_count_as_progress():
+    guard = ToolLoopGuard()
+
+    visible_results = [
+        (
+            ToolResult(success=True, output="ok", data={"title": "first"}),
+            '{"title":"first"}',
+        ),
+        (
+            ToolResult(success=True, output="ok", data={"title": "second"}),
+            '{"title":"second"}',
+        ),
+        (ToolResult(success=True, output="ok", images=["image-a"]), "ok"),
+        (ToolResult(success=True, output="ok", images=["image-b"]), "ok"),
+        (
+            ToolResult(
+                success=True,
+                output="ok",
+                images=["same-image"],
+                image_descriptions=["first caption"],
+            ),
+            "ok",
+        ),
+        (
+            ToolResult(
+                success=True,
+                output="ok",
+                images=["same-image"],
+                image_descriptions=["second caption"],
+            ),
+            "ok",
+        ),
+        (ToolResult(success=True, output="ok", output_files=["report-a.csv"]), "ok"),
+        (ToolResult(success=True, output="ok", output_files=["report-b.csv"]), "ok"),
+    ]
+
+    for result, model_output in visible_results:
+        decision = guard.observe(
+            [AgentToolCall(name="lookup", args={"query": "q"}, result=result)],
+            [model_output],
+        )
+        assert not decision.notify
+        assert not decision.stop
+
+
+def test_mixed_batch_requires_every_call_to_repeat_before_cycle_warning():
+    guard = ToolLoopGuard()
+
+    def batch(read_output):
+        first = call("read", {"page": "one"}, output=read_output)
+        failed = call("edit", {"path": "missing"}, success=False, output="ignored")
+        return [first, failed]
+
+    assert not observe(guard, *batch("same")).notify
+    assert not observe(guard, *batch("same")).notify
+    assert observe(guard, *batch("same")).notify
+    changed = observe(guard, *batch("new evidence"))
+    assert not changed.notify
+    assert not changed.stop
+    assert guard._repeated == 0
+    assert not guard._notified
+
+
+def test_diagnostic_churn_does_not_change_failure_identity_or_success_identity():
+    for mode, expected_round in (
+        ("failure", MAX_REPEATED_TOOL_ROUNDS),
+        ("success", MAX_REPEATED_TOOL_ROUNDS),
+        ("intermittent", 10),
+    ):
+        guard = ToolLoopGuard()
+        for index in range(expected_round):
+            if mode == "failure" or (mode == "intermittent" and index % 2 == 0):
+                current = call(
+                    "probe",
+                    {"id": "same"},
+                    success=False,
+                    error=f"request {index} failed",
+                )
+            else:
+                current = call(
+                    "probe", {"id": "same"}, output="same", data={"trace_id": index}
+                )
+            decision = observe(guard, current)
+        assert decision.stop in {TOOL_LOOP_REPEATED_FAILURES, TOOL_LOOP_NO_PROGRESS}
+        assert index + 1 == expected_round
+
+
+def test_pending_poll_with_unrelated_failed_write_uses_normal_repeated_limit():
+    guard = ToolLoopGuard()
+    pending = call("poll", {"task": "one"}, output="pending", poll_pending=True)
+    failed_write = call("write", {"path": "x"}, success=False, output="ignored")
+
+    for index in range(1, MAX_REPEATED_TOOL_ROUNDS + 1):
+        decision = observe(guard, pending, failed_write)
+        assert bool(decision.stop) is (index == MAX_REPEATED_TOOL_ROUNDS)
+    assert decision.stop == TOOL_LOOP_NO_PROGRESS
+
+
+def test_pending_attachment_resets_guard_before_permanent_failure_is_counted():
+    guard = ToolLoopGuard()
+    permanent_failure = call("read_file", {"path": "attachment://doc"}, success=False)
+    for _ in range(REPEATED_TOOL_ROUND_NOTICE_AT + 1):
+        observe(guard, permanent_failure)
+
+    waiting = call(
+        "read_file",
+        {"path": "attachment://doc"},
+        success=False,
+        wait_pending=True,
+        error="still being parsed",
+    )
+    assert not observe(guard, waiting).notify
+    assert not observe(guard, permanent_failure).notify
+    assert not observe(guard, permanent_failure).notify
+    assert observe(guard, permanent_failure).notify
+
+
+def test_only_successful_wait_for_an_active_child_resets_the_loop_guard():
+    for active, success in ((True, True), (False, True), (True, False)):
+        guard = ToolLoopGuard()
+        calls = [
+            call("shell", {"command": "status"}),
+            call("wait_agent", {"timeout_ms": 30_000}, success=success),
+        ]
+        decisions = [
+            observe(guard, *calls, waiting_for_child=active)
+            for _ in range(MAX_REPEATED_TOOL_ROUNDS)
+        ]
+        assert bool(decisions[-1].stop) is not (active and success)
 
 
 def test_invalid_or_empty_batch_resets_history():
