@@ -94,6 +94,101 @@ def test_indexless_parallel_calls_are_numbered_by_new_ids():
     assert [call.function.name for call in calls] == ["alpha", "beta"]
 
 
+def test_two_indexless_tool_calls_in_one_chunk_stay_separate():
+    events = list(
+        process_stream(
+            sse(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "weather",
+                                            "arguments": "{}",
+                                        },
+                                    },
+                                    {
+                                        "id": "b",
+                                        "type": "function",
+                                        "function": {"name": "time", "arguments": "{}"},
+                                    },
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            )
+        )
+    )
+
+    calls = events[-1].tool_calls
+    assert [call.id for call in calls] == ["a", "b"]
+    assert [call.function.name for call in calls] == ["weather", "time"]
+
+
+def test_indexless_tool_fragments_continue_when_id_is_missing_or_repeated():
+    events = list(
+        process_stream(
+            sse(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "weather",
+                                            "arguments": "",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"function": {"arguments": '{"city":'}}
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "a",
+                                        "function": {"arguments": '"Paris"}'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        )
+    )
+
+    calls = events[-1].tool_calls
+    assert len(calls) == 1
+    assert calls[0].function.name == "weather"
+    assert calls[0].function.arguments == '{"city":"Paris"}'
+
+
 def test_stream_recovers_dsml_calls_and_does_not_leak_protocol_markup():
     block = (
         '<｜DSML｜function_calls><｜DSML｜invoke name="search">'
