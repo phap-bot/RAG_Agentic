@@ -42,7 +42,9 @@ def test_ollama_model_management_operations_match_service_contract():
                 self.end_headers()
                 self.wfile.write(
                     b'{"models":[{"name":"llama3:latest","size":42,'
-                    b'"digest":"abc","modified_at":"2025-01-02T03:04:05Z"},{}]}'
+                    b'"digest":"abc","modified_at":"2025-01-02T03:04:05Z"},'
+                    b'{},{"name":null,"size":null,"digest":null,'
+                    b'"modified_at":null}]}'
                 )
             else:
                 self.send_error(404)
@@ -72,13 +74,14 @@ def test_ollama_model_management_operations_match_service_contract():
     try:
         service = OllamaService(base_url=api.url)
         assert service.get_version() == "0.6.2"
-        assert service.list_models() == ["llama3:latest", ""]
+        assert service.list_models() == ["llama3:latest", "", ""]
         detailed = service.list_models_detailed()
         assert detailed[0].name == "llama3:latest"
         assert detailed[0].size == 42
         assert detailed[0].digest == "abc"
         assert detailed[0].modified_at.isoformat() == "2025-01-02T03:04:05+00:00"
         assert detailed[1].modified_at.year == 1
+        assert detailed[2].modified_at.year == 1
         assert service.get_model_info("llama3") == {"modelfile": "FROM llama3"}
         service.create_model("custom", "FROM llama3")
         service.delete_model("custom")
@@ -95,6 +98,24 @@ def test_ollama_model_management_operations_match_service_contract():
         ]
     finally:
         api.close()
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"name": 42},
+        {"size": 1 << 63},
+        {"modified_at": "2025-01-02T03:04:05"},
+        {"details": {"families": ["text", 42]}},
+    ],
+)
+def test_ollama_model_list_rejects_values_go_sdk_cannot_decode(model):
+    service = OllamaService(optional=True)
+    payload = json.dumps({"models": [model]}).encode()
+    service._request_bytes = lambda *_args, **_kwargs: payload  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="model at index 0 is invalid"):
+        service.list_models()
 
 
 def test_optional_ollama_version_reports_unavailable_without_network_call():

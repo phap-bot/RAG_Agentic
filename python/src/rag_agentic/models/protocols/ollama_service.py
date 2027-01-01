@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,9 @@ from urllib.parse import urljoin, urlsplit
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_CONNECT_TIMEOUT = 10.0
 MAX_REDIRECTS = 10
+_RFC3339_PATTERN = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +149,7 @@ class OllamaService:
         models = self._list_model_payload(timeout, cancellation_event)
         names = []
         for index, model in enumerate(models):
-            name = model.get("name", "")
+            name = model.get("name") or ""
             if not isinstance(name, str):
                 raise ValueError(f"Ollama model at index {index} has an invalid name")
             names.append(name)
@@ -162,21 +166,12 @@ class OllamaService:
         result: list[OllamaModelInfo] = []
         for index, model in enumerate(models):
             try:
-                name = model.get("name", "")
-                size = model.get("size", 0)
-                digest = model.get("digest", "")
-                modified = model.get("modified_at", "")
-                if not isinstance(name, str) or type(size) is not int:
-                    raise TypeError
-                if not isinstance(digest, str) or not isinstance(modified, str):
-                    raise TypeError
-                parsed_modified = (
-                    datetime.min.replace(tzinfo=timezone.utc)
-                    if not modified
-                    else datetime.fromisoformat(
-                        modified[:-1] + "+00:00" if modified.endswith("Z") else modified
-                    )
-                )
+                _validate_list_model(model)
+                name = model.get("name") or ""
+                size = model.get("size") or 0
+                digest = model.get("digest") or ""
+                modified = model.get("modified_at")
+                parsed_modified = _parse_list_model_time(modified)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"invalid Ollama model at index {index}") from exc
             result.append(OllamaModelInfo(name, size, digest, parsed_modified))
@@ -218,8 +213,11 @@ class OllamaService:
             return []
         if not isinstance(models, list):
             raise ValueError("Ollama model list must contain a models array")
-        if any(not isinstance(model, dict) for model in models):
-            raise ValueError("Ollama model list contains an invalid model")
+        for index, model in enumerate(models):
+            try:
+                _validate_list_model(model)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Ollama model at index {index} is invalid") from exc
         return models
 
     def _consume_progress(
@@ -660,6 +658,59 @@ def _decode_response(raw: bytes) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Ollama chat response must be an object")
     return value
+
+
+def _validate_list_model(model: Any) -> None:
+    """Validate the fields decoded by Ollama Go API's ListModelResponse."""
+    if not isinstance(model, dict):
+        raise TypeError("Ollama model must be an object")
+    for field in ("name", "model", "remote_model", "remote_host", "digest"):
+        value = model.get(field)
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"Ollama model {field} must be a string")
+    size = model.get("size")
+    if size is not None and (
+        type(size) is not int or not -(1 << 63) <= size < (1 << 63)
+    ):
+        raise TypeError("Ollama model size must be a 64-bit integer")
+    modified = model.get("modified_at")
+    if modified is not None:
+        _parse_list_model_time(modified)
+    details = model.get("details")
+    if details is not None:
+        if not isinstance(details, dict):
+            raise TypeError("Ollama model details must be an object")
+        for field in (
+            "parent_model",
+            "format",
+            "family",
+            "parameter_size",
+            "quantization_level",
+        ):
+            value = details.get(field)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"Ollama model details {field} must be a string")
+        families = details.get("families")
+        if families is not None and (
+            not isinstance(families, list)
+            or any(not isinstance(family, str) for family in families)
+        ):
+            raise TypeError("Ollama model detail families must be strings")
+
+
+def _parse_list_model_time(value: Any) -> datetime:
+    """Parse the RFC3339 timestamp accepted by Go's ``time.Time`` decoder."""
+    if value is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        raise TypeError("Ollama model modified_at must be a string")
+    match = _RFC3339_PATTERN.fullmatch(value)
+    if match is None:
+        raise ValueError("Ollama model modified_at must be an RFC3339 timestamp")
+    timestamp, fraction, zone = match.groups()
+    if zone == "Z":
+        zone = "+00:00"
+    return datetime.fromisoformat(timestamp + (fraction or "")[:6] + zone)
 
 
 def _close_on_cancellation(connection, cancellation_event: Event, stop: Event) -> None:
