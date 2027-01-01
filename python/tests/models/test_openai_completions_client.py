@@ -9,9 +9,12 @@ from time import sleep
 import pytest
 
 from rag_agentic.models.api import ImageURL, Message, MessageContentPart, Options
-from rag_agentic.models.endpoint import Endpoint, bearer_auth
+from rag_agentic.models.endpoint import Endpoint, HTTPError, bearer_auth
 from rag_agentic.models.protocols.openai_completions import RequestSettings
-from rag_agentic.models.protocols.openai_completions_client import OpenAICompletionsClient
+from rag_agentic.models.protocols.openai_completions_client import (
+    OpenAICompletionsClient,
+    _multimodal_not_supported,
+)
 from rag_agentic.models.stream import ResponseType
 from rag_agentic.models.security import set_ssrf_whitelist_from_raw
 from rag_agentic.models.runtime import ModelRef, ModelRuntime
@@ -30,6 +33,20 @@ class LocalAPI:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+
+def test_multimodal_fallback_recognizes_wrapped_http_status_without_retrying_server_errors():
+    wrapped_bad_request = RuntimeError("create chat completion")
+    wrapped_bad_request.__cause__ = HTTPError(
+        400, "image input rejected", {}
+    )
+    wrapped_server_error = RuntimeError("create chat completion")
+    wrapped_server_error.__cause__ = HTTPError(
+        500, "image upload backend unavailable", {}
+    )
+
+    assert _multimodal_not_supported(wrapped_bad_request)
+    assert not _multimodal_not_supported(wrapped_server_error)
 
 
 def test_chat_sends_body_auth_and_session_cache_affinity(caplog):

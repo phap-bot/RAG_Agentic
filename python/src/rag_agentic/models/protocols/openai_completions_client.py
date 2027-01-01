@@ -237,13 +237,24 @@ def _strip_images(messages: list[Message]) -> list[Message]:
 
 
 def _multimodal_not_supported(error: BaseException) -> bool:
-    message = str(error).lower()
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+
+    # Go's wrapped errors include their causes in Error() and use errors.As
+    # to retain the HTTP status. Preserve both parts when Python exceptions
+    # carry the same provider failure through __cause__ or __context__.
+    message = " ".join(str(item) for item in chain).lower()
     mentions_images = any(word in message for word in ("multimodal", "image", "vision"))
     if not mentions_images:
         return False
     if "not support" in message or "unsupported" in message:
         return True
-    return isinstance(error, HTTPError) and error.status == 400
+    return any(isinstance(item, HTTPError) and item.status == 400 for item in chain)
 
 
 def _should_retry_without_images(
